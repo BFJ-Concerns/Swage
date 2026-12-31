@@ -1024,6 +1024,7 @@ impl Work<'_> {
         turn.send(AgentEvent::ProviderRequestPrepared {
             turn_id,
             round,
+            at: chrono::Utc::now(),
             request: body.clone(),
         });
         let mut attempt = Attempt::open(request, round, body);
@@ -1167,10 +1168,22 @@ impl Work<'_> {
             });
         }
         self.answered.clone_from(&attempt.record.id);
+        let tool_results = std::mem::take(
+            &mut *taken_up
+                .tool_results
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        if !tool_results.is_empty()
+            && let Some(body) = &mut attempt.record.request
+        {
+            body["tool_results"] = Value::Array(tool_results);
+        }
         attempt.settle(&now, &outcome);
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,
             round,
+            at: chrono::Utc::now(),
             outcome: match &outcome {
                 Ok(()) => ProviderRoundOutcome::Responded { tool_calls: calls },
                 Err(Ended::Program { failure, .. }) => ProviderRoundOutcome::Failed {

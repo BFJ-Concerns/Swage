@@ -2526,6 +2526,17 @@ pub(crate) fn turn_offered_tools(
     device: Option<&crate::device::RegisteredDevice>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
+    let filter = build_gateway_advertisement_filter(device, agent_config);
+    offered_from(state, config, registry, remembered_answers, filter)
+}
+
+fn offered_from(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    registry: &swage_tool::registry::ToolRegistry,
+    remembered_answers: &crate::question::SessionAnswers,
+    filter: Option<Arc<GatewayToolAdvertisementFilter>>,
+) -> swage_tool::registry::OfferedTools {
     if super::runtime_launch::tools_withheld(config).is_some() {
         return swage_tool::registry::OfferedTools::default();
     }
@@ -2536,7 +2547,6 @@ pub(crate) fn turn_offered_tools(
         registry,
         &state.tool_names(),
     );
-    let filter = build_gateway_advertisement_filter(device, agent_config);
     registry.offered(
         |name, key| {
             registry.is_listed(name)
@@ -2547,6 +2557,27 @@ pub(crate) fn turn_offered_tools(
         },
         |tool| filter.as_ref().is_none_or(|filter| filter(tool)),
     )
+}
+
+/// The built-in tools a member of a workflow's board would be offered if a
+/// turn of its opened now, under `config`. A worker has no paired device, and
+/// a plugin's tools are left out. An answer the person gave can settle a
+/// question about a tool and never whether the tool is offered.
+pub(crate) fn board_member_tools(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    agent_id: &str,
+) -> swage_tool::registry::OfferedTools {
+    let registry = scoped_builtin_registry(
+        state.active_tool_dispatcher().registry(),
+        &state.active_config().runtime.tools,
+        config,
+        true,
+        None,
+        true,
+    )
+    .for_agent(agent_id, false);
+    offered_from(state, config, &registry, &Default::default(), None)
 }
 
 /// Whether the grants reach the tool `name`, asked about or not.

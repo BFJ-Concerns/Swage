@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { TopicResponse } from "../src/lib/protocol/TopicResponse";
+import type { WorkflowBoard } from "../src/lib/protocol/WorkflowBoard";
 import type { WorkflowRun } from "../src/lib/protocol/WorkflowRun";
 
 // Give both runs the same script and the same worker. The script opens the
 // discussions and keeps the worker between turns until the person is done.
 const source = `
-  const editor = await session({ label: "editor" });
+  const editor = await session({
+    label: "editor", tools: ["workflow_board_read", "workflow_board_post"]
+  });
   await awaitEvent({ kinds: ["issue.start"] });
   await openBoard({ workers: [
     { worker_id: editor.workerId, address: "editor", responsibility: "Prepares the copy" }
@@ -229,3 +232,80 @@ async function followDiscussions(page: Page, request: APIRequestContext, width: 
   await expect(link(/Cover artwork/)).toContainText("Use the harbour photograph.");
   await expect(board.getByRole("link", { name: /Print deadline/ })).toHaveCount(0);
 }
+
+test("a person asks a worker in a discussion and in private, and sees what became of each question", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const created = await request.post("/api/topics", { data: { name: `Newsroom ${randomUUID()}` } });
+  const topic: TopicResponse = await created.json();
+  const started = await request.post(`/api/topics/${topic.id}/workflow-runs`, {
+    data: { source, args: { deadline: "Friday at noon", cover: "Use the harbour photograph." } },
+  });
+  const { id }: WorkflowRun = await started.json();
+  const signal = async (kind: string) => {
+    const result = await request.post(`/api/workflow-runs/${id}/events`, { data: { kind, payload: null } });
+    expect(result.ok()).toBe(true);
+  };
+  const board = page.getByRole("region", { name: "Team discussions" });
+  const link = (name: string | RegExp) => board.getByRole("link", { name, exact: true });
+  const button = (name: string) => board.getByRole("button", { name, exact: true });
+
+  await signal("issue.start");
+  await signal("issue.publish");
+  await page.goto(`/workflow-runs/${id}`);
+  await link(/Cover artwork/).click();
+
+  // The editor doesn't follow this discussion. Find them by their work,
+  // with the keyboard alone.
+  const reply = board.getByRole("textbox", { name: "Reply" });
+  await reply.focus();
+  // A name in somebody else's words is sent to nobody.
+  await page.keyboard.type("> ask @editor");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("The note said “ask @editor first”.");
+  await expect(button("Address @editor")).toBeVisible();
+  await expect(button("Don’t address editor")).toHaveCount(0);
+  await button("Post reply").click();
+  await expect(board.getByRole("article").filter({ hasText: "The note said" })).toBeVisible();
+  const { posts, deliveries }: WorkflowBoard = await (await request.get(`/api/workflow-runs/${id}/board`)).json();
+  const quoted = posts.find(post => post.post.body.includes("The note said"))!;
+  expect(quoted.post.body).toBe("> ask @editor\nThe note said “ask @editor first”.");
+  expect(deliveries.filter(delivery => delivery.post_id === quoted.id)).toEqual([]);
+
+  await reply.focus();
+  await page.keyboard.type("@prepares");
+  await expect(board.getByRole("option", { name: /@editor/ })).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(reply).toHaveValue("@editor ");
+  await expect(reply).toBeFocused();
+  await page.keyboard.type("does the caption fit?");
+  await board.getByRole("checkbox", { name: "Needs an answer" }).check();
+  await button("Post reply").click();
+  const asked = board.getByRole("article").filter({ hasText: "does the caption fit?" });
+  await expect(asked).toContainText(/editor.*Asked.*Waiting/);
+  await expect(board.getByText(/Followers · script, You$/)).toBeVisible();
+
+  await link("Private message").click();
+  await link(/Prepares the copy/).click();
+  await board.getByRole("textbox", { name: "Message" }).fill("Is the photographer happy to be named?");
+  await board.getByRole("checkbox", { name: "I need an answer" }).check();
+  await button("Send message").click();
+  await expect(board.getByRole("article")).toHaveCount(1);
+
+  // Both questions are still open after coming back to the page.
+  await page.goto(`/workflow-runs/${id}`);
+  await link("All").click();
+  await expect(board.getByText("Is the photographer happy to be named?")).toHaveCount(0);
+  await link("Asked (2)").click();
+  await expect(board.getByText(/No answer yet/)).toHaveCount(2);
+  await link(/Private with editor/).click();
+  await expect(board.getByRole("article")).toContainText("Is the photographer happy to be named?");
+  expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+  // The worker closes without another turn. Neither question reached it.
+  await signal("issue.update");
+  await signal("issue.finish");
+  await expect(board.getByText(/Discussions are read-only/)).toBeVisible();
+  await link("Asked (2)").click();
+  await expect(board.getByText(/Not delivered/)).toHaveCount(2);
+});

@@ -1791,5 +1791,6 @@ async fn check_worker_file_access(state: &AppState, session_id: Uuid, folder: &s
         }
     })
     .await;
-    assert_eq!(received, ["file_read"]);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0, "file_read");
 }

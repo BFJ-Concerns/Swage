@@ -13,7 +13,7 @@ use super::*;
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
     MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
-    provider_witness_chunks,
+    provider_witness_chunks, snapshot_turn,
 };
 use crate::turn::live_turn::unwatched;
 use crate::turn::{
@@ -21,25 +21,9 @@ use crate::turn::{
     process_turn_with_existing_turn,
 };
 
-async fn snapshot_turn(state: &crate::state::AppState, session_id: Uuid) -> Uuid {
-    let thread = &state.storage.list_by_session(session_id).await.unwrap()[0];
-    state
-        .storage
-        .create_turn(NewTurn {
-            thread_id: thread.id,
-            agent_id: thread.agent_id.clone(),
-            state: TurnState::Processing,
-            user_input: Some("test request".into()),
-            parent_turn_id: None,
-        })
-        .await
-        .unwrap()
-        .id
-}
-
 #[test]
 fn provider_response_witness_is_appended_without_content_fields() {
-    let mut report = serde_json::json!({});
+    let mut report = TurnReport::new(serde_json::json!({}));
     append_provider_visible_response(
         &mut report,
         2,
@@ -58,7 +42,7 @@ fn provider_response_witness_is_appended_without_content_fields() {
         },
     );
 
-    let response = &report["provider_visible"]["responses"][0];
+    let response = &report.value()["provider_visible"]["responses"][0];
     assert_eq!(response["round"], 2);
     assert_eq!(response["witness"]["request_id"], "req-123");
     assert_eq!(response["witness"]["content_blocks"][0]["bytes"], 42);
@@ -72,7 +56,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let ordinary_turn_id = Uuid::new_v4();
     let delegated_turn_id = snapshot_turn(&state, session_id).await;
-    let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+    let mut ordinary_report = TurnReport::new(serde_json::json!({"assembly": "same input"}));
     let delegated_report = serde_json::json!({"assembly": "same input"});
 
     let witness = swage_core::ProviderResponseWitness {
@@ -108,6 +92,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
         AgentEvent::ProviderRequestPrepared {
             turn_id: ordinary_turn_id,
             round: 3,
+            at: chrono::Utc::now(),
             request: serde_json::json!({"messages": ["same request"]}),
         },
         AgentEvent::ProviderResponseCaptured {
@@ -135,10 +120,12 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
         .store_snapshot(delegated_turn_id, &delegated_report.to_string())
         .await
         .expect("seed delegated snapshot");
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
     for event in [
         AgentEvent::ProviderRequestPrepared {
             turn_id: delegated_turn_id,
             round: 3,
+            at: chrono::Utc::now(),
             request: serde_json::json!({"messages": ["same request"]}),
         },
         AgentEvent::ProviderResponseCaptured {
@@ -153,11 +140,12 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
             details: Some(serde_json::json!({"source": "provider"})),
         },
     ] {
-        delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
+        recorder
             .record_event(session_id, event)
             .await
             .expect("record delegated provider event");
     }
+    recorder.child_settled(session_id, delegated_turn_id).await;
     let delegated_report: serde_json::Value = serde_json::from_str(
         &storage
             .get_snapshot(delegated_turn_id)
@@ -168,7 +156,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     .expect("delegated snapshot JSON");
 
     assert_eq!(
-        ordinary_report["provider_visible"],
+        ordinary_report.value()["provider_visible"],
         expected_provider_visible
     );
     assert_eq!(
@@ -268,7 +256,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
-    let mut visible = serde_json::json!({});
+    let mut visible = TurnReport::new(serde_json::json!({}));
     apply_provider_snapshot_event(
         &state,
         &mut visible,
@@ -277,16 +265,16 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     )
     .await;
     assert_eq!(
-        visible["provider_visible"]["responses"][0]["witness"]["model"],
+        visible.value()["provider_visible"]["responses"][0]["witness"]["model"],
         "served-[REDACTED_SECRET]"
     );
     assert_eq!(
-        visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
+        visible.value()["provider_visible"]["responses"][0]["witness"]["stop_reason"],
         "blocked because of [REDACTED_SECRET]"
     );
 
     storage.fail_secret_reads();
-    let mut visible = serde_json::json!({});
+    let mut visible = TurnReport::new(serde_json::json!({}));
     apply_provider_snapshot_event(
         &state,
         &mut visible,
@@ -294,10 +282,12 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         ProviderSnapshotCapturePath::Ordinary,
     )
     .await;
-    assert!(visible["provider_visible"]["responses"][0]["witness"]["model"].is_null());
-    assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
+    assert!(visible.value()["provider_visible"]["responses"][0]["witness"]["model"].is_null());
+    assert!(
+        visible.value()["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null()
+    );
     assert_eq!(
-        visible["provider_visible"]["capture_errors"][0]["kind"],
+        visible.value()["provider_visible"]["capture_errors"][0]["kind"],
         "secret_redaction_unavailable"
     );
 
@@ -339,7 +329,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         .await
         .unwrap();
     let turn_id = Uuid::new_v4();
-    let mut report = serde_json::json!({});
+    let mut report = TurnReport::new(serde_json::json!({}));
     let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
     let mut record = ProviderAttemptRecord {
         id: "attempt-1".into(),
@@ -372,13 +362,13 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     .await;
 
     assert_eq!(
-        report["provider_attempts"][0]["destination"]["url"],
+        report.value()["provider_attempts"][0]["destination"]["url"],
         "https://proxy.example/v1/messages?key=[REDACTED_SECRET]"
     );
-    assert!(!report.to_string().contains(secret));
+    assert!(!report.value().to_string().contains(secret));
 
     assert_eq!(
-        report["provider_attempts"][0]["model_id"],
+        report.value()["provider_attempts"][0]["model_id"],
         "served-[REDACTED_SECRET]"
     );
     storage.fail_secret_reads();
@@ -393,19 +383,22 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     .await;
 
     assert_eq!(
-        report["provider_visible"]["requests"][0]["request"],
+        report.value()["provider_visible"]["requests"][0]["request"],
         request
     );
     assert_eq!(
-        report["provider_attempts"][0]["model_id"],
+        report.value()["provider_attempts"][0]["model_id"],
         "[REDACTED_SECRET]"
     );
-    assert!(!report.to_string().contains(secret));
-    assert_eq!(report["provider_attempts"][0]["request"], request);
-    assert!(report["provider_attempts"][0]["destination"].is_null());
-    assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
+    assert!(!report.value().to_string().contains(secret));
+    assert_eq!(report.value()["provider_attempts"][0]["request"], request);
+    assert!(report.value()["provider_attempts"][0]["destination"].is_null());
     assert_eq!(
-        report["provider_visible"]["capture_errors"],
+        report.value()["provider_attempts"][0]["outcome"],
+        "succeeded"
+    );
+    assert_eq!(
+        report.value()["provider_visible"]["capture_errors"],
         serde_json::json!([{ "round": 2, "kind": "secret_redaction_unavailable" }])
     );
 }
@@ -420,7 +413,8 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
             let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
             let ordinary_turn_id = Uuid::new_v4();
             let delegated_turn_id = snapshot_turn(&state, session_id).await;
-            let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+            let mut ordinary_report =
+                TurnReport::new(serde_json::json!({"assembly": "same input"}));
             let delegated_report = serde_json::json!({"assembly": "same input"});
             let expected_provider_visible = serde_json::json!({
                 "capture_errors": [{
@@ -441,6 +435,7 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
                 AgentEvent::ProviderRequestPrepared {
                     turn_id: ordinary_turn_id,
                     round: 4,
+                    at: chrono::Utc::now(),
                     request: serde_json::json!({"messages": ["secret request"]}),
                 },
                 ProviderSnapshotCapturePath::Ordinary,
@@ -452,6 +447,7 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
                     AgentEvent::ProviderRequestPrepared {
                         turn_id: delegated_turn_id,
                         round: 4,
+                        at: chrono::Utc::now(),
                         request: serde_json::json!({"messages": ["secret request"]}),
                     },
                 )
@@ -467,14 +463,14 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
             .expect("delegated snapshot JSON");
 
             assert_eq!(
-                ordinary_report["provider_visible"],
+                ordinary_report.value()["provider_visible"],
                 expected_provider_visible
             );
             assert_eq!(
                 delegated_report["provider_visible"],
                 expected_provider_visible
             );
-            assert!(ordinary_report["provider_visible"]["requests"].is_null());
+            assert!(ordinary_report.value()["provider_visible"]["requests"].is_null());
             assert!(delegated_report["provider_visible"]["requests"].is_null());
         })
         .await;
@@ -947,12 +943,15 @@ async fn streaming_reasoning_and_usage_deltas_do_not_rewrite_snapshot_or_tokens_
     assert_eq!(reasoning[0]["content"], expected);
 }
 
-#[tokio::test]
-async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
-    let storage = Arc::new(MockStorage::new());
-    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
-    let turn_id = snapshot_turn(&state, session_id).await;
-    let mut report_json = serde_json::json!({
+/// Project what `event_tx` was sent of a turn whose runtime has returned.
+async fn project_sent_events(
+    state: &crate::state::AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    event_tx: mpsc::UnboundedSender<AgentEvent>,
+    event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+) {
+    let report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],
         "total_tokens": 0,
@@ -965,39 +964,20 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
     });
     let assembly_report: swage_protocol::client::context::AssemblyReport =
         serde_json::from_value(report_json.clone()).expect("assembly report");
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
-
-    for i in 0..50 {
-        event_tx
-            .send(AgentEvent::ProviderReasoningCaptured {
-                turn_id,
-                round: 1,
-                content: format!("chunk-{i} "),
-                details: None,
-            })
-            .unwrap();
-    }
-    event_tx
-        .send(AgentEvent::ProviderRoundSettled {
-            turn_id,
-            round: 1,
-            outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
-        })
-        .unwrap();
     // A listener still owns a sender after the runtime has returned.
     let projection = crate::turn::projection::project_agent_events(
-        &state,
+        state,
         crate::turn::projection::TurnProjection {
             corrections: None,
             helper_results: None,
             session_id,
             workflow_run_id: None,
             prepared_turn_id: turn_id,
-            report_json: &mut report_json,
+            report: TurnReport::new(report_json),
             assembly_report: &assembly_report,
             ws_tx: &ws_tx,
             activity_tracker: &activity,
@@ -1015,16 +995,111 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
         .expect("the runtime ended with a sender still held");
     assert_eq!(joined.unwrap(), 42);
     assert!(event_tx.is_closed());
+}
+
+#[tokio::test]
+async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    for i in 0..50 {
+        event_tx
+            .send(AgentEvent::ProviderReasoningCaptured {
+                turn_id,
+                round: 1,
+                content: format!("chunk-{i} "),
+                details: None,
+            })
+            .unwrap();
+    }
+    event_tx
+        .send(AgentEvent::ProviderRoundSettled {
+            turn_id,
+            round: 1,
+            at: chrono::Utc::now(),
+            outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
+        })
+        .unwrap();
+    project_sent_events(&state, session_id, turn_id, event_tx, event_rx).await;
 
     assert_eq!(
         storage.snapshot_write_count(),
         1,
         "50 reasoning events should flush as a single snapshot write on round settlement"
     );
-    let reasoning = report_json["provider_visible"]["reasoning"]
+    let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let reasoning = stored["provider_visible"]["reasoning"]
         .as_array()
         .expect("reasoning array");
     assert_eq!(reasoning.len(), 1);
     let expected: String = (0..50).map(|i| format!("chunk-{i} ")).collect();
     assert_eq!(reasoning[0]["content"], expected);
+}
+
+#[tokio::test]
+async fn a_helpers_reasoning_is_recorded_by_its_end_without_a_write_for_each_piece() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
+    recorder
+        .record(session_id, turn_id, &serde_json::json!({}))
+        .await
+        .unwrap();
+    let before = storage.snapshot_write_count();
+    for i in 0..50 {
+        let event = AgentEvent::ProviderReasoningCaptured {
+            turn_id,
+            round: 1,
+            content: format!("chunk-{i} "),
+            details: None,
+        };
+        recorder.record_event(session_id, event).await.unwrap();
+    }
+    recorder.child_settled(session_id, turn_id).await;
+
+    assert_eq!(storage.snapshot_write_count() - before, 1);
+    let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let expected: String = (0..50).map(|i| format!("chunk-{i} ")).collect();
+    assert_eq!(
+        stored["provider_visible"]["reasoning"][0]["content"],
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_recorded_late_keeps_the_times_it_was_sent_and_answered() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let (state, session_id) =
+        crate::test_support::make_state_with_storage_and_root(vec![], storage, None).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let sent = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+    let answered = sent + chrono::Duration::seconds(7);
+    for event in [
+        AgentEvent::ProviderRequestPrepared {
+            turn_id,
+            round: 0,
+            at: sent,
+            request: serde_json::json!({"messages": []}),
+        },
+        AgentEvent::ProviderRoundSettled {
+            turn_id,
+            round: 0,
+            at: answered,
+            outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
+        },
+    ] {
+        event_tx.send(event).unwrap();
+    }
+
+    project_sent_events(&state, session_id, turn_id, event_tx, event_rx).await;
+
+    let rounds = state.storage.list_provider_rounds_by_turn(turn_id).await;
+    let round = &rounds.unwrap()[0];
+    assert_eq!(round.started_at, sent);
+    assert_eq!(round.completed_at, Some(answered));
 }

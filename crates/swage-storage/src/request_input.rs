@@ -113,6 +113,12 @@ pub struct AnsweredRequest<'a> {
 }
 
 impl AnsweredRequest<'_> {
+    /// Whether the attempt ended before its response was complete, having
+    /// contributed something of it, which may be reasoning alone.
+    pub fn broke_off(&self) -> bool {
+        !self.generic && self.record["outcome"] != "succeeded"
+    }
+
     /// Match the offered item against the actual body in this provider's
     /// format. Ambiguous matches (for example, the same words in an older
     /// message) leave the offer pending.

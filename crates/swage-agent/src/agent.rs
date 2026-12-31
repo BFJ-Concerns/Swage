@@ -2497,9 +2497,8 @@ impl Agent {
         // The images the first request will carry are loaded before the
         // context is measured, so their size counts towards its budget; a
         // model that reads none is measured with the notes it is sent.
-        if self.config.reads_images {
-            self.carry_recent_result_images(&mut request.assembled_context);
-        } else {
+        self.carry_recent_result_images(&mut request.assembled_context);
+        if !self.config.reads_images {
             request.assembled_context = std::mem::take(&mut request.assembled_context)
                 .into_iter()
                 .map(ChatMessage::without_images)
@@ -3136,6 +3135,7 @@ impl Agent {
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
             round,
+            at: chrono::Utc::now(),
             request: request_snapshot,
         });
 
@@ -3303,6 +3303,7 @@ impl Agent {
                         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                             turn_id: execution.turn_id,
                             round,
+                            at: chrono::Utc::now(),
                             outcome: ProviderRoundOutcome::Interrupted,
                         });
                         return Err(stopped);
@@ -3370,6 +3371,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Responded { tool_calls: started_before_failure as u32 },
                                 });
                                 let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
@@ -3568,7 +3570,7 @@ impl Agent {
                                     && swage_provider::is_context_length_refusal(&message)
                                 {
                                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                        turn_id: execution.turn_id, round,
+                                        turn_id: execution.turn_id, round, at: chrono::Utc::now(),
                                         outcome: ProviderRoundOutcome::Failed { message },
                                     });
                                     return Err(AgentError::ContextTooLong);
@@ -3592,6 +3594,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Failed {
                                         message: message.clone(),
                                     },
@@ -3640,6 +3643,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Failed {
                                         message: format!("provider response anomaly: {message}"),
                                     },
@@ -3711,6 +3715,7 @@ impl Agent {
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
                     round,
+                    at: chrono::Utc::now(),
                     outcome: ProviderRoundOutcome::Responded {
                         tool_calls: held_calls.len() as u32,
                     },
@@ -3823,6 +3828,7 @@ impl Agent {
                         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                             turn_id: execution.turn_id,
                             round,
+                            at: chrono::Utc::now(),
                             outcome: ProviderRoundOutcome::Interrupted,
                         });
                     }
@@ -3833,6 +3839,7 @@ impl Agent {
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
                     round,
+                    at: chrono::Utc::now(),
                     outcome: ProviderRoundOutcome::Responded {
                         tool_calls: tool_calls.len() as u32,
                     },
@@ -5245,7 +5252,8 @@ impl Agent {
     /// A tool's result with the images it returns taken out for the model
     /// (`swage_tool::result_images`): the result as text, each image entry
     /// naming the copy its image was saved at, and the images. A result
-    /// naming none is returned as it came.
+    /// naming none is returned as it came, and one whose images this turn's
+    /// model is not sent says so.
     fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
         let Ok(mut result) = serde_json::from_str::<Value>(content) else {
             return (content.to_owned(), Vec::new());
@@ -5257,6 +5265,9 @@ impl Agent {
             return (content.to_owned(), Vec::new());
         }
         let images = swage_tool::result_images::settled_result_images(&mut result);
+        if !images.is_empty() && self.result_images_carried() == 0 {
+            swage_tool::result_images::note_images_not_shown(&mut result);
+        }
         (
             serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
             images,
@@ -5268,20 +5279,46 @@ impl Agent {
     /// rest as the text naming where each is saved. A model that reads no
     /// images is carried none, whatever the count.
     fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
-        let tool_output_root = self
-            .config
-            .tool_output_directory
-            .as_deref()
-            .unwrap_or(&self.config.working_directory)
-            .join(swage_tool::context::TOOL_OUTPUT_ROOT);
-        let count = if self.config.reads_images {
-            self.config.recent_result_images as usize
-        } else {
-            0
-        };
+        let tool_output_root = self.tool_output_root();
+        let count = self.result_images_carried();
         swage_core::carry_recent_result_images(messages, count, &mut |image| {
             swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
         });
+    }
+
+    /// Give the last of `images`, those of the one result `content`, their
+    /// bytes, as many as this turn's model is sent, and leave out the rest,
+    /// which `content` then names.
+    fn load_carried_images(
+        &self,
+        content: &mut String,
+        images: &mut Vec<swage_core::ToolResultImage>,
+    ) {
+        let tool_output_root = self.tool_output_root();
+        let count = self.result_images_carried();
+        swage_core::carry_result_images(content, images, count, &mut |image| {
+            swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
+        });
+        images.retain(|image| image.data.is_some());
+    }
+
+    /// Where this turn's tool output, and so the copy of each image a result
+    /// returned, is saved.
+    fn tool_output_root(&self) -> std::path::PathBuf {
+        self.config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&self.config.working_directory)
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT)
+    }
+
+    /// How many tool-result images a request carries to this turn's model.
+    fn result_images_carried(&self) -> usize {
+        if self.config.reads_images {
+            self.config.recent_result_images as usize
+        } else {
+            0
+        }
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the
@@ -5344,6 +5381,7 @@ impl Agent {
             admission: admission.clone(),
             allowed_paths: self.config.standing_paths(),
             tool_output_directory: self.config.tool_output_directory.clone(),
+            result_images_carried: Some(self.result_images_carried()),
             ..ctx
         }
     }

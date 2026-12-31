@@ -50,6 +50,9 @@ pub struct SerializableToolContext {
     /// turn apart where they share a call id.
     pub tool_call_record_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
+    /// How many images of its tools' results the model that made the call is
+    /// sent, the newest first. Absent where no model made the call.
+    pub result_images_carried: Option<usize>,
 }
 
 /// A registered device as the gateway lists it. `capabilities` are what the
@@ -189,6 +192,7 @@ mod tests {
                 call_id: None,
                 tool_call_record_id: None,
                 turn_id: None,
+                result_images_carried: None,
             }),
         };
         let json = serde_json::to_value(&operation).unwrap();

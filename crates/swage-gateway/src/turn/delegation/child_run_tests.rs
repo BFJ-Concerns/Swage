@@ -3,8 +3,8 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
 use swage_storage::store::{
-    AgentDefinitionStore, AgentMessageStore, SessionStore, SkillActivationStore,
-    TaskDefinitionStore, ThreadStore, TopicStore, TurnStore,
+    AgentDefinitionStore, AgentMessageStore, ContextSnapshotStore, SessionStore,
+    SkillActivationStore, TaskDefinitionStore, ThreadStore, TopicStore, TurnStore,
 };
 use swage_tool::tool::Tool;
 use tokio::sync::Mutex;
@@ -2207,7 +2207,7 @@ async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_view_opened_on_a_delegated_child_is_given_the_turn_so_far() {
+async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
     let _swage_home = SwageHomeGuard::isolate();
     let fixture = delegation_bounds_state(vec![], swage_config::ResolvedConfig::default()).await;
     let state = AppState::for_test(
@@ -2277,6 +2277,15 @@ async fn a_view_opened_on_a_delegated_child_is_given_the_turn_so_far() {
     .expect("the child has a conversation");
 
     let (turn_id, mut events) = crate::test_support::open_half_written_turn(&state, child).await;
+    let sent = crate::test_support::observe_until(async || {
+        let report = fixture.storage.get_snapshot(turn_id).await.unwrap()?;
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let request = report["provider_visible"]["requests"].get(0)?;
+        Some(request["request"].to_string())
+    })
+    .await
+    .expect("what the child's model was sent is recorded while it answers");
+    assert!(sent.contains("Sort the entries."), "{sent}");
     stop.cancel();
     let _ = delegating.await.unwrap();
     // What it wrote is recorded, and the view hears the end of it once.

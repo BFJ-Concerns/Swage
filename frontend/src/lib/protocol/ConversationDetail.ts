@@ -52,7 +52,7 @@ root_thread_id: string,
  */
 most_recent_thread_id: string, messages: Array<MessageView>,
 /**
- * Summaries written on the main thread, for the person reading it.
+ * Summaries written on the main thread, in order.
  */
 compactions?: Array<ConversationCompaction>,
 /**

@@ -163,7 +163,7 @@ fn inspect(args: &Value) -> Option<&'static Operation> {
     let anywhere = args["any_topic"] == true;
     let one = args.get("run_id").is_some();
     let view = args.get("view").map_or(Some(""), Value::as_str)?;
-    if view == "discussions" {
+    if matches!(view, "discussions" | "messages") {
         return Some(if args["for_person"] == true {
             &THEIR_DISCUSSIONS
         } else {
@@ -193,16 +193,25 @@ fn inspect(args: &Value) -> Option<&'static Operation> {
 fn control(args: &Value) -> Option<&'static Operation> {
     let stands_in = args["for_person"] == true;
     match args["action"].as_str()? {
-        "discussion_open" | "discussion_reply" | "discussion_follow" | "discussion_leave" => {
-            Some(if stands_in {
-                &PARTICIPATE_FOR_PERSON
-            } else {
-                &PARTICIPATE
-            })
-        }
-        _ if ["discussion_id", "title", "send_id", "body", "reply_to"]
-            .iter()
-            .any(|key| args.get(*key).is_some()) =>
+        "discussion_open" | "discussion_reply" | "discussion_follow" | "discussion_leave"
+        | "message_member" | "answer_member" => Some(if stands_in {
+            &PARTICIPATE_FOR_PERSON
+        } else {
+            &PARTICIPATE
+        }),
+        _ if [
+            "discussion_id",
+            "title",
+            "send_id",
+            "body",
+            "reply_to",
+            "mention",
+            "ask",
+            "to",
+            "needs_answer",
+        ]
+        .iter()
+        .any(|key| args.get(*key).is_some()) =>
         {
             None
         }

@@ -1139,6 +1139,7 @@ impl Tool for ScheduleTool {
         json!({
             "type": "object",
             "properties": {
+                "page": super::record_read::schema(),
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "send_again", "runs"],
@@ -1368,8 +1369,12 @@ impl Tool for ScheduleTool {
                 { "properties": { "action": { "const": "list" } } },
                 {
                     "properties": {
-                        "action": { "enum": ["pause", "resume", "remove", "run_now", "stop_script", "runs"] }
+                        "action": { "enum": ["pause", "resume", "remove", "run_now", "stop_script"] }
                     },
+                    "required": ["schedule_id"]
+                },
+                {
+                    "properties": { "action": { "const": "runs" }, "page": true },
                     "required": ["schedule_id"]
                 },
                 {
@@ -1488,7 +1493,19 @@ impl Tool for ScheduleTool {
                 self.send_again(state, &params, caller, reviewed.as_deref())
                     .await
             }
-            "runs" => self.runs(state, &params).await,
+            "runs" => {
+                let mut args = json!({"action":"runs","schedule_id":schedule_id(&params)?});
+                if let Some(page) = params.get("page") {
+                    args["page"] = page.clone();
+                }
+                let read = super::record_read::Read::new(SCHEDULE_TOOL, args, "page", ctx).await?;
+                let mut value = self.runs(state, &params).await?;
+                swage_core::secret_masking::mask_json_strings(
+                    &mut value,
+                    &state.storage.registered_secret_values().current(),
+                );
+                read.page(value, Some("runs"))
+            }
             other => Err(invalid(
                 SCHEDULE_TOOL,
                 format!(
@@ -1800,7 +1817,7 @@ impl ScheduleTool {
             wire::ScheduleRunState::Stopped => "stopped",
             wire::ScheduleRunState::Skipped => "skipped",
         };
-        Ok(json!({ "status": status, "schedule_id": schedule_id, "run": run }))
+        Ok(run_receipt(status, &run))
     }
 
     /// Stop the script a schedule is running, as the Schedules page does, and
@@ -1873,7 +1890,7 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "status": "sent", "schedule_id": schedule_id, "run": run }))
+        Ok(run_receipt("sent", &run))
     }
 
     /// The schedule's recorded runs in the order they ran, as the Schedules
@@ -1885,6 +1902,21 @@ impl ScheduleTool {
             .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!(runs))
     }
+}
+
+// Starting or sending a run can return a full recorded reply. A large
+// receipt should lead to the read, never to another start or delivery.
+fn run_receipt(status: &str, run: &wire::ScheduleRun) -> Value {
+    let mut value = json!({ "status": status, "schedule_id": run.schedule_id, "run": run });
+    let bytes = value["run"].to_string().len();
+    if bytes > super::record_read::PAGE_BYTES {
+        value["run"] = json!({"id":run.id,"state":run.state});
+        value["total_bytes"] = json!(bytes);
+        value["truncated"] = json!(true);
+        value["follow_up"] = json!({"tool":SCHEDULE_TOOL,
+            "arguments":{"action":"runs","schedule_id":run.schedule_id}});
+    }
+    value
 }
 
 fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
@@ -2625,6 +2657,102 @@ mod tests {
             .expect("the run is recorded as the agent's doing");
         assert_eq!(record.entity_id, answer["run"]["id"]);
         assert_eq!(record.metadata["agent_session_id"], json!(session_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_history_reads_long_replies_without_repeating_the_action() {
+        use swage_storage::{
+            NewSchedule, NewScheduleRun, ScheduleKind, ScheduleRunState, ScheduleRunTrigger,
+            ScheduleRunUpdate, ScheduleStatus,
+        };
+
+        let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+        let storage = &state.storage;
+        let schedule_id = Uuid::new_v4();
+        storage
+            .create_schedule(NewSchedule {
+                id: schedule_id,
+                message: "Work".into(),
+                status: ScheduleStatus::Paused,
+                kind: ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: wire::SessionPolicy::Continuation { session_id },
+                creator: ScheduleCreator::User,
+                delivery_routing: json!({}),
+                gate: None,
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+                limits_handed_on: None,
+            })
+            .await
+            .unwrap();
+        let run_id = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule_id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap()
+            .id;
+        storage
+            .update_schedule_run(
+                run_id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    output_text: Some("螺 nail private-stock-value ".repeat(500)),
+                    error_message: Some("It was not sent.".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .registered_secret_values()
+            .replace(vec!["private-stock-value".into()]);
+        let base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            storage.clone(),
+        )
+        .with_app_state(Some(state.clone()));
+        let runs = crate::schedule::list_schedule_runs(&state, schedule_id)
+            .await
+            .unwrap();
+        let receipt = run_receipt("sent", &runs.runs[0]);
+        assert_eq!(receipt["run"]["id"], json!(run_id));
+        assert!(!receipt.to_string().contains("nail"));
+        let mut args = receipt["follow_up"]["arguments"].clone();
+        args["page"] = json!({"max_output_bytes":600});
+        let mut parts = String::new();
+        let frame = swage_core::DeliveredMaterialFrame::authored();
+        for _ in 0..60 {
+            assert_eq!(args["action"], "runs");
+            swage_tool::validation::validate_tool_schema(
+                SCHEDULE_TOOL,
+                &ScheduleTool.parameters(),
+                &args,
+            )
+            .unwrap();
+            let result = ScheduleTool.execute(args, &ctx).await.unwrap();
+            let text = result["output"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{}\n\n", frame.opening))
+                .unwrap()
+                .strip_suffix(&format!("\n\n{}", frame.closing))
+                .unwrap();
+            assert!(text.len() <= 600);
+            parts.push_str(text);
+            let Some(next) = result["follow_up"].get("arguments") else {
+                break;
+            };
+            args = next.clone();
+        }
+        assert!(!parts.contains("private-stock"));
+        assert_eq!(parts.matches("nail").count(), 500);
     }
 
     /// What a run could not send is sent from its record, for the run named.

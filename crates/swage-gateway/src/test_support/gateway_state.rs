@@ -9,7 +9,7 @@ use swage_core::{CompletionRequest, StreamChunk};
 use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
-use swage_storage::model::{NewSession, NewThread};
+use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
 use swage_storage::store::{SessionStore, Storage, ThreadStore, TopicStore};
 use uuid::Uuid;
 
@@ -487,4 +487,21 @@ pub(crate) async fn refuse_unanswerable_questions(
         })
         .await
         .expect("install the refusal");
+}
+
+/// A turn of the session's thread that is under way, for a report to be of.
+pub(crate) async fn snapshot_turn(state: &AppState, session_id: Uuid) -> Uuid {
+    let thread = &state.storage.list_by_session(session_id).await.unwrap()[0];
+    state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: thread.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("test request".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id
 }

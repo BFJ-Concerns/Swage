@@ -610,9 +610,8 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
-                driver
-                    .inline(heard, reply, board::execute(&run, action, cancellation))
-                    .await;
+                let command = Box::pin(board::execute(&run, action, cancellation));
+                driver.inline(heard, reply, command).await;
             }
             HostCommand::PostEvent {
                 event,

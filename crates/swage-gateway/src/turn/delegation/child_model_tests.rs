@@ -95,7 +95,6 @@ async fn open_helper(
 ) -> swage_protocol::client::conversation::ConversationDetail {
     let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(fixture.state.clone()),
-        crate::config_change::RouteCaller::PERSON,
         crate::error::Path(id),
     )
     .await

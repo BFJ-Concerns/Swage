@@ -670,6 +670,9 @@ CREATE TABLE conversation_stretch_records (
         REFERENCES conversation_stretches(thread_id, sequence) ON DELETE CASCADE
 );
 
+-- A turn's context report as it was assembled. The entries its lists have
+-- gained since, or that have changed, are in context_report_entries, and
+-- a reader puts them in their place. An older release kept them all here.
 CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,
@@ -677,13 +680,29 @@ CREATE TABLE context_snapshots (
     shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND report_json = ''))
 );
 
--- A document belongs to one event or snapshot. Its short integer key
--- keeps each occurrence of an unchanged stretch of conversation cheap.
+-- One entry of a list that grows while the turn runs, such as a request its
+-- model was sent. Each is written by itself, so that recording a request
+-- costs what that request does however long the turn has been.
+CREATE TABLE context_report_entries (
+    id         INTEGER PRIMARY KEY,
+    turn_id    TEXT NOT NULL REFERENCES context_snapshots(turn_id) ON DELETE CASCADE,
+    list       TEXT NOT NULL CHECK (list IN ('provider_attempts', 'requests', 'responses',
+                                             'reasoning', 'compaction_applied')),
+    position   INTEGER NOT NULL CHECK (position >= 0),
+    round      INTEGER,
+    entry_json TEXT NOT NULL,
+    shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND entry_json = '')),
+    UNIQUE (turn_id, list, position)
+);
+
+-- A document belongs to one event, snapshot or report entry. Its short
+-- integer key keeps each occurrence of an unchanged stretch of conversation cheap.
 CREATE TABLE record_documents (
     id       INTEGER PRIMARY KEY,
     event_id TEXT UNIQUE REFERENCES audit_events(id) ON DELETE CASCADE,
     turn_id  TEXT UNIQUE REFERENCES context_snapshots(turn_id) ON DELETE CASCADE,
-    CHECK ((event_id IS NULL) != (turn_id IS NULL))
+    entry_id INTEGER UNIQUE REFERENCES context_report_entries(id) ON DELETE CASCADE,
+    CHECK ((event_id IS NOT NULL) + (turn_id IS NOT NULL) + (entry_id IS NOT NULL) = 1)
 );
 
 CREATE TABLE record_chunks (
@@ -1940,6 +1959,10 @@ CREATE TABLE workflow_board_deliveries (
     member_id TEXT NOT NULL,
     reason TEXT NOT NULL CHECK (reason IN ('following', 'mention', 'direct', 'question', 'specialist')),
     task TEXT,
+    -- How many board.worker_due events this post has raised while waiting.
+    -- A turn that fails before its model is reached leaves the post waiting,
+    -- so without a last one a script that goes on would be told for ever.
+    wakes INTEGER NOT NULL DEFAULT 0 CHECK (wakes BETWEEN 0 AND 2),
     state TEXT NOT NULL CHECK (state IN ('waiting', 'inbox', 'sent', 'missed')),
     inbox_at TEXT,
     turn_id TEXT,
@@ -1947,7 +1970,8 @@ CREATE TABLE workflow_board_deliveries (
     -- What accompanied the original task. A later tool read may upgrade
     -- the receipt without changing what belongs in that earlier turn.
     prefix_turn_id TEXT,
-    prefix_chars INTEGER CHECK (prefix_chars >= 0),
+    prefix_body TEXT,
+    prefix_whole INTEGER CHECK (prefix_whole IN (0, 1)),
     missed_reason TEXT,
     -- The sole answer link. Read in reverse for BoardPostRequest.answers.
     answer_post_id TEXT,
@@ -1958,7 +1982,8 @@ CREATE TABLE workflow_board_deliveries (
     CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
     CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
     CHECK ((state = 'sent') = (notice_only IS NOT NULL)),
-    CHECK ((prefix_turn_id IS NULL) = (prefix_chars IS NULL)),
+    CHECK ((prefix_turn_id IS NULL) = (prefix_body IS NULL)),
+    CHECK ((prefix_turn_id IS NULL) = (prefix_whole IS NULL)),
     CHECK (prefix_turn_id IS NULL OR state = 'sent'),
     CHECK ((state = 'missed') = (missed_reason IS NOT NULL)),
     FOREIGN KEY (run_id, post_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,

@@ -271,6 +271,8 @@ impl NestedToolRuntime {
             call_id: Some(call_id.clone()),
             tool_call_record_id: Some(record.id),
             turn_id: Some(self.turn_id),
+            // The result goes to the program, which is sent no images.
+            result_images_carried: None,
             ..self.base_context.clone()
         };
         let agent_id = ctx.agent_id().to_owned();

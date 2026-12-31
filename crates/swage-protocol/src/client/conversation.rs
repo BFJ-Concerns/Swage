@@ -373,7 +373,7 @@ pub struct ConversationDetail {
     /// or run on a branch.
     pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
-    /// Summaries written on the main thread, for the person reading it.
+    /// Summaries written on the main thread, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub compactions: Vec<ConversationCompaction>,
@@ -467,7 +467,7 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
-    /// Summaries written on this thread, for the person reading it in full.
+    /// Summaries written on this thread, in order. Absent from a part of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub compactions: Vec<ConversationCompaction>,

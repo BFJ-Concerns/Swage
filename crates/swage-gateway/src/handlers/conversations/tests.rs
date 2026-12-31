@@ -206,7 +206,7 @@ async fn get_conversation_by_id_returns_200_with_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
+async fn a_full_thread_comes_with_its_masked_compactions() {
     use crate::config_change::AgentCaller;
     use swage_core::Role;
     use swage_storage::model::{ConversationStretch, NewMessage, NewThread, NewTurn, TurnState};
@@ -308,7 +308,7 @@ async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
         assert!(records[1].get("covered").is_none());
         let agent = read(uri, true).await;
         assert_eq!(agent["messages"], detail["messages"]);
-        assert!(agent.get("compactions").is_none());
+        assert_eq!(agent["compactions"], detail["compactions"]);
     }
     let focus = read(format!("{path}?around_message_id={}", messages[0]), false).await;
     assert!(focus.get("compactions").is_none());

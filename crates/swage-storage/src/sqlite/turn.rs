@@ -614,6 +614,7 @@ impl TurnStore for SqliteStorage {
                  WHERE id = ?1 AND state = 'processing'",
                 params![thread_id.to_string(), Utc::now().to_rfc3339()],
             )?;
+            super::workflow::record_deliveries(&tx, turn_id, super::context_snapshot::Requests::OfTurn)?;
             tx.commit()?;
             Ok(ending)
         })

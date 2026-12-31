@@ -370,7 +370,7 @@ async fn retry_built_from_the_thread_is_recorded_as_a_retry_of_the_failed_reques
     let context = context(&state, session_id);
     let thread = resource_tool("conversation")
         .execute(
-            json!({"operation": "get_thread", "path": {"id": root}}),
+            json!({"operation": "get_thread", "path": {"id": root}, "view":{"detail":"speech"}}),
             &context,
         )
         .await

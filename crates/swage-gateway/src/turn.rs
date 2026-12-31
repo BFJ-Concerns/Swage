@@ -88,6 +88,7 @@ pub(crate) mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
+mod turn_report;
 mod unattended_command;
 pub(crate) use unattended_command::{
     CommandEnding, CommandPlace, UnattendedCommand, access_at, run_unattended_command,
@@ -138,6 +139,7 @@ use turn_release::{
     record_agent_call_attempt_before_execution, record_failed_state, record_failed_turn_on_error,
     record_inbound_refusal, record_terminal_state,
 };
+pub(crate) use turn_report::TurnReport;
 pub(crate) use workspace::*;
 
 pub(crate) use swage_core::DispatchContextComposition;
@@ -2570,7 +2572,7 @@ async fn coordinate_turn(
                 session_id,
                 workflow_run_id,
                 prepared_turn_id,
-                report_json: &mut report_json,
+                report: TurnReport::new(report_json),
                 assembly_report: &assembly_report,
                 ws_tx: &ws_tx,
                 activity_tracker: &activity_tracker,
