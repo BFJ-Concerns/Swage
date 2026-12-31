@@ -1178,23 +1178,56 @@ impl Tool for ScheduleTool {
                     "type": "string",
                     "enum": ["once", "every", "cron"],
                     "description": "`once`, at `at`; `every`, at the interval in `every`; or \
-                        `cron`, by the pattern in `cron`. Changing it on `update` starts the \
-                        schedule afresh from now."
+                        `cron`, by the pattern in `cron`. On `update` a timing is given whole, \
+                        as `timing` with its value, and `time_zone` and `times` are taken only \
+                        alongside them. The schedule then starts afresh from now, and stops \
+                        after a number of runs only if `times` is given again."
                 },
                 "at": {
                     "type": "string",
-                    "description": "For `once`: an RFC 3339 instant in UTC. One already past runs at once."
+                    "description": "For `once`, in one of three forms. A date and time with no \
+                        offset, such as 2027-03-01T09:00, is read on the clock of `time_zone`: \
+                        give a time of day this way, as the person said it. `in N seconds`, \
+                        `in N minutes`, `in N hours` or `in N days` is counted from when the \
+                        schedule is saved. An RFC 3339 instant with its offset is that moment \
+                        whatever the zone. A moment already past runs at once."
                 },
                 "every": {
                     "type": "string",
-                    "description": "For `every`: `every N seconds`, `every N minutes`, `every N hours` or `every N days`. The first run is one interval from now."
+                    "description": "For `every`: `every N seconds`, `every N minutes`, \
+                        `every N hours` or `every N days`. The first run is one interval from \
+                        now. It counts time passed and goes by no clock, so `every 1 days` moves \
+                        an hour against the clock when the clocks change: for a time of day use \
+                        `cron`."
                 },
                 "cron": {
                     "type": "string",
-                    "description": "For `cron`: a cron expression, read in `time_zone`."
+                    "description": "For `cron`: a cron expression that starts with seconds, such \
+                        as `0 0 9 * * Mon-Fri` for 09:00 on weekdays, read on the clock of \
+                        `time_zone`. Give days of the week by name: by number they run from 1 \
+                        for Sunday. It keeps to that clock when the clocks change. A time they \
+                        skip runs as soon as they have gone forward, and one that comes twice \
+                        runs the first time."
                 },
-                "time_zone": { "type": "string" },
-                "times": { "type": "integer", "minimum": 1 },
+                "time_zone": {
+                    "type": "string",
+                    "description": "For `once` and `cron`: the IANA name, such as Europe/London, \
+                        of the zone whose clock the time is on. Leave it out unless the person \
+                        means another place's clock. The time is then read in the zone the \
+                        schedule already goes by, or else in the person's own, which their browser \
+                        tells Swage, so give times as they said them and do not convert them to \
+                        UTC. A cron schedule whose `spec` shows no `time_zone` goes by UTC."
+                },
+                "times": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "For `every` and `cron`: how many runs the timing starts \
+                        before the schedule is completed. Left out, it goes on until stopped. It \
+                        counts runs, not work found: a run that its script or gate ends with \
+                        nothing to do is counted. `run_now` is not, nor a run skipped because \
+                        the last was still going. `resume` on a schedule with none left starts \
+                        the count again."
+                },
                 "session": {
                     "type": "string",
                     "enum": ["fresh", "continuation"],
