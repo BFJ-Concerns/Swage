@@ -1179,6 +1179,16 @@ impl GeminiStream {
         }
     }
 
+    /// Whether the finish reason says that no more of the reply's calls may
+    /// start.
+    fn cut_off(&self) -> bool {
+        self.finish_reason.as_ref().is_some_and(|finish| {
+            finish
+                .as_ref()
+                .map_or(true, FinishReason::cuts_off_tool_calls)
+        })
+    }
+
     fn parse_event(&mut self, data: &str) -> Result<Vec<StreamChunk>, ProviderError> {
         let response: GenerateContentResponse = serde_json::from_str(data).map_err(|error| {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
@@ -1212,14 +1222,7 @@ impl GeminiStream {
 
         let mut chunks = Vec::new();
         // A candidate can carry both calls and the reason they cannot start.
-        let cut_off = self.finish_reason.as_ref().is_some_and(|finish| {
-            finish
-                .as_ref()
-                .map_or(true, FinishReason::cuts_off_tool_calls)
-        });
-        if cut_off {
-            chunks.push(StreamChunk::ToolCallsClosed);
-        }
+        let cut_off = self.cut_off();
         if let Some(candidate) = response.candidates.into_iter().next()
             && let Some(content) = candidate.content
         {
@@ -1496,6 +1499,14 @@ impl LlmProvider for GoogleProvider {
                 } else {
                     event.and_then(|event| stream.parse_event(&event.data))
                 };
+                // Waiting calls lose their place before anything of this
+                // frame is told.
+                if !read_on.has_heard()
+                    && stream.cut_off()
+                    && tx.send(StreamChunk::ToolCallsClosed).is_err()
+                {
+                    return;
+                }
                 // Forward the model before a later stop or transport error can
                 // end the stream. A normal STOP often carries no explanation.
                 if let Some(model) = stream.model_version.take()
@@ -1531,6 +1542,7 @@ impl LlmProvider for GoogleProvider {
                         return crate::http::end_reply(
                             &tx,
                             events.as_mut(),
+                            None,
                             error,
                             wrapped.as_ref(),
                             !stream.call_ids.is_empty(),
@@ -1547,6 +1559,7 @@ impl LlmProvider for GoogleProvider {
                         return crate::http::end_reply(
                             &tx,
                             events.as_mut(),
+                            None,
                             chunk,
                             wrapped.as_ref(),
                             !stream.call_ids.is_empty(),
@@ -1576,25 +1589,27 @@ impl LlmProvider for GoogleProvider {
             // A stream whose last candidate carried no finishReason was cut off.
             // The usage it reported before ending still reaches the record.
             if stream.finish_reason.is_none() {
-                let _ = tx.send(StreamChunk::ProviderResponseWitness(
-                    ProviderResponseWitness {
-                        http_status,
-                        model: serving_model,
-                        usage: stream.totals(),
-                        ..ProviderResponseWitness::default()
-                    },
-                ));
+                let account = StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
+                    http_status,
+                    model: serving_model,
+                    usage: stream.totals(),
+                    ..ProviderResponseWitness::default()
+                });
                 // The rest is read as a known failure's is, for a wrapper's
                 // stop in it.
                 let early = stream_ended_early("Gemini", saw_output);
                 return crate::http::end_reply(
                     &tx,
                     events.as_mut(),
+                    Some(account),
                     early,
                     wrapped.as_ref(),
                     !stream.call_ids.is_empty(),
                 )
                 .await;
+            }
+            if stopped.is_some() && !stream.call_ids.is_empty() {
+                let _ = tx.send(StreamChunk::ToolCallsClosed);
             }
             for kept in stream.take_signed_text() {
                 if tx.send(kept).is_err() {
@@ -1630,6 +1645,7 @@ impl LlmProvider for GoogleProvider {
                 .end(
                     &tx,
                     events.as_mut(),
+                    None,
                     terminal,
                     wrapped.as_ref(),
                     !stream.call_ids.is_empty(),

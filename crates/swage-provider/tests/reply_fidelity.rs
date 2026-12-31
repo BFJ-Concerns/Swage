@@ -2469,6 +2469,49 @@ async fn anthropic_closes_waiting_calls_on_the_stop_reason_before_message_stop()
     }
 }
 
+/// A reply can be known to have failed some way before its end. A call that
+/// waits its turn must have lost it before anything more of the reply is told.
+#[tokio::test]
+async fn a_known_failure_closes_waiting_calls_before_the_rest_of_the_reply() {
+    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, frames: &[Value], named: bool) {
+        let (config, endpoint) = server("text/event-stream", events(frames, named));
+        let chunks: Vec<_> = build(config).stream(request()).collect().await;
+        endpoint.join().unwrap();
+        assert_closed_before_usage(&chunks, None);
+    }
+    let block = |index: u32, id: &str, input: Value| json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"write","input":input}});
+    check(
+        AnthropicProvider::from_config,
+        &[
+            block(0, "a", json!({"page":1})),
+            json!({"type":"content_block_stop","index":0}),
+            block(1, "b", json!({"page":2})),
+            json!({"type":"content_block_stop","index":1}),
+            block(2, "c", json!({})),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"page\":"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    )
+    .await;
+
+    let calls = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"a","function":{"name":"read","arguments":"{}"}},
+        {"index":1,"id":"b","function":{"name":"write","arguments":"{}"}}]}}]});
+    let usage = json!({"prompt_tokens":9,"completion_tokens":7});
+    for last in [
+        json!({"error":{"message":"upstream failed","type":"server_error"},"usage":usage}),
+        // More of a call that was already whole.
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}],"usage":usage}),
+        // A last call whose arguments never parse.
+        json!({"choices":[{"delta":{"tool_calls":[{"index":2,"id":"c","function":{"name":"write","arguments":"{"}}]},"finish_reason":"tool_calls"}],"usage":usage}),
+    ] {
+        check(OpenAiProvider::from_config, &[calls.clone(), last], false).await;
+    }
+}
+
 #[tokio::test]
 async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut_off_call() {
     async fn check(cutoff: Value, expected: impl Into<Option<FinishReason>>) {

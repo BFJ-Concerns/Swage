@@ -765,18 +765,21 @@ async fn forward_anthropic_stream(
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
     let mut usage = crate::usage::ReportedUsage::default();
     let mut stopped = false;
-    let mut calls_closed = false;
+    // The stop reason says the reply was refused or cut short, so a call
+    // left open or unparsed is no fault of its own.
+    let mut cut_off = false;
+    // A call's arguments were already whole and unusable when its block
+    // ended, whatever stop reason follows.
+    let mut unusable_call = false;
 
     while let Some(result) = sse_stream.next().await {
         let sent_tool_calls = witness.tool_outputs > 0;
         let event = match result {
             Err(error) => {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     crate::http::failure_chunk(error),
                     metadata.wrapped.as_ref(),
                     sent_tool_calls,
@@ -787,13 +790,13 @@ async fn forward_anthropic_stream(
         };
 
         if let Err(error) = witness.observe(&event) {
-            let _ = tx.send(witness.witness_chunk());
             let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             };
             return crate::http::end_reply(
                 &tx,
                 sse_stream.as_mut(),
+                Some(witness.witness_chunk()),
                 error,
                 metadata.wrapped.as_ref(),
                 sent_tool_calls,
@@ -801,12 +804,12 @@ async fn forward_anthropic_stream(
             .await;
         }
         // The stop reason arrives on message_delta, before message_stop.
-        if !calls_closed
+        if !cut_off
             && event.event_type.as_deref() == Some("message_delta")
             && map_stop_reason(witness.witness.stop_reason.as_deref())
                 .map_or(true, |reason| reason.cuts_off_tool_calls())
         {
-            calls_closed = true;
+            cut_off = true;
             if tx.send(StreamChunk::ToolCallsClosed).is_err() {
                 return;
             }
@@ -835,14 +838,19 @@ async fn forward_anthropic_stream(
             return;
         }
 
-        if !calls_closed && let Some(chunk) = tool_acc.process_event(&event) {
+        let progress = (!cut_off).then(|| tool_acc.process_event(&event)).flatten();
+        if !unusable_call && tool_acc.unparsed.is_some() {
+            unusable_call = true;
+            if sent_tool_calls && tx.send(StreamChunk::ToolCallsClosed).is_err() {
+                return;
+            }
+        }
+        if let Some(chunk) = progress {
             if matches!(chunk, StreamChunk::Error { .. }) {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     chunk,
                     metadata.wrapped.as_ref(),
                     sent_tool_calls,
@@ -882,12 +890,10 @@ async fn forward_anthropic_stream(
                 chunk,
                 StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
             ) {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     chunk,
                     metadata.wrapped.as_ref(),
                     sent_tool_calls,
@@ -908,29 +914,23 @@ async fn forward_anthropic_stream(
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
     let sent_tool_calls = witness.tool_outputs > 0;
-    let terminal = if let Some(message) = unfinished
-        && !calls_closed
+    let [account, terminal] = if let Some(message) = unfinished
+        && !cut_off
     {
-        if tx.send(witness.witness_chunk()).is_err() {
-            return;
-        }
-        StreamChunk::Error { message }
+        [witness.witness_chunk(), StreamChunk::Error { message }]
     } else if !stopped {
         let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
-        if tx.send(witness.witness_chunk()).is_err() {
-            return;
-        }
-        stream_ended_early("Anthropic", saw_output)
+        [
+            witness.witness_chunk(),
+            stream_ended_early("Anthropic", saw_output),
+        ]
     } else {
-        let [witness, terminal] = witness.terminal_chunks();
-        if tx.send(witness).is_err() {
-            return;
-        }
-        terminal
+        witness.terminal_chunks()
     };
     crate::http::end_reply(
         &tx,
         sse_stream.as_mut(),
+        Some(account),
         terminal,
         metadata.wrapped.as_ref(),
         sent_tool_calls,

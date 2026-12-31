@@ -266,8 +266,10 @@ pub enum StreamChunk {
     Upstream(String),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
-    /// The reply has been refused or cut short. Stop admitting calls now,
-    /// while continuing to read the provider's words, usage and outcome.
+    /// The reply has been refused or cut short, or has failed. Stop admitting
+    /// calls now, while continuing to read the provider's words, usage and
+    /// outcome. It is no answer of its own: an attempt that gave nothing else
+    /// can still be tried again, and a wrapper holds this until it commits.
     ToolCallsClosed,
     /// Stream complete — no more chunks will follow.
     Done {
@@ -381,16 +383,30 @@ pub enum StreamChunk {
 }
 
 impl StreamChunk {
-    /// A reply cut short does not authorise any more of its calls to start.
-    /// Adapters that hold back Done for accounting can signal this early.
+    /// A reply cut short, or one that failed, does not authorise any more of
+    /// its calls to start. Adapters that hold back the last word for
+    /// accounting signal this early with [`Self::ToolCallsClosed`].
     pub fn cuts_off_tool_calls(&self) -> bool {
         match self {
             Self::ToolCallsClosed => true,
             Self::Done {
                 finish_reason: Some(reason),
             } => reason.cuts_off_tool_calls(),
-            _ => false,
+            _ => self.fails_reply(),
         }
+    }
+
+    /// Whether this ends the reply as a failure, whatever came before it.
+    pub fn fails_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Error { .. }
+                | Self::ProviderFailure(_)
+                | Self::ProviderAnomaly { .. }
+                | Self::ProviderClientUnavailable { .. }
+                | Self::ProviderCallStopped { .. }
+                | Self::ProviderRedirected { .. }
+        )
     }
 }
 

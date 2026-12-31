@@ -2294,6 +2294,8 @@ impl LlmProvider for OpenAiProvider {
             let mut read_on = crate::http::ReadOn::default();
             let terminal = 'events: loop {
                 let next = read_on.next(&mut sse_stream).await;
+                let was_refused = refused;
+                let mut account = None;
                 let chunks = match next {
                     // The provider's last word: the rest of the body is
                     // read in settling the reply, and a later failure to
@@ -2321,18 +2323,14 @@ impl LlmProvider for OpenAiProvider {
                                     &model,
                                     model_key.as_deref(),
                                 ));
-                                let witness = swage_core::ProviderResponseWitness {
-                                    model: serving_model.clone(),
-                                    http_status: metadata.status,
-                                    request_id: metadata.request_id.clone(),
-                                    ..Default::default()
-                                };
-                                if tx
-                                    .send(StreamChunk::ProviderResponseWitness(witness))
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                account = Some(StreamChunk::ProviderResponseWitness(
+                                    swage_core::ProviderResponseWitness {
+                                        model: serving_model.clone(),
+                                        http_status: metadata.status,
+                                        request_id: metadata.request_id.clone(),
+                                        ..Default::default()
+                                    },
+                                ));
                             }
                             if let Some(error) = &chunk.error {
                                 if finish.is_none() {
@@ -2350,22 +2348,13 @@ impl LlmProvider for OpenAiProvider {
                                     &mut inline_thinking,
                                 )
                             } else {
-                                let was_refused = refused;
-                                let pieces = OpenAiProvider::reply_chunks(
+                                OpenAiProvider::reply_chunks(
                                     chunk,
                                     &mut tool_acc,
                                     &mut refused,
                                     &mut reasoning,
                                     &mut inline_thinking,
-                                );
-                                // Done waits for late accounting. Admission cannot.
-                                if !was_refused
-                                    && (refused
-                                        || pieces.iter().any(StreamChunk::cuts_off_tool_calls))
-                                {
-                                    let _ = tx.send(StreamChunk::ToolCallsClosed);
-                                }
-                                pieces
+                                )
                             }
                         }
                         Err(chunks) => chunks,
@@ -2377,7 +2366,23 @@ impl LlmProvider for OpenAiProvider {
                     }
                 };
 
-                for chunk in chunks {
+                // Done waits for late accounting, and a failure for what its
+                // own frame reports. Admission waits for neither. After the
+                // finish only a wrapper's stop undoes the reply.
+                let known = if finish.is_some() {
+                    output.sent_tool_calls
+                        && chunks
+                            .iter()
+                            .any(|chunk| matches!(chunk, StreamChunk::ProviderCallStopped { .. }))
+                } else {
+                    (refused && !was_refused)
+                        || (ended && output.sent_tool_calls)
+                        || chunks.iter().any(|chunk| output.closes_queue(chunk))
+                };
+                if known {
+                    let _ = tx.send(StreamChunk::ToolCallsClosed);
+                }
+                for chunk in account.into_iter().chain(chunks) {
                     match chunk {
                         StreamChunk::Done { .. } => {
                             finish = Some(chunk);
@@ -2460,7 +2465,6 @@ impl LlmProvider for OpenAiProvider {
                     sse_stream.as_mut(),
                     without_key(terminal),
                     metadata.wrapped.as_ref(),
-                    output.sent_tool_calls.then_some(&tx),
                 )
                 .await;
             if !output.saw_output

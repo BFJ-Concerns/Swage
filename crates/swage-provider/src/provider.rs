@@ -145,10 +145,12 @@ impl ToolBlocks {
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::ToolCallsClosed
-        | StreamChunk::Reasoning { .. }
+        StreamChunk::Reasoning { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. } => true,
+        // The end of an attempt's calls. One that gave no call, and nothing
+        // else, has told the caller nothing yet.
+        StreamChunk::ToolCallsClosed => false,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
         StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
@@ -236,8 +238,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         // of whitespace alone waits with the attempt: one that fails is tried
         // again, and its whitespace must not lead the next attempt's reply.
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::ToolCallsClosed
-        | StreamChunk::Reasoning { .. }
+        StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }
@@ -255,8 +256,10 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::HeldReplyText { .. } => true,
         // Held with the attempt's accounting: an attempt that is discarded
         // takes its reasoning with it, so none is sent back for output the
-        // caller never received.
+        // caller never received. Closing the queue waits too, or a discarded
+        // attempt would keep the next one's calls from starting.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::ToolCallsClosed
         | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
@@ -297,6 +300,13 @@ pub(crate) struct ModelOutputWitness {
 }
 
 impl ModelOutputWitness {
+    /// Whether the calls still waiting lose their place on `chunk`. A
+    /// failure before any call has no queue to close, and the request may yet
+    /// be corrected and sent again.
+    pub(crate) fn closes_queue(&self, chunk: &StreamChunk) -> bool {
+        chunk.cuts_off_tool_calls() && (self.sent_tool_calls || !chunk.fails_reply())
+    }
+
     /// Record `chunk`, returning it to forward, or `None` when it is a
     /// completion without model output that names no cause for having none:
     /// an output limit, a content filter or a refusal.

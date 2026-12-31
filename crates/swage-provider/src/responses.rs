@@ -2770,6 +2770,7 @@ async fn forward_responses_stream(
     {
         return None;
     }
+    let mut queue_closed = false;
     let terminal = 'events: loop {
         let Some(result) = sse_stream.next().await else {
             break None;
@@ -2790,22 +2791,14 @@ async fn forward_responses_stream(
             Ok(event) if event.data == crate::http::END_OF_EVENTS => break None,
             Ok(event) => event.with_payload_type(),
         };
-        let was_closed = seen.calls_closed();
         let chunks =
             ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen);
         // Close before forwarding even the accounting for this event. A
         // failure before any calls must still be free to retry.
-        if !was_closed
-            && (seen.calls_closed()
-                || chunks.iter().any(|chunk| {
-                    chunk.cuts_off_tool_calls()
-                        || (seen.tool_call
-                            && matches!(
-                                chunk,
-                                StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
-                            ))
-                }))
+        if !queue_closed
+            && (seen.calls_closed() || chunks.iter().any(|chunk| output.closes_queue(chunk)))
         {
+            queue_closed = true;
             let _ = tx.send(StreamChunk::ToolCallsClosed);
         }
         if witness.observe(&event, tx) {
@@ -2846,13 +2839,11 @@ async fn forward_responses_stream(
     let terminal = terminal.unwrap_or_else(|| {
         stream_ended_early("Responses", witness.has_content() || output.saw_output)
     });
+    if !queue_closed && output.closes_queue(&terminal) {
+        let _ = tx.send(StreamChunk::ToolCallsClosed);
+    }
     let terminal = crate::http::ReadOn::default()
-        .settle(
-            sse_stream.as_mut(),
-            terminal,
-            wrapped.as_ref(),
-            output.sent_tool_calls.then_some(tx),
-        )
+        .settle(sse_stream.as_mut(), terminal, wrapped.as_ref())
         .await;
     Some(StreamEnd {
         saw_output: output.saw_output,

@@ -148,9 +148,7 @@ impl RoundCallsHandle {
             }
             _ => return None,
         };
-        if chunk.is_some_and(StreamChunk::cuts_off_tool_calls)
-            || matches!(outcome, Some(ProviderRoundOutcome::Failed { .. }))
-        {
+        if chunk.is_some_and(StreamChunk::cuts_off_tool_calls) {
             self.turn_ending.cancel();
             self.reply_closed.cancel();
         } else if chunk.is_none() {

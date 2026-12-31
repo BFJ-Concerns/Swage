@@ -1611,44 +1611,239 @@ async fn a_known_failure_closes_waiting_calls_before_the_wrapper_finishes() {
     }
 }
 
+/// A reply that failed with nothing in it was never answered, so the next
+/// attempt answers for it, whether that is a retry or another provider. One
+/// that had already handed over a call is not asked for again.
 #[tokio::test]
-async fn a_wrapped_failure_before_output_leaves_the_retry_free_to_call_a_tool() {
+async fn an_empty_failure_leaves_the_next_attempt_free_to_call_a_tool() {
+    use swage_core::{FinishReason, ProviderAttemptOutcome};
+    use swage_provider::failover::FailoverProvider;
     use swage_provider::retry::{RetryConfig, RetryProvider};
 
-    let probe = Arc::new(Probe::default());
-    let attempts = Arc::clone(&probe);
-    let (url, _) = endpoint(move |_| {
-        if *attempts.asked.lock().unwrap() == 1 {
-            streamed(events(
-                &[json!({"error":{"message":"upstream failed","type":"server_error"}})],
-                false,
-            ))
-        } else {
-            streamed(events(
+    fn chat(config: ProviderConfig) -> Box<dyn LlmProvider> {
+        Box::new(OpenAiProvider::from_config(config))
+    }
+    fn anthropic(config: ProviderConfig) -> Box<dyn LlmProvider> {
+        Box::new(AnthropicProvider::from_config(config))
+    }
+    fn google(config: ProviderConfig) -> Box<dyn LlmProvider> {
+        Box::new(GoogleProvider::from_config(config))
+    }
+    fn responses(config: ProviderConfig) -> Box<dyn LlmProvider> {
+        Box::new(ResponsesProvider::from_config(config))
+    }
+    let gemini = |reason: &str| {
+        events(
+            &[
+                json!({"candidates":[{"finishReason":reason}],"usageMetadata":{"promptTokenCount":3}}),
+            ],
+            false,
+        )
+    };
+    let gemini_call = || {
+        events(
+            &[
+                json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"page":1}}}]}}]}),
+            ],
+            false,
+        )
+    };
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"page\":1}"}}]}}]});
+    let failed = json!({"error":{"message":"upstream failed","type":"server_error"}});
+    // Each failing reply, and whether it had handed over a call first.
+    let replies: [(&str, Build, String, bool); 8] = [
+        (
+            "chat error",
+            chat,
+            events(std::slice::from_ref(&failed), false),
+            false,
+        ),
+        (
+            "Anthropic timeout",
+            anthropic,
+            events(
                 &[
-                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"server_timeout"}}),
+                    json!({"type":"message_stop"}),
                 ],
-                false,
-            ))
+                true,
+            ),
+            false,
+        ),
+        (
+            "Gemini malformed call",
+            google,
+            gemini("MALFORMED_FUNCTION_CALL"),
+            false,
+        ),
+        (
+            "Gemini malformed response",
+            google,
+            gemini("MALFORMED_RESPONSE"),
+            false,
+        ),
+        (
+            "Responses incomplete item",
+            responses,
+            events(
+                &[
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","status":"incomplete","content":[]}}),
+                    json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
+                ],
+                true,
+            ),
+            false,
+        ),
+        (
+            "chat error after a call",
+            chat,
+            events(&[call.clone(), failed], false),
+            true,
+        ),
+        (
+            "Anthropic timeout after a call",
+            anthropic,
+            events(
+                &[
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":{"page":1}}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"server_timeout"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                true,
+            ),
+            true,
+        ),
+        (
+            "Gemini malformed call after a call",
+            google,
+            gemini_call() + &gemini("MALFORMED_FUNCTION_CALL"),
+            true,
+        ),
+    ];
+    let answer = events(
+        &[
+            call,
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        false,
+    );
+    let gemini_answer = gemini_call() + &gemini("STOP");
+    let answers: [(Build, String); 4] = [
+        (chat, answer.clone()),
+        (
+            anthropic,
+            events(
+                &[
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":{"page":1}}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                true,
+            ),
+        ),
+        (google, gemini_answer),
+        (
+            responses,
+            events(
+                &[
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read","arguments":"{\"page\":1}"}}),
+                    json!({"type":"response.completed","response":{"status":"completed"}}),
+                ],
+                true,
+            ),
+        ),
+    ];
+    for (name, build, failing, called) in replies {
+        for retried in [true, false] {
+            let name = format!(
+                "{name}, {}",
+                if retried { "retried" } else { "failed over" }
+            );
+            let (_, good) = answers
+                .iter()
+                .find(|(other, _)| std::ptr::fn_addr_eq(*other, build))
+                .unwrap();
+            let sent = Arc::new(Mutex::new(0));
+            let count = Arc::clone(&sent);
+            let (failing, good) = (failing.clone(), good.clone());
+            let (first_url, _) = endpoint(move |_| {
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                streamed(if *count == 1 {
+                    failing.clone()
+                } else {
+                    good.clone()
+                })
+            });
+            let other = answer.clone();
+            let (second_url, others) = endpoint(move |_| streamed(other.clone()));
+            let attempts = |provider, max_retries| {
+                Arc::new(RetryProvider::new_erased(
+                    provider,
+                    RetryConfig {
+                        max_retries,
+                        initial_backoff: Duration::ZERO,
+                        ..RetryConfig::default()
+                    },
+                ))
+            };
+            let probe = Arc::new(Probe::default());
+            let provider = FailoverProvider::new(
+                vec![
+                    attempts(build(config(&first_url, &probe)), u32::from(retried)),
+                    attempts(chat(config(&second_url, &probe)), 0),
+                ],
+                Default::default(),
+            );
+            let chunks: Vec<_> = provider.stream(request()).collect().await;
+            let calls: Vec<_> = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolUse { name, .. } => Some(name.as_str()),
+                    StreamChunk::ToolUseAt { call, .. } => Some(call.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, ["read"], "{name}: {chunks:?}");
+            let again = *sent.lock().unwrap() - 1 + others.lock().unwrap().len();
+            let failed_attempt = chunks
+                .iter()
+                .find_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(attempt)
+                        if attempt.outcome == ProviderAttemptOutcome::Failed =>
+                    {
+                        Some(attempt)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: {chunks:?}"));
+            assert_eq!(failed_attempt.contributed_output, called, "{name}");
+            if called {
+                assert_eq!(again, 0, "{name}");
+                assert!(chunks.contains(&StreamChunk::ToolCallsClosed), "{name}");
+                assert!(
+                    matches!(
+                        chunks.last(),
+                        Some(StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_))
+                    ),
+                    "{name}: {chunks:?}"
+                );
+            } else {
+                assert_eq!(again, 1, "{name}");
+                assert!(!chunks.contains(&StreamChunk::ToolCallsClosed), "{name}");
+                assert!(
+                    matches!(
+                        chunks.last(),
+                        Some(StreamChunk::Done {
+                            finish_reason: Some(FinishReason::ToolUse | FinishReason::Stop)
+                        })
+                    ),
+                    "{name}: {chunks:?}"
+                );
+            }
         }
-    });
-    let provider = RetryProvider::new_erased(
-        Box::new(OpenAiProvider::from_config(config(&url, &probe))),
-        RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::ZERO,
-            ..RetryConfig::default()
-        },
-    );
-    let chunks: Vec<_> = provider.stream(request()).collect().await;
-    assert!(
-        !chunks.contains(&StreamChunk::ToolCallsClosed),
-        "{chunks:?}"
-    );
-    assert!(
-        chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { name, .. } if name == "read")),
-        "{chunks:?}"
-    );
+    }
 }
