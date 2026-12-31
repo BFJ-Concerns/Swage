@@ -236,6 +236,9 @@ impl Agent {
             .follow_what_was_taken_back(self.tool_dispatcher.as_ref())
             .await;
 
+        // Keep the same evidence through every gate. A tool can ask
+        // before it starts, or after an action such as a browser click.
+        let mut ctx = self.tool_context(call, execution, Some(record.id), &admission);
         // PreToolUse hook — may block, request approval, or proceed.
         let dispatch_result = async {
             if let Some(dispatcher) = &self.tool_dispatcher
@@ -264,7 +267,6 @@ impl Agent {
                         // question the tool's own approval
                         // requirement asks, about the same
                         // subject.
-                        let ctx = self.tool_context(call, execution, Some(record.id), &admission);
                         let question = self.hook_question(call, &ctx, prompt).await;
                         let (subject, prompt) = match question {
                             Ok(question) => question,
@@ -283,8 +285,7 @@ impl Agent {
                                 event_tx,
                                 cancel_token,
                                 approval_scope,
-                                Some(record.id),
-                                &admission,
+                                &mut ctx,
                                 ending_calls,
                             )
                             .await?
@@ -333,8 +334,7 @@ impl Agent {
                                             event_tx,
                                             cancel_token,
                                             approval_scope,
-                                            Some(record.id),
-                                            &admission,
+                                            &mut ctx,
                                             ending_calls,
                                         )
                                         .await?,
@@ -370,8 +370,7 @@ impl Agent {
                             event_tx,
                             cancel_token,
                             approval_scope,
-                            Some(record.id),
-                            &admission,
+                            &mut ctx,
                             ending_calls,
                         )
                         .await?
@@ -381,19 +380,30 @@ impl Agent {
         }
         .await;
         let (dispatch_result, interruption) = match dispatch_result {
-            // Closing the provider's queue withdraws a pending question.
-            // This call never ran and does not cancel any of its siblings.
+            // The dispatch has unwound, including any final report on drop.
             Err(AgentError::Cancelled)
-                if approval_scope.reply_closed.is_cancelled() && !cancel_token.is_cancelled() =>
+                if approval_scope.reply_closed() && !cancel_token.is_cancelled() =>
             {
+                use swage_protocol::client::conversation::ToolCompletion;
+                use swage_storage::store;
+                let execution = ctx.stop.interrupted_execution();
+                let reason = match execution.completion {
+                    ToolCompletion::NotRun => "Tool call withdrawn before execution",
+                    ToolCompletion::Confirmed => store::TOOL_RESULT_UNAVAILABLE,
+                    ToolCompletion::Unknown => store::INTERRUPTED_TOOL_RESULT,
+                };
+                let account = self.tool_dispatcher.as_ref().and_then(|dispatcher| {
+                    ctx.progress
+                        .cut_short_account()
+                        .map(|text| self.masked_account(dispatcher, text))
+                });
                 let mut result: ToolDispatchResult = (
-                    "Tool call withdrawn before execution".to_owned(),
+                    store::cut_short_result(reason, account.as_deref()),
                     true,
-                    swage_storage::store::INTERRUPTED_TOOL_STATUS.to_owned(),
+                    store::INTERRUPTED_TOOL_STATUS.to_owned(),
                 )
                     .into();
-                result.execution =
-                    swage_protocol::client::conversation::ToolExecution::cancelled(false);
+                result.execution = execution;
                 (result, None)
             }
             // A call waiting its turn to ask can see withdrawal while
@@ -439,7 +449,7 @@ impl Agent {
             && dispatch_result.status == "error"
         {
             dispatch_result.status = if approval_scope.call_interruption.get().is_some()
-                || approval_scope.reply_closed.is_cancelled()
+                || approval_scope.reply_closed()
             {
                 swage_storage::store::INTERRUPTED_TOOL_STATUS
             } else {

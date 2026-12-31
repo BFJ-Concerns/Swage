@@ -61,6 +61,10 @@ impl Agent {
         if answer.is_closed() {
             return Ok(());
         }
+        if scope.reply_closed() {
+            let _ = answer.send(Err(QuestionError::Gone));
+            return Err(AgentError::Cancelled);
+        }
         // Session settings and sandbox fallback have their own operator
         // entry points. A tool may ask only about its call or its reach.
         if !matches!(
@@ -110,8 +114,15 @@ impl Agent {
                 cancel_token,
                 scope,
             )
-            .await?;
-        let result = match outcome {
+            .await;
+        // A waiter such as a held browser navigation can outlive dispatch.
+        // Tell it the question was withdrawn, including a wait for another
+        // call to finish asking. Never pass a late grant to that waiter.
+        if scope.reply_closed() && matches!(outcome, Ok(_) | Err(AgentError::Cancelled)) {
+            let _ = answer.send(Err(QuestionError::Gone));
+            return Err(AgentError::Cancelled);
+        }
+        let result = match outcome? {
             ApprovalGateOutcome::Approved { scope, login_marks } => Ok((scope, login_marks)),
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
             ApprovalGateOutcome::Expired { gone: true, .. } => Err(QuestionError::Gone),

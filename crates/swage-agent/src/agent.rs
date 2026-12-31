@@ -1260,8 +1260,7 @@ mod approval_tests {
                     &event_tx,
                     &cancel,
                     &mut scope,
-                    None,
-                    &admission,
+                    &mut agent.tool_context(&call, &execution, None, &admission),
                     &mut ending_calls,
                 )
                 .await;
@@ -2031,6 +2030,10 @@ impl TurnApprovalScope {
 
     pub(super) fn close(&self) {
         self.closed.cancel();
+    }
+
+    pub(crate) fn reply_closed(&self) -> bool {
+        self.reply_closed.is_cancelled()
     }
 
     fn is_closed(&self) -> bool {
@@ -4355,7 +4358,12 @@ impl Agent {
         // else can still be asked about what holds agents, and a turn nobody
         // attends leaves its question with the person.
         ctx.questions = Some(questions);
-        let (timed_out, stopped) = {
+        enum DispatchStop {
+            Turn,
+            QuestionTimedOut,
+            ReplyClosed,
+        }
+        let (cause, stopped) = {
             let dispatch = async {
                 if reviewed {
                     dispatcher
@@ -4386,12 +4394,12 @@ impl Agent {
                 });
             });
             tokio::pin!(reports);
-            let timed_out = loop {
+            let cause = loop {
                 // The stop is looked at first, so a call is never polled on
                 // past a stop it has not been asked about.
                 tokio::select! {
                     biased;
-                    _ = cancel_token.cancelled() => break false,
+                    _ = cancel_token.cancelled() => break DispatchStop::Turn,
                     mut result = &mut dispatch => {
                         if let Err(error) = &mut result {
                             dispatcher.explain_call_error(&ctx, error).await;
@@ -4400,38 +4408,29 @@ impl Agent {
                     }
                     Some(request) = requests.recv() => {
                         match self.answer_tool_question(request, &ctx.stop, execution, event_tx, cancel_token, approval_scope).await {
-                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break false,
-                            Err(AgentError::ToolQuestionTimedOut { .. }) => {
-                                // The turn's ending (`end_turn`) settles this
-                                // call and any open nested calls together as
-                                // interrupted with the timeout's reason.
-                                ctx.progress.settle_nested_with_turn();
-                                break true;
-                            }
+                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break DispatchStop::Turn,
+                            Err(AgentError::Cancelled) if approval_scope.reply_closed() => break DispatchStop::ReplyClosed,
+                            Err(AgentError::ToolQuestionTimedOut { .. }) => break DispatchStop::QuestionTimedOut,
                             result => result?,
                         }
                     }
                     never = &mut reports => match never {},
                 }
             };
-            // Expiry interrupts the turn even if the tool answers. Give it
-            // the same bounded stop and let dispatch unwind before reading
-            // the account it left.
-            (
-                timed_out,
-                crate::stopped_call::stop_call(&ctx, dispatch).await,
-            )
+            if !matches!(cause, DispatchStop::Turn) {
+                // A question cut short is an interruption, even in a turn
+                // nobody stopped. Keep nested calls from settling as Stop.
+                ctx.progress.settle_nested_with_turn();
+            }
+            // Let dispatch unwind before reading its final progress report.
+            (cause, crate::stopped_call::stop_call(&ctx, dispatch).await)
         };
         use crate::stopped_call::StoppedCall;
-        let execution_outcome = match stopped {
-            StoppedCall::Answered(result) if !timed_out => return Ok(result),
-            StoppedCall::Answered(Ok(output)) => output.execution,
-            // An expired question can itself return a refusal. That says
-            // nothing about work the tool did before it asked.
-            StoppedCall::Answered(Err(_)) => ctx.stop.interrupted_execution(),
-            StoppedCall::CutOff(execution) => execution,
-        };
-        approval_scope.taken.cut_off = Some(execution_outcome);
+        if matches!(cause, DispatchStop::Turn)
+            && let StoppedCall::Answered(result) = stopped
+        {
+            return Ok(result);
+        }
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -4446,11 +4445,31 @@ impl Agent {
                 "calls nested in a stopped call had not settled in time; the turn's ending settles them"
             );
         }
-        if timed_out {
-            let nested = self
-                .unfinished_nested_settlements(dispatcher, execution.turn_id, &ctx.progress)
+        if matches!(cause, DispatchStop::ReplyClosed) {
+            self.settle_unfinished_nested(dispatcher, execution.turn_id, &ctx.progress, None)
                 .await;
-            ending_calls.settlements.extend(nested);
+            // Keep a tool's own result if it could answer the stop.
+            // A refusal of the unanswered question, though, says nothing
+            // about work done before it asked.
+            return match stopped {
+                StoppedCall::Answered(Ok(output)) => Ok(Ok(output)),
+                _ => Err(AgentError::Cancelled),
+            };
+        }
+        let execution_outcome = match stopped {
+            StoppedCall::Answered(Ok(output)) => output.execution,
+            StoppedCall::Answered(Err(_)) => ctx.stop.interrupted_execution(),
+            StoppedCall::CutOff(execution) => execution,
+        };
+        approval_scope.taken.cut_off = Some(execution_outcome);
+        if matches!(cause, DispatchStop::QuestionTimedOut) {
+            self.settle_unfinished_nested(
+                dispatcher,
+                execution.turn_id,
+                &ctx.progress,
+                Some(&mut ending_calls.settlements),
+            )
+            .await;
             return Err(AgentError::ToolQuestionTimedOut {
                 execution: execution_outcome,
                 account: ctx
@@ -4538,19 +4557,18 @@ impl Agent {
         self.scan_output(&dispatcher.scan_output_text(&text))
     }
 
-    /// What the calls nested in one whose question ran out of time are
-    /// settled with by the turn's ending: as it settles any call it cuts
-    /// off, with what each had done. One that reported nothing, or whose
-    /// record cannot be read, is left to that ending.
-    async fn unfinished_nested_settlements(
+    /// A timeout settles nested calls in the turn's ending. A provider
+    /// closing a question leaves the turn to follow the reply, so settle
+    /// these calls with their parent now.
+    async fn settle_unfinished_nested(
         &self,
         dispatcher: &ToolDispatcher,
         turn_id: Uuid,
         progress: &swage_tool::context::CallProgress,
-    ) -> Vec<swage_storage::model::ToolCallSettlement> {
+        mut ending: Option<&mut Vec<swage_storage::model::ToolCallSettlement>>,
+    ) {
         let (settlement, status) =
             swage_storage::store::started_call_settlement(&TurnState::Interrupted);
-        let mut settlements = Vec::new();
         for nested in progress.unfinished_nested_calls() {
             let record = match self.storage.get_tool_call(nested.record_id).await {
                 Ok(Some(record)) if record.status.is_none() => record,
@@ -4565,6 +4583,17 @@ impl Agent {
                 dispatcher,
                 swage_storage::store::cut_short_result(settlement, Some(&nested.account)),
             );
+            let Some(ending) = ending.as_deref_mut() else {
+                if let Err(error) = self
+                    .storage
+                    .settle_started_tool_call(record, &result, status)
+                    .await
+                {
+                    tracing::warn!(%error, record_id = %nested.record_id,
+                        "could not settle a nested call with its progress");
+                }
+                continue;
+            };
             let (model_result, execution) = swage_storage::store::started_call_settled_record(
                 turn_id,
                 &record.call_id,
@@ -4573,7 +4602,7 @@ impl Agent {
                 &result,
                 status,
             );
-            settlements.push(swage_storage::model::ToolCallSettlement {
+            ending.push(swage_storage::model::ToolCallSettlement {
                 id: record.id,
                 result,
                 model_result,
@@ -4585,7 +4614,6 @@ impl Agent {
                 admitted_as: record.admitted_as,
             });
         }
-        settlements
     }
 
     /// How a call the cancel token cut off settles: if the turn already has a
@@ -5281,8 +5309,7 @@ impl Agent {
             event_tx,
             cancel_token,
             approval_scope,
-            record_id,
-            admission,
+            &mut self.tool_context(call, execution, record_id, admission),
             &mut ending_calls,
         )
         .await
@@ -5324,16 +5351,17 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        record_id: Option<Uuid>,
-        admission: &swage_tool::admission::Admission,
+        ctx: &mut AgentToolContext,
         ending_calls: &mut tool_call::CallEnding,
     ) -> Result<ToolDispatchResult, AgentError> {
         approval_scope.taken.cut_off = None;
-        let mut ctx = self.tool_context(call, execution, record_id, admission);
-        let outputs = record_id.map(|_| swage_tool::output::PendingOutputs::track(&mut ctx.stop));
+        let outputs = ctx
+            .tool_call_record_id
+            .map(|_| swage_tool::output::PendingOutputs::track(&mut ctx.stop));
+        let admission = &ctx.admission;
         let outcome = Box::pin(self.dispatch_tool_call_in_turn_inner(
             call,
-            &ctx,
+            ctx,
             execution,
             current_context,
             event_tx,
@@ -6270,7 +6298,7 @@ impl Agent {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => break GateResult::Cancelled,
-                () = approval_scope.reply_closed.cancelled() => break GateResult::Gone("the provider ended the reply before the call ran"),
+                () = approval_scope.reply_closed.cancelled() => break GateResult::Gone("the provider ended the reply before the question was answered"),
                 result = &mut rx => break match result {
                     Ok(d) => GateResult::Decision(d),
                     Err(_) => GateResult::LetGo,
@@ -6479,7 +6507,7 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
-                if approval_scope.reply_closed.is_cancelled() {
+                if approval_scope.reply_closed() {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
                 Ok(ApprovalGateOutcome::Expired {

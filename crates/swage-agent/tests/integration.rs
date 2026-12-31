@@ -2583,9 +2583,12 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
 const STORED_SECRET: &str = "the-stored-value-of-the-shop";
 const UNHELD_CREDENTIAL: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
 
+type SiteAnswer = Result<swage_agent::approval::AnswerScope, swage_tool::question::QuestionError>;
+
 /// Reports what it has done, runs a call of its own that does too, and then
 /// asks a question nobody answers.
 struct AskingTool {
+    site_answer: Option<mpsc::UnboundedSender<SiteAnswer>>,
     storage: Arc<SqliteStorage>,
 }
 
@@ -2638,7 +2641,7 @@ impl Tool for AskingTool {
         nested.progress().report(format!(
             "clicked link \"Pay\", with {STORED_SECRET} and {UNHELD_CREDENTIAL}"
         ));
-        ctx.ask(swage_tool::question::ToolQuestion {
+        let mut question = swage_tool::question::ToolQuestion {
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "browser_act".into(),
                 action: None,
@@ -2652,8 +2655,25 @@ impl Tool for AskingTool {
             hook_name: None,
             under_way: None,
             gone: None,
-        })
-        .await?;
+        };
+        if let Some(answer) = self.site_answer.clone() {
+            // A held browser navigation waits for its own answer, even
+            // if the dispatch that raised the question is dropped.
+            question.subject = swage_protocol::client::question::QuestionSubject::Site {
+                host: "shop.example".into(),
+            };
+            question.timeout_secs = None;
+            let person = ctx.questions().expect("a turn can ask the person");
+            tokio::spawn(async move {
+                answer
+                    .send(person.ask(question).await)
+                    .expect("the navigation is waiting");
+            })
+            .await
+            .expect("site question task");
+        } else {
+            ctx.ask(question).await?;
+        }
         Ok(json!("answered"))
     }
 }
@@ -2683,6 +2703,7 @@ async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done
         .provider(provider)
         .storage(storage.clone())
         .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(AskingTool {
+            site_answer: None,
             storage: storage.clone(),
         }) as Arc<dyn Tool>]))
         .approval_registrar(Arc::new(move |_, sender| {
@@ -4932,6 +4953,7 @@ async fn no_limits_allows_a_running_tools_change_without_a_question() {
 mod concurrent_calls {
     use super::*;
     use std::time::Duration;
+    use swage_protocol::client::conversation::ToolExecution;
     use swage_tool::session_policy::CallEffect;
     use tokio::sync::oneshot;
 
@@ -6160,6 +6182,140 @@ mod concurrent_calls {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_reply_during_a_tool_question_keeps_what_already_ran() {
+        use swage_storage::{ApprovalState, ApprovalStore};
+
+        for (terminal, expected) in [
+            (
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal),
+                },
+                TurnState::Refused,
+            ),
+            (
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length),
+                },
+                TurnState::Incomplete,
+            ),
+            (
+                StreamChunk::Error {
+                    message: "lost connection".into(),
+                },
+                TurnState::Failed,
+            ),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+                .replace(vec![STORED_SECRET.into()]);
+            let (input, stream) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let (register, mut questions) = mpsc::unbounded_channel();
+            let (site_answer, mut navigation) = mpsc::unbounded_channel();
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(ChannelProvider(Mutex::new(vec![stream]))))
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(AskingTool {
+                        storage: storage.clone(),
+                        site_answer: Some(site_answer),
+                    }) as Arc<dyn Tool>,
+                    changes.clone(),
+                ]))
+                .approval_registrar(Arc::new(move |id, sender| {
+                    register.send((id, sender)).unwrap();
+                    Default::default()
+                }))
+                .build()
+                .unwrap();
+            let request = test_request(topic.id, session.id, thread.id, "Pay it", None);
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            input
+                .send(StreamChunk::ToolUse {
+                    call_id: "pay".into(),
+                    name: "asking".into(),
+                    arguments: json!({}),
+                })
+                .unwrap();
+            let (id, unanswered) = tokio::time::timeout(Duration::from_secs(5), questions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let AgentEvent::ApprovalRequired { approval_id, .. } =
+                        events.recv().await.unwrap()
+                    {
+                        assert_eq!(approval_id, id);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the question reached the person");
+            input.send(change()).unwrap();
+            input.send(terminal).unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            let kept = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(kept.state, expected, "{outcome:?}");
+            assert_eq!(changes.call_count(), 0);
+            assert!(unanswered.is_closed());
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), navigation.recv())
+                    .await
+                    .unwrap(),
+                Some(Err(swage_tool::question::QuestionError::Gone))
+            ));
+            let approval = storage.get_approval(id).await.unwrap().unwrap();
+            assert_eq!(approval.state, ApprovalState::Expired);
+            let calls = storage.list_tool_calls_by_turn(kept.id).await.unwrap();
+            let call = calls.iter().find(|c| c.call_id == "pay").unwrap();
+            assert_eq!(
+                call.execution,
+                Some(ToolExecution::cancelled(true)),
+                "{call:?}"
+            );
+            assert_eq!(call.status.as_deref(), Some("interrupted"));
+            for text in [&call.result, &call.model_result] {
+                let text = text.as_deref().unwrap();
+                assert!(text.contains("the door was then ajar"), "{text}");
+                assert!(text.contains("browser_act clicked link"), "{text}");
+                assert_holds_no_secret(text);
+            }
+            let nested = calls.iter().find(|c| c.call_id == "call-nested").unwrap();
+            assert_eq!(nested.status.as_deref(), Some("interrupted"));
+            let account = nested.result.as_deref().unwrap();
+            assert!(account.contains("clicked link"), "{account}");
+            assert_holds_no_secret(account);
+            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentEvent::ToolEnd {
+                        call_id,
+                        execution,
+                        status,
+                        result,
+                        ..
+                    } if call_id == "pay" => Some((execution, status, result)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                [(call.execution, "interrupted".into(), json!(call.result))]
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closing_admission_does_not_turn_the_providers_answer_into_a_stop() {
         for (terminal, expected) in [
             (None, TurnState::Cancelled),
@@ -6240,12 +6396,10 @@ mod concurrent_calls {
             assert!(pages.try_recv().is_err());
             assert!(questions.try_recv().is_err());
             let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
-            assert!(
-                calls
-                    .iter()
-                    .all(|c| c.status.as_deref() == Some("interrupted")),
-                "{calls:?}"
-            );
+            for call in calls {
+                assert_eq!(call.status.as_deref(), Some("interrupted"));
+                assert_eq!(call.execution, Some(ToolExecution::cancelled(false)));
+            }
             let rounds = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|e| match e {
                     AgentEvent::ProviderRoundSettled { outcome, .. } => Some(outcome),
