@@ -940,6 +940,16 @@ mod tests {
                         "total_bytes": null
                     }
                 },
+                {
+                    "type": "board_post",
+                    "run_id": "3e42b83c-7115-47e8-9c97-c03144b78a32",
+                    "post_id": "1369a862-7da6-4275-b064-e006bf154e88",
+                    "author": "checker",
+                    "text": "The caption fits.",
+                    "private": true,
+                    "partial": false,
+                    "unconfirmed": false
+                },
                 {"type": "text", "text": "Second passage, after it."}
             ]
         });
@@ -954,6 +964,7 @@ mod tests {
                 MessagePart::Text { text } => Some(text.as_str()),
                 MessagePart::ToolCall { .. }
                 | MessagePart::Reasoning { .. }
+                | MessagePart::BoardPost { .. }
                 | MessagePart::SkillsLoaded { .. } => None,
             })
             .collect();
