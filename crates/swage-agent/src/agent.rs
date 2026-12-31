@@ -2600,7 +2600,7 @@ impl Agent {
             if round_tool_calls.is_empty() {
                 if crate::closing_account::closing_account_due(
                     &round_text,
-                    round,
+                    total_tool_calls > 0,
                     closing_account_requested,
                 ) {
                     closing_account_requested = true;

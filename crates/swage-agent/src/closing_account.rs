@@ -24,11 +24,11 @@ pub const ENDED_WITHOUT_ACCOUNT: &str =
     "The turn ended without a closing account of what was done and what remains.";
 
 /// Whether a round that returned no tool calls calls for the closing
-/// request: its text is empty, at least one round came before it (which,
-/// for the loop to have continued, was a tool round), and the request has
-/// not already been made this turn.
-pub fn closing_account_due(round_text: &str, round: usize, already_requested: bool) -> bool {
-    round_text.trim().is_empty() && round > 1 && !already_requested
+/// request: its text is empty, the turn has called tools, and the request
+/// has not already been made this turn. A round sent again because the
+/// provider refused it for its length is no work to account for.
+pub fn closing_account_due(round_text: &str, called_tools: bool, already_requested: bool) -> bool {
+    round_text.trim().is_empty() && called_tools && !already_requested
 }
 
 #[cfg(test)]
@@ -37,17 +37,18 @@ mod tests {
 
     #[test]
     fn an_empty_round_after_a_tool_round_is_due_a_request_once() {
-        assert!(closing_account_due("", 2, false));
-        assert!(closing_account_due("  \n", 5, false));
-        assert!(!closing_account_due("", 2, true), "asked once per turn");
+        assert!(closing_account_due("", true, false));
+        assert!(closing_account_due("  \n", true, false));
+        assert!(!closing_account_due("", true, true), "asked once per turn");
     }
 
     #[test]
-    fn a_first_round_or_a_round_with_text_is_not() {
-        assert!(
-            !closing_account_due("", 1, false),
-            "no tool round came before"
-        );
-        assert!(!closing_account_due("Done: the file is updated.", 3, false));
+    fn a_turn_without_tools_or_a_round_with_text_is_not() {
+        assert!(!closing_account_due("", false, false), "no tool ran");
+        assert!(!closing_account_due(
+            "Done: the file is updated.",
+            true,
+            false
+        ));
     }
 }

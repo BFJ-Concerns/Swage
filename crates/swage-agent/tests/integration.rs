@@ -6927,4 +6927,41 @@ mod conversation_compaction {
             );
         }
     }
+
+    fn length_refusal() -> Vec<StreamChunk> {
+        vec![StreamChunk::Error {
+            message: "maximum context length exceeded".into(),
+        }]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_reply_after_a_length_refusal_is_no_unreported_tool_work() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let empty = vec![StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        }];
+        let provider = Arc::new(StreamingProvider::new(vec![
+            length_refusal(),
+            empty,
+            done(),
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(100)),
+        );
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(reply.response, "");
+        assert_eq!(provider.call_count(), 2);
+    }
 }
