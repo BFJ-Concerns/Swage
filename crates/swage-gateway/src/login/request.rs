@@ -391,6 +391,7 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
             schedules: &schedules,
             asked_at: Vec::new(),
             word: &told,
+            shown: None,
         },
     )
     .await?;

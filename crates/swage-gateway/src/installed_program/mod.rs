@@ -359,15 +359,18 @@ impl ReplySoFar<'_> {
         }
     }
 
-    /// Publish just this round, once both the steps and the calls are known.
-    fn settle(&mut self, calls: u32) {
-        if self.policy == ReplyText::OnlyWithCalls && calls == 0 {
+    /// Publish just this round, once both the steps and what it did are
+    /// known. Says whether the turn's earlier ending still stands.
+    fn settle(&mut self, after: ReplyText) -> bool {
+        let stands = after != ReplyText::Stream;
+        if stands {
             self.current.truncate(self.round_start);
-        } else if self.awaits_steps || self.policy == ReplyText::OnlyWithCalls {
+        } else if self.awaits_steps || self.policy != ReplyText::Stream {
             self.turn.show(&self.current[self.round_start..]);
         }
         self.awaits_steps = false;
         self.policy = ReplyText::Stream;
+        stands
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -383,7 +386,7 @@ impl ReplySoFar<'_> {
             return None;
         }
         let mut kept = self.refused.clone();
-        let visible = if self.awaits_steps || self.policy == ReplyText::OnlyWithCalls {
+        let visible = if self.awaits_steps || self.policy != ReplyText::Stream {
             &self.current[..self.round_start]
         } else {
             &self.current
@@ -631,8 +634,8 @@ async fn run_model<'a>(
         // Only the opening prompt may start over in a fresh conversation.
         let kept = conversation.is_some() && round == 1;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
-        let calls = match ended {
-            Ok(calls) => calls,
+        let after = match ended {
+            Ok(after) => after,
             // The program may have lost or cleared the conversation it
             // kept. Nothing came of asking for it, so the turn starts over
             // with a new one.
@@ -677,8 +680,7 @@ async fn run_model<'a>(
             }
         }
 
-        reply.settle(calls);
-        if attempt == 0 {
+        if !reply.settle(after) && attempt == 0 {
             let decide = continuations.after_reply(
                 turn.execution(),
                 round,
@@ -977,15 +979,15 @@ impl Work<'_> {
 
     /// Have the program work on one prompt to its end, serving what it asks
     /// for. `conversation` is the program's own to go on with, and becomes
-    /// the one it says the work is part of. Return the number of calls
-    /// in this round alone, including the program's own.
+    /// the one it says the work is part of. Return what holds of the
+    /// reply's text after what the round did.
     async fn round(
         &mut self,
         round: usize,
         handed: &Handed,
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
-    ) -> Result<u32, Ended> {
+    ) -> Result<ReplyText, Ended> {
         let request = self.request;
         let turn = &request.turn;
         let turn_id = request.turn_id();
@@ -1100,11 +1102,13 @@ impl Work<'_> {
             }
             // What is still being served is seen to its end: heard out where the
             // round completed, and stopped where the turn is ending, which it is
-            // once a program has failed with anything of it taken up.
+            // once a program has failed with anything of it taken up, unless
+            // the turn had finished and nothing but words came after.
             let took_up = taken_up.any.load(Ordering::Relaxed);
+            let ending_stands = reply.policy != ReplyText::Stream && now.only_spoke();
             if match &outcome {
                 Ok(()) => false,
-                Err(Ended::Program { .. }) => took_up || now.began,
+                Err(Ended::Program { .. }) => took_up || (now.began && !ending_stands),
                 Err(Ended::Turn(_)) => true,
             } {
                 turn.stop();
@@ -1131,7 +1135,18 @@ impl Work<'_> {
                 }
             }
         }
-        let calls = taken_up.calls.load(Ordering::Relaxed);
+        let called = std::mem::take(
+            &mut *taken_up
+                .called
+                .lock()
+                .expect("the list of calls is not poisoned"),
+        );
+        let after = if now.only_spoke() {
+            reply.policy.after(called.iter().map(String::as_str))
+        } else {
+            ReplyText::Stream
+        };
+        let calls = u32::try_from(called.len()).unwrap_or(u32::MAX);
         // The program tells of no call of the session's tools.
         if calls > 0 && !now.contributed {
             now.credit(request);
@@ -1192,7 +1207,11 @@ impl Work<'_> {
             }
             Ok(()) => {}
         }
-        outcome.map(|()| calls)
+        match outcome {
+            // The turn had finished, and what failed had done nothing more.
+            Err(Ended::Program { .. }) if after != ReplyText::Stream && !took_up => Ok(after),
+            outcome => outcome.map(|()| after),
+        }
     }
 
     /// Keep the tokens the turn has taken, where its rounds reported them.
@@ -1264,6 +1283,12 @@ async fn last_finished_call(
 }
 
 impl Round {
+    /// Whether the program neither did anything itself nor took up a new
+    /// message.
+    fn only_spoke(&self) -> bool {
+        self.own_calls.is_empty() && self.sent.is_empty() && self.inputs.is_empty()
+    }
+
     async fn hear(
         &mut self,
         state: &AppState,

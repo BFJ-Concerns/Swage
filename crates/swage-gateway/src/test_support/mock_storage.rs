@@ -3318,6 +3318,7 @@ impl ThreadStore for MockStorage {
             }
             db.messages.push(swage_storage::Message {
                 workflow_run_id: message.workflow_run_id,
+                person_text: message.person_text,
                 id,
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -4394,6 +4395,7 @@ impl MessageStore for MockStorage {
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
             workflow_run_id: None,
+            person_text: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -6295,8 +6297,8 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             .await?;
         let mut messages = Vec::new();
         for item in &queued {
-            messages.push(
-                self.append_message_with_history(
+            let mut message = self
+                .append_message_with_history(
                     swage_storage::model::AppendMessage {
                         client_id: item.client_id,
                         turn_id: Some(turn.id),
@@ -6311,8 +6313,14 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     },
                     swage_storage::MessageHistory::TranscriptOnly,
                 )
-                .await?,
-            );
+                .await?;
+            message.person_text = item.person_text().map(str::to_owned);
+            for kept in &mut self.db.lock().await.messages {
+                if kept.id == message.id {
+                    kept.person_text.clone_from(&message.person_text);
+                }
+            }
+            messages.push(message);
         }
         // The inbox rows the inputs name are presented by this turn, as the
         // real drain presents them, and their chats are the turn's

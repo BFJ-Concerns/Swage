@@ -27,6 +27,7 @@ fn login_there(id: Uuid, asked_in: Uuid) -> Answered<'static> {
         schedules: &[],
         asked_at: Vec::new(),
         word: "The login is there.",
+        shown: None,
     }
 }
 

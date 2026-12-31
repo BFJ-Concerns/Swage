@@ -1,4 +1,5 @@
-//! A question belongs to one turn. All edits in a call are applied together.
+//! A question belongs to one turn, that of the agent which last changed it.
+//! All edits in a call are applied together.
 //! The person answers a specific version, even when the latest has changed.
 //! A decision about access has no representation here.
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use swage_core::StorageError;
 use swage_protocol::client::agent_question::{
     AgentQuestion, PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion,
+    SuggestedAnswer,
 };
 use uuid::Uuid;
 
@@ -16,9 +18,16 @@ use crate::TurnState;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub view: AgentQuestion,
+    /// What an agent calls the question by, counted within the session.
+    pub number: u32,
     earlier: Vec<QuestionWording>,
     paused_ms: Option<i64>,
-    reviewed: bool,
+    /// While it waits, whether the call that made it wait stays for the
+    /// answer. A wait no call stays for belongs to the conversation.
+    held: bool,
+    /// When the agent was shown it as it finished.
+    pub reviewed_at: Option<DateTime<Utc>>,
+    withdrawn: bool,
     /// Unsent notifications. Their ids are also the idempotency keys when
     /// queueing work. A timeout and a later answer are separate arrivals.
     pub arrivals: Vec<Notice>,
@@ -39,6 +48,9 @@ pub struct Notice {
     pub revision: u32,
     pub answer: Option<PersonAnswer>,
     pub waiting: bool,
+    /// The waiting call that returned this. The person's answer has reached
+    /// the agent only once that call's result is on record.
+    pub taken_by: Option<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,19 +59,25 @@ pub enum Edit {
         wording: QuestionWording,
         wait: bool,
     },
+    /// What is left out stays as it is.
     Revise {
-        id: Uuid,
-        wording: Option<QuestionWording>,
-        wait: bool,
+        number: u32,
+        question: Option<String>,
+        suggestions: Option<Vec<SuggestedAnswer>>,
+        multiple: Option<bool>,
+        wait: Option<bool>,
     },
     Withdraw {
-        id: Uuid,
+        number: u32,
     },
 }
 
 #[derive(Clone, Debug)]
 pub enum Change {
     Edit {
+        turn: Uuid,
+        /// Whether the call stays for the answers it waits for.
+        hold: bool,
         edits: Vec<Edit>,
         minutes: Option<u32>,
     },
@@ -72,13 +90,33 @@ pub enum Change {
         copy: ChatCopy,
     },
     /// Reserve the optional questions to be returned at the end of work.
-    Review,
-    /// The person has sent an unrelated message.
-    Release,
-    Sent {
+    Review {
+        turn: Uuid,
+    },
+    /// The person has sent a message of their own, for a call that stays
+    /// for an answer to go on with.
+    Release {
+        turn: Uuid,
+    },
+    /// The queue has the notice.
+    Queued {
         id: Uuid,
         notice: Uuid,
     },
+    /// The waiting call recorded as `call` returns the notice.
+    Taken {
+        id: Uuid,
+        notice: Uuid,
+        call: Uuid,
+    },
+}
+
+/// Whose turn a change is made in.
+#[derive(Clone, Copy, Debug)]
+pub enum ChangedIn {
+    Turn(Uuid),
+    /// The turn the question belongs to now.
+    TurnOf(Uuid),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,11 +128,30 @@ pub enum Scope {
     PendingDelivery,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     Closed,
     Invalid,
     UnknownVersion,
+    /// One of an agent's edits, by its place in the call, counted from zero.
+    Edit {
+        at: usize,
+        fault: EditFault,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditFault {
+    NoText,
+    /// A suggestion without its label or explanation, counted from zero.
+    Incomplete(usize),
+    LabelsAlike(String),
+    NamedTwice,
+    Unknown,
+    Answered,
+    Withdrawn,
+    Closed,
+    CannotWaitAgain,
 }
 
 pub type Changed = Result<Vec<Record>, Refused>;
@@ -103,11 +160,7 @@ pub type Changed = Result<Vec<Record>, Refused>;
 pub trait AgentQuestionStore: Send + Sync {
     /// Read at the same deadline boundary as a write.
     async fn agent_questions(&self, scope: Scope) -> Result<Vec<Record>, StorageError>;
-    async fn change_agent_questions(
-        &self,
-        turn: Uuid,
-        change: Change,
-    ) -> Result<Changed, StorageError>;
+    async fn change_agent_questions(&self, change: Change) -> Result<Changed, StorageError>;
 }
 
 pub struct AskingTurn {
@@ -116,17 +169,27 @@ pub struct AskingTurn {
     pub turn_id: Uuid,
     pub agent_id: String,
     pub state: TurnState,
+    /// The session's next question gets this number.
+    pub next_number: u32,
 }
 
-fn valid(wording: &QuestionWording) -> bool {
-    !wording.question.trim().is_empty()
-        && wording.suggestions.iter().enumerate().all(|(index, item)| {
-            !item.label.trim().is_empty()
-                && !item.explanation.trim().is_empty()
-                && !wording.suggestions[..index]
-                    .iter()
-                    .any(|other| other.label.trim() == item.label.trim())
-        })
+fn check(wording: &QuestionWording) -> Result<(), EditFault> {
+    if wording.question.trim().is_empty() {
+        return Err(EditFault::NoText);
+    }
+    for (index, item) in wording.suggestions.iter().enumerate() {
+        let label = item.label.trim();
+        if label.is_empty() || item.explanation.trim().is_empty() {
+            return Err(EditFault::Incomplete(index));
+        }
+        if wording.suggestions[..index]
+            .iter()
+            .any(|other| other.label.trim() == label)
+        {
+            return Err(EditFault::LabelsAlike(label.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 impl Record {
@@ -134,10 +197,8 @@ impl Record {
         self.view.progress == QuestionProgress::Open
     }
 
-    /// A wait chosen at the end of work belongs to the conversation.
-    /// The current call can finish and an answer resumes the agent.
     pub fn holds_call(&self) -> bool {
-        self.view.waiting && !self.reviewed
+        self.view.waiting && self.held
     }
 
     pub fn wording_at(&self, revision: u32) -> Option<&QuestionWording> {
@@ -160,7 +221,7 @@ impl Record {
         self.view.progress = progress;
     }
 
-    fn wait(&mut self, wait: bool, minutes: Option<u32>, now: DateTime<Utc>) {
+    fn wait(&mut self, wait: bool, hold: bool, minutes: Option<u32>, now: DateTime<Utc>) {
         if self.view.waiting == wait {
             return;
         }
@@ -169,6 +230,7 @@ impl Record {
             return;
         }
         self.view.waiting = true;
+        self.held = hold;
         if let Some(minutes) = minutes {
             let duration = Duration::minutes(i64::from(minutes));
             if self.view.drafting {
@@ -191,25 +253,33 @@ impl Record {
             self.arrivals.clear();
             return changed;
         }
+        // A completed turn has every result it was given on record.
+        let known = self.arrivals.len();
+        if *state == TurnState::Completed {
+            self.arrivals.retain(|notice| notice.taken_by.is_none());
+        }
+        let settled = self.arrivals.len() != known;
         if !self.open() {
-            return false;
+            return settled;
         }
         let expired = self.view.deadline.is_some_and(|at| now >= at);
         if expired {
+            let waiting = self.holds_call();
             self.leave_wait();
             self.view.timed_out = true;
             self.arrivals.push(Notice {
                 id: Uuid::new_v4(),
                 revision: self.view.revision,
                 answer: None,
-                waiting: !self.reviewed,
+                waiting,
+                taken_by: None,
             });
         }
         if finished && !self.view.waiting && !self.view.drafting {
             self.close(QuestionProgress::Unanswered);
             return true;
         }
-        expired
+        expired || settled
     }
 
     fn respond(&mut self, response: RespondToQuestion, now: DateTime<Utc>) -> Result<(), Refused> {
@@ -261,20 +331,39 @@ impl Record {
                     revision,
                     answer: Some(answer),
                     waiting,
+                    taken_by: None,
                 });
             }
         }
         Ok(())
     }
+
+    /// Settle what a turn cut short left of the notices its calls had taken:
+    /// one whose call has its result on record reached the agent, and any
+    /// other is owed again.
+    pub fn account_for_taken<E>(
+        &mut self,
+        mut recorded: impl FnMut(Uuid) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let before = self.arrivals.clone();
+        let mut kept = Vec::new();
+        for mut notice in std::mem::take(&mut self.arrivals) {
+            match notice.taken_by {
+                Some(call) if recorded(call)? => continue,
+                _ => notice.taken_by = None,
+            }
+            kept.push(notice);
+        }
+        self.arrivals = kept;
+        Ok(self.arrivals != before)
+    }
 }
 
 impl AskingTurn {
-    /// The caller commits the changed records only on success.
+    /// `rows` are the questions of the turn's thread, and the caller commits
+    /// the changed records only on success.
     pub fn apply(&self, rows: &[Record], change: Change, now: DateTime<Utc>) -> Changed {
-        let find = |id| {
-            rows.iter()
-                .find(|q| q.view.id == id && q.view.turn_id == self.turn_id)
-        };
+        let find = |id| rows.iter().find(|q| q.view.id == id);
         let open = |id| {
             find(id)
                 .filter(|q| q.open())
@@ -283,73 +372,25 @@ impl AskingTurn {
         };
         let mut changed = Vec::new();
         match change {
-            Change::Edit { edits, minutes } => {
+            Change::Edit {
+                hold,
+                edits,
+                minutes,
+                ..
+            } => {
                 if self.state.is_terminal() {
                     return Err(Refused::Closed);
                 }
                 if edits.is_empty() || minutes == Some(0) {
                     return Err(Refused::Invalid);
                 }
-                for edit in edits {
-                    let row = match edit {
-                        Edit::Ask { wording, wait } => {
-                            if !valid(&wording) {
-                                return Err(Refused::Invalid);
-                            }
-                            let mut row = Record {
-                                view: AgentQuestion {
-                                    id: Uuid::new_v4(),
-                                    session_id: self.session_id,
-                                    thread_id: self.thread_id,
-                                    turn_id: self.turn_id,
-                                    agent_id: self.agent_id.clone(),
-                                    asked_at: now,
-                                    revision: 1,
-                                    wording,
-                                    waiting: false,
-                                    drafting: false,
-                                    deadline: None,
-                                    timed_out: false,
-                                    progress: QuestionProgress::Open,
-                                },
-                                earlier: Vec::new(),
-                                chats: Vec::new(),
-                                paused_ms: None,
-                                reviewed: false,
-                                arrivals: Vec::new(),
-                            };
-                            row.wait(wait, minutes, now);
-                            row
-                        }
-                        Edit::Revise { id, wording, wait } => {
-                            let mut row = open(id)?;
-                            if let Some(wording) = wording {
-                                if !valid(&wording) {
-                                    return Err(Refused::Invalid);
-                                }
-                                if row.view.wording != wording {
-                                    row.earlier
-                                        .push(std::mem::replace(&mut row.view.wording, wording));
-                                    row.view.revision += 1;
-                                }
-                            }
-                            if row.view.timed_out && wait {
-                                return Err(Refused::Closed);
-                            }
-                            row.wait(wait, minutes, now);
-                            row
-                        }
-                        Edit::Withdraw { id } => {
-                            let mut row = open(id)?;
-                            row.close(QuestionProgress::Unanswered);
-                            row
-                        }
-                    };
-                    if changed
-                        .iter()
-                        .any(|old: &Record| old.view.id == row.view.id)
-                    {
-                        return Err(Refused::Invalid);
+                let mut next_number = self.next_number;
+                for (at, edit) in edits.into_iter().enumerate() {
+                    let row = self
+                        .edited(rows, &changed, edit, next_number, hold, minutes, now)
+                        .map_err(|fault| Refused::Edit { at, fault })?;
+                    if row.number == next_number {
+                        next_number += 1;
                     }
                     changed.push(row);
                 }
@@ -360,18 +401,21 @@ impl AskingTurn {
                 row.refresh(&self.state, now);
                 changed.push(row);
             }
-            Change::Review | Change::Release => {
+            Change::Review { .. } | Change::Release { .. } => {
                 if self.state.is_terminal() {
                     return Err(Refused::Closed);
                 }
-                for mut row in rows.iter().filter(|q| q.open()).cloned() {
-                    if matches!(change, Change::Review) {
-                        if row.reviewed || row.view.waiting || row.view.timed_out {
+                let own = rows
+                    .iter()
+                    .filter(|q| q.open() && q.view.turn_id == self.turn_id);
+                for mut row in own.cloned() {
+                    if matches!(change, Change::Review { .. }) {
+                        if row.reviewed_at.is_some() || row.view.waiting || row.view.timed_out {
                             continue;
                         }
-                        row.reviewed = true;
+                        row.reviewed_at = Some(now);
                     } else {
-                        if !row.view.waiting {
+                        if !row.holds_call() {
                             continue;
                         }
                         row.leave_wait();
@@ -389,32 +433,157 @@ impl AskingTurn {
                 row.chats.push(copy);
                 changed.push(row);
             }
-            Change::Sent { id, notice } => {
+            Change::Queued { id, notice } => {
                 let mut row = find(id).cloned().ok_or(Refused::Closed)?;
                 row.arrivals.retain(|item| item.id != notice);
+                changed.push(row);
+            }
+            Change::Taken { id, notice, call } => {
+                let mut row = find(id).cloned().ok_or(Refused::Closed)?;
+                for item in row.arrivals.iter_mut().filter(|item| item.id == notice) {
+                    item.taken_by = Some(call);
+                }
                 changed.push(row);
             }
         }
         Ok(changed)
     }
+
+    fn edited(
+        &self,
+        rows: &[Record],
+        changed: &[Record],
+        edit: Edit,
+        next_number: u32,
+        hold: bool,
+        minutes: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<Record, EditFault> {
+        let open = |number| {
+            if changed.iter().any(|row| row.number == number) {
+                return Err(EditFault::NamedTwice);
+            }
+            let row = rows
+                .iter()
+                .find(|row| row.number == number)
+                .ok_or(EditFault::Unknown)?;
+            match row.view.progress {
+                QuestionProgress::Open => Ok(row.clone()),
+                QuestionProgress::Answered { .. } => Err(EditFault::Answered),
+                QuestionProgress::Unanswered if row.withdrawn => Err(EditFault::Withdrawn),
+                QuestionProgress::Unanswered => Err(EditFault::Closed),
+            }
+        };
+        match edit {
+            Edit::Ask { wording, wait } => {
+                check(&wording)?;
+                let mut row = Record {
+                    view: AgentQuestion {
+                        id: Uuid::new_v4(),
+                        session_id: self.session_id,
+                        thread_id: self.thread_id,
+                        turn_id: self.turn_id,
+                        agent_id: self.agent_id.clone(),
+                        asked_at: now,
+                        revision: 1,
+                        wording,
+                        waiting: false,
+                        drafting: false,
+                        deadline: None,
+                        timed_out: false,
+                        progress: QuestionProgress::Open,
+                    },
+                    number: next_number,
+                    earlier: Vec::new(),
+                    chats: Vec::new(),
+                    paused_ms: None,
+                    held: false,
+                    reviewed_at: None,
+                    withdrawn: false,
+                    arrivals: Vec::new(),
+                };
+                row.wait(wait, hold, minutes, now);
+                Ok(row)
+            }
+            Edit::Revise {
+                number,
+                question,
+                suggestions,
+                multiple,
+                wait,
+            } => {
+                let mut row = open(number)?;
+                let current = row.view.wording.clone();
+                let wording = QuestionWording {
+                    question: question.unwrap_or(current.question),
+                    suggestions: suggestions.unwrap_or(current.suggestions),
+                    multiple: multiple.unwrap_or(current.multiple),
+                };
+                check(&wording)?;
+                if row.view.timed_out && wait == Some(true) {
+                    return Err(EditFault::CannotWaitAgain);
+                }
+                // A question an earlier turn left with the conversation goes
+                // on as this turn's, which its answer then reaches.
+                if row.view.turn_id != self.turn_id {
+                    row.view.turn_id = self.turn_id;
+                    row.view.agent_id.clone_from(&self.agent_id);
+                    row.reviewed_at = None;
+                }
+                if row.view.wording != wording {
+                    row.earlier
+                        .push(std::mem::replace(&mut row.view.wording, wording));
+                    row.view.revision += 1;
+                }
+                if let Some(wait) = wait {
+                    row.wait(wait, hold, minutes, now);
+                }
+                Ok(row)
+            }
+            Edit::Withdraw { number } => {
+                let mut row = open(number)?;
+                row.close(QuestionProgress::Unanswered);
+                row.withdrawn = true;
+                Ok(row)
+            }
+        }
+    }
 }
 
 impl Change {
+    pub fn made_in(&self) -> ChangedIn {
+        match self {
+            Self::Edit { turn, .. } | Self::Review { turn } | Self::Release { turn } => {
+                ChangedIn::Turn(*turn)
+            }
+            Self::Respond { id, .. }
+            | Self::Chat { id, .. }
+            | Self::Queued { id, .. }
+            | Self::Taken { id, .. } => ChangedIn::TurnOf(*id),
+        }
+    }
+
     pub fn mask(&mut self, mut mask: impl FnMut(&mut String)) {
         match self {
             Self::Edit { edits, .. } => {
                 for edit in edits {
-                    if let Edit::Ask { wording, .. }
-                    | Edit::Revise {
-                        wording: Some(wording),
-                        ..
-                    } = edit
-                    {
-                        mask(&mut wording.question);
-                        for suggestion in &mut wording.suggestions {
-                            mask(&mut suggestion.label);
-                            mask(&mut suggestion.explanation);
+                    let (question, suggestions) = match edit {
+                        Edit::Ask { wording, .. } => {
+                            (Some(&mut wording.question), Some(&mut wording.suggestions))
                         }
+                        Edit::Revise {
+                            question,
+                            suggestions,
+                            ..
+                        } => (question.as_mut(), suggestions.as_mut()),
+                        Edit::Withdraw { .. } => (None, None),
+                    };
+                    if let Some(question) = question {
+                        mask(question);
+                    }
+                    for suggestion in suggestions.into_iter().flatten() {
+                        mask(&mut suggestion.label);
+                        mask(&mut suggestion.explanation);
                     }
                 }
             }

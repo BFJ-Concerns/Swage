@@ -61,7 +61,7 @@ pub fn queued_message_view(queued: &QueuedTurnInput) -> Result<QueuedMessageView
         thread_id: queued.thread_id,
         client_id: queued.client_id,
         origin: queued.origin,
-        content: queued.content.clone(),
+        content: queued.person_text().unwrap_or(&queued.content).to_owned(),
         attachments: message_attachments(&queued.attachments)?,
         queued_at: queued.created_at,
     })

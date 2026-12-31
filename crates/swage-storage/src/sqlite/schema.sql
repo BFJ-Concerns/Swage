@@ -494,6 +494,8 @@ CREATE TRIGGER trg_audit_payload_released
 
 CREATE TABLE messages (
     workflow_run_id TEXT,
+    -- What a person reads in place of content that was worded for the model.
+    person_text  TEXT,
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

@@ -91,6 +91,19 @@ pub struct AboutOtherTools {
     pub text: &'static str,
 }
 
+/// Who a session's agent is working for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// A person, who opened the conversation to talk to the agent.
+    Person,
+    /// A person, who set up the schedule this run belongs to and may answer
+    /// it later.
+    Schedule,
+    /// Another agent, a workflow or Swage itself: a helper, a workflow's
+    /// worker, a platform agent.
+    Other,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Unique name used to look up this tool in the registry.
@@ -247,14 +260,13 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// Whether the tool is offered only in a conversation a person opened:
-    /// never to a delegated child, a workflow worker, a scheduled run or a
-    /// platform agent's session, whatever those are granted. Like a held
-    /// tool it is withheld before permissions are consulted, so a wildcard
-    /// a child inherits from its parent does not carry it. For a tool
-    /// whose work rests on the person's own words reaching the session.
-    fn person_conversation_only(&self) -> bool {
-        false
+    /// Whether the tool is offered in a session that works for `audience`,
+    /// whatever its agent is granted. Like a held tool it is withheld before
+    /// permissions are consulted, so a wildcard a child inherits from its
+    /// parent does not carry it. For a tool whose work rests on the person's
+    /// own words reaching the session.
+    fn serves(&self, _audience: Audience) -> bool {
+        true
     }
 
     /// Why the tool cannot do its work here as Swage is set up now, for want

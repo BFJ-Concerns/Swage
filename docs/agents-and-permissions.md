@@ -1701,6 +1701,49 @@ On a machine that can sandbox, a turn whose sandbox still fails to start is
 handled the same way: an attended turn with any limits asks,
 and any other turn fails.
 
+## When an agent asks you something
+
+An agent can ask you what only you can settle: which of two layouts you want,
+or what an unclear request meant. The question appears above the message box,
+often with answers to pick from, the one the agent advises first. Pick one,
+write your own answer, or choose **Let the agent decide**. **Activity** lists
+the open questions of every conversation, and a linked chat gets them too:
+reply to the message, or start your reply with the `#q` code it shows.
+
+A question either waits for you or is optional:
+
+- While one **waits for your answer**, the agent stops at it. If you send a
+  message instead of answering, the agent reads that and goes on.
+- An **optional** one leaves the agent at work, and your answer reaches it as it
+  goes. When the agent finishes, it decides whether the question still matters.
+  Then the question either waits for you, and your answer starts the agent
+  again, or closes. One you have begun to answer stays until you send or discard
+  the draft.
+
+The agent can reword a question or take it back while it is open. What you typed
+stays, the question is marked as changed, and if you had already answered the
+earlier wording the agent is told which one you saw. Closed questions stay in
+the conversation to be read.
+
+An answer tells the agent what you want. It never gives permission: whatever
+[needs your yes](#approval-flow) is still asked for. No agent can answer for
+you.
+
+A schedule's run can ask too. It ends without holding anything up, and your
+answer takes the work up again. Helpers and workflow workers cannot ask you.
+
+Every agent in a conversation can ask, whatever tools it was given. To switch
+that off, add `ask_person` to **Tool deny rules** under **Settings → Tools**, or
+to one agent's `deny` list.
+
+### How long an agent waits
+
+An agent waits for as long as you take. To let it work round a question you have
+not answered, set **Wait for your answer** under **Settings → Tools**, in
+minutes, or `question_minutes` under `[hitl]`. Beginning an answer stops the
+clock until you send or discard it. When the time runs out, the agent goes on
+without the answer, and you can still give one until it finishes.
+
 ## Approval flow
 
 When an agent needs your yes, Swage puts the question in the conversation, in
@@ -1939,15 +1982,9 @@ browser step.
 
 ### Timeout behaviour
 
-When an agent waits for information, **Wait for your answer** under
-**Settings → Tools** sets how many minutes it waits. Leave it blank for
-no time limit, or set `question_minutes` under `[hitl]` to a positive
-whole number. Starting an answer pauses the timer. If time runs out, the
-agent can carry on and you can still answer while it works. An answer
-grants no permission. Approval timers and policies apply separately.
-
-A request for permission waits until you answer it or stop the turn,
-however long you are away. To give these requests a timer, set **Approval
+These timers are for requests for permission. A question about the work has [its
+own](#how-long-an-agent-waits). A request for permission waits until you answer
+it or stop the turn, however long you are away. To give these requests a timer, set **Approval
 timeout** under **Settings → Tools**, or `hitl.timeout`, in seconds. When a
 timer runs out the **Timeout policy** applies. **Deny request and continue**
 (`reject`), the default, treats the question as refused, tells the agent, and

@@ -167,6 +167,9 @@ pub(crate) struct Answered<'a> {
     pub(crate) asked_at: Vec<PendingChannelOrigin>,
     /// What the agent is told.
     pub(crate) word: &'a str,
+    /// What the conversation shows the person in place of `word`, where that
+    /// is worded for the agent alone.
+    pub(crate) shown: Option<String>,
 }
 
 /// Start the conversation again in the branch that asked.
@@ -193,6 +196,7 @@ pub(crate) async fn queue_answer(
         schedules,
         asked_at,
         word,
+        shown,
     } = answered;
     let Some(AskingPlace {
         thread,
@@ -202,6 +206,7 @@ pub(crate) async fn queue_answer(
     else {
         return Ok(());
     };
+    options.person_text = shown;
     options.resume_schedules.extend_from_slice(schedules);
     let limits = limits_of(state, turn.as_ref(), schedules).await?;
     let (attended, mut delivery_targets) = match turn {

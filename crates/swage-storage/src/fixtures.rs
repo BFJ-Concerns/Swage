@@ -135,6 +135,7 @@ pub fn new_message(
 pub fn message(thread_id: Uuid, role: Role, content: impl Into<String>, position: i32) -> Message {
     Message {
         workflow_run_id: None,
+        person_text: None,
         id: Uuid::new_v4(),
         client_id: None,
         thread_id,

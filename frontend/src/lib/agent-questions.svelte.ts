@@ -7,11 +7,15 @@ export function followQuestions(place: () => { session: string; thread: string }
   let questions = $state<AgentQuestion[]>([]);
   let failed = $state(false);
   let generation = 0;
+  // Read apart, so a place named afresh with the same session and thread
+  // changes nothing: the cards stay, with whatever is being typed in them.
+  const session = $derived(place()?.session);
+  const thread = $derived(place()?.thread);
 
   async function refresh() {
-    const current = place();
     const request = ++generation;
-    if (!current) return;
+    if (!session || !thread) return;
+    const current = { session, thread };
     try {
       const found = await listAgentQuestions(current.thread);
       if (request !== generation) return;
@@ -28,12 +32,12 @@ export function followQuestions(place: () => { session: string; thread: string }
   $effect(() => {
     questions = [];
     failed = false;
-    const current = place();
-    if (!current) return;
+    if (!session || !thread) return;
+    const current = session;
     void refresh();
     const channel = openSharedWorkSurfaceChannel();
     channel.onSignal(event => {
-      if (event.type === "lagged" || (event.type === "session_updated" && event.session_id === current.session)) void refresh();
+      if (event.type === "lagged" || (event.type === "session_updated" && event.session_id === current)) void refresh();
     });
     channel.onReconnect(refresh);
     return () => { generation++; channel.close(); };

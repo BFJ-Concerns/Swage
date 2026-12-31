@@ -69,7 +69,7 @@
   }
 </script>
 
-<form class="float" onsubmit={(event) => { event.preventDefault(); submit(); }}>
+<form class="float" class:beside={besideComposer} onsubmit={(event) => { event.preventDefault(); submit(); }}>
   <div class="status">
     <strong>{question.waiting ? "Waiting for your answer" : question.timed_out ? "Time’s up · you can still answer" : "Optional · you can answer later while work continues"}</strong>
     {#if question.deadline}
@@ -89,14 +89,14 @@
         {#each wording.suggestions as choice, i}
           <label class:chosen={indices.includes(i) && !text.trim()}>
             <input type={wording.multiple ? "checkbox" : "radio"} name={group} checked={indices.includes(i)} onchange={() => choose(i)} />
-            <span>{choice.label}{#if i === 0} <small>Recommended</small>{/if}
+            <span>{choice.label}{#if i === 0}{" "}<small>Recommended</small>{/if}
               <span class="detail">{choice.explanation}</span>
             </span>
           </label>
         {/each}
       </div>
     {/if}
-    <textarea rows="2" aria-label="Your own answer" placeholder="Write your own answer" value={text}
+    <textarea class="input" rows="2" aria-label="Your own answer" placeholder="Write your own answer" value={text}
       oninput={event => edit(event.currentTarget.value, indices)}
       onkeydown={event => {
         if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey)) {
@@ -120,7 +120,9 @@
 </form>
 
 <style>
-  form { background: var(--surface); padding: var(--space-3); overflow-wrap: anywhere; }
+  form { width: 100%; max-width: 50rem; padding: var(--space-3); overflow-wrap: anywhere; }
+  /* Level with the message box under it. */
+  .beside { margin: 0 auto; }
   .status, .actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .status { color: var(--accent-text); font-size: var(--font-body-sm); justify-content: space-between; }
   fieldset { padding: 0; border: 0; margin: var(--space-2) 0 0; min-width: 0; }
@@ -131,6 +133,5 @@
   small { color: var(--accent-text); }
   .detail, p { display: block; color: var(--ink-soft); font-size: var(--font-body-sm); }
   .choices, textarea, .actions { margin-top: var(--space-2); }
-  textarea { box-sizing: border-box; width: 100%; resize: vertical; }
   .error { color: var(--error); }
 </style>

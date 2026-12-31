@@ -19,6 +19,7 @@ pub mod openai;
 pub mod own_addresses;
 pub mod provider;
 pub mod responses;
+pub mod silence;
 pub mod translated;
 pub mod voice;
 pub mod withdrawal;

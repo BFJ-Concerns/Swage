@@ -6,9 +6,12 @@ use crate::{
     question::fixture::{Fixture, started},
 };
 use axum::extract::State;
-use swage_protocol::client::agent_question::{PersonAnswer, QuestionWording, RespondToQuestion};
+use swage_agent::context::TurnExecutionContext;
+use swage_protocol::client::agent_question::{
+    PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion,
+};
 use swage_storage::{
-    TurnState, TurnStore,
+    NewToolCall, ToolCallStore, TurnState, TurnStore,
     agent_questions::AgentQuestionStore,
     model::{NewTurn, TurnAttribution},
 };
@@ -44,6 +47,17 @@ async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionContext {
         turn_id: turn.id,
         topic_id: None,
     }
+}
+
+/// The questions as a call that is no tool's leaves them.
+async fn ask(gateway: &Fixture, run: &TurnExecutionContext, edits: Vec<Edit>) -> Vec<Record> {
+    super::ask(&gateway.state, run.turn_id, None, edits)
+        .await
+        .unwrap()
+        .unwrap_or_else(|why| panic!("refused: {why:?}"))
+        .into_iter()
+        .map(|settled| settled.row)
+        .collect()
 }
 
 fn question(wait: bool) -> Edit {
@@ -89,10 +103,10 @@ async fn a_real_wait_ignores_the_approval_timer_and_only_a_person_can_answer() {
         .timeout = Some(1);
     let state = gateway.state.clone();
     let call = tokio::spawn(async move {
-        ask(&state, &run, vec![question(true)])
+        super::ask(&state, run.turn_id, None, vec![question(true)])
             .await
             .unwrap()
-            .unwrap()
+            .unwrap_or_else(|why| panic!("refused: {why:?}"))
     });
     assert!(
         gateway
@@ -133,13 +147,15 @@ async fn a_real_wait_ignores_the_approval_timer_and_only_a_person_can_answer() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), call)
-            .await
-            .unwrap()
-            .unwrap(),
-        [given]
-    );
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled[0].row.view, given);
+    assert!(matches!(
+        settled[0].told().outcome,
+        words::Outcome::Answered { answer: PersonAnswer::Text { text }, seen: None } if text == "yes"
+    ));
     assert_eq!(gateway.waiting().await[0].id, permit.id);
     assert!(
         gateway
@@ -173,13 +189,9 @@ async fn a_reply_during_review_is_offered_to_the_right_turn_once() {
         .await
         .unwrap()
         .start(run.turn_id, Default::default());
-    let asked = ask(&gateway.state, &run, vec![question(false), question(false)])
-        .await
-        .unwrap()
-        .unwrap();
+    let asked = ask(&gateway, &run, vec![question(false), question(false)]).await;
     let review = Review {
         storage: gateway.state.storage.clone(),
-        render: |list| serde_json::to_string(list).unwrap(),
     };
     let reply = |closing_account_due| CompletedReply {
         execution: &run,
@@ -191,12 +203,11 @@ async fn a_reply_during_review_is_offered_to_the_right_turn_once() {
     };
     assert!(review.after_reply(reply(true)).await.unwrap().is_none());
     let reviewed = review.after_reply(reply(false)).await.unwrap().unwrap();
-    assert!(reviewed.text == ReplyText::OnlyWithCalls);
-    assert_eq!(
-        serde_json::from_str::<Vec<AgentQuestion>>(&reviewed.prompt).unwrap(),
-        asked
-    );
-    let id = asked[1].id;
+    assert!(reviewed.text != ReplyText::Stream);
+    for row in &asked {
+        assert!(reviewed.prompt.contains(&id_of(row)));
+    }
+    let id = asked[1].view.id;
     let send = || {
         respond(
             State(gateway.state.clone()),
@@ -215,7 +226,7 @@ async fn a_reply_during_review_is_offered_to_the_right_turn_once() {
         .await
         .unwrap();
     assert_eq!(steers.len(), 1);
-    assert!(steers[0].content.contains(&id.to_string()) && steers[0].content.contains("yes"));
+    assert!(steers[0].content.contains(&id_of(&asked[1])) && steers[0].content.contains("yes"));
     owner.release(TurnState::Completed).await;
 }
 
@@ -262,14 +273,12 @@ async fn unattended_work_leaves_a_wait_for_the_conversation() {
     );
     let rows = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        ask(&gateway.state, &run, vec![question(true)]),
+        ask(&gateway, &run, vec![question(true)]),
     )
     .await
-    .unwrap()
-    .unwrap()
     .unwrap();
     assert_eq!(
-        rows[0].deadline.unwrap() - rows[0].asked_at,
+        rows[0].view.deadline.unwrap() - rows[0].view.asked_at,
         chrono::Duration::minutes(5)
     );
     gateway
@@ -278,8 +287,8 @@ async fn unattended_work_leaves_a_wait_for_the_conversation() {
         .await
         .unwrap();
     assert_eq!(
-        gateway.storage.agent_questions(Scope::Open).await.unwrap()[0].view,
-        rows[0]
+        gateway.storage.agent_questions(Scope::Open).await.unwrap(),
+        rows
     );
     gateway.state.shutdown_signal.cancel();
 }
@@ -342,8 +351,8 @@ async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permissi
             },
         ],
     };
-    let first = ask(
-        &gateway.state,
+    let asked = ask(
+        &gateway,
         &run,
         vec![Edit::Ask {
             wording: wording.clone(),
@@ -351,9 +360,8 @@ async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permissi
         }],
     )
     .await
-    .unwrap()
-    .unwrap()
     .remove(0);
+    let first = &asked.view;
     assert!(
         gateway
             .comes_to(|| async {
@@ -392,21 +400,17 @@ async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permissi
         .is_err()
     );
     ask(
-        &gateway.state,
+        &gateway,
         &run,
         vec![Edit::Revise {
-            id: first.id,
-            wording: Some(QuestionWording {
-                question: "Which month?".into(),
-                multiple: false,
-                suggestions: vec![],
-            }),
-            wait: false,
+            number: asked.number,
+            question: Some("Which month?".into()),
+            suggestions: Some(vec![]),
+            multiple: None,
+            wait: None,
         }],
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
     send(format!("{code} 2")).await.unwrap();
     send(format!("{code} yes")).await.unwrap();
     let result = gateway
@@ -436,13 +440,9 @@ async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permissi
 async fn a_promotion_at_the_end_waits_outside_the_call_and_resumes_once() {
     let gateway = started().await;
     let run = running(&gateway, true).await;
-    let first = ask(&gateway.state, &run, vec![question(false), question(false)])
-        .await
-        .unwrap()
-        .unwrap();
+    let first = ask(&gateway, &run, vec![question(false), question(false)]).await;
     let review = Review {
         storage: gateway.state.storage.clone(),
-        render: |list| serde_json::to_string(list).unwrap(),
     };
     assert!(
         review
@@ -458,25 +458,21 @@ async fn a_promotion_at_the_end_waits_outside_the_call_and_resumes_once() {
             .unwrap()
             .is_some()
     );
-    let id = first[0].id;
+    let id = first[0].view.id;
     let edited = Edit::Revise {
-        id,
-        wording: Some(QuestionWording {
-            question: "Is York close enough?".into(),
-            suggestions: vec![],
-            multiple: false,
-        }),
-        wait: true,
+        number: first[0].number,
+        question: Some("Is York close enough?".into()),
+        suggestions: None,
+        multiple: None,
+        wait: Some(true),
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        ask(&gateway.state, &run, vec![edited]),
+        ask(&gateway, &run, vec![edited]),
     )
     .await
-    .unwrap()
-    .unwrap()
     .unwrap();
-    assert!(result[0].waiting);
+    assert!(result[0].view.waiting);
     gateway
         .storage
         .update_turn_state(run.turn_id, TurnState::Completed)
@@ -512,4 +508,99 @@ async fn a_promotion_at_the_end_waits_outside_the_call_and_resumes_once() {
             .comes_to(|| async { gateway.work_told("the nearest station").await == 1 })
             .await
     );
+}
+
+/// Swage stops after a waiting call has taken its answer. The agent has read
+/// it only where the call's result is on record; otherwise the answer reaches
+/// it when Swage starts again, and either way it does so once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
+    for on_record in [false, true] {
+        let gateway = started().await;
+        let run = running(&gateway, true).await;
+        let owner = gateway
+            .state
+            .turn_ownership
+            .session(gateway.session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(run.turn_id, Default::default());
+        let call = gateway
+            .storage
+            .create_tool_call(NewToolCall {
+                execution: None,
+                turn_id: run.turn_id,
+                agent_id: gateway.agent_id.clone(),
+                call_id: "call-1".into(),
+                tool: words::TOOL.into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                display_summary: None,
+                position: 0,
+                parent_call_id: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let state = gateway.state.clone();
+        let turn = run.turn_id;
+        let asking = tokio::spawn(async move {
+            super::ask(&state, turn, Some(call), vec![question(true)])
+                .await
+                .unwrap()
+                .unwrap_or_else(|why| panic!("refused: {why:?}"))
+        });
+        let open = || async { gateway.storage.agent_questions(Scope::Open).await.unwrap() };
+        assert!(
+            gateway
+                .comes_to(|| async { !open().await.is_empty() })
+                .await
+        );
+        let id = open().await[0].view.id;
+        let _answered = respond(
+            State(gateway.state.clone()),
+            RouteCaller::PERSON,
+            Path(id),
+            Json(RespondToQuestion::Send {
+                revision: 1,
+                answer: PersonAnswer::Text {
+                    text: "the nearest station".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        asking.await.unwrap();
+        if on_record {
+            gateway
+                .storage
+                .update_tool_call_result(call, "it", "it", "success", 1, false, None, None, None)
+                .await
+                .unwrap();
+        }
+        gateway
+            .storage
+            .update_turn_state(run.turn_id, TurnState::Interrupted)
+            .await
+            .unwrap();
+        owner.release(TurnState::Interrupted).await;
+        let given = || gateway.work_told("the nearest station");
+        assert_eq!(given().await, 0);
+        for _ in 0..2 {
+            gateway.started_again().await;
+            if on_record {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_eq!(given().await, 0);
+            } else {
+                assert!(gateway.comes_to(|| async { given().await == 1 }).await);
+            }
+        }
+    }
 }

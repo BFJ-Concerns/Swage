@@ -3623,7 +3623,6 @@ mod tests {
         }
         async fn change_agent_questions(
             &self,
-            _: Uuid,
             _: crate::agent_questions::Change,
         ) -> Result<crate::agent_questions::Changed, StorageError> {
             unreachable!()

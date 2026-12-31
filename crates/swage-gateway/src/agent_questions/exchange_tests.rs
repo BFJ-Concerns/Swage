@@ -1,0 +1,462 @@
+//! An agent asks, the person answers, and the agent goes on: whole turns, from
+//! the message that starts one to what the conversation shows of it.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use serde_json::{Value, json};
+use swage_core::{ChatMessage, StreamChunk};
+use swage_protocol::client::agent_question::{
+    AgentQuestion, PersonAnswer, QuestionProgress, RespondToQuestion,
+};
+use swage_storage::{
+    MessageOrigin, NewThread, SessionStore, SqliteStorage, Storage, ThreadStore, TopicStore,
+    TurnState, agent_questions::Scope,
+};
+use tokio::sync::{Mutex, Notify, mpsc};
+use uuid::Uuid;
+
+use super::words::TOOL;
+use crate::{
+    config_change::RouteCaller,
+    error::{Json, Path},
+    handlers::agent_questions::respond,
+    state::AppState,
+    subscription::SubscriptionState,
+    test_support::{MultiRoundMockProvider, SwageHomeGuard, sandboxed_turn_config},
+    tool::ask_person::AskPersonTool,
+};
+
+/// Work that goes on until the test lets it finish.
+struct Measure(Arc<Notify>);
+
+#[async_trait::async_trait]
+impl swage_tool::tool::Tool for Measure {
+    fn name(&self) -> &str {
+        "measure"
+    }
+    fn description(&self) -> &str {
+        "Measure the sample"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+    // The test and this tool share the notification in memory.
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        self.0.notified().await;
+        Ok(json!({"width": 32}))
+    }
+}
+
+struct Conversation {
+    state: AppState,
+    session: Uuid,
+    thread: Uuid,
+    measured: Arc<Notify>,
+    _home: SwageHomeGuard,
+}
+
+fn says(text: &str) -> Vec<StreamChunk> {
+    vec![StreamChunk::Delta {
+        content: text.into(),
+    }]
+}
+
+fn calls(name: &str, arguments: Value) -> Vec<StreamChunk> {
+    vec![StreamChunk::ToolUse {
+        call_id: Uuid::new_v4().to_string(),
+        name: name.into(),
+        arguments,
+    }]
+}
+
+fn asks(question: &str, wait: bool) -> Vec<StreamChunk> {
+    let options = json!([
+        {"label": "Oak", "description": "Darkens with age."},
+        {"label": "Ash", "description": "Stays pale."},
+    ]);
+    calls(
+        TOOL,
+        json!({"ask": [{"question": question, "wait": wait, "options": options}]}),
+    )
+}
+
+impl Conversation {
+    /// A conversation whose model answers its requests with `rounds`.
+    async fn with(rounds: Vec<Vec<StreamChunk>>) -> Self {
+        let home = SwageHomeGuard::isolate();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap()
+            .id;
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let measured = Arc::new(Notify::new());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage,
+            Arc::new(MultiRoundMockProvider::new(rounds)),
+            sandboxed_turn_config(),
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(AskPersonTool) as Arc<dyn swage_tool::tool::Tool>,
+                Arc::new(Measure(Arc::clone(&measured))),
+            ]),
+            None,
+        )
+        .with_test_sandbox();
+        Self {
+            state,
+            session,
+            thread,
+            measured,
+            _home: home,
+        }
+    }
+
+    async fn send(&self, text: &str) {
+        let (tx, mut refused) = mpsc::unbounded_channel();
+        crate::websocket::dispatch_client_message(
+            &json!({"type": "send_message", "content": text}).to_string(),
+            &self.state,
+            self.session,
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )
+        .await;
+        assert!(refused.try_recv().is_err(), "the message was refused");
+    }
+
+    async fn comes_to<T>(&self, what: &str, look: impl AsyncFn() -> Option<T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Some(found) = look().await {
+                    return found;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never came to: {what}"))
+    }
+
+    async fn questions(&self) -> Vec<AgentQuestion> {
+        let rows = self
+            .state
+            .storage
+            .agent_questions(Scope::Thread(self.thread))
+            .await
+            .unwrap();
+        rows.into_iter().map(|row| row.view).collect()
+    }
+
+    async fn first_question(&self) -> AgentQuestion {
+        self.comes_to("a question", async || self.questions().await.pop())
+            .await
+    }
+
+    async fn answer(&self, question: &AgentQuestion, answer: PersonAnswer) {
+        let send = RespondToQuestion::Send {
+            revision: question.revision,
+            answer,
+        };
+        let _answered = respond(
+            State(self.state.clone()),
+            RouteCaller::PERSON,
+            Path(question.id),
+            Json(send),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The replies of the first `count` turns, once all of them have ended.
+    async fn replies(&self, count: usize) -> Vec<String> {
+        self.comes_to("the turns' ends", async || {
+            // The record of a turn is whole once it has let the conversation go.
+            let ownership = self.state.turn_ownership.session(self.session);
+            if ownership.holder().await.is_some() {
+                return None;
+            }
+            let turns = self
+                .state
+                .storage
+                .list_turns_by_thread(self.thread)
+                .await
+                .unwrap();
+            let ended = turns.iter().all(|turn| turn.state == TurnState::Completed);
+            (ended && turns.len() == count).then(|| {
+                turns
+                    .into_iter()
+                    .map(|turn| turn.assistant_response.unwrap_or_default())
+                    .collect()
+            })
+        })
+        .await
+    }
+
+    /// What the model was sent, request by request, in each turn.
+    async fn requests(&self) -> Vec<Vec<Vec<ChatMessage>>> {
+        let turns = self
+            .state
+            .storage
+            .list_turns_by_thread(self.thread)
+            .await
+            .unwrap();
+        let mut sent = Vec::new();
+        for turn in turns {
+            let report = self.state.storage.get_snapshot(turn.id).await.unwrap();
+            let report: Value = serde_json::from_str(&report.unwrap()).unwrap();
+            let requests = report["provider_visible"]["requests"].as_array().unwrap();
+            sent.push(
+                requests
+                    .iter()
+                    .map(|request| {
+                        serde_json::from_value(request["request"]["body"]["messages"].clone())
+                            .unwrap()
+                    })
+                    .collect(),
+            );
+        }
+        sent
+    }
+
+    /// What the conversation shows as the person's own messages.
+    async fn person_reads(&self) -> Vec<String> {
+        let messages = self
+            .state
+            .storage
+            .list_messages_by_thread(self.thread)
+            .await
+            .unwrap();
+        messages
+            .into_iter()
+            .filter(|message| message.origin == MessageOrigin::User)
+            .map(|message| message.for_person().content)
+            .collect()
+    }
+}
+
+fn last(messages: &[ChatMessage]) -> String {
+    serde_json::to_string(messages.last().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_the_agent_waited_for_comes_back_to_the_call_and_nowhere_else() {
+    let talk = Conversation::with(vec![asks("Which wood?", true), says("Ash it is.")]).await;
+    talk.send("Build the shelf").await;
+    let question = talk.first_question().await;
+    assert!(question.waiting);
+    talk.answer(&question, PersonAnswer::Choices { indices: vec![1] })
+        .await;
+    assert_eq!(talk.replies(1).await, ["Ash it is."]);
+    let requests = talk.requests().await.remove(0);
+    assert_eq!(requests.len(), 2);
+    let result = last(&requests[1]);
+    assert!(result.contains("Which wood?") && result.contains("Ash"));
+    assert_eq!(talk.person_reads().await, ["Build the shelf"]);
+    let owed = talk.state.storage.agent_questions(Scope::PendingDelivery);
+    assert!(owed.await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_goes_on_beside_an_optional_question_and_its_answer_joins_it() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", false),
+        calls("measure", json!({})),
+        says("Built in oak."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    let question = talk.first_question().await;
+    assert!(!question.waiting);
+    // The agent is at its next piece of work while the question stands.
+    talk.comes_to("the next piece of work", async || {
+        let turns = talk.state.storage.list_turns_by_thread(talk.thread);
+        let turn = turns.await.unwrap().pop()?;
+        let made = talk.state.storage.list_tool_calls_by_turn(turn.id);
+        made.await
+            .unwrap()
+            .into_iter()
+            .find(|call| call.tool == "measure")
+    })
+    .await;
+    talk.answer(
+        &question,
+        PersonAnswer::Text {
+            text: "Whatever is in the shed".into(),
+        },
+    )
+    .await;
+    talk.measured.notify_one();
+    assert_eq!(talk.replies(1).await, ["Built in oak."]);
+    let requests = talk.requests().await.remove(0);
+    // Answered, so nothing is left to bring up at the end.
+    assert_eq!(requests.len(), 3);
+    assert!(last(&requests[2]).contains("Whatever is in the shed"));
+    // The person reads their answer, not what is written round it for the agent.
+    assert_eq!(
+        talk.person_reads().await,
+        [
+            "Build the shelf",
+            "Answering “Which wood?”\n\nWhatever is in the shed"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_as_it_is_goes_when_the_agent_stops_and_the_reply_stands() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", false),
+        says("The shelf is up."),
+        says("Nothing more."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    assert_eq!(talk.replies(1).await, ["The shelf is up."]);
+    let requests = talk.requests().await.remove(0);
+    assert_eq!(requests.len(), 3);
+    assert!(last(&requests[2]).contains("Which wood?"));
+    let questions = talk.questions().await;
+    // Gone from what waits for the person, and still there to be read.
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].progress, QuestionProgress::Unanswered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_made_to_wait_at_the_end_starts_the_agent_again_with_its_answer() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", false),
+        says("The shelf is up in pine for now."),
+        calls(
+            TOOL,
+            json!({"change": [{"id": "q1", "question": "Which wood for the final shelf?", "wait": true}]}),
+        ),
+        says("I have left that open."),
+        says("Remade in ash."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    assert_eq!(talk.replies(1).await, ["The shelf is up in pine for now."]);
+    let question = talk.first_question().await;
+    assert!(question.waiting);
+    assert_eq!(question.wording.question, "Which wood for the final shelf?");
+    assert_eq!(question.wording.suggestions.len(), 2);
+    talk.answer(&question, PersonAnswer::Choices { indices: vec![1] })
+        .await;
+    assert_eq!(
+        talk.replies(2).await,
+        ["The shelf is up in pine for now.", "Remade in ash."]
+    );
+    assert!(last(&talk.requests().await[1][0]).contains("Ash"));
+    assert_eq!(
+        talk.person_reads().await,
+        [
+            "Build the shelf",
+            "Answering “Which wood for the final shelf?”\n\nAsh"
+        ]
+    );
+}
+
+/// The person answers the wording in front of them while the agent changes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_crosses_a_change_says_which_wording_it_was_given_to() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        calls(
+            TOOL,
+            json!({"ask": [{"question": "Which finish?", "wait": false}]}),
+        ),
+        calls(
+            TOOL,
+            json!({"change": [{"id": "q2", "question": "Which varnish?", "wait": true}]}),
+        ),
+        says("Done."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    let wood = talk.first_question().await;
+    talk.answer(&wood, PersonAnswer::UseJudgement).await;
+    let varnish = talk
+        .comes_to("the changed question", async || {
+            talk.questions().await.pop().filter(|q| q.revision == 2)
+        })
+        .await;
+    assert!(varnish.waiting);
+    let seen_before = AgentQuestion {
+        revision: 1,
+        ..varnish
+    };
+    talk.answer(
+        &seen_before,
+        PersonAnswer::Text {
+            text: "Matt".into(),
+        },
+    )
+    .await;
+    assert_eq!(talk.replies(1).await, ["Done."]);
+    let requests = talk.requests().await.remove(0);
+    let result = last(&requests[3]);
+    for told in ["Matt", "Which finish?", "Which varnish?"] {
+        assert!(result.contains(told), "{told} is not in {result}");
+    }
+}
+
+/// A call that cannot be applied changes nothing, and the agent can put it
+/// right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_a_fault_is_refused_whole() {
+    let option = |label: &str| json!({"label": label, "description": "One of them."});
+    let faults = [
+        json!({}),
+        json!({"ask": [{"question": " ", "wait": false}]}),
+        json!({"ask": [{"question": "Which?", "wait": false, "options": [option("A"), option("A")]}]}),
+        json!({"ask": [{"question": "Which?", "wait": false, "options": [option("")]}]}),
+        json!({"ask": [{"question": "Which?", "wait": false}], "withdraw": ["q9"]}),
+        json!({"ask": [{"question": "Which?", "wait": false}], "withdraw": ["the first"]}),
+    ];
+    let mut rounds: Vec<_> = faults
+        .iter()
+        .map(|call| calls(TOOL, call.clone()))
+        .collect();
+    rounds.push(says("Done."));
+    let talk = Conversation::with(rounds).await;
+    talk.send("Build the shelf").await;
+    assert_eq!(talk.replies(1).await, ["Done."]);
+    assert!(talk.questions().await.is_empty());
+    let turn = talk
+        .state
+        .storage
+        .list_turns_by_thread(talk.thread)
+        .await
+        .unwrap()
+        .remove(0);
+    let made = talk
+        .state
+        .storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap();
+    assert_eq!(made.len(), faults.len());
+    assert!(
+        made.iter()
+            .all(|call| call.status.as_deref() == Some("error"))
+    );
+}

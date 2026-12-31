@@ -690,8 +690,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id, person_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11, ?12)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -704,6 +704,7 @@ impl TurnQueueStore for SqliteStorage {
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
                         item.client_id.map(|id| id.to_string()),
+                        item.person_text(),
                     ],
                 )?;
                 let source = crate::turn_input_account::QueuedInputSource::from(item);
@@ -718,6 +719,7 @@ impl TurnQueueStore for SqliteStorage {
                 )?;
                 messages.push(Message {
                     workflow_run_id: None,
+                    person_text: item.person_text().map(str::to_owned),
                     id: message_id,
                     client_id: item.client_id,
                     thread_id,

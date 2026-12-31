@@ -1735,7 +1735,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         // gateway host: every session may read; the curator alone holds the
         // whole-entry write (`Tool::platform_holder`); the agent a person is
         // talking to saves, edits and deletes an entry when it means to,
-        // and no other session is offered those (`Tool::person_conversation_only`).
+        // and no other session is offered those (`Tool::serves`).
         Arc::new(MemoryReadTool),
         Arc::new(MemoryWriteTool),
         Arc::new(MemorySaveTool),
@@ -1757,6 +1757,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
         Arc::new(crate::tool::login::LoginTool),
+        Arc::new(crate::tool::ask_person::AskPersonTool),
         Arc::new(crate::tool::administrator::AdministratorTool::new(
             &config.runtime.tools,
         )),
@@ -5844,7 +5845,9 @@ mod tests {
             false,
         );
 
-        let mut registry = dispatcher.registry().for_agent("gateway", true);
+        let mut registry = dispatcher
+            .registry()
+            .for_agent("gateway", swage_tool::tool::Audience::Person);
         for name in ["shell", "browser_act"] {
             assert!(registry.register(Arc::new(PluginTool(name))).is_err());
         }

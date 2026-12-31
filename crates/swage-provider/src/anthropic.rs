@@ -737,6 +737,7 @@ impl AnthropicStreamWitness {
         let (witness, empty) = self.finish();
         let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
         let terminal = if empty
+            && !crate::silence::is_taken()
             && !matches!(finish_reason, FinishReason::Refusal | FinishReason::Length)
         {
             StreamChunk::ProviderAnomaly {

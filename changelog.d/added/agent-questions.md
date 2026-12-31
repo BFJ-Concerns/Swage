@@ -1,4 +1,5 @@
-- Answer an agent’s questions in the conversation or from Activity. You
-  can choose a suggestion, write your own answer or leave the decision
-  to the agent. Set a wait in minutes if you want work to carry on
-  without your answer after a while.
+- Agents can ask you questions as they work. A question waits for your answer,
+  or is optional and leaves the agent at work. Pick a suggested answer, write
+  your own or let the agent decide, in the conversation, from Activity or in a
+  linked chat. Set **Wait for your answer** under Settings → Tools if an
+  agent should go on without you after some minutes.

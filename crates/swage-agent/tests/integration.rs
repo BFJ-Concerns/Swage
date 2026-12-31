@@ -268,12 +268,18 @@ struct AppendAfterResponseHook {
 struct TruncatedMetadataTool;
 
 struct CountingTool {
+    name: &'static str,
     calls: AtomicUsize,
 }
 
 impl CountingTool {
     fn new() -> Self {
+        Self::named("counting")
+    }
+
+    fn named(name: &'static str) -> Self {
         Self {
+            name,
             calls: AtomicUsize::new(0),
         }
     }
@@ -286,7 +292,7 @@ impl CountingTool {
 #[async_trait]
 impl Tool for CountingTool {
     fn name(&self) -> &str {
-        "counting"
+        self.name
     }
 
     fn description(&self) -> &str {
@@ -494,9 +500,13 @@ async fn streaming_turn_continues_past_ten_tool_rounds() {
     assert_eq!(turns[0].state, TurnState::Completed);
 }
 
+/// What a finished turn was asked next leaves its ending alone, however many
+/// rounds the agent takes to settle it, unless the agent goes back to work or
+/// has a new message to answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reserved_continuation_shows_text_only_when_it_leads_to_work() {
     use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn, ReplyText};
+    use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
 
     struct FollowUp;
 
@@ -506,44 +516,110 @@ async fn a_reserved_continuation_shows_text_only_when_it_leads_to_work() {
             &self,
             reply: CompletedReply<'_>,
         ) -> Result<Option<Continuation>, AgentError> {
+            if reply.round > 1 {
+                return Ok(None);
+            }
             assert_eq!(reply.text, "Finished.");
             Ok(Some(Continuation {
                 prompt: "follow-up".into(),
-                text: ReplyText::OnlyWithCalls,
+                text: ReplyText::OnlyWithWork { besides: "settle" },
             }))
         }
     }
 
-    let delta = |text: &str| StreamChunk::Delta {
+    /// A message that is there for the second request.
+    struct Arrives(Uuid);
+
+    #[async_trait]
+    impl RequestInputs for Arrives {
+        async fn pending(
+            &self,
+            _: &swage_agent::context::TurnExecutionContext,
+            round: usize,
+            _: &[swage_core::ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            let arrival = Arrival::new(
+                InputOrigin::Person { queued_id: self.0 },
+                chrono::Utc::now(),
+                vec![swage_core::ContentPart::Text {
+                    text: "One more thing.".into(),
+                }],
+            );
+            Ok((round == 2).then_some(arrival).into_iter().collect())
+        }
+
+        async fn offered(&self, _: Vec<InputOffer>) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    let says = |text: &str| StreamChunk::Delta {
         content: text.into(),
     };
-    for calls in [false, true] {
+    let calls = |name: &str| StreamChunk::ToolUse {
+        call_id: format!("call-{name}"),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let finished = || vec![says("Finished.")];
+    let cases = [
+        (vec![finished(), vec![says(" More.")]], false, "Finished."),
+        (
+            vec![
+                finished(),
+                vec![says(" Settling."), calls("settle")],
+                vec![says(" Settled.")],
+            ],
+            false,
+            "Finished.",
+        ),
+        (
+            vec![
+                finished(),
+                vec![says(" Settling."), calls("settle")],
+                vec![says(" More."), calls("counting")],
+                vec![says(" Done.")],
+            ],
+            false,
+            "Finished. More. Done.",
+        ),
+        (
+            vec![
+                finished(),
+                vec![StreamChunk::ProviderFailure(ProviderError::RateLimited {
+                    provider: "mock".into(),
+                    retry_after: None,
+                })],
+            ],
+            false,
+            "Finished.",
+        ),
+        (
+            vec![finished(), vec![says(" Of course.")]],
+            true,
+            "Finished. Of course.",
+        ),
+    ];
+    for (rounds, message_arrives, expected) in cases {
+        let asked_for = rounds.len();
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-        let mut rounds = vec![vec![delta("Finished.")], vec![delta(" More.")]];
-        let expected = if calls {
-            rounds[1].push(StreamChunk::ToolUse {
-                call_id: "extra".into(),
-                name: "counting".into(),
-                arguments: json!({}),
-            });
-            rounds.push(vec![delta(" Done.")]);
-            "Finished. More. Done."
-        } else {
-            "Finished."
-        };
         let provider = Arc::new(StreamingProvider::new(rounds));
-        let agent = AgentBuilder::new()
+        let mut agent = AgentBuilder::new()
             .config(resolved_config("agent-a"))
             .provider(provider.clone())
             .storage(storage.clone())
             .tool_dispatcher(ToolDispatcher::allow_all([
-                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>,
+                Arc::new(CountingTool::named("settle")),
             ]))
-            .continuation(Arc::new(FollowUp))
-            .build()
-            .unwrap();
+            .continuation(Arc::new(FollowUp));
+        if message_arrives {
+            agent = agent.request_inputs(Arc::new(Arrives(Uuid::new_v4())));
+        }
         let (tx, mut events) = mpsc::unbounded_channel();
         let reply = agent
+            .build()
+            .unwrap()
             .process_turn_streaming(
                 test_request(topic.id, session.id, thread.id, "Begin", None),
                 tx,
@@ -569,13 +645,17 @@ async fn a_reserved_continuation_shows_text_only_when_it_leads_to_work() {
             Some(expected)
         );
         let requests = provider.requests();
-        let [.., answer, follow_up] = requests[1].messages.as_slice() else {
-            panic!()
-        };
+        // No closing account is asked for on top.
+        assert_eq!(requests.len(), asked_for);
+        let follow_up = requests[1]
+            .messages
+            .iter()
+            .position(|message| message.text_content() == "follow-up")
+            .unwrap();
+        assert!(requests[1].messages[follow_up].is_delivered());
+        let answer = &requests[1].messages[follow_up - 1];
         assert_eq!(answer.role(), Role::Assistant);
         assert_eq!(answer.text_content(), "Finished.");
-        assert!(follow_up.is_delivered());
-        assert_eq!(follow_up.text_content(), "follow-up");
     }
 }
 

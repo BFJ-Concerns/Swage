@@ -2217,6 +2217,10 @@ pub enum QueuedMessageRefusal {
 pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<Uuid>,
+    /// What a person reads in place of `content`, where Swage worded that
+    /// for the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_text: Option<String>,
     pub id: Uuid,
     /// The submitting client's correlation ID, preserved on branch copies.
     pub client_id: Option<Uuid>,
@@ -2258,6 +2262,16 @@ pub struct Message {
     /// `None` for ordinary user/assistant messages.
     pub tool_name: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+impl Message {
+    /// The message as a person reads it.
+    pub fn for_person(mut self) -> Self {
+        if let Some(text) = self.person_text.take() {
+            self.content = text;
+        }
+        self
+    }
 }
 
 /// How a row of a turn's transcript bears on the turn's ending account.
@@ -3818,6 +3832,9 @@ pub struct QueuedTurnOptions {
     /// Only this turn may take the input before an ordinary queue drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
+    /// See [`Message::person_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_text: Option<String>,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
@@ -3914,6 +3931,11 @@ pub struct QueuedTurnInput {
 }
 
 impl QueuedTurnInput {
+    /// See [`Message::person_text`].
+    pub fn person_text(&self) -> Option<&str> {
+        self.turn_options.as_ref()?.person_text.as_deref()
+    }
+
     /// The ID reserved for an independently submitted API turn.
     pub fn reserved_turn_id(&self) -> Option<Uuid> {
         self.own_turn.then_some(self.id)
@@ -4997,6 +5019,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             workflow_run_id: None,
+            person_text: None,
             id,
             turn_id: Some(Uuid::new_v4()),
             agent_id: "agent-1".to_string(),
@@ -5026,6 +5049,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             workflow_run_id: None,
+            person_text: None,
             id,
             origin: MessageOrigin::User,
             agent_id: "agent-1".to_string(),

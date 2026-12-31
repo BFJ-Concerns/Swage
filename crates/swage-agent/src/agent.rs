@@ -2623,7 +2623,6 @@ impl Agent {
 
             round += 1;
 
-            let policy = std::mem::take(&mut next_text);
             let round_outcome = self
                 .consume_provider_stream(
                     &mut llm_request,
@@ -2635,10 +2634,11 @@ impl Agent {
                     &mut totals,
                     &mut cached_input,
                     Some(&mut calls),
-                    policy,
+                    next_text,
                     round,
                 )
                 .await?;
+            next_text = round_outcome.next_text;
             incomplete_reason = round_outcome.incomplete_reason;
             provider_explanation = round_outcome.provider_explanation;
             let round_text = round_outcome.text;
@@ -2651,7 +2651,7 @@ impl Agent {
                 break 'outer;
             }
             if round_tool_calls.is_empty() {
-                if policy == ReplyText::OnlyWithCalls {
+                if next_text != ReplyText::Stream {
                     break 'outer;
                 }
                 let decide =
@@ -3033,7 +3033,7 @@ impl Agent {
         totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         turn_calls: Option<&mut round_calls::TurnCalls>,
-        policy: ReplyText,
+        mut policy: ReplyText,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
@@ -3045,7 +3045,9 @@ impl Agent {
             let mut batches = Vec::new();
             for inputs in &self.request_inputs {
                 let arrivals = inputs.pending(execution, round, &request.messages).await?;
-                crate::request_input::append(&mut request.messages, &arrivals);
+                if crate::request_input::append(&mut request.messages, &arrivals) {
+                    policy = ReplyText::Stream;
+                }
                 batches.push((inputs, arrivals));
             }
             if let Some(steps) = &self.model_call_steps {
@@ -3093,10 +3095,13 @@ impl Agent {
             request: request_snapshot,
         });
 
+        // The turn's ending already stands, so the model may have nothing to
+        // add, and a request that fails takes nothing away.
+        let reserved = policy != ReplyText::Stream;
         // A Stop withdraws the round's calls before it cancels the turn, so
         // no request a wrapper is still deciding on leaves after it.
         let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
-            self.provider.stream(request.clone())
+            swage_provider::silence::taken_where(reserved, || self.provider.stream(request.clone()))
         });
         // Once the round's calls are withdrawn, nothing more is read from
         // them: the turn's cancellation follows, and settles the round.
@@ -3111,7 +3116,6 @@ impl Agent {
             .filter(|steps| steps.serves_after());
         // A reserved reply also waits for the calls that actually ran.
         // Until then partial and cancelled turns keep only the prior reply.
-        let reserved = policy == ReplyText::OnlyWithCalls;
         let mut held = (steps_after.is_some() || reserved).then(String::new);
         // The reply text the stream says it is holding back, which a Stop
         // keeps as the end of the partial reply.
@@ -3274,13 +3278,14 @@ impl Agent {
                     chunk = stream.next(), if !withdrawn => {
                         // A failed, refused or anomalous reply starts nothing
                         // more; already-started calls finish and stay kept.
-                        let started_before_failure = if matches!(&chunk, Some(
+                        let ends_without_reply = matches!(&chunk, Some(
                             StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
                             | StreamChunk::ProviderClientUnavailable { .. }
                             | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
                             | StreamChunk::ProviderAnomaly { .. }
                             | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
-                        )) {
+                        ));
+                        let started_before_failure = if ends_without_reply {
                             match calls.wait_started().await {
                                 Ok(count) => count,
                                 Err(error) => {
@@ -3294,6 +3299,8 @@ impl Agent {
                         if let Some(chunk) = &chunk {
                             held_by_stream.follow(chunk);
                         }
+                        let chunk = chunk
+                            .filter(|_| !(ends_without_reply && reserved && !saw_tool_calls));
                         match chunk {
                             Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                                 flush_reasoning(&mut pending_reasoning);
@@ -3772,9 +3779,12 @@ impl Agent {
                 }
             };
             if let Some(reserved_text) = held {
-                if !tool_calls.is_empty() {
+                policy = policy.after(tool_calls.iter().map(|call| call.name.as_str()));
+                if policy == ReplyText::Stream {
                     text = reserved_text;
                     reply_events.show(&text);
+                } else {
+                    incomplete_reason = None;
                 }
                 if !passages.is_empty() || !native_reasoning.is_empty() || !tool_calls.is_empty() {
                     self.record_round_reply(
@@ -3804,6 +3814,7 @@ impl Agent {
                 incomplete_reason,
                 provider_explanation,
                 text,
+                next_text: policy,
                 tool_calls,
                 results,
                 native_reasoning,
@@ -4051,6 +4062,7 @@ struct StreamRoundOutcome {
     /// What the provider said of a filtered reply, for the account the person reads.
     provider_explanation: Option<String>,
     text: String,
+    next_text: ReplyText,
     tool_calls: Vec<ToolCall>,
     results: Vec<tool_call::SettledCall>,
     /// The round's reasoning in its provider's own form, sent back with the

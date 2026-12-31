@@ -22,8 +22,20 @@ pub struct CompletedReply<'a> {
 pub enum ReplyText {
     #[default]
     Stream,
-    /// Keep the existing ending unless this request leads to tool work.
-    OnlyWithCalls,
+    /// The turn's ending stands. Text that follows is shown only once the
+    /// agent has taken the work up again, by calling a tool other than
+    /// `besides` or because a message arrived for it to answer.
+    OnlyWithWork { besides: &'static str },
+}
+
+impl ReplyText {
+    /// What holds after a round that called `tools`.
+    pub fn after<'a>(self, mut tools: impl Iterator<Item = &'a str>) -> Self {
+        match self {
+            Self::OnlyWithWork { besides } if tools.all(|tool| tool == besides) => self,
+            _ => Self::Stream,
+        }
+    }
 }
 
 pub struct Continuation {
@@ -61,9 +73,9 @@ pub trait ContinueTurn: Send + Sync {
     ) -> Result<Option<Continuation>, AgentError>;
 }
 
-/// One per running turn, even when the agent serves several. Each source
-/// can supply at most one request, including when its request leads to
-/// another run of tool rounds.
+/// One per running turn, even when the agent serves several. The source is
+/// asked at every ending the turn comes to, and says itself when it has
+/// nothing more to ask.
 pub struct Continuations<'a> {
     source: Option<&'a dyn ContinueTurn>,
     account_request: Option<&'a str>,
@@ -107,7 +119,6 @@ impl<'a> Continuations<'a> {
                 })
                 .await?
         {
-            self.source = None;
             return Ok(Some(next));
         }
         Ok(account.map(|prompt| {

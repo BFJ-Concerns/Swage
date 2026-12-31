@@ -42,16 +42,17 @@ pub async fn respond(
                 .into(),
         ));
     }
-    let row = state
+    let known = state
         .storage
         .agent_questions(Scope::One(id))
         .await
-        .map_err(GatewayError::from)?
-        .pop()
-        .ok_or_else(|| ApiError::not_found("question", id))?;
+        .map_err(GatewayError::from)?;
+    if known.is_empty() {
+        return Err(ApiError::not_found("question", id));
+    }
     let row = state
         .storage
-        .change_agent_questions(row.view.turn_id, Change::Respond { id, response })
+        .change_agent_questions(Change::Respond { id, response })
         .await
         .map_err(GatewayError::from)?
         .map_err(|why| match why {
@@ -61,7 +62,9 @@ pub async fn respond(
             Refused::UnknownVersion => {
                 ApiError::conflict("This question has changed. Check it before answering.".into())
             }
-            Refused::Invalid => ApiError::validation("Choose an answer or write your own.".into()),
+            Refused::Invalid | Refused::Edit { .. } => {
+                ApiError::validation("Choose an answer or write your own.".into())
+            }
         })?
         .pop()
         .ok_or_else(|| ApiError::not_found("question", id))?;

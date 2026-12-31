@@ -2014,6 +2014,8 @@ async fn a_stopped_turn_counts_the_call_in_hand() {
     );
 }
 
+/// Settling what a finished turn was asked next leaves its ending alone, unless
+/// the program goes back to work.
 #[tokio::test]
 async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
     use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn};
@@ -2026,39 +2028,73 @@ async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
             &self,
             reply: CompletedReply<'_>,
         ) -> Result<Option<Continuation>, AgentError> {
+            if reply.round > 1 {
+                return Ok(None);
+            }
             assert_eq!(reply.text, "Finished.");
             Ok(Some(Continuation {
                 prompt: "follow-up".into(),
-                text: ReplyText::OnlyWithCalls,
+                text: ReplyText::OnlyWithWork { besides: "note" },
             }))
         }
     }
 
-    let mut session = Session::new(Program::ClaudeCode).await;
-    session.continuation = Some(Arc::new(FollowUp));
-    let ran = session
-        .run(
-            vec![user("Begin")],
-            "Begin",
-            [
-                claude_replies("kept", "Finished.", |_, _| {}),
-                claude_replies("kept", "Again.", |stage, prompt| {
-                    assert_eq!(stage.argument("--resume").unwrap(), "kept");
-                    assert_eq!(prompt.trim(), "follow-up");
-                }),
-            ],
-        )
-        .await;
-    assert_eq!(ran.shown(), "Finished.");
-    assert_eq!(ran.reply(), "Finished.");
-    assert_eq!(
-        session
-            .turn(ran.turn_id)
-            .await
-            .assistant_response
-            .as_deref(),
-        Some("Finished.")
-    );
+    for (called, fails, expected) in [
+        (None, false, "Finished."),
+        (None, true, "Finished."),
+        (Some("note"), false, "Finished."),
+        (Some("look"), false, "Finished.\n\nAgain."),
+    ] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.continuation = Some(Arc::new(FollowUp));
+        let ran = session
+            .run_with_dispatcher(
+                vec![user("Begin")],
+                "Begin",
+                [
+                    claude_replies("kept", "Finished.", |_, _| {}),
+                    part(move |mut stage: Stage| async move {
+                        let prompt = stage.claude_prompt().await;
+                        assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                        assert_eq!(prompt.trim(), "follow-up");
+                        stage.say(claude_opens("kept")).await;
+                        if let Some(name) = called {
+                            let config: Value =
+                                serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                            let server = &config["mcpServers"]["session"];
+                            over_the_link(
+                                server["url"].as_str().unwrap(),
+                                server["headers"]["Authorization"].as_str().unwrap(),
+                                "tools/call",
+                                json!({ "name": name, "arguments": { "text": "milk" } }),
+                            )
+                            .await;
+                        }
+                        if fails {
+                            stage
+                                .say(json!({
+                                    "type": "result", "subtype": "success", "is_error": true,
+                                    "result": "The program broke.",
+                                }))
+                                .await;
+                            return;
+                        }
+                        claude_says(&mut stage, "m1", "Again.").await;
+                        stage.say(claude_done()).await;
+                    }),
+                ],
+                ToolDispatcher::allow_all([
+                    Arc::new(NamedTool::echoing("note")) as Arc<dyn Tool>,
+                    Arc::new(NamedTool::echoing("look")),
+                ]),
+            )
+            .await;
+        assert_eq!(ran.shown(), expected);
+        assert_eq!(ran.reply(), expected);
+        let turn = session.turn(ran.turn_id).await;
+        assert_eq!(turn.state, TurnState::Completed);
+        assert_eq!(turn.assistant_response.as_deref(), Some(expected));
+    }
 }
 
 /// A reply of the wrong shape is corrected in the same conversation, so the

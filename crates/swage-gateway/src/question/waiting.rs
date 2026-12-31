@@ -933,6 +933,7 @@ async fn take_up_again(
             schedules: schedule.as_slice(),
             asked_at,
             word: &allowed_message(question, question.allowed_for.unwrap_or_default()),
+            shown: None,
         },
     )
     .await

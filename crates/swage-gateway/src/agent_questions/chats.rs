@@ -85,13 +85,10 @@ async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError
         // A bare yes during the send is already ambiguous.
         if state
             .storage
-            .change_agent_questions(
-                view.turn_id,
-                Change::Chat {
-                    id: view.id,
-                    copy: copy.clone(),
-                },
-            )
+            .change_agent_questions(Change::Chat {
+                id: view.id,
+                copy: copy.clone(),
+            })
             .await?
             .is_err()
         {
@@ -118,7 +115,7 @@ async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError
                 copy.message_ids = external_message_ids;
                 let _still_open = state
                     .storage
-                    .change_agent_questions(view.turn_id, Change::Chat { id: view.id, copy })
+                    .change_agent_questions(Change::Chat { id: view.id, copy })
                     .await?;
             }
             QuestionChatDelivery::Failed(error) => {
@@ -221,13 +218,10 @@ pub(crate) async fn answer(
     let response = RespondToQuestion::Send { revision, answer };
     match state
         .storage
-        .change_agent_questions(
-            row.view.turn_id,
-            Change::Respond {
-                id: row.view.id,
-                response,
-            },
-        )
+        .change_agent_questions(Change::Respond {
+            id: row.view.id,
+            response,
+        })
         .await?
     {
         Ok(rows) => {

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::SqliteStorage;
 use crate::agent_questions::{
-    AgentQuestionStore, AskingTurn, Change, Changed, Record, Refused, Scope,
+    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, Scope,
 };
 
 fn invalid(error: impl std::fmt::Display) -> rusqlite::Error {
@@ -22,10 +22,16 @@ fn save(conn: &Connection, row: &Record) -> rusqlite::Result<()> {
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     conn.execute(
         "INSERT INTO agent_questions (id, turn_id, record) VALUES (?1, ?2, ?3)
-        ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+        ON CONFLICT(id) DO UPDATE SET record = excluded.record, turn_id = excluded.turn_id",
         params![row.view.id.to_string(), row.view.turn_id.to_string(), json],
     )?;
     Ok(())
+}
+
+/// Whether the result of a call has been recorded as the call returned it.
+fn recorded(conn: &Connection, call: Uuid) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM tool_calls WHERE id = ?1 AND status = 'success'")?
+        .exists([call.to_string()])
 }
 
 fn read(conn: &Connection, scope: Scope, now: DateTime<Utc>) -> rusqlite::Result<Vec<Record>> {
@@ -46,8 +52,11 @@ fn read(conn: &Connection, scope: Scope, now: DateTime<Utc>) -> rusqlite::Result
             |row| {
                 let mut record: Record =
                     serde_json::from_str(&row.get::<_, String>(0)?).map_err(invalid)?;
-                let changed =
-                    record.refresh(&row.get::<_, String>(1)?.parse().map_err(invalid)?, now);
+                let state: crate::TurnState = row.get::<_, String>(1)?.parse().map_err(invalid)?;
+                let mut changed = record.refresh(&state, now);
+                if matches!(scope, Scope::PendingDelivery) && state.is_terminal() {
+                    changed |= record.account_for_taken(|call| recorded(conn, call))?;
+                }
                 Ok((changed, record))
             },
         )?
@@ -77,31 +86,53 @@ impl AgentQuestionStore for SqliteStorage {
         .await
     }
 
-    async fn change_agent_questions(
-        &self,
-        turn: Uuid,
-        mut change: Change,
-    ) -> Result<Changed, StorageError> {
+    async fn change_agent_questions(&self, mut change: Change) -> Result<Changed, StorageError> {
         self.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let Some(owner) = tx.query_row(
-                "SELECT h.session_id, h.id, t.agent_id, t.state FROM turns t JOIN threads h ON t.thread_id=h.id WHERE t.id=?1",
-                [turn.to_string()], |row| Ok(AskingTurn {
-                    session_id: row.get::<_, String>(0)?.parse().map_err(invalid)?,
-                    thread_id: row.get::<_, String>(1)?.parse().map_err(invalid)?,
-                    turn_id: turn, agent_id: row.get(2)?, state: row.get::<_, String>(3)?.parse().map_err(invalid)?,
-                })).optional()? else { return Ok(Err(Refused::Closed)); };
+            let (turn, id) = match change.made_in() {
+                ChangedIn::Turn(id) => ("?1", id),
+                ChangedIn::TurnOf(id) => {
+                    ("(SELECT turn_id FROM agent_questions WHERE id = ?1)", id)
+                }
+            };
+            let owner = tx.query_row(
+                &format!(
+                    "SELECT h.session_id, h.id, t.id, t.agent_id, t.state,
+                            (SELECT COALESCE(MAX(json_extract(q.record, '$.number')), 0) + 1
+                             FROM agent_questions q JOIN turns asked ON asked.id = q.turn_id
+                             JOIN threads beside ON beside.id = asked.thread_id
+                             WHERE beside.session_id = h.session_id)
+                     FROM turns t JOIN threads h ON t.thread_id = h.id WHERE t.id = {turn}"
+                ),
+                [id.to_string()],
+                |row| {
+                    Ok(AskingTurn {
+                        session_id: row.get::<_, String>(0)?.parse().map_err(invalid)?,
+                        thread_id: row.get::<_, String>(1)?.parse().map_err(invalid)?,
+                        turn_id: row.get::<_, String>(2)?.parse().map_err(invalid)?,
+                        agent_id: row.get(3)?,
+                        state: row.get::<_, String>(4)?.parse().map_err(invalid)?,
+                        next_number: row.get(5)?,
+                    })
+                },
+            );
+            let Some(owner) = owner.optional()? else {
+                return Ok(Err(Refused::Closed));
+            };
             let now = Utc::now();
-            let rows = read(&tx, Scope::Turn(turn), now)?;
+            let rows = read(&tx, Scope::Thread(owner.thread_id), now)?;
             change.mask(|s| self.mask(s));
             let result = owner.apply(&rows, change, now);
             if let Ok(changed) = &result {
-                for row in changed { save(&tx, row)?; }
+                for row in changed {
+                    save(&tx, row)?;
+                }
             }
             // A refused write still observes an expiry or a closed turn.
             tx.commit()?;
             Ok(result)
-        }).await
+        })
+        .await
     }
 }
 

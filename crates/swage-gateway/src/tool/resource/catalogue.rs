@@ -63,6 +63,10 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
 #[cfg(test)]
 const THE_PERSONS_ALONE: &[(&str, &str)] = &[
     (
+        "respond_to_agent_question",
+        "It is the person's answer to an agent that asked them something, which no agent gives.",
+    ),
+    (
         "answer_setup",
         "A new install asks the person how its agents run, and an agent's \
          answer would leave them unasked.",

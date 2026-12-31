@@ -9,8 +9,8 @@
 //! is given.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesOrdered};
@@ -178,8 +178,8 @@ pub(super) struct TakenUp {
     /// Whether it took up any: a call, or an action the program may have
     /// gone ahead with.
     pub(super) any: AtomicBool,
-    /// How many were calls of the session's tools.
-    pub(super) calls: AtomicU32,
+    /// The session's tools it called, once for each call.
+    pub(super) called: Mutex<Vec<String>>,
 }
 
 /// Keep taking requests while calls run. HostedTurn orders calls by
@@ -195,6 +195,7 @@ pub(super) async fn serve(
     asked: &mut mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
     struct FinishedCall {
+        tool: String,
         answer: oneshot::Sender<HostedToolResult>,
         result: Result<HostedToolResult, AgentError>,
     }
@@ -213,11 +214,11 @@ pub(super) async fn serve(
         } else {
             tokio::select! {
                 biased;
-                Some(FinishedCall { answer, result }) = running.next(), if !running.is_empty() => {
+                Some(FinishedCall { tool, answer, result }) = running.next(), if !running.is_empty() => {
                     match result {
                         Ok(result) => {
                             if result.executed {
-                                taken_up.calls.fetch_add(1, Ordering::Relaxed);
+                                taken_up.called.lock().expect("the list of calls is not poisoned").push(tool);
                             }
                             if !turn.is_stopped() {
                                 let _ = answer.send(result);
@@ -251,7 +252,11 @@ pub(super) async fn serve(
                     if result.is_err() {
                         turn.stop();
                     }
-                    FinishedCall { answer, result }
+                    FinishedCall {
+                        tool: call.name,
+                        answer,
+                        result,
+                    }
                 }));
             }
             action @ Asked::Action { .. } if !running.is_empty() => waiting = Some(action),

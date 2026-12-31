@@ -1,6 +1,6 @@
 use super::*;
 use swage_storage::agent_questions::{
-    AgentQuestionStore, AskingTurn, Change, Changed, Record, Refused, Scope,
+    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, Scope,
 };
 
 impl InMemoryDb {
@@ -34,28 +34,41 @@ impl AgentQuestionStore for MockStorage {
             .collect())
     }
 
-    async fn change_agent_questions(
-        &self,
-        turn: Uuid,
-        mut change: Change,
-    ) -> Result<Changed, StorageError> {
+    async fn change_agent_questions(&self, mut change: Change) -> Result<Changed, StorageError> {
         let mut db = self.db.lock().await;
         let now = chrono::Utc::now();
         db.refresh_questions(now);
-        let Some(t) = db.turns.get(&turn) else {
+        let turn = match change.made_in() {
+            ChangedIn::Turn(turn) => Some(turn),
+            ChangedIn::TurnOf(id) => db
+                .agent_questions
+                .iter()
+                .find(|row| row.view.id == id)
+                .map(|row| row.view.turn_id),
+        };
+        let Some(t) = turn.and_then(|turn| db.turns.get(&turn)) else {
             return Ok(Err(Refused::Closed));
         };
+        let session_id = db.threads[&t.thread_id].session_id;
         let owner = AskingTurn {
-            session_id: db.threads[&t.thread_id].session_id,
+            next_number: db
+                .agent_questions
+                .iter()
+                .filter(|row| row.view.session_id == session_id)
+                .map(|row| row.number)
+                .max()
+                .unwrap_or_default()
+                + 1,
+            session_id,
             thread_id: t.thread_id,
-            turn_id: turn,
+            turn_id: t.id,
             agent_id: t.agent_id.clone(),
             state: t.state.clone(),
         };
         let rows: Vec<_> = db
             .agent_questions
             .iter()
-            .filter(|row| row.view.turn_id == turn)
+            .filter(|row| row.view.thread_id == owner.thread_id)
             .cloned()
             .collect();
         change.mask(|s| {

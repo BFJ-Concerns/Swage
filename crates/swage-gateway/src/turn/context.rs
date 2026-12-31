@@ -12,6 +12,7 @@ use swage_context::orientation::{
 };
 use swage_context::working_norms::{WorkingNormsElement, WorkingNormsScaffold};
 use swage_core::ScopeLocation;
+use swage_tool::tool::Audience;
 
 #[cfg(test)]
 use swage_config::RESERVED_WORKFLOW_AGENT_ID;
@@ -151,10 +152,21 @@ pub(crate) fn session_carries_memory(session: &swage_storage::Session) -> bool {
 
 /// Whether a person opened the session to talk to its agent — the web UI,
 /// the CLI or a channel — so the session's turns answer their own words.
-/// Only such a session is offered the tools that serve a person's
-/// conversation (`Tool::person_conversation_only`).
 pub(crate) fn is_person_conversation(origin: &swage_storage::SessionOrigin) -> bool {
     matches!(origin, swage_storage::SessionOrigin::Direct)
+}
+
+/// Who a session's agent works for, which settles the tools it can be offered
+/// at all (`Tool::serves`).
+pub(crate) fn audience(origin: &swage_storage::SessionOrigin) -> Audience {
+    use swage_storage::SessionOrigin;
+    match origin {
+        SessionOrigin::Direct => Audience::Person,
+        SessionOrigin::ScheduleRun { .. } => Audience::Schedule,
+        SessionOrigin::WorkflowWorker { .. }
+        | SessionOrigin::Delegation { .. }
+        | SessionOrigin::MemoryCuration { .. } => Audience::Other,
+    }
 }
 
 pub(crate) fn is_default_context_assembly(assembly_name: &str) -> bool {
