@@ -6755,6 +6755,7 @@ mod conversation_compaction {
     // Carry through the receipts each portion actually shows. Even one
     // missing portion would leave the next request short of an invoice.
     struct Receipts {
+        description: Option<&'static str>,
         wording: &'static CompactionWording,
         conversation: StreamingProvider,
         writing: Mutex<Vec<CompletionRequest>>,
@@ -6797,7 +6798,16 @@ mod conversation_compaction {
                     message: "maximum context length exceeded".into(),
                 });
             }
-            let mut notes = vec!["Details: Checked".to_owned()];
+            let description = self.description.unwrap_or_else(|| {
+                if source.matches("-paid").count() > 1 {
+                    "Done: Here are the payments confirmed in the register."
+                } else if (2..=INVOICE_RUN).step_by(2).any(|n| source.contains(&format!("invoice-{n:02}-paid"))) {
+                    "Details: Payment was received for the delivery. The assistant checked the reference in the signed register."
+                } else {
+                    "Done: The assistant matched the invoice to the original delivery and confirmed that the payment had cleared."
+                }
+            });
+            let mut notes = vec![description.to_owned()];
             if source.contains("A passing note.")
                 || source.contains("elaborate replacement")
                 || source.contains("Update #")
@@ -6889,6 +6899,7 @@ mod conversation_compaction {
         ] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let provider = Arc::new(Receipts {
+                description: Some("Details: Checked"),
                 wording,
                 conversation: StreamingProvider {
                     input_limit: Some(4096),
@@ -7050,6 +7061,7 @@ mod conversation_compaction {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let batch = invoice_batch();
             let provider = Arc::new(Receipts {
+                description: Some("Details: Checked"),
                 wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
                 conversation: StreamingProvider {
                     input_limit: Some(limit),
@@ -8212,19 +8224,31 @@ mod conversation_compaction {
     async fn work_after_a_correction_still_fits_after_many_cuts() {
         use swage_agent::CompactionThreshold;
         let five = CompactionThreshold::MessageCount(5);
-        run_invoices(five.clone(), None, 2).await;
-        run_invoices(five.clone(), Some(NOTE_SPEAKERS[2]), 1).await;
-        for speaker in NOTE_SPEAKERS {
-            for threshold in [five.clone(), CompactionThreshold::for_window(4096, None)] {
-                run_invoices(threshold, Some(speaker), 2).await;
+        const BRIEF: &str = "Details: Checked";
+        const DONE: &str = "Done:\n- The assistant checked the invoice records and confirmed the following payments.";
+        const FULL: &str = "Asked for:\n- The user asked the assistant to check the invoices and \
+            include the June deliveries.\nDone:\n- The assistant checked the invoice records and \
+            confirmed the payments shown in the register.\nDetails:\n- The following receipts \
+            confirm which invoices have been paid.";
+        for (description, interval) in [(BRIEF, 2), (DONE, 1), (FULL, 2)] {
+            run_invoices(five.clone(), None, interval, Some(description)).await;
+            for speaker in NOTE_SPEAKERS {
+                for threshold in [five.clone(), CompactionThreshold::for_window(4096, None)] {
+                    run_invoices(threshold, Some(speaker), interval, Some(description)).await;
+                }
             }
         }
+        run_invoices(five.clone(), Some(NOTE_SPEAKERS[2]), 1, Some(BRIEF)).await;
+        run_invoices(five.clone(), Some(NOTE_SPEAKERS[1]), 1, Some(FULL)).await;
+        // Also vary the descriptions from one summary to the next.
+        run_invoices(five, Some(NOTE_SPEAKERS[0]), 1, None).await;
     }
 
     async fn run_invoices(
         threshold: swage_agent::CompactionThreshold,
         notes: Option<(TextRole, bool)>,
         interval: usize,
+        description: Option<&'static str>,
     ) {
         // The earlier account cannot cross the correction. There is room
         // for the receipts, but not a separate summary for every invoice.
@@ -8245,6 +8269,7 @@ mod conversation_compaction {
             .collect::<Vec<_>>();
         rounds.extend([done(), done()]);
         let provider = Arc::new(Receipts {
+            description,
             wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
             conversation: StreamingProvider {
                 input_limit: Some(4096),

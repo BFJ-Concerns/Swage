@@ -285,7 +285,7 @@ impl Conversation {
     /// The account covers a prefix. Beyond it each uninterrupted run
     /// can have its own shorter view, without moving any work across a
     /// visible input or a temporary note. Leave the latest steps intact.
-    fn joinable(&self) -> Vec<std::ops::RangeInclusive<usize>> {
+    fn joinable(&self, across_notes: bool) -> Vec<std::ops::RangeInclusive<usize>> {
         let mut first = self.saved_account().map_or(1, |(n, _)| n + 1);
         let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
         let mut ranges = Vec::new();
@@ -293,7 +293,7 @@ impl Conversation {
             let last = next - 1;
             if next == end
                 || self.steps.get(&last) != self.steps.get(&next)
-                || self.passing.iter().any(|p| p.after == last)
+                || (!across_notes && self.passing.iter().any(|p| p.after == last))
             {
                 if first < last {
                     ranges.push(first..=last);
@@ -302,6 +302,35 @@ impl Conversation {
             }
         }
         ranges
+    }
+
+    /// A joint list of results can be shown in place of several longer
+    /// reports, provided we can still put each note between its neighbours.
+    /// Leave the separate views alone if even one boundary is unclear.
+    fn place_join(&mut self, first: usize, last: usize, text: &str) -> bool {
+        let mut ends = self
+            .passing
+            .iter()
+            .map(|p| p.after)
+            .filter(|n| (first..last).contains(n))
+            .collect::<Vec<_>>();
+        ends.dedup();
+        ends.push(last);
+        let mut from = first;
+        let runs = ends.iter().map(|&to| {
+            let run = &self.stretches[from - 1..to];
+            from = to + 1;
+            run.iter().map(|s| s.summary.as_str())
+        });
+        let Some(parts) = divide_list(runs, text) else {
+            return false;
+        };
+        let mut from = first;
+        for (to, part) in ends.into_iter().zip(parts) {
+            self.joins.insert(from, (to, part.to_owned()));
+            from = to + 1;
+        }
+        true
     }
 
     fn clear_reminders(&self, messages: &mut Vec<ChatMessage>) {
@@ -355,6 +384,7 @@ impl Conversation {
             }
             let shown = match (account, self.joins.get(&number)) {
                 (Some((through, text)), _) if through == number => Shown::Account { through, text },
+                (_, Some((last, text))) if *last == number => Shown::Summary { number, text },
                 (_, Some((last, text))) => {
                     joined_through = *last;
                     Shown::Joined {
@@ -504,7 +534,7 @@ impl Conversation {
         let mut rebuild = !refused
             && exceeds_window(first.tokens)
             && self.joins.is_empty()
-            && !self.joinable().is_empty();
+            && !self.joinable(false).is_empty();
         loop {
             let started = std::time::Instant::now();
             let original = request.messages.clone();
@@ -573,6 +603,7 @@ impl Conversation {
                 round,
                 reason,
                 must_shorten,
+                refused,
                 allow_truncation: round == 1
                     && !refused
                     && !include_latest
@@ -855,7 +886,7 @@ impl Conversation {
         }
         // Bound the material an overall account cannot replace here.
         // Reuse a local join until another summary's worth has built up.
-        for range in self.joinable() {
+        for range in self.joinable(false) {
             let (first, last) = range.into_inner();
             let covered = self.joins.get(&first).map_or(first - 1, |(n, _)| *n);
             if covered >= last {
@@ -916,6 +947,39 @@ impl Conversation {
                 }
                 Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
                 Err(error) => return Err(error),
+            }
+        }
+        // If the separate runs still leave no room, let the writer
+        // shorten them together, but only use a result we can divide
+        // at every intervening note. Never cross a request or correction.
+        if work.must_shorten
+            && !self.passing.is_empty()
+            && (work.refused
+                || estimated_size(request)
+                    > crate::config::input_capacity(config.planning_window(), request.max_tokens))
+        {
+            for range in self.joinable(true) {
+                let (first, last) = range.into_inner();
+                if !self
+                    .passing
+                    .iter()
+                    .any(|p| (first..last).contains(&p.after))
+                {
+                    continue;
+                }
+                let texts = self.stretches[first - 1..last]
+                    .iter()
+                    .map(|s| s.summary.as_str());
+                match work.writer.joined(texts).await {
+                    Ok(text) => {
+                        if self.place_join(first, last, &text) {
+                            self.place_opening(&mut request.messages, None);
+                            synthesised = true;
+                        }
+                    }
+                    Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                    Err(error) => return Err(error),
+                }
             }
         }
         if removed > 0
@@ -987,6 +1051,58 @@ impl Conversation {
         }
         Ok(cut)
     }
+}
+
+/// Locate the breaks in an ordered list by the words the writer copied
+/// from the originals. A shared word cannot identify a run. Every run
+/// must be represented, in order, and the words either side of a break
+/// must belong unambiguously to the two runs it separates.
+fn divide_list<'a, 'b>(
+    runs: impl Iterator<Item = impl Iterator<Item = &'a str>>,
+    text: &'b str,
+) -> Option<Vec<&'b str>> {
+    // A list separator belongs to the presentation. Keep it in the
+    // displayed text and preserve punctuation inside each identifier.
+    fn item(word: &str) -> &str {
+        word.trim_end_matches([',', ';'])
+    }
+
+    let mut owners = HashMap::new();
+    let mut count = 0;
+    for run in runs {
+        for word in run.flat_map(str::split_whitespace) {
+            let found = owners.entry(item(word)).or_insert(Some(count));
+            if *found != Some(count) {
+                *found = None;
+            }
+        }
+        count += 1;
+    }
+    let mut parts = Vec::new();
+    let mut seen = None;
+    let mut previous = None;
+    let mut start = 0;
+    let mut at = 0;
+    for token in text.split_inclusive(char::is_whitespace) {
+        let word = item(token.trim_end());
+        if !word.is_empty() {
+            let owner = owners.get(word).copied().flatten();
+            if owner.is_some() && owner != seen {
+                if owner != Some(seen.map_or(0, |n| n + 1)) || previous != seen {
+                    return None;
+                }
+                if seen.is_some() {
+                    parts.push(text[start..at].trim());
+                    start = at;
+                }
+                seen = owner;
+            }
+            previous = owner;
+        }
+        at += token.len();
+    }
+    parts.push(text[start..].trim());
+    (parts.len() == count).then_some(parts)
 }
 
 /// Consecutive material of one kind. A temporary note between two
@@ -1092,6 +1208,7 @@ struct Compaction<'a> {
     round: usize,
     reason: &'static str,
     must_shorten: bool,
+    refused: bool,
     allow_truncation: bool,
     started: std::time::Instant,
     settled: bool,
@@ -1142,5 +1259,40 @@ impl Agent {
             .restore(self, thread_id, &mut messages)
             .await?;
         Ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::divide_list;
+
+    #[test]
+    fn a_note_can_only_go_between_distinguishable_results_in_order() {
+        let divide = |reply: &'static str| {
+            let runs = [
+                vec!["Paid: hôtel", "The assistant confirmed payment for lunch"],
+                vec!["Checked the receipt for the taxi"],
+                vec!["Paid: fuel"],
+            ];
+            divide_list(runs.into_iter().map(Vec::into_iter), reply)
+        };
+        assert_eq!(
+            divide("Paid: hôtel lunch\n\n taxi  fuel"),
+            Some(vec!["Paid: hôtel lunch", "taxi", "fuel"])
+        );
+        assert_eq!(
+            divide("Paid: hôtel, lunch, taxi, fuel"),
+            Some(vec!["Paid: hôtel, lunch,", "taxi,", "fuel"])
+        );
+        for reply in [
+            "Paid: hôtel lunch fuel",
+            "Paid: taxi hôtel lunch fuel",
+            "Paid: hôtel taxi lunch fuel",
+            "Paid: hôtel lunch pending taxi fuel",
+            "Paid: hôtel lunch for taxi fuel",
+            "Paid: all four items",
+        ] {
+            assert!(divide(reply).is_none(), "{reply}");
+        }
     }
 }
