@@ -678,6 +678,16 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
+    async fn start_board_request(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| board::start(conn, run_id, post_id, member_id))
+            .await
+    }
+
     async fn outstanding_board_requests(
         &self,
         run_id: Uuid,

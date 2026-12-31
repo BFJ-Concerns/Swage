@@ -91,6 +91,7 @@ pub(super) async fn admit(
                 .result
                 .ok_or_else(|| "completed workflow entry has no result".to_string())
         } else {
+            super::board::work_started(&state, run_id, request.specialist_request).await;
             Box::pin(complete_workflow_call_entry(
                 &state,
                 run_id,

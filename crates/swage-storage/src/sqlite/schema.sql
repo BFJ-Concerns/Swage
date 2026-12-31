@@ -1964,8 +1964,9 @@ CREATE TABLE workflow_board_deliveries (
     -- or becomes 'missed' with the reason where the work failed. Each raises
     -- one board.specialist_requested event, in the transaction of its post.
     task TEXT,
-    -- When the script took the request up. It starts no second job for it.
-    taken_up_at TEXT,
+    -- When an agent or another workflow first got to work on the request.
+    -- One still waiting for a place among the run's agents has not started.
+    started_at TEXT,
     -- How many board.worker_due events this post has raised while waiting.
     -- A turn that fails before its model is reached leaves the post waiting,
     -- so without a last one a script that goes on would be told for ever.
@@ -1987,7 +1988,7 @@ CREATE TABLE workflow_board_deliveries (
     CHECK (answer_post_id IS NULL OR reason IN ('question', 'specialist')),
     CHECK ((reason = 'specialist') = (task IS NOT NULL)),
     CHECK (reason != 'specialist' OR state IN ('waiting', 'missed')),
-    CHECK (taken_up_at IS NULL OR reason = 'specialist'),
+    CHECK (started_at IS NULL OR reason = 'specialist'),
     CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
     CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
     CHECK ((state = 'sent') = (notice_only IS NOT NULL)),

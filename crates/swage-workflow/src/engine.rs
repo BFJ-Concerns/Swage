@@ -676,7 +676,16 @@ const HOST_SHIM: &str = r#"
                             return response.value;
                         };
                         const __callSync = (name, ...args) => __unwrapSync(__host.callSync(name, JSON.stringify(args)));
-                        const __agent = (prompt, optionsJson) => __call("agent", prompt, optionsJson);
+                        // The request to a specialist that the work under
+                        // way is for. The script's own work has none.
+                        const servedRequest = __host.asyncVariable();
+                        const __callForRequest = (...args) => {
+                            const served = servedRequest.get();
+                            return served === undefined
+                                ? __call(...args)
+                                : __call(...args, JSON.stringify(served));
+                        };
+                        const __agent = (prompt, optionsJson) => __callForRequest("agent", prompt, optionsJson);
                         const __workerPlacements = () => __call("workerPlacements");
                         const __workerOpen = (optionsJson) => __call("workerOpen", optionsJson);
                         const __workerClose = (workerId) => __call("workerClose", workerId);
@@ -714,7 +723,7 @@ const HOST_SHIM: &str = r#"
                         };
                         let __workflow, __deliver, __capturedSources;
                         if (__capabilities.composition) {
-                            __workflow = (name, argsJson) => __call("workflow", name, argsJson);
+                            __workflow = (name, argsJson) => __callForRequest("workflow", name, argsJson);
                         }
                         if (__capabilities.delivery) {
                             __deliver = (payloadJson) => __call("deliver", payloadJson);
@@ -1475,7 +1484,9 @@ const HOST_SHIM: &str = r#"
                             let result;
                             try {
                                 if (!run) throw new Error("This workflow has nothing to answer it with.");
-                                result = specialistResult(await run(request));
+                                result = specialistResult(
+                                    await servedRequest.run({ post_id, member_id }, () => run(request))
+                                );
                             } catch (error) {
                                 if (stopped(error)) return;
                                 const reason = String(error?.message ?? error).trim();
@@ -1498,7 +1509,7 @@ const HOST_SHIM: &str = r#"
                                     request = await takeRequest(event.payload);
                                 } catch (error) {
                                     if (stopped(error)) return;
-                                    __log(`a request to a specialist was not taken up: ${error.message}`);
+                                    __log(`a request to a specialist was not taken up: ${error.name}: ${error.message}`);
                                     unanswerable.add(requestKey(event.payload));
                                     progressed();
                                     continue;
@@ -1537,6 +1548,10 @@ const HOST_SHIM: &str = r#"
                         // before the loop above has heard of it. A script
                         // that counted its own jobs would miss that one.
                         globalThis.specialistsFinished = async () => {
+                            // The job's own reply is one of those waited for.
+                            if (servedRequest.get() !== undefined) {
+                                throw boardError("specialistsFinished() can't be called from a specialist's run function, because it would wait for that function's own reply");
+                            }
                             while (serving) {
                                 // Made before the board is read, so that a
                                 // reply posted meanwhile is not missed.
@@ -5062,6 +5077,81 @@ mod tests {
             );
         }
         assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    /// Two jobs and the script take turns at every await, so work is told
+    /// apart by what it was started for and not by what ran last.
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_agent_call_is_recorded_with_the_request_it_was_made_for() {
+        let host = SpecialistBoard::with(&["research", "research"]);
+        host.run(
+            r#"
+            await openBoard({ workers: [], specialists: [{
+                address: "research",
+                responsibility: "Looks things up",
+                run: async ({ task }) => {
+                    await agent(`${task}, first`);
+                    const [summary] = await parallel([() => agent(`${task}, second`)]);
+                    return { summary };
+                },
+            }] });
+            await agent("the script's own");
+            await awaitEvent({ kinds: ["test.replied"] });
+            await agent("the script's last");
+            "#,
+        )
+        .await;
+        let requests = host.surface.agent_requests.lock().unwrap();
+        let mut made: Vec<_> = requests
+            .iter()
+            .map(|call| {
+                let request = call.specialist_request.map(|request| request.post_id);
+                (call.prompt.as_str(), request.map(|post| post.as_u128()))
+            })
+            .collect();
+        made.sort_unstable();
+        assert_eq!(
+            made,
+            [
+                ("task 1, first", Some(1)),
+                ("task 1, second", Some(1)),
+                ("task 2, first", Some(2)),
+                ("task 2, second", Some(2)),
+                ("the script's last", None),
+                ("the script's own", None),
+            ]
+        );
+    }
+
+    /// A job that waited for every reply would wait for its own. It is told
+    /// so at once, whether it asks first or after other work, and the
+    /// script's own wait goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_cannot_wait_for_its_own_reply() {
+        let host = SpecialistBoard::with(&["at once", "later"]);
+        host.run(
+            r#"
+            const listed = { responsibility: "Looks things up" };
+            await openBoard({ workers: [], specialists: [
+                { ...listed, address: "at once", run: () => specialistsFinished() },
+                { ...listed, address: "later", run: async () => {
+                    await agent("look");
+                    await specialistsFinished();
+                } },
+            ] });
+            await specialistsFinished();
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        for reply in replies.iter() {
+            assert!(
+                matches!(&reply.result, crate::SpecialistResult::Failed { reason }
+                    if reason.contains("specialistsFinished()")),
+                "{reply:?}"
+            );
+        }
     }
 
     /// The script waits from the moment the board opens, when no request has

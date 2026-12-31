@@ -922,7 +922,8 @@ async fn supervise_generation(
     }
     // A failed script can leave a sibling waiting indefinitely for
     // permission. Halt outstanding work before joining it. The engine's
-    // error still decides the ending. A normal return lets work finish.
+    // error still decides the ending. A normal return lets work finish,
+    // except a specialist's, which the command loop ends.
     if !matches!(&engine_result, Ok(Ok(_))) {
         generation.halt.cancel();
     }

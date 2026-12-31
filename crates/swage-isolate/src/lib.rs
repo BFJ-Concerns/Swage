@@ -289,10 +289,25 @@ const CAGE: &str = r#"
     if (ops && typeof ops.op_swage_host_call === "function") {
         const call = ops.op_swage_host_call;
         const callSync = ops.op_swage_host_call_sync;
+        const { AsyncVariable, setAsyncContext } = core;
+        // A value that stays with one piece of work through its awaits,
+        // however it interleaves with other work.
+        const asyncVariable = () => {
+            const variable = new AsyncVariable();
+            return Object.freeze({
+                get: () => variable.get(),
+                run: (value, work) => {
+                    const previous = variable.enter(value);
+                    try { return work(); }
+                    finally { setAsyncContext(previous); }
+                },
+            });
+        };
         Object.defineProperty(globalThis, "__swageHost", {
             value: Object.freeze({
                 call: (name, payload) => call(name, payload),
                 callSync: (name, payload) => callSync(name, payload),
+                asyncVariable,
             }),
             configurable: true,
             enumerable: false,

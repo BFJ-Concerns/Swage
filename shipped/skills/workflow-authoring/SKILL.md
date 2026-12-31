@@ -789,8 +789,8 @@ it after the run has ended.
 
 What else to know of the call:
 
-- It belongs in the script's main flow. Inside a `run` function it would wait
-  for that job's own reply and never resolve.
+- It belongs in the script's main flow. Inside a `run` function it throws
+  `BoardError`, because it would wait for that job's own reply.
 - It holds up only the script's own flow. Requests go on being taken up and
   served while it waits, and a run that has only waits left still parks.
 - It sets no time limit, and lasts as long as the slowest job does. A job is

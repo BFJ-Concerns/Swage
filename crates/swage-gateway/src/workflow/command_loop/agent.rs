@@ -725,6 +725,7 @@ pub(super) async fn admit(
                 return Err(error);
             }
         };
+        super::board::work_started(&state, run_id, request.specialist_request).await;
         let hash = request_hash;
         let existing = journal_entry_at(&replay, current_seq);
         let route_admission = RouteAdmission {

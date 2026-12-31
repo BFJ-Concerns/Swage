@@ -268,15 +268,15 @@ fn delivery_from_row(
     let delivery = match state.as_str() {
         // No turn carries a request to a specialist: the script takes it up.
         "waiting" if reason == BoardDeliveryReason::Specialist => {
-            let taken_up: Option<String> = row.get("taken_up_at")?;
-            match taken_up {
+            let started: Option<String> = row.get("started_at")?;
+            match started {
                 Some(_) if ended && answer_post_id.is_none() => BoardDeliveryState::Missed {
                     reason: "The run ended before this work was finished.".into(),
                 },
                 None if ended && answer_post_id.is_none() => BoardDeliveryState::Missed {
                     reason: "The run ended before this work was started.".into(),
                 },
-                Some(at) => BoardDeliveryState::TakenUp { at: time(at)? },
+                Some(at) => BoardDeliveryState::Working { since: time(at)? },
                 None => BoardDeliveryState::Waiting,
             }
         }
@@ -344,7 +344,7 @@ fn read_board(
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
                 d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
-                d.taken_up_at AS taken_up_at
+                d.started_at AS started_at
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
@@ -512,7 +512,7 @@ fn receipt(
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
                 d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
-                d.taken_up_at AS taken_up_at
+                d.started_at AS started_at
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          LEFT JOIN turns t ON t.id=d.turn_id
@@ -765,19 +765,31 @@ pub(super) fn take_up(
     if ended(&tx, &run)? {
         return Ok(Err(BoardRefusal::Closed));
     }
-    tx.execute(
-        "UPDATE workflow_board_deliveries SET taken_up_at=COALESCE(taken_up_at,?4)
-         WHERE run_id=?1 AND post_id=?2 AND member_id=?3",
+    let entry = settle(&tx, &run, entry, request)?;
+    tx.commit()?;
+    Ok(Ok(entry))
+}
+
+/// The first agent or workflow doing the work has begun. Later ones, and
+/// work done over after a restart, leave the time as it is.
+pub(super) fn start(
+    conn: &Connection,
+    run_id: Uuid,
+    post_id: Uuid,
+    member_id: Uuid,
+) -> rusqlite::Result<bool> {
+    let started = conn.execute(
+        "UPDATE workflow_board_deliveries SET started_at=?4
+         WHERE run_id=?1 AND post_id=?2 AND member_id=?3 AND reason='specialist'
+           AND state='waiting' AND answer_post_id IS NULL AND started_at IS NULL",
         params![
-            &run,
+            run_id.to_string(),
             post_id.to_string(),
             member_id.to_string(),
             Utc::now().to_rfc3339()
         ],
     )?;
-    let entry = settle(&tx, &run, entry, request)?;
-    tx.commit()?;
-    Ok(Ok(entry))
+    Ok(started == 1)
 }
 
 /// The requests to specialists still open, taken up or not. A request is on
@@ -1866,10 +1878,26 @@ mod tests {
         assert_eq!(request["task"], "Compare three other parsers");
         assert_eq!(request["asked_by"], "operator");
         assert_eq!(request["title"], "Parser");
+        // The script has it, and nobody is at work on it yet.
         assert!(matches!(
             state().await.delivery,
-            BoardDeliveryState::TakenUp { .. }
+            BoardDeliveryState::Waiting
         ));
+        let start = async || {
+            storage
+                .start_board_request(run, asked, research)
+                .await
+                .unwrap()
+        };
+        assert!(start().await);
+        let working = state().await.delivery;
+        assert!(matches!(working, BoardDeliveryState::Working { .. }));
+        // A second agent on the same request is no new beginning.
+        assert!(!start().await);
+        assert_eq!(
+            serde_json::json!(state().await.delivery),
+            serde_json::json!(working)
+        );
         assert_eq!(open(21).await, still_open);
 
         let mut reply = discussion_post(run, research, discussion, "Two are worth a look.");

@@ -3080,6 +3080,18 @@ pub trait WorkflowStore: Send + Sync {
         ))
     }
 
+    /// Record that work on a request to a specialist has begun. Says whether
+    /// that was news.
+    async fn start_board_request(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let _ = (run_id, post_id, member_id);
+        Ok(false)
+    }
+
     /// Settle the journal entry with the requests to specialists that are
     /// still open, as `{requests: [{post_id, member_id}]}`.
     async fn outstanding_board_requests(

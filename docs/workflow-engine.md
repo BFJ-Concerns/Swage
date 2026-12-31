@@ -448,7 +448,9 @@ answer came from. If `run` throws, the asker is told why.
 The person chooses a specialist in the page's picker, which marks it as
 starting new work, and a worker names it in `request_work`. Its name in the
 words of a post starts nothing, and nobody can write to it in private. Every
-reader sees whether the work is waiting, under way, answered or failed.
+reader sees whether the work is waiting, under way, answered or failed. Work
+is waiting until an agent has a place among those the run works with at once
+(`max_concurrent_agent_calls`), or another workflow has started on it.
 
 Requests are served beside the script, several at once, under the run's own
 budget and limit on agent calls. They wake a parked run. Work already answered
@@ -462,8 +464,9 @@ A script that wants the last answers calls `await specialistsFinished()`
 before it returns. It resolves once every request on the board has its reply,
 an answer or a failure, including one a worker made just as its turn ended. A
 worker given a turn after that is sent the replies to what it asked for. Call
-it from the script itself and not from a `run` function, which would wait for
-its own reply. On a board without specialists it resolves at once.
+it from the script itself. Within a `run` function it throws `BoardError`,
+since the function would be waiting for its own reply. On a board without
+specialists it resolves at once.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional

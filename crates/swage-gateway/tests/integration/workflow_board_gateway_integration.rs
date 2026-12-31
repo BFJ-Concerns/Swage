@@ -3,13 +3,17 @@
 use std::{
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use reqwest::Method;
 use serde_json::{Value, json};
-use swage_core::{CompletionRequest, FinishReason, StreamChunk};
+use swage_core::{
+    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
 use swage_gateway::{
     server::build_router,
     state::AppState,
@@ -18,6 +22,7 @@ use swage_gateway::{
 use swage_protocol::client::workflow::board::{
     BoardDelivery, BoardDeliveryState, BoardReceipt, WorkflowBoard,
 };
+use swage_provider::LlmProvider;
 use swage_storage::{SqliteStorage, TopicStore};
 use uuid::Uuid;
 
@@ -68,10 +73,20 @@ impl Gateway {
         config: swage_config::ResolvedConfig,
     ) -> Self {
         let (provider, requests) = CapturingProvider::new("board-writer", rounds);
+        Self::with_provider(root, storage, Arc::new(provider), requests, config).await
+    }
+
+    async fn with_provider(
+        root: &Path,
+        storage: Arc<SqliteStorage>,
+        provider: Arc<dyn LlmProvider>,
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        config: swage_config::ResolvedConfig,
+    ) -> Self {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            Arc::new(provider),
+            provider,
             config,
             ToolDispatcher::allow_all(vec![
                 Arc::new(workflows::INSPECT) as Arc<dyn Tool>,
@@ -1206,7 +1221,8 @@ const RESEARCH_SCRIPT: &str = r##"
         }],
     });
     await openDiscussion({title: "Parser", body: "Which one?", followers: ["writer"]});
-    await awaitEvent({kinds: ["stage.write"]});
+    const next = await awaitEvent({kinds: ["stage.write", "stage.return"]});
+    if (next.kind === "stage.return") return "done";
     await send(writer, "Write the page", {maxAttempts: 1});
     await awaitEvent({kinds: ["stage.finish"]});
     await close(writer);
@@ -1237,9 +1253,15 @@ impl Gateway {
     async fn answer(&self, run: Uuid, request: Uuid) -> Uuid {
         loop {
             let board = self.board(run).await;
-            if let Some(answer) = asked_of_research(&board, request).answer_post_id {
+            let asked = asked_of_research(&board, request);
+            if let Some(answer) = asked.answer_post_id {
                 return answer;
             }
+            assert!(
+                !matches!(asked.delivery, BoardDeliveryState::Missed { .. }),
+                "{:?}",
+                asked.delivery
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -1313,7 +1335,7 @@ async fn a_specialist_brings_findings_back_once_while_the_team_works() {
         let working = gateway.stage(run, "stage.write", "stage.finish").await;
         assert!(matches!(
             asked_of_research(&working, second).delivery,
-            BoardDeliveryState::TakenUp { .. }
+            BoardDeliveryState::Waiting
         ));
         {
             // The colleague was sent the short answer and read the rest.
@@ -1546,6 +1568,142 @@ async fn a_stopped_run_starts_no_more_work_for_a_specialist() {
         }
         assert_eq!(gateway.board(run).await.posts.len(), board.posts.len());
         assert!(gateway.requests.lock().unwrap().is_empty());
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A model that is asked and never answers, so its work stays under way.
+struct NeverAnswers(Arc<Mutex<Vec<CompletionRequest>>>);
+
+#[async_trait::async_trait]
+impl LlmProvider for NeverAnswers {
+    fn model_id(&self) -> &str {
+        "board-writer"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("workflow calls stream")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("workflow calls stream")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.0.lock().unwrap().push(request);
+        Box::pin(futures::stream::pending())
+    }
+}
+
+/// A run that works with one agent at a time is asked for two pieces of work.
+/// Only the one its agent is on shows as begun. Whether the run is stopped or
+/// its script returns, both then end, each with its own reason, and the one
+/// that waited never starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let requests = Arc::default();
+        let gateway = Gateway::with_provider(
+            root.path(),
+            storage,
+            Arc::new(NeverAnswers(Arc::clone(&requests))),
+            requests,
+            Default::default(),
+        )
+        .await;
+        for stopped in [true, false] {
+            let started = gateway
+                .request(
+                    &format!("/api/topics/{topic}/workflow-runs"),
+                    Some(json!({
+                        "source": RESEARCH_SCRIPT, "args": {},
+                        "budget": {"max_concurrent_agent_calls": 1}
+                    })),
+                )
+                .await;
+            let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+            gateway.wait(run, "stage.write").await;
+            let discussion = gateway.board(run).await.posts[0].id;
+            let begun = gateway.ask_research(run, discussion, "First").await;
+            loop {
+                let board = gateway.board(run).await;
+                match &asked_of_research(&board, begun).delivery {
+                    BoardDeliveryState::Working { .. } => break,
+                    BoardDeliveryState::Waiting => {}
+                    other => panic!("the work did not begin: {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            while gateway.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let queued = gateway.ask_research(run, discussion, "Third").await;
+            // The script has taken both up once four board steps are done:
+            // the board, its discussion and the two requests.
+            loop {
+                let detail = gateway
+                    .request(&format!("/api/workflow-runs/{run}"), None)
+                    .await;
+                let steps = detail["journal"].as_array().unwrap().iter();
+                if steps
+                    .filter(|e| e["kind"] == "board" && e["status"] == "completed")
+                    .count()
+                    == 4
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let board = gateway.board(run).await;
+            assert!(matches!(
+                asked_of_research(&board, begun).delivery,
+                BoardDeliveryState::Working { .. }
+            ));
+            assert!(matches!(
+                asked_of_research(&board, queued).delivery,
+                BoardDeliveryState::Waiting
+            ));
+
+            let (path, body) = if stopped {
+                ("cancel", json!({}))
+            } else {
+                ("events", json!({"kind": "stage.return", "payload": null}))
+            };
+            gateway
+                .request(&format!("/api/workflow-runs/{run}/{path}"), Some(body))
+                .await;
+            let ended = loop {
+                let board = gateway.board(run).await;
+                if board.ended {
+                    break board;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            for (request, reason) in [(begun, "finished"), (queued, "started")] {
+                let delivery = &asked_of_research(&ended, request).delivery;
+                assert!(
+                    matches!(delivery, BoardDeliveryState::Missed { reason: told }
+                        if told.contains(reason)),
+                    "{delivery:?}"
+                );
+            }
+            assert_eq!(ended.posts.len(), board.posts.len());
+            assert_eq!(
+                std::mem::take(&mut *gateway.requests.lock().unwrap()).len(),
+                1
+            );
+        }
         gateway.server.abort();
     })
     .await;

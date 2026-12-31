@@ -173,9 +173,10 @@ pub enum BoardDeliveryReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoardDeliveryState {
     Waiting,
-    /// The work a specialist was asked for has begun.
-    TakenUp {
-        at: DateTime<Utc>,
+    /// The work a specialist was asked for has begun. Until an agent has a
+    /// place among those the run works with at once, it is still waiting.
+    Working {
+        since: DateTime<Utc>,
     },
     Inbox {
         at: DateTime<Utc>,

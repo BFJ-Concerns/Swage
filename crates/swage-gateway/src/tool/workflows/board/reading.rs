@@ -46,7 +46,7 @@ pub(super) fn recipients<'a>(
             if d.reason == BoardDeliveryReason::Specialist {
                 let status = match &d.delivery {
                     _ if d.answer_post_id.is_some() => "answered",
-                    BoardDeliveryState::TakenUp { .. } => "working",
+                    BoardDeliveryState::Working { .. } => "working",
                     BoardDeliveryState::Missed { reason } => {
                         value["failed_because"] = json!(reason);
                         "failed"
@@ -58,7 +58,7 @@ pub(super) fn recipients<'a>(
                 return value;
             }
             let status = match &d.delivery {
-                BoardDeliveryState::Waiting | BoardDeliveryState::TakenUp { .. } => "waiting",
+                BoardDeliveryState::Waiting | BoardDeliveryState::Working { .. } => "waiting",
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
                 BoardDeliveryState::Sent {
                     turn_failed: true, ..

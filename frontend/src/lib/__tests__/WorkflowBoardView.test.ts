@@ -449,8 +449,8 @@ const asked: WorkflowBoard = {
     },
   ],
   deliveries: [
-    { run_id: "run", post_id: "done", member_id: "research", reason: "specialist", delivery: { kind: "taken_up", at: "2026-12-30T00:01:00Z" }, answer_post_id: "found" },
-    { run_id: "run", post_id: "going", member_id: "research", reason: "specialist", delivery: { kind: "taken_up", at: "2026-12-30T00:02:00Z" } },
+    { run_id: "run", post_id: "done", member_id: "research", reason: "specialist", delivery: { kind: "working", since: "2026-12-30T00:01:00Z" }, answer_post_id: "found" },
+    { run_id: "run", post_id: "going", member_id: "research", reason: "specialist", delivery: { kind: "working", since: "2026-12-30T00:02:00Z" } },
     { run_id: "run", post_id: "failed", member_id: "research", reason: "specialist", delivery: { kind: "missed", reason: "The search site is down." } },
     { run_id: "run", post_id: "found", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:03:00Z" } },
   ],

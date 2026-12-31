@@ -865,20 +865,20 @@
             "type": "object"
           },
           {
-            "description": "The work a specialist was asked for has begun.",
+            "description": "The work a specialist was asked for has begun. Until an agent has a\nplace among those the run works with at once, it is still waiting.",
             "properties": {
-              "at": {
-                "format": "date-time",
+              "kind": {
+                "const": "working",
                 "type": "string"
               },
-              "kind": {
-                "const": "taken_up",
+              "since": {
+                "format": "date-time",
                 "type": "string"
               }
             },
             "required": [
               "kind",
-              "at"
+              "since"
             ],
             "type": "object"
           },

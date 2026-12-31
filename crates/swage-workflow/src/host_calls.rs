@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::{ScriptCapabilities, is_pre_spawn_author_error, named_host_error};
 use crate::{
     AgentCallRequest, AwaitEventRequest, EffectPayload, EventDelivery, GateRequest, HeldWorkerOpen,
-    HoldRequest, RunEventPost, WorkflowCallRequest, WorkflowHost, WorkflowHostError,
+    HoldRequest, RunEventPost, SpecialistRequest, WorkflowCallRequest, WorkflowHost,
+    WorkflowHostError,
 };
 
 pub(crate) struct WorkflowHostCalls {
@@ -100,6 +101,15 @@ fn parse_argument<T: serde::de::DeserializeOwned>(
         .map_err(|error| failure(error_name, error.to_string()))
 }
 
+/// The request on the board that a call was made for, after the call's own
+/// two arguments. The shim adds it to work a specialist's function does.
+fn served_request(arguments: &[Value]) -> Result<Option<SpecialistRequest>, String> {
+    arguments
+        .get(2)
+        .map(|_| parse_argument(arguments, 2, "BoardError"))
+        .transpose()
+}
+
 fn worker_id(arguments: &[Value]) -> Result<uuid::Uuid, String> {
     string_argument(arguments, 0)
         .parse::<uuid::Uuid>()
@@ -118,7 +128,11 @@ impl HostCalls for WorkflowHostCalls {
             "agent" => {
                 let prompt = string_argument(&arguments, 0);
                 let options = string_argument(&arguments, 1);
-                self.agent(prompt, &options, cancellation).await
+                let served = match served_request(&arguments) {
+                    Ok(served) => served,
+                    Err(refusal) => return refusal,
+                };
+                self.agent(prompt, &options, served, cancellation).await
             }
             "workerPlacements" => match self.host.list_worker_placements(cancellation).await {
                 Ok(value) => ok(value),
@@ -138,9 +152,20 @@ impl HostCalls for WorkflowHostCalls {
                         return pre_spawn_failure("WorkflowArgumentsError", error.to_string());
                     }
                 };
+                let served = match served_request(&arguments) {
+                    Ok(served) => served,
+                    Err(refusal) => return refusal,
+                };
                 match self
                     .host
-                    .run_workflow_call(WorkflowCallRequest { name, args }, cancellation)
+                    .run_workflow_call(
+                        WorkflowCallRequest {
+                            name,
+                            args,
+                            specialist_request: served,
+                        },
+                        cancellation,
+                    )
                     .await
                 {
                     Ok(output) => ok(output),
@@ -374,6 +399,7 @@ impl WorkflowHostCalls {
         &self,
         prompt: String,
         options: &str,
+        specialist_request: Option<SpecialistRequest>,
         cancellation: CancellationToken,
     ) -> String {
         let mut request: AgentCallRequest = match serde_json::from_str(options) {
@@ -381,6 +407,7 @@ impl WorkflowHostCalls {
             Err(error) => return pre_spawn_failure("InvalidAgentOptionError", error.to_string()),
         };
         request.prompt = prompt;
+        request.specialist_request = specialist_request;
         match self
             .host
             .dispatch_agent_call(request.clone(), cancellation)

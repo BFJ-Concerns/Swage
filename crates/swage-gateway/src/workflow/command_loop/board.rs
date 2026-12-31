@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use super::{Outcome, Run};
 use crate::error::ApiError;
+use crate::state::AppState;
 use crate::websocket::ServerEvent;
 use crate::workflow::board::{BoardAccess, BoardCaller, opening_directory};
 use crate::workflow::host::BoardAction;
@@ -155,24 +156,43 @@ async fn take_request(
     entry_id: Uuid,
     request: SpecialistRequest,
 ) -> Result<WorkflowJournalRecord, String> {
-    let run_id = run.run_id;
-    let entry = run
-        .state
+    run.state
         .storage
-        .take_up_board_request(run_id, entry_id, request.post_id, request.member_id)
+        .take_up_board_request(run.run_id, entry_id, request.post_id, request.member_id)
         .await
         .map_err(|error| error.to_string())?
         .map_err(|refusal| match refusal {
             BoardRefusal::AlreadyAnswered => "This request already has its reply.".to_owned(),
             BoardRefusal::Closed => "The run has ended.".to_owned(),
             _ => "No such request is on this run's board.".to_owned(),
-        })?;
-    // Whoever asked can see that the work has begun.
-    let _ = run
-        .state
-        .broadcast
-        .send(ServerEvent::WorkflowRunUpdated { run_id });
-    Ok(entry)
+        })
+}
+
+/// Let everyone looking at the board see that work on a request has begun.
+/// The work goes ahead even where that could not be recorded.
+pub(super) async fn work_started(
+    state: &AppState,
+    run_id: Uuid,
+    request: Option<SpecialistRequest>,
+) {
+    let Some(SpecialistRequest { post_id, member_id }) = request else {
+        return;
+    };
+    match state
+        .storage
+        .start_board_request(run_id, post_id, member_id)
+        .await
+    {
+        Ok(true) => {
+            let _ = state
+                .broadcast
+                .send(ServerEvent::WorkflowRunUpdated { run_id });
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%run_id, %post_id, %error, "could not record that a specialist's work began");
+        }
+    }
 }
 
 async fn settle_request(

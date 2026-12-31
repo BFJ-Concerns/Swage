@@ -11,7 +11,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
 use swage_provider::live_work::LiveWork;
 use swage_storage::WorkflowJournalRecord;
-use swage_workflow::ResolvedWorkerPlacement;
+use swage_workflow::{ResolvedWorkerPlacement, SpecialistRequest};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -170,6 +170,10 @@ struct Run {
     // A transition later in the journal must not classify earlier calls as closing work.
     winding_down: bool,
 
+    /// Ends the work begun for a specialist's requests. Only the script can
+    /// post its answer, so none of it outlives the script.
+    specialist_work: Option<CancellationToken>,
+
     delivery_grant: Option<Value>,
     // Only successful deliveries advance this count, including on replay.
     effect_seq: u64,
@@ -183,6 +187,21 @@ impl Run {
 
     fn take_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// What ends a piece of work: `halt`, which ends all the run's, and for
+    /// a specialist's request the end of the script too.
+    fn work_ends(
+        &mut self,
+        request: Option<SpecialistRequest>,
+        halt: CancellationToken,
+    ) -> CancellationToken {
+        if request.is_none() {
+            return halt;
+        }
+        self.specialist_work
+            .get_or_insert_with(|| halt.child_token())
+            .clone()
     }
 }
 
@@ -316,6 +335,7 @@ async fn run_host_commands_inner(
         working_token_reservation,
         closing_token_reservation,
         winding_down: false,
+        specialist_work: None,
         delivery_grant,
         effect_seq: 0,
         timer_entries,
@@ -562,6 +582,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
+                let cancellation = run.work_ends(request.specialist_request, cancellation);
                 let outcome = Box::pin(agent::dispatch(&mut run, request, cancellation)).await;
                 Box::pin(driver.alongside(
                     heard,
@@ -577,6 +598,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
+                let cancellation = run.work_ends(request.specialist_request, cancellation);
                 // Stop covers the wait for a slot as well as each attempt.
                 let outcome =
                     agent::admit(&mut run, request, resolved_working_directory, cancellation).await;
@@ -593,6 +615,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
+                let cancellation = run.work_ends(request.specialist_request, cancellation);
                 let outcome = child::admit(&run, request, cancellation).await;
                 driver.alongside(heard, reply, outcome, None).await;
             }
@@ -718,6 +741,9 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
     // and drain every journal writer before terminal handover. A timer's
     // firing writes nothing and is never joined here.
     driver.replay_order.end();
+    if let Some(work) = run.specialist_work {
+        work.cancel();
+    }
     while driver.host_tasks.join_next().await.is_some() {}
 }
 

@@ -195,7 +195,7 @@ export function didNotArrive({ delivery }: BoardDelivery) {
 function arrivalStatus({ delivery }: BoardDelivery) {
   switch (delivery.kind) {
     case "waiting": return "Waiting for the next turn";
-    case "taken_up": return `Working since ${formatRunTime(delivery.at)}`;
+    case "working": return `Working since ${formatRunTime(delivery.since)}`;
     case "inbox": return "In your inbox";
     case "sent":
       if (delivery.turn_failed) return "Sent in a turn that didn’t finish";

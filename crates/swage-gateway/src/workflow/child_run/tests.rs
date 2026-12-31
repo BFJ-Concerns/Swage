@@ -1506,6 +1506,7 @@ async fn a_parent_stops_waiting_when_a_parked_child_cannot_resume() {
             swage_workflow::WorkflowCallRequest {
                 name: "child".into(),
                 args: serde_json::json!({}),
+                specialist_request: None,
             },
             tokio_util::sync::CancellationToken::new(),
             None,

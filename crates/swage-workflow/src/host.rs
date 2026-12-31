@@ -182,6 +182,11 @@ pub struct AgentCallRequest {
     /// so the journal names which turns belong to which worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Uuid>,
+    /// The request on the run's board that a specialist's function made this
+    /// call for. Kept in the journal, so the work can be traced to whoever
+    /// asked, and used to show when that work begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_request: Option<SpecialistRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +261,9 @@ pub struct WorktreeCompletion {
 pub struct WorkflowCallRequest {
     pub name: String,
     pub args: Value,
+    /// As on [`AgentCallRequest::specialist_request`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_request: Option<SpecialistRequest>,
 }
 
 /// An event a script posts to the run's durable pending queue — a detached
@@ -743,6 +751,7 @@ mod tests {
     fn absent_composition_options_are_omitted_from_journal_shape() {
         let request = AgentCallRequest {
             agent: Some("worker".into()),
+            specialist_request: None,
             elements: None,
             variables: None,
             assembly: None,
