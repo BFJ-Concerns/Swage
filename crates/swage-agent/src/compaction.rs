@@ -1061,17 +1061,37 @@ fn divide_list<'a, 'b>(
     runs: impl Iterator<Item = impl Iterator<Item = &'a str>>,
     text: &'b str,
 ) -> Option<Vec<&'b str>> {
-    // A list separator belongs to the presentation. Keep it in the
-    // displayed text and preserve punctuation inside each identifier.
-    fn item(word: &str) -> &str {
-        word.trim_end_matches([',', ';'])
+    // Compare the words in both versions without list formatting.
+    // Keep each bullet with its point when slicing the original reply.
+    fn items(text: &str) -> impl Iterator<Item = (usize, &str)> {
+        let mut offset = 0;
+        text.split_inclusive('\n').flat_map(move |line| {
+            let start = offset;
+            offset += line.len();
+            let mut body = line.trim_start();
+            if let Some(point) = body.strip_prefix(['-', '*', '+', '•'])
+                && point.starts_with(char::is_whitespace)
+                && !point.trim().is_empty()
+            {
+                body = point.trim_start();
+            }
+            let mut at = offset - body.len();
+            body.split_inclusive(char::is_whitespace)
+                .enumerate()
+                .filter_map(move |(index, token)| {
+                    let from = if index == 0 { start } else { at };
+                    at += token.len();
+                    let word = token.trim_end().trim_end_matches([',', ';']);
+                    (!word.is_empty()).then_some((from, word))
+                })
+        })
     }
 
     let mut owners = HashMap::new();
     let mut count = 0;
     for run in runs {
-        for word in run.flat_map(str::split_whitespace) {
-            let found = owners.entry(item(word)).or_insert(Some(count));
+        for (_, word) in run.flat_map(items) {
+            let found = owners.entry(word).or_insert(Some(count));
             if *found != Some(count) {
                 *found = None;
             }
@@ -1082,24 +1102,19 @@ fn divide_list<'a, 'b>(
     let mut seen = None;
     let mut previous = None;
     let mut start = 0;
-    let mut at = 0;
-    for token in text.split_inclusive(char::is_whitespace) {
-        let word = item(token.trim_end());
-        if !word.is_empty() {
-            let owner = owners.get(word).copied().flatten();
-            if owner.is_some() && owner != seen {
-                if owner != Some(seen.map_or(0, |n| n + 1)) || previous != seen {
-                    return None;
-                }
-                if seen.is_some() {
-                    parts.push(text[start..at].trim());
-                    start = at;
-                }
-                seen = owner;
+    for (at, word) in items(text) {
+        let owner = owners.get(word).copied().flatten();
+        if owner.is_some() && owner != seen {
+            if owner != Some(seen.map_or(0, |n| n + 1)) || previous != seen {
+                return None;
             }
-            previous = owner;
+            if seen.is_some() {
+                parts.push(text[start..at].trim());
+                start = at;
+            }
+            seen = owner;
         }
-        at += token.len();
+        previous = owner;
     }
     parts.push(text[start..].trim());
     (parts.len() == count).then_some(parts)
@@ -1265,6 +1280,31 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::divide_list;
+
+    #[test]
+    fn a_bullet_goes_with_its_point_but_a_sign_is_part_of_the_value() {
+        let divide = |reply: &'static str| {
+            let runs = [
+                ["Paid:\n- ref-42"],
+                ["Paid:\n- ref.42"],
+                ["Paid:\n- -42"],
+                ["Paid:\n- +42"],
+            ];
+            divide_list(runs.into_iter().map(IntoIterator::into_iter), reply)
+        };
+        assert_eq!(
+            divide("Paid:\r\n- ref-42;\r\n  *\tref.42,\r\n\r\n• -42\n+ +42"),
+            Some(vec!["Paid:\r\n- ref-42;", "*\tref.42,", "• -42", "+ +42"])
+        );
+        for reply in [
+            "- ref.42\n- ref-42\n- -42\n- +42",
+            "- ref-42\n- ref.42\n- 42\n- +42",
+            "- ref-42 - ref.42\n- -42\n- +42",
+            "- ref-42\n- Paid: ref.42\n- -42\n- +42",
+        ] {
+            assert!(divide(reply).is_none(), "{reply}");
+        }
+    }
 
     #[test]
     fn a_note_can_only_go_between_distinguishable_results_in_order() {
