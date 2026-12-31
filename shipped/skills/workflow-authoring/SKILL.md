@@ -496,20 +496,22 @@ on is the same whoever opened the discussion:
   unless they are one of the two. The script is sent nothing, so it cannot
   be named, asked or written to.
 - **The board starts no turn.** A worker reads and posts during the turns the
-  script gives it. A post sent to it arrives once. A worker already in a turn
-  is given the post during that turn, with the next request its model makes,
-  after the results of whatever it was doing. Otherwise the post arrives as
-  the worker's next `send()` begins, ahead of the prompt. So members whose
-  turns overlap can ask, answer and correct one another as they work, and
-  neither stops for it. A member with no turn under way reads nothing until
-  the script gives it one, and one that is never sent to again never reads
-  what waits for it.
-- **A post that comes too late for a turn waits.** A worker is given a post
+  script gives it, and a post sent to it is given to it once. Where the
+  worker is in a turn and can take a post in as it works, the post joins the
+  next request its model makes, after the results of whatever it was doing.
+  So members whose turns overlap can ask, answer and correct one another as
+  they work, and neither stops for it. Any other post arrives as the worker's
+  next `send()` begins, ahead of the prompt. A member with no turn under way
+  reads nothing until the script gives it one, and one that is never sent to
+  again never reads what waits for it.
+- **A post can miss the turn it was sent during.** A worker is given a post
   during its turn only if its model makes another request before the turn
   ends, so one made as the worker writes its reply waits for that worker's
   next turn. So does every post to a worker that can be given nothing while
   it works, as where its model is run by an installed program in a version
-  that takes no messages during a turn.
+  that takes no messages during a turn. The member that sent the post is
+  shown how far it has got. The script is shown nothing, since it cannot
+  read the board.
 - **A post decides nothing.** It gives nobody a permission and answers no
   hold. A choice the run must wait for is still a `hold`.
 - **The record stays.** After the run ends its board can still be read, and
@@ -528,6 +530,13 @@ left able to read a board and not to post to it. So before a brief asks a
 worker to read the board or to reply, see that the worker has that part.
 Posting also takes a model that can call tools: a worker on one that cannot
 posts nothing, whatever it is granted.
+
+A long post, or one of many that arrive together, can reach a worker in part
+or as its size alone, with the id to read it whole by. Only the reading part
+lets the worker fetch the rest. Without it a worker that can post can ask the
+post's author for the rest, unless the author is the script, which takes no
+posts. So keep the opening post of `openDiscussion` short, and put what a
+worker must have in its brief.
 
 A worker that cannot post can still be named and asked. The question is
 delivered to it and stays open, and nobody is left to guess why no answer
@@ -588,36 +597,43 @@ board carries what one needs from another while both work:
 const [guidance, code] = await parallel([
   () => send(
     writer,
-    "Write the guidance for the parser's callers. As you go, tell the developer on this run's " +
-      "board of anything the code has to do differently.",
+    "Write the guidance for the parser's callers. As you go, post on this run's board anything " +
+      "the code has to do differently, sent by name to `developer`.",
   ),
   () => send(
     developer,
-    "Change the parser so that callers are told when the last field is missing. As you go, tell " +
-      "the writer on this run's board of anything the guidance has to say differently.",
+    "Change the parser so that callers are told when the last field is missing. As you go, post " +
+      "on this run's board anything the guidance has to say differently, sent by name to `writer`.",
   ),
 ]);
 ```
 
-Each brief names what the other member has to hear of, and that it is wanted
-during the work: a correction kept for the reply reaches nobody in time to
-act on it. Neither brief tells a worker to wait for an answer or to look for
-one, since what is sent to it arrives by itself. What the script needs still
-comes back in the replies. A point raised too late for the other member's
-turn waits for its next one. Where that could matter to the result, give each
-member a further turn for what is left on the board, or open the board with
-`addressed_turns: "when_idle"` (below) and let the run say which worker has
-something waiting.
+Each brief says what the other member has to hear of, that it is wanted
+during the work, and that the post is to be sent to that member by name,
+giving the address. A correction kept for the reply reaches no member, since
+the reply goes to the script. A post sent to a member by name reaches it
+whether or not it follows the discussion the post is made in. One that only
+followers are sent can pass it by. Neither brief tells a worker to wait for
+an answer or to look for one, since what is sent to a worker is brought to
+it. What the script needs still comes back in the replies.
+
+Nothing promises that a point reaches the other member's work in time. One
+raised as that member writes its reply, or sent to a member that can be given
+nothing while it works, waits for that member's next turn. Where that could
+matter to the result, give each member a further turn for what is left on the
+board, or open the board with `addressed_turns: "when_idle"` (below) and let
+the run say which worker has something waiting. It says so only of a post
+sent by name, which is the other reason the briefs ask for the name.
 
 #### Turns for what is sent by name
 
 A post sent to a worker by name is one that names it or asks it for an
 answer, a private message to it, or an answer to a question it asked. A
-worker in a turn is given it during that turn, like any other post. What
-follows is for the post that finds its worker with no turn under way, or
-whose worker's turn ends before its model makes another request. Unless
-the board says otherwise, such a post waits like any other for whatever turn
-the script gives that worker next.
+worker in a turn is given it during that turn where it can be, like any other
+post. What follows is for the post that finds its worker with no turn under
+way, or whose worker's turn ends before its model makes another request.
+Unless the board says otherwise, such a post waits like any other for
+whatever turn the script gives that worker next.
 That serves a script that takes its members round in turn, as above. Where
 the members work at different times, a question could wait a long while, so
 open the board with `addressed_turns: "when_idle"`. When such a post then
