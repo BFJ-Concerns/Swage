@@ -318,8 +318,20 @@ fn enqueue_inputs(
     Ok(queued)
 }
 
-/// The record of a Stop accepted for a turn, whatever ending its row takes.
+/// The record of a Stop accepted for a turn, whatever ending its row takes,
+/// or for a conversation, whether or not a turn was running in it.
 pub const TURN_STOP_REQUESTED: &str = "stop_requested";
+
+/// Whether `conversation` was stopped at or after `since`, both SQL
+/// expressions. Its helpers, and what goes on from them, are part of what
+/// such a Stop ends even where the turn that sent them had finished.
+fn conversation_stopped_since(conversation: &str, since: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM audit_events s
+                 WHERE s.entity_kind = 'session' AND s.entity_id = {conversation}
+                   AND s.event_kind = '{TURN_STOP_REQUESTED}' AND s.created_at >= {since})"
+    )
+}
 
 /// Recheck the recorded chain in the transaction that takes the next step.
 /// A Stop is effective as soon as it is accepted, before the work has ended.
@@ -331,11 +343,17 @@ pub(super) fn resumption_stopped(
         // A message put back by a Stop runs again under the same id, and that
         // Stop, from before the turn there is now, is not one of it.
         let stopped: bool = conn.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')
+            &format!(
+                "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')
                  OR EXISTS (SELECT 1 FROM audit_events e JOIN turns t ON t.id = ?1
                             WHERE e.entity_kind = 'turn' AND e.entity_id = ?1
-                            AND e.event_kind = ?2 AND e.created_at >= t.created_at)",
-            params![turn.to_string(), TURN_STOP_REQUESTED],
+                            AND e.event_kind = ?2 AND e.created_at >= t.created_at)
+                 OR (?3 AND EXISTS (SELECT 1 FROM turns t JOIN threads h ON h.id = t.thread_id
+                                    WHERE t.id = ?1 AND {}))",
+                conversation_stopped_since("h.session_id", "t.created_at")
+            ),
+            // Only a helper's result is delivered this way.
+            params![turn.to_string(), TURN_STOP_REQUESTED, options.delivered],
             |row| row.get(0),
         )?;
         if stopped {
@@ -356,6 +374,34 @@ pub(super) fn resumption_stopped(
         }
     }
     Ok(false)
+}
+
+/// Whether `item` would go on with work that has been stopped. What Swage
+/// itself queued to carry work on goes with a Stop of the conversation, where
+/// a message somebody sent waits for the next.
+fn goes_on_with_stopped_work(
+    conn: &rusqlite::Connection,
+    item: &QueuedTurnInput,
+) -> rusqlite::Result<bool> {
+    if let Some(options) = &item.turn_options
+        && resumption_stopped(conn, options)?
+    {
+        return Ok(true);
+    }
+    if item.origin != crate::model::MessageOrigin::Delegation {
+        return Ok(false);
+    }
+    conn.query_row(
+        &format!("SELECT {}", conversation_stopped_since("?1", "?2")),
+        params![item.session_id.to_string(), item.created_at.to_rfc3339()],
+        |row| row.get(0),
+    )
+}
+
+/// Whether `item` holds a helper's result, which its conversation keeps even
+/// where nothing is to go on from it.
+fn holds_helper_result(options: Option<&crate::model::QueuedTurnOptions>) -> bool {
+    options.is_some_and(|options| options.delivered)
 }
 
 pub(super) fn session_queue(
@@ -777,11 +823,7 @@ impl TurnQueueStore for SqliteStorage {
             // views that show it.
             let mut waiting = Vec::with_capacity(queued.len());
             for item in queued {
-                let stopped = match &item.turn_options {
-                    Some(options) => resumption_stopped(&tx, options)?,
-                    None => false,
-                };
-                if !stopped {
+                if !goes_on_with_stopped_work(&tx, &item)? {
                     waiting.push(item);
                 }
             }
@@ -984,22 +1026,46 @@ impl TurnQueueStore for SqliteStorage {
             .await
     }
 
-    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+    async fn record_conversation_stopped(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let reason = reason.to_owned();
+        self.with_conn(move |conn| {
+            super::audit::insert_audit_event(
+                conn,
+                NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: Some(session_id),
+                    entity_kind: "session".into(),
+                    entity_id: session_id.to_string(),
+                    event_kind: TURN_STOP_REQUESTED.into(),
+                    summary: reason,
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .map(|_| ())
+        })
+        .await
+    }
+
+    async fn take_stopped_continuations(
+        &self,
+    ) -> Result<Vec<crate::model::StoppedContinuation>, StorageError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let waiting = {
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT {COLUMNS} FROM turn_queue WHERE turn_options IS NOT NULL"
+                    "SELECT {COLUMNS} FROM turn_queue
+                     WHERE turn_options IS NOT NULL OR origin = 'delegation' ORDER BY seq"
                 ))?;
                 let rows = stmt.query_map([], row_to_queued)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             let mut taken = Vec::new();
             for item in waiting {
-                let Some(options) = &item.turn_options else {
-                    continue;
-                };
-                if !resumption_stopped(&tx, options)? {
+                if !goes_on_with_stopped_work(&tx, &item)? {
                     continue;
                 }
                 // The chat's message was part of the stopped work, and is not
@@ -1016,7 +1082,35 @@ impl TurnQueueStore for SqliteStorage {
                     "DELETE FROM turn_queue WHERE id = ?1",
                     [item.id.to_string()],
                 )?;
-                taken.push((item.session_id, item.id));
+                let kept = if holds_helper_result(item.turn_options.as_ref()) {
+                    let agent_id = tx.query_row(
+                        "SELECT agent_id FROM threads WHERE id = ?1",
+                        [item.thread_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    Some(crate::sqlite::message::append_message_row(
+                        &tx,
+                        crate::model::AppendMessage {
+                            client_id: None,
+                            thread_id: item.thread_id,
+                            turn_id: None,
+                            role: Role::User,
+                            origin: item.origin,
+                            delivered: true,
+                            content: item.content,
+                            attachments: Vec::new(),
+                            agent_id,
+                        },
+                        crate::model::MessageHistory::Replay,
+                    )?)
+                } else {
+                    None
+                };
+                taken.push(crate::model::StoppedContinuation {
+                    session_id: item.session_id,
+                    queued_id: item.id,
+                    kept,
+                });
             }
             tx.commit()?;
             Ok(taken)
@@ -1054,6 +1148,13 @@ impl TurnQueueStore for SqliteStorage {
                 let source: crate::turn_input_account::QueuedInputSource = serde_json::from_str(&source)
                     .map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error)))?;
                 let Some(queue) = source.queue else { continue };
+                if holds_helper_result(queue.turn_options.as_ref()) {
+                    // Back in the queue it would start the work again. The
+                    // turn that was stopped keeps it instead.
+                    tx.execute("UPDATE messages SET transcript_only = 0 WHERE id = ?1", params![message_id])?;
+                    tx.execute("UPDATE turn_input_accounts SET outcome = 'admitted' WHERE message_id = ?1", params![message_id])?;
+                    continue;
+                }
                 let queued_id = source.queued_id.to_string();
                 tx.execute(
                     &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
@@ -1166,10 +1267,12 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
-    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+    async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT DISTINCT session_id FROM turn_queue ORDER BY session_id")?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT DISTINCT q.session_id FROM turn_queue q WHERE NOT {} ORDER BY q.session_id",
+                conversation_stopped_since("q.session_id", "q.created_at")
+            ))?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 parse_uuid(&id)
@@ -2409,7 +2512,7 @@ mod tests {
             vec!["first", "second"]
         );
         assert_eq!(
-            storage.sessions_with_queued_turn_inputs().await.unwrap(),
+            storage.sessions_with_queue_to_run().await.unwrap(),
             vec![session_id]
         );
 
@@ -2448,7 +2551,7 @@ mod tests {
         );
         assert!(
             storage
-                .sessions_with_queued_turn_inputs()
+                .sessions_with_queue_to_run()
                 .await
                 .unwrap()
                 .is_empty()

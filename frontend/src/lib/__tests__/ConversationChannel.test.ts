@@ -1119,11 +1119,23 @@ describe("ConversationChannel active helpers", () => {
 
   it("stops every helper and leaves the agent's own reply going", async () => {
     const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
-    component = mountChannel(storeWithHelpers());
+    const store = storeWithHelpers();
+    const streaming = createStreamingStore({ conversationStore: store });
+    void streaming.startTurn("How do they compare?");
+    component = mountChannel(store, streaming);
 
     flushSync(() => buttonWithText("Stop all")!.click());
-    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(2));
-    expect(stopSpy.mock.calls.map(([id]) => id).sort()).toEqual(["child-session-1", "child-session-2"]);
+    await vi.waitFor(() => expect(stopSpy.mock.calls.flat().sort()).toEqual(["child-session-1", "child-session-2"]));
+  });
+
+  it("stops the conversation's work as one where no reply is running", async () => {
+    const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
+    const store = storeWithHelpers();
+    component = mountChannel(store);
+
+    flushSync(() => buttonWithText("Stop all")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Stop all")).toBeDefined());
+    expect(stopSpy).toHaveBeenCalledExactlyOnceWith(store.activeConversation!.id);
   });
 
   it("says that a stop failed, but not for a helper that finished first", async () => {
@@ -1131,7 +1143,10 @@ describe("ConversationChannel active helpers", () => {
       if (id === "child-session-1") throw new ApiError(409, "conflict", "Nothing is running.");
       throw new Error("Swage could not be reached.");
     });
-    component = mountChannel(storeWithHelpers());
+    const store = storeWithHelpers();
+    const streaming = createStreamingStore({ conversationStore: store });
+    void streaming.startTurn("How do they compare?");
+    component = mountChannel(store, streaming);
 
     flushSync(() => buttonWithText("Stop all")!.click());
     const alert = await vi.waitFor(() => {

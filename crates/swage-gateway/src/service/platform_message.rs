@@ -135,6 +135,18 @@ async fn announce_recorded(
     Ok(view)
 }
 
+/// Tell the open views of a helper's result that its conversation kept
+/// without going on from it.
+pub(crate) async fn announce_kept_result(
+    state: &AppState,
+    session_id: Uuid,
+    recorded: swage_storage::model::Message,
+) {
+    if let Err(error) = announce_recorded(state, session_id, recorded).await {
+        tracing::warn!(%session_id, %error, "could not show a helper's result; the conversation has it when it is next opened");
+    }
+}
+
 /// Tell every client with the conversation open that a recorded message
 /// joined it. Delivery is best effort over the server-wide broadcast: a
 /// client with no connection open reads the row when it next loads the

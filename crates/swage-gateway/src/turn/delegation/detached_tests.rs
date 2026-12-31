@@ -1966,26 +1966,14 @@ async fn person_stop_cancels_active_helpers_and_suppresses_auto_wake_until_next_
         1,
         "person Stop must prevent cancelled helper from waking a new turn"
     );
-    assert!(
-        fixture
-            .state
-            .active_helpers
-            .is_person_stopped(fixture.session_id)
-    );
 
-    // Sending a new person message clears the person-stop guard.
+    // The person's next message is answered as ever.
     let next = fixture.start_turn("Resume work");
     tokio::time::timeout(HANG_BOUND, next)
         .await
         .expect("next user turn completes")
         .unwrap()
         .unwrap();
-    assert!(
-        !fixture
-            .state
-            .active_helpers
-            .is_person_stopped(fixture.session_id)
-    );
 }
 
 /// When more helpers are launched than the per-session concurrency limit,

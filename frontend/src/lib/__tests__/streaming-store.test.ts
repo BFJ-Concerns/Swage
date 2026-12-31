@@ -62,6 +62,20 @@ function createMockConversationStore() {
   };
 }
 
+function activeHelper() {
+  return {
+    delegate_message_id: "del-1",
+    child_session_id: "child-session-1",
+    child_thread_id: "child-thread-1",
+    child_turn_id: "child-turn-1",
+    target_agent_id: "researcher",
+    target_agent_display_name: "Researcher",
+    child_name: "scout",
+    task_preview: "Compare API designs",
+    started_at: "2026-12-30T17:00:00Z",
+  };
+}
+
 function createMockConnectionStore() {
   return {
     sendMessage: vi.fn(),
@@ -1107,6 +1121,18 @@ describe("cancelTurn", () => {
 
     expect(store.isStreaming).toBe(true);
     expect(store.turnError).toBeNull();
+  });
+
+  it("stops helpers that work on after the reply has ended", async () => {
+    const stopTurn = vi.fn(async () => {});
+    const conv = createMockConversationStore();
+    const activeConversation = { ...conv.activeConversation, active_helpers: [activeHelper()] };
+    const store = createStreamingStore({ conversationStore: { ...conv, activeConversation }, stopTurn });
+
+    await store.cancelTurn();
+
+    expect(stopTurn).toHaveBeenCalledExactlyOnceWith("test-conversation");
+    expect(store.isStreaming).toBe(false);
   });
 
   it("stops nothing when no turn is running", async () => {

@@ -4248,6 +4248,15 @@ pub struct DrainedTurnQueue {
     pub inputs: Vec<QueuedTurnInput>,
 }
 
+/// What a queue held that would have gone on with work since stopped.
+#[derive(Debug)]
+pub struct StoppedContinuation {
+    pub session_id: Uuid,
+    pub queued_id: Uuid,
+    /// The helper's result it held, as its conversation now keeps it.
+    pub kept: Option<Message>,
+}
+
 /// What a cancelled admission returned to the conversation's queue.
 pub struct RestoredTurnQueue {
     pub session_id: Uuid,

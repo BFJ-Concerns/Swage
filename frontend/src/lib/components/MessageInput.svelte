@@ -27,6 +27,7 @@
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { hasSkillCommand, slashContext } from "../slash-names";
   import { unscopedWebActions, type WebActions } from "../web-actions";
+  import { ApiError } from "../api/error";
   import CopyMessage from "./CopyMessage.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
@@ -71,6 +72,8 @@
      * branch set aside. What is written stays in hand and can be changed.
      */
     closed?: string | null;
+    /** Whether helpers of this conversation are at work, with a reply running or not. */
+    helpersAtWork?: boolean;
   }
 
   let {
@@ -101,6 +104,7 @@
     sessionEffort = null,
     openChannel = openSharedWorkSurfaceChannel,
     closed = null,
+    helpersAtWork = false,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -129,7 +133,13 @@
   // A reply that is stopping needs no second Stop. A message sent since,
   // which has not gone yet, still has one way back, and it is this button.
   const unsentToTakeBack = $derived(awaitingConnection || Boolean(stream?.savingSend));
-  const stopping = $derived((stream?.stopRequested ?? false) && !unsentToTakeBack);
+  let stopSent = $state(false);
+  const stopping = $derived((stopSent || (stream?.stopRequested ?? false)) && !unsentToTakeBack);
+  const stopTitle = $derived.by(() => {
+    if (isStreamingHere && !stream?.stopRequested) return "Stop this turn";
+    if (unsentToTakeBack || !helpersAtWork) return "Take back what has not been sent";
+    return "Stop the helpers at work";
+  });
 
   // A session this composer is creating: until the creation settles, what
   // is written stays the unstarted session's, whichever session comes into
@@ -700,20 +710,25 @@
     modelConversationModel = conversationModel;
   });
 
-  // Why the last Stop did not reach the turn. The turn keeps running, so this
-  // is a notice beside the control, never the turn's own failure; it clears
-  // once nothing is running here.
+  // Why the last Stop did not reach the work. That goes on, so this is a
+  // notice beside the control, never the turn's own failure; it clears once
+  // nothing is running here.
   let stopError = $state<string | null>(null);
   $effect(() => {
-    if (!isStreamingHere) stopError = null;
+    if (!isStreamingHere && !helpersAtWork) stopError = null;
   });
 
   async function stop(): Promise<void> {
     stopError = null;
+    stopSent = !isStreamingHere;
     try {
       await store!.cancelTurn();
     } catch (error) {
-      stopError = error instanceof Error ? error.message : "Stop did not reach the turn.";
+      // Helpers that have just finished leave nothing to stop.
+      if (!isStreamingHere && error instanceof ApiError && error.status === 409) return;
+      stopError = error instanceof Error ? error.message : "Try again.";
+    } finally {
+      stopSent = false;
     }
   }
 
@@ -1025,7 +1040,7 @@
     {#if effortError}<p class="feedback bad" role="alert">Could not change effort: {effortError}</p>{/if}
     {#if stream?.sendError}<p class="feedback bad" role="alert">{stream.sendError}</p>{/if}
     {#if stopError}
-      <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
+      <p class="feedback bad" role="alert">Stop did not reach {isStreamingHere ? "the turn" : "the helpers"}: {stopError}</p>
     {/if}
     {#if refusal && refusal.sessionId === sessionId && refusal.threadId === threadId}
       <div class="feedback bad model-guidance configuration-error">
@@ -1140,8 +1155,8 @@
         </label>
       {/if}
       <span class="actions">
-        {#if isStreamingHere || stream?.savingSend || awaitingConnection}
-          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={isStreamingHere && !stream?.stopRequested ? "Stop this turn" : "Take back what has not been sent"}>
+        {#if isStreamingHere || stream?.savingSend || awaitingConnection || helpersAtWork}
+          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={stopTitle}>
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
         {/if}

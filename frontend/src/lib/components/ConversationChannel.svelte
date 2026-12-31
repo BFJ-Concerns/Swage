@@ -233,12 +233,20 @@
     onNavigate(conversationPath(childSessionId));
   }
 
-  // Each helper is stopped as its own conversation would be, so the agent's
-  // reply and its other work go on.
-  async function stopHelpers(childSessionIds: string[]): Promise<void> {
+  // While the agent replies, each helper is stopped as its own conversation
+  // would be, so the reply goes on. With no reply running, the helpers are all
+  // there is to stop, and the conversation's own Stop also holds back an
+  // answer that is just coming in.
+  function stopEveryHelper(): Promise<void> {
+    const helpers = activeHelpers.map((helper) => helper.child_session_id);
+    return stopHelpers(helpers, activeConversation && !activeStream?.isStreaming ? [activeConversation.id] : helpers);
+  }
+
+  // Stop the helpers `childSessionIds` by stopping the conversations `through`.
+  async function stopHelpers(childSessionIds: string[], through = childSessionIds): Promise<void> {
     helperStopError = null;
     stoppingHelpers = { ...stoppingHelpers, ...Object.fromEntries(childSessionIds.map((id) => [id, true])) };
-    const outcomes = await Promise.allSettled(childSessionIds.map(async (id) => {
+    const outcomes = await Promise.allSettled(through.map(async (id) => {
       try {
         await stopConversationTurn(id);
       } catch (error) {
@@ -246,7 +254,7 @@
         if (!(error instanceof ApiError && error.status === 409)) throw error;
       } finally {
         const next = { ...stoppingHelpers };
-        delete next[id];
+        for (const stopped of through === childSessionIds ? [id] : childSessionIds) delete next[stopped];
         stoppingHelpers = next;
       }
     }));
@@ -651,7 +659,7 @@
               type="button"
               class="btn small quiet"
               disabled={stoppingAll}
-              onclick={() => stopHelpers(activeHelpers.map((helper) => helper.child_session_id))}
+              onclick={stopEveryHelper}
             >
               <Icon name="stop" /><span>{stoppingAll ? "Stopping…" : "Stop all"}</span>
             </button>
@@ -697,7 +705,7 @@
       </p>
     {/if}
     {#if composerShown}
-      <MessageInput {actions} {busySend} connected={connectionStore.status === "connected"} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {inheritedModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <MessageInput {actions} {busySend} connected={connectionStore.status === "connected"} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {inheritedModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} helpersAtWork={activeHelpers.length > 0} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

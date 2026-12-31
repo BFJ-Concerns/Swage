@@ -867,11 +867,26 @@ pub trait TurnQueueStore: Send + Sync {
         options: &crate::model::QueuedTurnOptions,
     ) -> Result<bool, StorageError>;
 
-    /// Take out of every queue the inputs that would go on with work since
-    /// stopped, and return the conversation and id of each.
-    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError>;
+    /// Record that the person stopped a conversation, whether or not a turn
+    /// was running in it. No helper sent off before this starts it again, and
+    /// what waits in its queue waits for the next message, also after a
+    /// restart.
+    async fn record_conversation_stopped(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError>;
 
-    /// Cancel a turn before admission and restore the inputs it took.
+    /// Take out of every queue the inputs that would go on with work since
+    /// stopped. A helper's result among them is kept in its conversation, in
+    /// the same write.
+    async fn take_stopped_continuations(
+        &self,
+    ) -> Result<Vec<crate::model::StoppedContinuation>, StorageError>;
+
+    /// Cancel a turn before admission and restore the inputs it took. A
+    /// helper's result is not put back, which would start the stopped work
+    /// again: the cancelled turn keeps it.
     ///
     /// A separately submitted request keeps its reserved ID in the queue.
     /// Its provisional turn is removed so the next drain can use that ID.
@@ -926,8 +941,10 @@ pub trait TurnQueueStore: Send + Sync {
                 .collect(),
         ))
     }
-    /// Every session with something queued.
-    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError>;
+    /// Every session with something queued that is to run now: not one where
+    /// all of it was there when the person stopped the conversation, which
+    /// waits for their next message.
+    async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError>;
 }
 
 #[async_trait]
@@ -4523,7 +4540,12 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+        async fn record_conversation_stopped(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn take_stopped_continuations(
+            &self,
+        ) -> Result<Vec<crate::model::StoppedContinuation>, StorageError> {
             unimplemented!()
         }
         async fn queued_api_request(
@@ -4551,7 +4573,7 @@ mod tests {
         ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
             unimplemented!()
         }
-        async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+        async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
     }

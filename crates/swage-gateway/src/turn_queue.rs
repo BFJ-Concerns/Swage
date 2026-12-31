@@ -233,7 +233,7 @@ async fn interrupt_and_send(
         })
         .await?;
     for helper in &helpers {
-        crate::turn::stop_turn(state, *helper, None, crate::turn::STOPPED_BY_PERSON.into()).await;
+        crate::turn::stop_helper_turn(state, helper, crate::turn::STOPPED_BY_PERSON.into()).await;
     }
     if !helpers.is_empty() {
         crate::turn::announce_active_helpers(state, session_id);
@@ -543,13 +543,6 @@ async fn drain_claimed(
         .unwrap_or(MessageOrigin::User);
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
-    let has_person_input = batch
-        .inputs
-        .iter()
-        .any(|input| input.origin == MessageOrigin::User);
-    if has_person_input {
-        state.active_helpers.clear_person_stop(session_id);
-    }
     let request = batch.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
@@ -827,13 +820,19 @@ async fn targets_for_input(
 }
 
 /// Take out of the queues what would go on with work the person has stopped,
-/// and out of the views that show it waiting.
+/// and out of the views that show it waiting. A helper's result among it is
+/// shown where its conversation now keeps it.
 pub(crate) async fn drop_stopped_continuations(
     state: &AppState,
 ) -> Result<(), swage_core::StorageError> {
     let mut dropped: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
-    for (session_id, queued_id) in state.storage.take_stopped_continuations().await? {
-        dropped.entry(session_id).or_default().push(queued_id);
+    let mut kept = Vec::new();
+    for taken in state.storage.take_stopped_continuations().await? {
+        dropped
+            .entry(taken.session_id)
+            .or_default()
+            .push(taken.queued_id);
+        kept.extend(taken.kept.map(|message| (taken.session_id, message)));
     }
     for (session_id, message_ids) in dropped {
         state
@@ -845,6 +844,9 @@ pub(crate) async fn drop_stopped_continuations(
                 },
             )
             .await;
+    }
+    for (session_id, message) in kept {
+        crate::service::announce_kept_result(state, session_id, message).await;
     }
     Ok(())
 }
@@ -919,9 +921,10 @@ pub(crate) async fn keep_origins(
 }
 
 /// After a restart: every session with a queue and no live turn runs its
-/// queue, once the orphaned turns have been settled.
+/// queue, once the orphaned turns have been settled. One the person stopped
+/// waits for their next message, as it did before.
 pub async fn drain_queues_at_startup(state: &AppState) -> Result<usize, GatewayError> {
-    let sessions = state.storage.sessions_with_queued_turn_inputs().await?;
+    let sessions = state.storage.sessions_with_queue_to_run().await?;
     let count = sessions.len();
     for session_id in sessions {
         spawn_drain(state.clone(), session_id);

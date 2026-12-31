@@ -151,9 +151,11 @@ async fn finish_handoff(
             .session(session_id)
             .is_stopping(owner_turn_id)
             .await;
-    // Non-interactive turns (schedules, workflow workers, delegated children)
-    // and cancelled turns must not leave orphaned sub-helpers running behind
-    // an already-ended turn.
+    // Turns that give one answer (schedules, workflow workers, delegated
+    // children) and stopped turns leave no helpers at work behind them.
+    let answers_a_schedule = recorded
+        .as_ref()
+        .is_some_and(|turn| turn.attribution.automation_owned);
     let session_is_direct = state
         .storage
         .get_session(session_id)
@@ -161,7 +163,9 @@ async fn finish_handoff(
         .ok()
         .flatten()
         .is_some_and(|session| matches!(session.origin, swage_storage::SessionOrigin::Direct));
-    if (stopped || !session_is_direct) && state.active_helpers.cancel_for_turn(owner_turn_id) > 0 {
+    if (stopped || !session_is_direct || answers_a_schedule)
+        && state.active_helpers.cancel_for_turn(owner_turn_id) > 0
+    {
         super::announce_active_helpers(state, session_id);
     }
     // Whatever ended while this turn held the conversation was left to it.

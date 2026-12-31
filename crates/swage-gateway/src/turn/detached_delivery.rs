@@ -330,7 +330,6 @@ async fn deliver_waiting(
             return Ok(());
         }
         let rests_stopped = stopped
-            || state.active_helpers.is_person_stopped(session_id)
             || turns
                 .last()
                 .is_some_and(|turn| turn.state == swage_storage::TurnState::Cancelled);
@@ -426,7 +425,7 @@ const MOST_FAILED_ATTEMPTS: u32 = 5;
 
 /// Start the conversation again with a helper's result, as the turn that sent
 /// the helper would have gone on. Says whether it did: not where that turn's
-/// work was stopped, or its record is gone.
+/// work is not to go on ([`leads_on`]), or was stopped, or its record is gone.
 async fn start_with(
     state: &AppState,
     session_id: Uuid,
@@ -435,11 +434,11 @@ async fn start_with(
     blocked: bool,
     holding_turn: Option<Uuid>,
 ) -> Result<bool, GatewayError> {
-    let Some(sent_by) = sent_by(state, result).await? else {
+    let Some(sent_by) = sent_by(state, result).await?.filter(leads_on) else {
         return Ok(false);
     };
     let Some(input) =
-        crate::resumption::with_helper_result(state, session_id, sent_by, content.to_owned())
+        crate::resumption::with_helper_result(state, session_id, sent_by.id, content.to_owned())
             .await?
     else {
         return Ok(false);
@@ -470,18 +469,38 @@ async fn start_with(
 async fn sent_by(
     state: &AppState,
     result: &swage_storage::model::AgentMessage,
-) -> Result<Option<Uuid>, GatewayError> {
+) -> Result<Option<swage_storage::Turn>, GatewayError> {
     let Some(child) = result.payload["child_turn_id"]
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
     else {
         return Ok(None);
     };
-    Ok(state
+    let sender = state
         .storage
         .get_turn(child)
         .await?
-        .and_then(|turn| turn.parent_turn_id))
+        .and_then(|turn| turn.parent_turn_id);
+    match sender {
+        Some(sender) => Ok(state.storage.get_turn(sender).await?),
+        None => Ok(None),
+    }
+}
+
+/// Whether a helper's result may start its conversation again after `sender`,
+/// the turn that sent it. A schedule's turn gave the one answer its run has.
+/// One that ended because nobody answered its question was given up, where one
+/// that Swage closed on goes on.
+fn leads_on(sender: &swage_storage::Turn) -> bool {
+    use crate::shutdown::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON};
+    let closed_on = || {
+        matches!(
+            sender.failure_message.as_deref(),
+            Some(TURN_SHUTDOWN_REASON | TURN_RECOVERY_REASON)
+        )
+    };
+    !sender.attribution.automation_owned
+        && (sender.state != swage_storage::TurnState::Interrupted || closed_on())
 }
 
 /// Deliver the results that waited while Swage was closed, those of the

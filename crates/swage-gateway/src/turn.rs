@@ -2483,11 +2483,6 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
-    // A person sending a message resumes automatic helper follow-ups if an
-    // earlier Stop had paused them.
-    if origin == swage_storage::MessageOrigin::User {
-        state.active_helpers.clear_person_stop(session_id);
-    }
     // A new task for a worker, a channel or a schedule must not inherit a
     // person's correction. A plugin that admits messages at turn opening
     // also needs that boundary for vetoes, rewrites and their audit.
@@ -2987,7 +2982,9 @@ pub(crate) struct Stopped {
 
 /// Cancel the active turn for a session, and the helpers working beside it,
 /// and name them. `reason` says who stopped them, and is what each question
-/// they were waiting on is settled with.
+/// they were waiting on is settled with. The Stop is kept with the
+/// conversation, so none of that work starts it again, after a restart
+/// neither.
 ///
 /// Returns an error if there is nothing running to cancel.
 pub(crate) async fn cancel_turn_for(
@@ -2997,17 +2994,47 @@ pub(crate) async fn cancel_turn_for(
 ) -> Result<Stopped, GatewayError> {
     let state = state.clone();
     let stopped = tokio::spawn(async move {
-        let helpers = state.active_helpers.cancel_for_session(session_id);
-        for child_session in &helpers {
-            let _ = stop_turn(&state, *child_session, None, reason.clone()).await;
+        // Kept first, so a result that comes from here on starts nothing.
+        if let Err(error) = state
+            .storage
+            .record_conversation_stopped(session_id, &reason)
+            .await
+        {
+            tracing::warn!(%error, %session_id, "could not record that the conversation was stopped");
+        }
+        // The turn can make no further request by the time its helpers end,
+        // or it would be asked again for what the Stop did to them.
+        let mut helpers = Vec::new();
+        let turn = state
+            .turn_ownership
+            .session(session_id)
+            .stop_only(None, reason.clone(), async |turn_id| {
+                record_questions_stopped(&state, turn_id, &reason).await;
+                helpers = state.active_helpers.stop_for_session(session_id);
+            })
+            .await;
+        if turn.is_none() {
+            helpers = state.active_helpers.stop_for_session(session_id);
+        }
+        for helper in &helpers {
+            stop_helper_turn(&state, helper, reason.clone()).await;
         }
         if !helpers.is_empty() {
             announce_active_helpers(&state, session_id);
         }
-        let turn = stop_turn(&state, session_id, None, reason).await;
-        if let Some(turn_id) = turn {
-            crate::resumption::stop_what_follows(&state, turn_id, None).await;
+        match turn {
+            Some(turn_id) => crate::resumption::stop_what_follows(&state, turn_id, None).await,
+            None => {
+                if let Err(error) = crate::turn_queue::drop_stopped_continuations(&state).await {
+                    // The queue leaves it out when it is next taken from.
+                    tracing::warn!(%error, %session_id, "what waited to go on from stopped work could not be taken from the queue");
+                }
+            }
         }
+        let helpers = helpers
+            .into_iter()
+            .map(|helper| helper.child_session_id)
+            .collect();
         Stopped { turn, helpers }
     })
     .await
@@ -3018,6 +3045,19 @@ pub(crate) async fn cancel_turn_for(
         )));
     }
     Ok(stopped)
+}
+
+/// Stop the task `helper` was sent, and what goes on from it. Nothing else its
+/// conversation may be running by now is touched.
+pub(crate) async fn stop_helper_turn(
+    state: &AppState,
+    helper: &ActiveHelperSnapshot,
+    reason: std::borrow::Cow<'static, str>,
+) {
+    let task = Some(helper.child_turn_id);
+    if let Some(stopped) = stop_turn(state, helper.child_session_id, task, reason).await {
+        crate::resumption::stop_what_follows(state, stopped, None).await;
+    }
 }
 
 /// Stop the turn running in a session, where it is `only` or no turn is

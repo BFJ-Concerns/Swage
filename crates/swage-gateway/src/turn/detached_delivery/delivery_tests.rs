@@ -526,7 +526,7 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
 async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child() {
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
-    use swage_storage::store::AgentMessageStore;
+    use swage_storage::store::{AgentMessageStore, TurnQueueStore};
 
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -683,7 +683,10 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     // On an idle direct conversation, an arriving result queues a wake-up
     // turn rather than standing orphaned without waking the agent. On a
     // person-stopped session, it records a passive notice without waking.
-    state.active_helpers.cancel_for_session(parent_session);
+    storage
+        .record_conversation_stopped(parent_session, "The person stopped it.")
+        .await
+        .unwrap();
     end(after_turn).await;
     result_of((after_thread, after_turn), "After answer.").await;
     deliver_on_arrival(&state, parent_thread).await.unwrap();

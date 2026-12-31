@@ -171,6 +171,21 @@ impl SessionTurns {
         }
     }
 
+    /// Claim this session as `claim` does, once the turn holding it has let it
+    /// go; `None` where `cancel` fires first.
+    pub async fn claim_when_free(&self, cancel: &CancellationToken) -> Option<TurnClaim> {
+        loop {
+            if let Some(claim) = self.claim().await {
+                return Some(claim);
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
     /// The turn holding this session, running or delivering its ending.
     pub async fn holder(&self) -> Option<Uuid> {
         match &*self.slot.lock().await {

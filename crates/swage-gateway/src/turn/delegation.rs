@@ -1343,7 +1343,11 @@ pub(crate) async fn track_delegated_session(
                 Ok(swage_agent::ChildStart { child, registered }) => {
                     let session_id = child.child_session_id;
                     let turn_id = child.child_turn_id;
-                    let owner = match state.turn_ownership.session(session_id).claim().await {
+                    // A named child can be sent its next task before its last
+                    // one has let the conversation go. It begins once it holds
+                    // that, so a Stop and an open view both reach it.
+                    let holding = state.turn_ownership.session(session_id);
+                    let owner = match holding.claim_when_free(&token).await {
                         Some(claim) => {
                             let owner = claim.start_delegated(turn_id, token, withdrawal, stopped);
                             let opening = ServerEvent::TurnStarted {
@@ -1358,10 +1362,8 @@ pub(crate) async fn track_delegated_session(
                             .await;
                             Some(owner)
                         }
-                        None => {
-                            tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
-                            None
-                        }
+                        // Cancelled as it waited, so it ends without starting.
+                        None => None,
                     };
                     state.child_turn_ends.watch(turn_id);
                     let costs = crate::completion_record::turn_cost::TurnCosts::watch(state, turn_id);

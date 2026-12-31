@@ -824,6 +824,16 @@ impl InMemoryDb {
         msgs
     }
 
+    /// Whether the conversation was stopped at or after `since`.
+    fn stopped_since(&self, session_id: Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
+        self.audit_events.iter().any(|event| {
+            event.entity_kind == "session"
+                && event.entity_id == session_id.to_string()
+                && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= since
+        })
+    }
+
     fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
         let mut queued: Vec<_> = self
             .turn_queue
@@ -6526,8 +6536,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     && stops.contains(&event.event_kind.as_str())
             })
         };
+        let conversation_stopped = |id: &Uuid| {
+            let Some(turn) = db.turns.get(id) else {
+                return false;
+            };
+            let conversation = db
+                .threads
+                .get(&turn.thread_id)
+                .map(|thread| thread.session_id);
+            conversation.is_some_and(|session| db.stopped_since(session, turn.created_at))
+        };
         let turns = options.resume_turns.iter().any(|id| {
             asked("turn", *id, &[swage_storage::TURN_STOP_REQUESTED])
+                || (options.delivered && conversation_stopped(id))
                 || db
                     .turns
                     .get(id)
@@ -6544,7 +6565,31 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(turns || runs)
     }
 
-    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+    async fn record_conversation_stopped(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        self.db
+            .lock()
+            .await
+            .audit_events
+            .push(swage_storage::AuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(session_id),
+                entity_kind: "session".into(),
+                entity_id: session_id.to_string(),
+                event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
+                summary: reason.to_owned(),
+                metadata: serde_json::json!({}),
+                created_at: chrono::Utc::now(),
+            });
+        Ok(())
+    }
+
+    async fn take_stopped_continuations(
+        &self,
+    ) -> Result<Vec<swage_storage::model::StoppedContinuation>, StorageError> {
         let waiting = self.db.lock().await.turn_queue.clone();
         let mut taken = Vec::new();
         for item in waiting {
@@ -6556,7 +6601,26 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     .await
                     .turn_queue
                     .retain(|queued| queued.id != item.id);
-                taken.push((item.session_id, item.id));
+                let kept = if options.delivered {
+                    let row = swage_storage::fixtures::append_message(
+                        item.thread_id,
+                        Role::User,
+                        item.content.clone(),
+                    );
+                    let row = AppendMessage {
+                        origin: item.origin,
+                        delivered: true,
+                        ..row
+                    };
+                    Some(swage_storage::MessageStore::append_message(self, row).await?)
+                } else {
+                    None
+                };
+                taken.push(swage_storage::model::StoppedContinuation {
+                    session_id: item.session_id,
+                    queued_id: item.id,
+                    kept,
+                });
             }
         }
         Ok(taken)
@@ -6698,11 +6762,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }))
     }
 
-    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+    async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
         let db = self.db.lock().await;
         let mut sessions: Vec<Uuid> = db
             .turn_queue
             .iter()
+            .filter(|queued| !db.stopped_since(queued.session_id, queued.created_at))
             .map(|queued| queued.session_id)
             .collect();
         sessions.sort();

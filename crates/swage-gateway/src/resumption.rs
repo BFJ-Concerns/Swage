@@ -393,6 +393,16 @@ pub(crate) async fn with_helper_result(
     sent_by: Uuid,
     result: String,
 ) -> Result<Option<NewQueuedTurnInput>, GatewayError> {
+    // The main thread did not send for it, so an abandoned branch keeps its
+    // own helpers' results.
+    let storage = state.storage.as_ref();
+    let Some(sender) = storage.get_turn(sent_by).await? else {
+        return Ok(None);
+    };
+    let sent_from = ThreadStore::get(storage, sender.thread_id).await?;
+    if sent_from.is_none_or(|thread| thread.state == ThreadState::Abandoned) {
+        return Ok(None);
+    }
     let Some(mut going_on) = going_on(state, conversation, Some(sent_by), &[], None).await? else {
         return Ok(None);
     };

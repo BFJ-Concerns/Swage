@@ -4050,9 +4050,12 @@ The conversation shows the helpers at work above the message box, each with a
 link to its own conversation and a **Stop** of its own. **Stop all** ends every
 helper there, and the agent's reply goes on. The conversation's own
 **Stop** ends its helpers too, even when only they are running, and the agent is
-not started again until you write. **Interrupt and send** ends the helpers that
+not started again until you write, also where Swage has been closed and opened
+since. **Interrupt and send** ends the helpers that
 the interrupted turn sent; any sent earlier work on. Giving the conversation
-narrower permissions ends them all. If the agent's last five attempts with
+narrower permissions ends them all. A turn that ended because a question of its
+went unanswered takes its helpers with it, and they do not start it again. If
+the agent's last five attempts with
 helpers all failed, it is not started again either, and the conversation says so.
 
 A helper that was at work when Swage closed does not go on. When Swage opens

@@ -4354,14 +4354,29 @@ A result has no deadline, and leaves the mailbox in the write that uses it:
   (`resumption::with_helper_result`): its limits, attendance and destinations.
   Queued input for the thread goes first. It is only recorded
   (`append_helper_result`) where the last turn or the sending one was stopped,
-  the helper itself was, or the last `MOST_FAILED_ATTEMPTS` turns that sent
-  helpers had nothing but failures back.
+  the helper itself was, the conversation was after the sending turn began, the
+  sending turn was a schedule's or was given up on an unanswered question
+  (`leads_on`), its branch was abandoned, or the last `MOST_FAILED_ATTEMPTS`
+  turns that sent helpers had nothing but failures back.
 - **The turn answers to a caller** (a schedule, a workflow, a delegating agent):
   `PendingTurnHelpers` holds it open until its helpers end. An installed program
   is then handed their results as the next prompt of its conversation.
 - **Swage was closed.** Startup writes the result of each helper that has none
-  (`shutdown.rs`, `answer_for_helpers`) and then delivers all that wait
+  (`shutdown.rs`, `answer_for_helpers`), from the child turn its delegation
+  names (`_turn_id`), and then delivers all that wait
   (`deliver_waiting_at_startup`).
+
+A result that a `MessageReceive` hook blocks travels the same way: the agent is
+given why it was kept from it instead (`as_given`), and the write that records
+that takes the result out of the mailbox as failed.
+
+A Stop of a conversation is an audit event of the session, `stop_requested`,
+written before anything is stopped (`record_conversation_stopped`), so it holds
+over a restart. What the queue holds from before it does not run by itself
+(`sessions_with_queue_to_run`): work that would go on from what was stopped is
+taken out, a helper's result among it recorded in its thread
+(`take_stopped_continuations`), and the person's own messages wait for their
+next one.
 
 ### External
 

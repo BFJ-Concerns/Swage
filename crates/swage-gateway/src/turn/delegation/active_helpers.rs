@@ -8,7 +8,7 @@
 //!   that conversation and prevent stopped helpers from waking a new turn;
 //! - open conversation views can show which helpers are currently running.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -120,9 +120,6 @@ struct State {
     /// Per-parent-session concurrency semaphores. Separate per parent session
     /// so nested helpers never deadlock against their parent's permit.
     semaphores: HashMap<Uuid, Arc<Semaphore>>,
-    /// Sessions where the person pressed Stop: results from helpers do not
-    /// auto-start a new turn until the person writes again.
-    person_stopped_sessions: HashSet<Uuid>,
     /// `delegate_message_id`s explicitly stopped via `delegate_stop`.
     agent_stopped_helpers: Vec<Uuid>,
     /// Waits in progress, by the thread whose helpers they are for.
@@ -149,7 +146,6 @@ impl ActiveHelpers {
             state: Mutex::new(State {
                 helpers: HashMap::new(),
                 semaphores: HashMap::new(),
-                person_stopped_sessions: HashSet::new(),
                 agent_stopped_helpers: Vec::new(),
                 waiting: HashMap::new(),
                 max_concurrent_per_session: max_concurrent_per_session.max(1),
@@ -286,24 +282,20 @@ impl ActiveHelpers {
             .any(|helper| helper.parent_turn_id == parent_turn_id)
     }
 
-    /// Cancel every active helper owned by `parent_session_id` (when the person
-    /// presses Stop on that conversation) and suppress auto-wake turns until
-    /// the person writes again. Returns the child session IDs that were stopped.
-    pub(crate) fn cancel_for_session(&self, parent_session_id: Uuid) -> Vec<Uuid> {
-        self.lock()
-            .person_stopped_sessions
-            .insert(parent_session_id);
-        self.stopped_by_person(|helper| helper.parent_session_id == parent_session_id)
+    /// Stop every helper of `parent_session_id`, as that conversation is
+    /// stopped, and return them.
+    pub(crate) fn stop_for_session(&self, parent_session_id: Uuid) -> Vec<ActiveHelperSnapshot> {
+        self.stop_each(|helper| helper.parent_session_id == parent_session_id)
     }
 
     /// Stop the helpers that the turn `parent_turn_id` sent, as the person
-    /// interrupts it, and name their sessions. Those that earlier turns of the
+    /// interrupts it, and return them. Those that earlier turns of the
     /// conversation sent work on, and may start it again.
-    pub(crate) fn stop_with_turn(&self, parent_turn_id: Uuid) -> Vec<Uuid> {
-        self.stopped_by_person(|helper| helper.parent_turn_id == parent_turn_id)
+    pub(crate) fn stop_with_turn(&self, parent_turn_id: Uuid) -> Vec<ActiveHelperSnapshot> {
+        self.stop_each(|helper| helper.parent_turn_id == parent_turn_id)
     }
 
-    fn stopped_by_person(&self, which: impl Fn(&ActiveHelper) -> bool) -> Vec<Uuid> {
+    fn stop_each(&self, which: impl Fn(&ActiveHelper) -> bool) -> Vec<ActiveHelperSnapshot> {
         let targets: Vec<ActiveHelper> = self
             .lock()
             .helpers
@@ -315,10 +307,7 @@ impl ActiveHelpers {
             helper.stopped_token.cancel();
             helper.cancel_token.cancel();
         }
-        targets
-            .into_iter()
-            .map(|helper| helper.child_session_id)
-            .collect()
+        targets.iter().map(ActiveHelperSnapshot::from).collect()
     }
 
     /// Stop every helper of `parent_session_id` as a change to that session's
@@ -343,18 +332,9 @@ impl ActiveHelpers {
         helpers.len()
     }
 
-    /// Clear person-stop wake suppression when the person starts a new turn.
-    pub(crate) fn clear_person_stop(&self, session_id: Uuid) {
-        self.lock().person_stopped_sessions.remove(&session_id);
-    }
-
-    /// Whether the person stopped this session and has not written since.
-    pub(crate) fn is_person_stopped(&self, session_id: Uuid) -> bool {
-        self.lock().person_stopped_sessions.contains(&session_id)
-    }
-
-    /// Cancel every active helper launched by `parent_turn_id` (for a
-    /// non-interactive turn ending abnormally or cancelled).
+    /// Cancel every active helper launched by `parent_turn_id`, which ended
+    /// without waiting for them. That is not a Stop of them by itself; where
+    /// the turn was stopped they are marked so already.
     pub(crate) fn cancel_for_turn(&self, parent_turn_id: Uuid) -> usize {
         let tokens: Vec<CancellationToken> = self
             .lock()
