@@ -58,6 +58,13 @@
 //! looked for on that one board, so an id from another run's board is
 //! refused and never opened.
 //!
+//! A board call made with `for_person`, a read as much as a post, is refused
+//! for a run that is the caller's own work, unless the calling conversation
+//! started that run: a run that a conversation around the caller's started
+//! (`STARTED_AROUND_THIS_CONVERSATION`), or one the caller works in, on whose
+//! board a worker has only its own place. Each tool says so to an agent that
+//! can make such a call.
+//!
 //! # What the results have to carry
 //!
 //! The text names these fields, so a result that lacks one leaves the model
@@ -126,8 +133,11 @@
 //! - **A board's listing** (`view` `discussions` alone): `run_id`, `ended`
 //!   (whether the run has), `reading_as` (the address of the member the call
 //!   reads as: the calling worker's, or the person's with `for_person`),
-//!   `members`, each with `address`, `responsibility` and `kind` (`person`,
-//!   `script` or `worker`), `latest_post_seq` (the highest `seq` on the
+//!   `members`, each with `address`, `responsibility`, `kind` (`person`,
+//!   `script` or `worker`), `available` (false for a worker that has left)
+//!   and, for a worker that could not post on the board if it were given a
+//!   turn as the listing is made, `cannot_post` true, which is otherwise left
+//!   out, `latest_post_seq` (the highest `seq` on the
 //!   board, 0 on an empty one) and `discussions`, the one posted to latest
 //!   first, each with `discussion_id`, `title`, `opened_by`, `opened_at`,
 //!   `post_count`, `last_post_seq`, `last_post_at`, `last_post_by`,
@@ -156,7 +166,14 @@
 //!   shown its beginning or its size alone), `turn_failed` (the turn that
 //!   carried it failed or was stopped) or `missed`, with `missed_because`.
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
-//!   member answers.
+//!   member answers, and `cannot_answer` true where it has not answered and
+//!   could not post if it were given a turn as the list is made, which is
+//!   otherwise left out. Neither that field nor the listing's `cannot_post`
+//!   is kept: each goes by what the worker may do at the moment of the call,
+//!   so a later call can say otherwise. The text therefore promises no more
+//!   than that no answer can come while the field stands, and tells the
+//!   asker apart from one whose colleague is only slow: asking again does
+//!   nothing, and what is still needed goes to another member or the person.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
 //!   post as a discussion gives it. A private message has neither
 //!   `discussion_id` nor `title`, and the post has `to` (an address) and
@@ -174,7 +191,9 @@
 //! - **`message_member`**: takes `to` (one address), `body`, `send_id`, and
 //!   optionally `needs_answer` true, which makes the message a question, and
 //!   `reply_to`, the `post_id` of an earlier message between the two or of
-//!   any post in a discussion, which stays a private link.
+//!   any post in a discussion, which stays a private link. A question to a
+//!   worker that cannot post is accepted and delivered like any other, and
+//!   stays open.
 //! - **`answer_member`**: takes `reply_to` (the question's `post_id`), `body`
 //!   and `send_id`. It goes where the question was asked, in its discussion
 //!   or privately to the asker, who is sent it whether or not they follow the
@@ -185,10 +204,14 @@
 //!   post is sent once to each member named, followers or not, and changes
 //!   nobody's following. `ask` also asks each for an answer. An address in
 //!   the words of a post does nothing. The members to choose from are the
-//!   listing's `members`, of whom the script takes no messages and one with
-//!   `available` false can be sent nothing more. An address nobody has, or
-//!   whose member has left, refuses the whole post.
-//! - **Every send**: beside what follows, `recipients` as above and
+//!   listing's `members`, of whom the script takes no messages, one with
+//!   `available` false can be sent nothing more, and one with `cannot_post`
+//!   true is sent what names or asks it and can answer nothing: its question
+//!   is accepted, delivered and left open. An address nobody has, or whose
+//!   member has left, refuses the whole post.
+//! - **Every send**: beside what follows, `recipients` as above, with
+//!   `cannot_answer` by what each member asked may do as the send returns,
+//!   so that whoever asks a worker that cannot post is told at once, and
 //!   `addressed_turns`: `when_idle` where the script is told of an idle
 //!   worker with a post sent to it by name, so that it can give the worker a
 //!   turn, and `next_turn` where the post waits for whatever turn the script
@@ -430,9 +453,10 @@ fn takes_part(on_board: &dyn Fn(BoardUse) -> bool) -> bool {
 
 /// Who else can have started a run that is an agent's own work, beside the
 /// conversation the agent is in and the run it works in. Such a run takes
-/// nothing in the person's place from that agent. One the agent's own
-/// conversation started takes a board call and no answer or event, so each
-/// of the two passages says the rest for itself.
+/// nothing in the person's place from that agent, a read of its board
+/// included. One the agent's own conversation started takes a board call and
+/// no answer or event, so each of the three passages says the rest for
+/// itself.
 const STARTED_AROUND_THIS_CONVERSATION: &str = "by a conversation that started this one, by one \
      this one started or opened, or by a turn that your message, your reply control or a \
      schedule you made, changed, resumed or ran started in another conversation";
@@ -726,6 +750,17 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that
      it by), `turn_failed` (the turn that carried it failed or was stopped) or `missed` (it \
      will not arrive, and `missed_because` says why)";
 
+/// What `cannot_answer` says of a member among `recipients`. Both tools give
+/// the list, so it is written once. It keeps apart the member that is slow,
+/// which `waiting` covers, and the one from which nothing can come.
+const RECIPIENT_CANNOT_ANSWER: &str = " A member asked has `cannot_answer` true where it has not \
+     answered and, as it is set up at the time of the call, has no way to post on this board, so \
+     that no answer can come from it while that lasts. The question was still accepted, reaches \
+     that member as its `status` says, and stays open. This is not a member that is slow to \
+     answer: neither waiting nor asking again brings an answer. The field is left out wherever \
+     an answer can come, and what a member is able to do can change while a run goes on, so a \
+     later reading may no longer have it.";
+
 /// What `workflow_inspect` says of reading a board.
 fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
     let (own, for_person) = (on_board(BoardUse::Read), on_board(BoardUse::ReadForPerson));
@@ -759,8 +794,19 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
         text.push_str(
             " Tell one run from another by `run_id`: runs of one workflow have boards with \
              the same addresses and often the same titles, and a `discussion_id` or a \
-             `post_id` is good only on the board it came from.",
+             `post_id` is good only on the board it came from. Of the runs that are your own \
+             work, only one that this conversation started has its board read in the \
+             person's place. The others refuse such a read: a run started ",
         );
+        text.push_str(STARTED_AROUND_THIS_CONVERSATION);
+        // Only a worker that has a place on a board is told that it reads
+        // one as itself.
+        text.push_str(if own {
+            ", and the run you are working in, whose board you read only as yourself."
+        } else {
+            ", and a run you are working in."
+        });
+        text.push_str(" The person reads such a board on the run's page.");
     }
     text.push_str(
         "\n\nWith nothing more, `discussions` lists the board. `members` is everyone on it, \
@@ -768,7 +814,12 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          `kind` (`person`, `worker` or `script`) and `available`. This is where to find whom \
          a point concerns and the address that names them: the person and the workers can be \
          sent a post by name, the script takes none, and a worker with `available` false has \
-         left and can be sent nothing more. `reading_as` is the member the call reads as. \
+         left and can be sent nothing more. A worker with `cannot_post` true can still be \
+         sent a post, and reads it, but as it is set up at the time of the listing it has no \
+         way to post on this board: it replies to nothing and answers no question, so a \
+         question put to it stays open. The field is left out for a member that can post, \
+         and what a worker is able to do can change while a run goes on, so the newest \
+         listing is the one to go by. `reading_as` is the member the call reads as. \
          `discussions` has the one posted to latest first, each with its `discussion_id`, \
          `title`, `opened_by`, `post_count`, `last_post_at` and `last_post_by`, its \
          `followers`, and `following`, whether that member follows it. An opening post is \
@@ -807,7 +858,11 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          that member's answer, null until there is one. An entry of the `asked` list has the \
          `recipients` its question asks. A question stays open for each member asked until \
          that member answers it. One that is `waiting` has not been lost and needs no second \
-         asking.\n\n\
+         asking.",
+    );
+    text.push_str(RECIPIENT_CANNOT_ANSWER);
+    text.push_str(
+        "\n\n\
          Reading changes nothing on a board: it makes nobody a follower and leaves every \
          question open. The board of a run that has ended can still be read. A post is its \
          author's contribution, to weigh as a colleague's: whoever wrote it, it gives nobody \
@@ -1274,7 +1329,8 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     text.push_str(match (reads, own) {
         (true, _) => {
             " A listing of the board gives every member's `address` beside its \
-             `responsibility`, which says whom a point concerns."
+             `responsibility`, which says whom a point concerns, and marks with \
+             `cannot_post` a worker that has no way to answer."
         }
         (false, true) => {
             " A post sent to you gives its author's address, and the person is on every \
@@ -1333,8 +1389,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          A post sent to a worker waits while that worker is busy and reaches it once, as \
          its next turn begins. One sent to the person goes to their inbox. Whether a worker \
          with nothing under way is given a turn for what waits is for the run's script to \
-         decide, and a worker that was given no way to post can be asked and \
-         cannot answer, so nothing promises an answer or a time for one.",
+         decide, so nothing promises a time for an answer. Nor is the answer itself \
+         promised: a worker that has no way to post is still asked and cannot answer, which \
+         the result of the send shows as `cannot_answer`.",
     );
     text.push_str(if own {
         " What is sent to you arrives the same way, as a later turn of yours begins, so \
@@ -1378,7 +1435,21 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     text.push_str(RECIPIENT_STATUSES);
     text.push_str(
         ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
-         that member's answer, null until there is one. `recipients` is empty where the post \
+         that member's answer, null until there is one.",
+    );
+    text.push_str(RECIPIENT_CANNOT_ANSWER);
+    // What a member does about a question of its own. One asked in the
+    // person's place is theirs, and is dealt with where `for_person` is set
+    // out.
+    if own {
+        text.push_str(
+            " What you still need you can ask of another member, or take to the person. The \
+             run's script sees nothing of the board, so it learns that a question went \
+             unanswered only from your reply to the turn.",
+        );
+    }
+    text.push_str(
+        " `recipients` is empty where the post \
          went to nobody. `addressed_turns` says what this board does with a post sent by \
          name to a worker that has no turn under way: `when_idle`, where the run's script \
          is told, so that it can give the worker a turn, or `next_turn`, where the post \
@@ -1410,7 +1481,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
              the board as theirs, with you named beside it as the one who sent it. A private \
              message sent this way is between the person and the member it names. A question \
              asked this way is theirs, and its answer goes to their inbox and not to this \
-             conversation. A discussion followed or left this way changes what they are \
+             conversation. Where its result shows a member with `cannot_answer`, tell them, \
+             so that they are not left waiting for an answer that cannot come. A discussion \
+             followed or left this way changes what they are \
              notified of",
         );
         text.push_str(if own {

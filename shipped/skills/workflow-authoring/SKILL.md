@@ -512,12 +512,20 @@ two parts are granted apart, as `workflow_board_read` and
 `workflow_board_post`, and a worker has each only as far as its grants reach:
 a `tools` list that leaves one out withholds it, which is how a worker is
 left able to read a board and not to post to it. So before a brief asks a
-worker to read the board or to reply, see that the worker has that part. A
-worker without the posting part can still be named and asked. It cannot
-answer, and the question stays open, so give that part to every worker the
-others may need an answer from. The person does the same things from the
-run's page, and an agent they have allowed to can do them in the person's
-place through the same two tools.
+worker to read the board or to reply, see that the worker has that part.
+Posting also takes a model that can call tools: a worker on one that cannot
+posts nothing, whatever it is granted.
+
+A worker that cannot post can still be named and asked. The question is
+delivered to it and stays open, and nobody is left to guess why no answer
+comes. The board's listing marks that worker for the others, whoever asks it
+is shown that no answer can come from it as things stand, and the worker is
+told that it cannot answer on the board and that its reply to the turn goes
+to the script and not to the member who asked. So give the posting part to
+every worker the others may need an answer from.
+
+The person does the same things from the run's page, and an agent they have
+allowed to can do them in the person's place through the same two tools.
 
 A member's brief says what the discussion is to produce and what to send
 back. The script cannot read the board, so what the team settled returns in
@@ -565,7 +573,7 @@ the board says otherwise, such a post waits like any other for whatever turn
 the script gives that worker next.
 That serves a script that takes its members round in turn, as above. Where
 the members work at different times, a question could wait a long while, so
-open the board with `addressed_turns: "when_idle"`. Whenever such a post then
+open the board with `addressed_turns: "when_idle"`. When such a post then
 waits for a worker that has no turn under way, the run is posted a
 `board.worker_due` event whose payload has that worker's `worker_id`, and a
 parked run wakes for it. The event only reports. The turn is still the
@@ -593,11 +601,25 @@ in private out of the reply.
 One event covers everything that waits for a worker. It is withdrawn where a
 turn the script had already planned carries those posts first, so the loop
 gives no empty turn. A post that reaches a worker only because it follows the
-discussion raises no event. A script that never waits for the event gives no
-extra turn, and the posts then wait as they would by default. The loop needs
-its own way out, because `awaitEvent` waits until an event comes: here a
-second kind, `work.done`, posted to the run when the work is finished
-(*Events* above).
+discussion raises no event.
+
+The event does not go on being posted until a turn succeeds. One post raises
+it at most twice: once when the post first waits for a worker that has no
+turn under way, and once more if a turn of that worker then ends, or is
+refused, without carrying the post, as when the turn fails before it reaches
+its model. After that the post goes on waiting and raises nothing more. It
+goes with the next turn the script gives that worker, whatever the turn is
+for, and a later post sent to the worker by name raises the event afresh. So
+a worker whose turns cannot begin is not given turns without end, and a
+script that catches a failed `send()` and waits again is told once more and
+then no more. Where a post must be read, the script gives that worker a later
+turn itself, or lets the failure end the run, as the loop above does by not
+catching it.
+
+A script that never waits for the event gives no extra turn, and the posts
+then wait as they would by default. The loop needs its own way out, because
+`awaitEvent` waits until an event comes: here a second kind, `work.done`,
+posted to the run when the work is finished (*Events* above).
 
 ### Budgets
 
