@@ -1952,6 +1952,141 @@ async fn a_compacted_conversation_opens_with_its_account_and_leads_to_what_is_be
     assert_eq!(own["stretches"], page["stretches"]);
     let measured = read(view(json!({"find":"leg 1 measures"})), session).await;
     assert_eq!(measured["matches"][0]["call"], 2);
+
+    // It has lost what the notes stand for, so an outline that reaches
+    // behind them shows the text, and says what an outline leaves out.
+    for reached in [
+        json!({"stretch":1,"detail":"outline"}),
+        json!({"detail":"outline"}),
+        json!({"message_id":early[0],"detail":"outline"}),
+    ] {
+        let theirs = read(view(reached.clone()), caller).await;
+        let own = read(view(reached), session).await;
+        assert_eq!(own["own_conversation"], true);
+        assert_eq!(own["note"], theirs["note"]);
+        assert_eq!(own["messages"], theirs["messages"]);
+        assert!(own.to_string().contains("Use oak, no glue."), "{own}");
+    }
+    let since = read(
+        view(json!({"message_id":ask.id,"detail":"outline"})),
+        session,
+    )
+    .await;
+    assert!(!since.to_string().contains("Turn the legs."));
+    assert_eq!(since["note"], own["note"]);
+
+    // The turn whose first calls the notes took in is not told that it
+    // still has them all.
+    let in_turn = async |args| {
+        let mut base = swage_tool::context::MockToolContext::new("gateway", session.to_string());
+        base.turn_id = Some(turn.id);
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            state.storage.clone(),
+        )
+        .with_app_state(Some(state.clone()));
+        tool.execute(args, &ctx).await.unwrap()
+    };
+    let first = json!({"operation":"get_conversation","path":{"id":session}});
+    let cut = json!({"messages_removed":4});
+    let report = |cuts: usize| json!({"compaction_applied":vec![cut.clone(); cuts]}).to_string();
+    store.store_snapshot(turn.id, &report(2)).await.unwrap();
+    let working = in_turn(first.clone()).await;
+    assert!(!working.to_string().contains("Oak legs"));
+    assert_ne!(working["note"], own["note"]);
+
+    // A third cut saved no stretch, so what it took can't be told from
+    // what the agent still has. It is given all of it.
+    store.store_snapshot(turn.id, &report(3)).await.unwrap();
+    let lost = in_turn(first).await;
+    assert_eq!(lost["account"], "Oak legs, no glue.");
+    assert_eq!(lost["note"], page["note"]);
+    assert_eq!(lost["messages"][0]["content"], "Turn the legs.");
+}
+
+/// History can leave an agent's view with nothing kept in its place. Its own
+/// conversation is then read as any other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_lost_its_history_is_given_the_text_again() {
+    use swage_storage::{NewTurn, TurnState, fixtures::append_message};
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let cases = [
+        (
+            "kept",
+            json!({"compaction_applied":[{"messages_removed":0}]}),
+        ),
+        (
+            "budget",
+            json!({"compaction_applied":[{"messages_removed":2}]}),
+        ),
+        (
+            "script",
+            json!({"declared_omissions":[{"element":"history","reason":"new task"}]}),
+        ),
+        ("program", json!({})),
+    ];
+    for (case, report) in cases {
+        let session = super::super::tests::started_conversation(&state, caller).await;
+        let thread = store.list_by_session(session).await.unwrap()[0].id;
+        store
+            .append_message(append_message(
+                thread,
+                swage_core::Role::User,
+                "The gate code is on the fridge.",
+            ))
+            .await
+            .unwrap();
+        let turn = store
+            .create_turn(NewTurn {
+                thread_id: thread,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        store
+            .store_snapshot(turn.id, &report.to_string())
+            .await
+            .unwrap();
+        if case == "program" {
+            crate::model_calls::record_installed_program_turn(
+                &state,
+                session,
+                turn.id,
+                "Codex",
+                "codex-plan",
+            )
+            .await;
+        }
+        let mut base = swage_tool::context::MockToolContext::new("gateway", session.to_string());
+        base.turn_id = Some(turn.id);
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            state.storage.clone(),
+        )
+        .with_app_state(Some(state.clone()));
+        for view in [json!({}), json!({"detail":"outline"})] {
+            let read = tool
+                .execute(
+                    json!({"operation":"get_thread","path":{"id":thread},"view":view}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(read["own_conversation"], true);
+            assert_eq!(
+                read.to_string().contains("fridge"),
+                case != "kept",
+                "{case}: {read}"
+            );
+        }
+    }
 }
 
 /// A long request read to be sent again is the person's, on every part.

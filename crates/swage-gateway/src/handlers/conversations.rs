@@ -159,6 +159,8 @@ pub(crate) struct SummarisedMessages {
     /// The messages whose own text was summarised. One that is only among
     /// `each` for its calls still has a text no summary covers.
     pub texts: HashSet<Uuid>,
+    /// The messages with calls that were summarised.
+    pub calls: HashSet<Uuid>,
 }
 
 /// The texts written each time the thread was compacted. A later read of
@@ -192,12 +194,14 @@ async fn compactions(
         summarised
             .each
             .push(stretch.covered.iter().map(holding).collect());
-        summarised.texts.extend(
-            stretch
-                .covered
-                .iter()
-                .filter(|record| holding(record) == **record),
-        );
+        for record in &stretch.covered {
+            let message = holding(record);
+            if message == *record {
+                summarised.texts.insert(message);
+            } else {
+                summarised.calls.insert(message);
+            }
+        }
         texts.push(ConversationCompaction {
             sequence: stretch.sequence,
             turn_id: stretch.turn_id,

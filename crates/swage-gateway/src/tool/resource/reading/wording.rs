@@ -68,12 +68,18 @@ pub(super) fn compacted() -> String {
 /// The note of an agent's first read of the conversation it is working in.
 /// Where part of it has been summarised, the messages of that part are no
 /// longer before the agent, which has only the notes written from them.
-pub(super) fn own(compacted: bool) -> String {
+/// `turn_summarised` says that calls of the running turn are among it.
+pub(super) fn own(compacted: bool, turn_summarised: bool) -> String {
     if compacted {
+        let held = if turn_summarised {
+            "the notes on its earlier part and the text of the messages listed"
+        } else {
+            "the notes on its earlier part, the text of the messages listed, and this \
+             turn's calls"
+        };
         format!(
             "This is your own conversation, so it leaves out what you already have before \
-             you: the notes on its earlier part, the text of the messages listed, and this \
-             turn's calls. The messages behind the notes are not before you and may hold \
+             you: {held}. The messages behind the notes are not before you and may hold \
              what the notes leave out, so search before saying something is not in the \
              conversation.{READ_FURTHER}{READ_A_STRETCH}"
         )

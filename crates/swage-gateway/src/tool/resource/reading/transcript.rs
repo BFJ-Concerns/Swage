@@ -282,6 +282,41 @@ impl View for Thread {
     }
 }
 
+/// Whether a turn's agent has in view the messages of its thread that no
+/// stretch covers. An installed program keeps and shortens a conversation by
+/// itself. Otherwise the turn's own record tells of history left out: by the
+/// assembly, for a budget, or for notes on repeated failures. A cut that
+/// saved a stretch took only what that covers.
+async fn history_in_view(
+    storage: &dyn swage_storage::Storage,
+    session: Uuid,
+    turn: Option<Uuid>,
+    stretches: &[ConversationCompaction],
+) -> Result<bool, swage_core::StorageError> {
+    let Some(turn) = turn else {
+        return Ok(true);
+    };
+    if !storage
+        .list_program_turn_calls(vec![session])
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let report: Value = storage
+        .get_snapshot(turn)
+        .await?
+        .and_then(|report| serde_json::from_str(&report).ok())
+        .unwrap_or_default();
+    let rows = |key: &str| report[key].as_array().into_iter().flatten();
+    let cuts = rows("compaction_applied")
+        .filter(|cut| cut["messages_removed"].as_u64().is_some_and(|n| n > 0))
+        .count();
+    let saved = stretches.iter().filter(|s| s.turn_id == turn).count();
+    let omitted = rows("declared_omissions").any(|left| left["element"] == "history");
+    Ok(cuts <= saved && !omitted)
+}
+
 /// A thread as its route returned it, taken apart.
 struct Transcript<'a> {
     tool: &'static str,
@@ -299,9 +334,12 @@ struct Transcript<'a> {
     summarised: &'a HashSet<Uuid>,
     provenance: &'a MessageProvenance,
     frame: &'a swage_core::DeliveredMaterialFrame,
-    /// Whether the agent reads the thread its own turn runs on, and the turn.
-    own: bool,
+    /// The turn that reads the thread it runs on itself.
     own_turn: Option<Uuid>,
+    /// Whether its agent has in view every message no stretch covers.
+    in_view: bool,
+    /// Whether a stretch covers calls of that turn.
+    turn_summarised: bool,
 }
 
 impl<'a> Transcript<'a> {
@@ -352,6 +390,18 @@ impl<'a> Transcript<'a> {
             let turn = state.storage.get_turn(turn).await.map_err(failed)?;
             own = turn.is_none_or(|turn| id == json!(turn.thread_id));
         }
+        let own_turn = caller.turn_id.filter(|_| own);
+        if own {
+            header.insert("own_conversation".into(), json!(true));
+        }
+        let in_view = own
+            && history_in_view(state.storage.as_ref(), caller.session_id, own_turn, &texts)
+                .await
+                .map_err(failed)?;
+        let turn_summarised = own_turn.is_some()
+            && messages.iter().any(|message| {
+                message.turn_id == own_turn && summarised.calls.contains(&message.id)
+            });
         Ok(Self {
             tool: caller.tool,
             header,
@@ -367,17 +417,17 @@ impl<'a> Transcript<'a> {
             summarised: &summarised.texts,
             provenance,
             frame: &read.frame,
-            own,
-            own_turn: caller.turn_id.filter(|_| own),
+            own_turn,
+            in_view,
+            turn_summarised,
         })
     }
 
     /// The whole thread where that fits, and otherwise what it is about and
     /// what came since, with how to read what is left out.
     fn first_read(&self, read: &Read) -> Result<Record, ToolError> {
-        // What an agent's own conversation holds is before it already, so
-        // that is an outline however short it is.
-        if !self.own {
+        // What an agent already has in view is an outline however short.
+        if !self.in_view {
             let rows = self
                 .messages
                 .iter()
@@ -398,7 +448,7 @@ impl<'a> Transcript<'a> {
             !self.summarised.contains(&message.id)
         })?;
         let mut items = Vec::new();
-        if !self.own {
+        if !self.in_view {
             // As the agent working in it is given it: the last account, and
             // the summaries it does not take in yet.
             let account = self
@@ -430,7 +480,7 @@ impl<'a> Transcript<'a> {
         }));
         items.append(&mut record.items);
         record.items = items;
-        if !self.own && !self.stretches.is_empty() {
+        if !self.in_view && !self.stretches.is_empty() {
             record.tail = self.first_note(wording::compacted());
         }
         Ok(record)
@@ -469,18 +519,21 @@ impl<'a> Transcript<'a> {
         detail: Detail,
         kept: impl Fn(usize, &MessageView) -> bool,
     ) -> Result<Record, ToolError> {
-        let mut header = self.header.clone();
-        if self.own {
-            header.insert("own_conversation".into(), json!(true));
-        }
-        let rows = self
+        let listed: Vec<_> = self
             .messages
             .iter()
             .enumerate()
             .filter(|(index, message)| kept(*index, message))
-            .map(|(_, message)| {
+            .map(|(_, message)| message)
+            .collect();
+        // One summarised message among them is one the agent has lost, and
+        // the note speaks for them all. Then they all show their text.
+        let in_view = self.in_view && !listed.iter().any(|m| self.summarised.contains(&m.id));
+        let rows = listed
+            .into_iter()
+            .map(|message| {
                 let row = match detail {
-                    Detail::Outline => self.outline(message),
+                    Detail::Outline => self.outline(message, in_view),
                     Detail::Speech => self.speech(message)?,
                 };
                 Ok((message, row))
@@ -488,15 +541,16 @@ impl<'a> Transcript<'a> {
             .collect::<Result<Vec<_>, ToolError>>()?;
         let calls = self.messages.iter().map(|m| m.tool_calls().count()).sum();
         let tail = match detail {
-            Detail::Outline if self.own => {
-                self.first_note(wording::own(!self.stretches.is_empty()))
-            }
+            Detail::Outline if in_view => self.first_note(wording::own(
+                !self.stretches.is_empty(),
+                self.turn_summarised,
+            )),
             Detail::Outline => self.first_note(wording::outline(calls)),
             Detail::Speech if calls > 0 => self.first_note(wording::speech(calls)),
             Detail::Speech => Row::new(),
         };
         Ok(Record {
-            header,
+            header: self.header.clone(),
             items: self.items(rows),
             empty: Some("messages"),
             tail,
@@ -775,7 +829,7 @@ impl<'a> Transcript<'a> {
         self.own_turn.is_some() && message.turn_id == self.own_turn
     }
 
-    fn outline(&self, message: &MessageView) -> Value {
+    fn outline(&self, message: &MessageView, in_view: bool) -> Value {
         const PREVIEW: usize = 160;
         let mut row = Row::from_iter([
             ("position".to_owned(), json!(message.position)),
@@ -787,7 +841,7 @@ impl<'a> Transcript<'a> {
             ("timestamp".to_owned(), json!(message.timestamp)),
         ]);
         row.retain(|_, value| !value.is_null());
-        if !self.own {
+        if !in_view {
             let cut = message.content.floor_char_boundary(PREVIEW);
             let preview = &message.content[..cut];
             let preview = if self.is_delivered(message) {
