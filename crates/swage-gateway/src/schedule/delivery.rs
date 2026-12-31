@@ -88,10 +88,16 @@ impl Until<'_> {
     }
 }
 
-/// Send `content` to every destination of `schedule`, as what `run_id` has
-/// to say. `session_id` is the conversation it came from, where it came from
-/// one. Nothing is sent that could not first be recorded. Answers what did
-/// not arrive or may not have, and `None` where all of it did.
+const WITHDRAWN_DESTINATION_REASON: &str =
+    "This destination was removed from the schedule before this run finished.";
+
+/// Send `content` to every destination authorised for `run_id` that is still
+/// configured on its schedule. Destinations added after the run was
+/// authorised are never sent to; destinations removed since are recorded as
+/// unsent so the withdrawal is respected and still visible for a new decision.
+/// `session_id` is the conversation it came from, where it came from one.
+/// Nothing is sent that could not first be recorded. Answers what did not
+/// arrive or may not have, and `None` where all of it did.
 pub(super) async fn send_all(
     state: &AppState,
     schedule: &Schedule,
@@ -100,11 +106,31 @@ pub(super) async fn send_all(
     content: &str,
     sends: Sends,
 ) -> Result<Option<String>, GatewayError> {
-    let targets = super::schedule_targets(schedule)?
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+    let run = state.storage.get_schedule_run(run_id).await?;
+    let Some(authorised_routing) = run.as_ref().and_then(|run| run.delivery_routing.as_ref())
+    else {
+        let reason = "This run started before Swage recorded its authorised destinations, so nothing was sent automatically.";
+        if sends == Sends::Output {
+            let _ = crate::channel_gateway::record_no_delivery(state, run_id, reason).await;
+        }
+        return Ok(Some(reason.into()));
+    };
+    let authorised = super::routing_targets(authorised_routing)?;
+    let current = match state.storage.get_schedule(schedule.id).await? {
+        Some(live) => super::schedule_targets(&live)?,
+        None => Vec::new(),
+    };
+    let mut targets = Vec::with_capacity(authorised.len());
+    let mut withdrawn = Vec::new();
+    for (position, target) in authorised.iter().enumerate() {
+        targets.push(
+            serde_json::to_value(target)
+                .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
+        );
+        if !current.contains(target) {
+            withdrawn.push((position as u32, WITHDRAWN_DESTINATION_REASON.to_owned()));
+        }
+    }
     let _sending = SendingRun::begin(state, run_id)?;
     let deliveries = state
         .storage
@@ -113,12 +139,13 @@ pub(super) async fn send_all(
             session_id,
             turn_id,
             targets,
+            withdrawn,
             content: content.to_owned(),
             is_output: sends == Sends::Output,
         })
         .await?
         .into_iter()
-        .filter(ScheduleDelivery::is_unsent)
+        .filter(|delivery| delivery.status == RunDeliveryStatus::Waiting)
         .collect();
     // Deleting the conversation ends the run under the last request, and
     // its answer then settles what the run came to.
@@ -176,10 +203,46 @@ async fn send_one(
         }),
         turn_id: delivery.turn_id,
     };
-    let received_before = delivery.received_bytes;
+    let mut advanced = false;
+    let mut checked = None;
     loop {
+        if matches!(until, Until::RunEnds) {
+            let still_configured = match state.storage.get_schedule(schedule_id).await? {
+                Some(live) => super::schedule_targets(&live)?.contains(&target),
+                None => false,
+            };
+            if !still_configured {
+                delivery.status = RunDeliveryStatus::Failed;
+                delivery.error = Some(WITHDRAWN_DESTINATION_REASON.into());
+                return Ok(true);
+            }
+        }
+        if matches!(
+            target,
+            DeliveryTarget::Channel {
+                integration: crate::channel_gateway::ExternalChannelIntegration::Telegram,
+                ..
+            }
+        ) {
+            let secrets = state.storage.registered_secret_values().current();
+            if checked
+                .as_ref()
+                .is_none_or(|previous| !std::sync::Arc::ptr_eq(previous, &secrets))
+            {
+                // Mask before splitting. A newly registered value may span
+                // two parts, neither of which contains it on its own.
+                if !mask_before_split(delivery, &secrets) {
+                    if advanced || delivery.status != RunDeliveryStatus::Uncertain {
+                        delivery.status = RunDeliveryStatus::Failed;
+                    }
+                    delivery.error = Some("A newly saved secret overlaps the part already sent. Swage could not safely send the rest.".into());
+                    return Ok(true);
+                }
+                checked = Some(secrets);
+            }
+        }
         if !may_send(state, delivery, &target, until).await? {
-            if delivery.received_bytes > received_before {
+            if advanced {
                 delivery.status = RunDeliveryStatus::Waiting;
                 state
                     .storage
@@ -200,12 +263,37 @@ async fn send_one(
             _ => &delivery.content,
         }
         .to_owned();
-        let sent =
-            deliver_to_target(state, delivery.session_id, &attribution, &target, &part).await;
+        let sent = deliver_to_target(
+            state,
+            delivery.session_id,
+            &attribution,
+            &target,
+            &part,
+            matches!(until, Until::RunEnds).then_some(schedule_id),
+            || !until.reached(state),
+        )
+        .await;
         (delivery.status, delivery.error) = match sent {
+            Ok(DeliveryOutcome::Stopped) => {
+                // Stop arrived during storage or token lookup. Undo the
+                // provisional sending mark, keeping earlier receipts.
+                if advanced {
+                    delivery.status = RunDeliveryStatus::Waiting;
+                }
+                state
+                    .storage
+                    .record_schedule_progress(delivery, false)
+                    .await?;
+                return Ok(false);
+            }
+            Ok(DeliveryOutcome::Withdrawn) => (
+                RunDeliveryStatus::Failed,
+                Some(WITHDRAWN_DESTINATION_REASON.into()),
+            ),
             Ok(DeliveryOutcome::Sent { .. }) => {
                 delivery.received_bytes += part.len();
                 if delivery.received_bytes < delivery.content.len() {
+                    advanced = true;
                     delivery.error = None;
                     continue;
                 }
@@ -213,7 +301,9 @@ async fn send_one(
             }
             Ok(DeliveryOutcome::NotSent(why)) => (RunDeliveryStatus::NotSent, Some(why.into())),
             Err(failure) => (
-                if failure.unanswered {
+                if failure.unanswered
+                    || (delivery.status == RunDeliveryStatus::Uncertain && !advanced)
+                {
                     RunDeliveryStatus::Uncertain
                 } else {
                     RunDeliveryStatus::Failed
@@ -223,6 +313,30 @@ async fn send_one(
         };
         return Ok(true);
     }
+}
+
+/// Keep the receipt at the end of the same text, even when a replacement
+/// changes the number of bytes before it. If masking across that boundary
+/// loses it, sending from the start risks another copy of an accepted part.
+fn mask_before_split(delivery: &mut ScheduleDelivery, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return true;
+    }
+    let mut masked = delivery.content.clone();
+    if !swage_core::secret_masking::mask_record_text(&mut masked, secrets) {
+        return true;
+    }
+    let Some(prefix) = delivery.content.get(..delivery.received_bytes) else {
+        return false;
+    };
+    let mut received = prefix.to_owned();
+    swage_core::secret_masking::mask_record_text(&mut received, secrets);
+    if !masked.starts_with(&received) || received.len() == masked.len() {
+        return false;
+    }
+    delivery.received_bytes = received.len();
+    delivery.content = masked;
+    true
 }
 
 /// Whether the next request may be made, with its record written if so.
@@ -391,7 +505,7 @@ fn problem_at(deliveries: &[ScheduleDelivery], destination: Option<u32>) -> Opti
         };
         if is_partial(delivery) {
             words.push_str(
-                " The first part of the message arrived. Sending it again sends the rest.",
+                " The first part of the message arrived. A retry skips the parts already confirmed.",
             );
         }
         problems.push(words);

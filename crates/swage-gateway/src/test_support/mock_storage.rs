@@ -743,6 +743,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) login_requests: Vec<swage_storage::LoginRequest>,
     pub(crate) pending_login_answers: HashMap<Uuid, String>,
     pub(crate) login_request_schedules: HashMap<Uuid, Vec<Uuid>>,
+    pub(crate) login_request_schedule_routing:
+        HashMap<Uuid, Vec<swage_storage::ResumedScheduleRouting>>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
@@ -2202,6 +2204,16 @@ impl ChannelLinkStore for MockStorage {
         unimplemented!()
     }
 
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: NewChannelLink,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        unimplemented!()
+    }
+
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError> {
         let now = chrono::Utc::now();
         let key = (
@@ -2291,6 +2303,11 @@ impl ChannelLinkStore for MockStorage {
 impl InMemoryDb {
     fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
         let terminal = run.state.is_terminal();
+        let (fallback_instructions, fallback_routing) = self
+            .schedules
+            .get(&run.schedule_id)
+            .map(|s| (Some(s.message.clone()), Some(s.delivery_routing.clone())))
+            .unwrap_or((None, None));
         let created = ScheduleRun {
             id: Uuid::new_v4(),
             schedule_id: run.schedule_id,
@@ -2302,6 +2319,10 @@ impl InMemoryDb {
             turn_id: None,
             gate: None,
             script: None,
+            instructions: run.instructions.or(fallback_instructions),
+            delivery_routing: run.delivery_routing.or(fallback_routing),
+            sending_notice: false,
+            delivery_interruption: None,
             output_text: None,
             error_message: run.error_message,
             created_at: chrono::Utc::now(),
@@ -5546,6 +5567,42 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
+    async fn pending_chat_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::store::PendingChatTurn>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn discarded_chat_inputs(
+        &self,
+    ) -> Result<Vec<swage_storage::store::DiscardedChatInput>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn prepare_chat_deliveries(
+        &self,
+        _: swage_storage::store::ReplySource,
+        _: &[swage_storage::store::ChatDelivery],
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn pending_chat_deliveries(
+        &self,
+    ) -> Result<Vec<swage_storage::store::ChatDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn reset_chat_delivery(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn settle_chat_delivery(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: Option<String>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
     async fn begin_schedule_deliveries(
         &self,
         _: swage_storage::NewScheduleDeliveries,
@@ -5659,6 +5716,51 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                 });
         }
         Ok(count)
+    }
+
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<swage_storage::NewChannelInboundMessage>,
+        _link_commands: Vec<swage_storage::NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError> {
+        let count = self
+            .ingest_channel_inbound(messages, cursor_integration, cursor_account, cursor)
+            .await?;
+        Ok((count, 0))
+    }
+
+    async fn list_pending_link_commands(
+        &self,
+        _integration: &str,
+    ) -> Result<Vec<swage_storage::PendingChannelLinkCommand>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_pending_link_command_invalid(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn begin_pending_link_reply(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn reset_pending_link_reply(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn finish_pending_link_command(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
     }
 
     async fn get_channel_cursor(
@@ -6407,10 +6509,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         };
         let thread_id = first.thread_id;
         let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
-        let group_len = queued
-            .iter()
-            .take_while(|item| item.shares_turn_with(first))
-            .count();
+        let group_len = swage_storage::QueuedTurnInput::group_len(&queued);
         queued.truncate(group_len);
         let user_input = queued
             .iter()
@@ -7018,6 +7117,7 @@ impl swage_storage::store::SecretStore for MockStorage {
                 old.id != previous || old.state != swage_storage::LoginRequestState::Waiting
             });
             db.login_request_schedules.remove(&previous);
+            db.login_request_schedule_routing.remove(&previous);
         }
         let mut request = request;
         let put_right = db.login_requests.iter().position(|waiting| {
@@ -7030,9 +7130,11 @@ impl swage_storage::store::SecretStore for MockStorage {
         if let Some(at) = put_right {
             let earlier = db.login_requests.remove(at);
             db.login_request_schedules.remove(&earlier.id);
+            db.login_request_schedule_routing.remove(&earlier.id);
             request.username = request.username.or(earlier.username);
         }
         let schedule_ids = request.schedule_ids;
+        let schedule_routing = request.schedule_routing;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
             session_id: request.session_id,
@@ -7057,9 +7159,13 @@ impl swage_storage::store::SecretStore for MockStorage {
             waiting.turn_id = request.turn_id;
             let waiting = waiting.clone();
             db.login_request_schedules.insert(waiting.id, schedule_ids);
+            db.login_request_schedule_routing
+                .insert(waiting.id, schedule_routing);
             return Ok((waiting, false));
         }
         db.login_request_schedules.insert(request.id, schedule_ids);
+        db.login_request_schedule_routing
+            .insert(request.id, schedule_routing);
         db.login_requests.push(request.clone());
         Ok((request, true))
     }
@@ -7085,6 +7191,19 @@ impl swage_storage::store::SecretStore for MockStorage {
             .get(&id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<swage_storage::ResumedScheduleRouting>>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .login_request_schedule_routing
+            .get(&id)
+            .cloned())
     }
 
     async fn waiting_login_requests(

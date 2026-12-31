@@ -99,7 +99,7 @@ pub(crate) async fn ask(
     call: (String, Value),
 ) -> Result<Vec<Resource>, GatewayError> {
     if needs.is_empty() {
-        let asked = put_together(state, schedule, &[], None).await?;
+        let asked = Box::pin(put_together(state, schedule, &[], None)).await?;
         return Ok(asked.unwrap_or_default());
     }
     // What a run would have to ask for if it began now, by its own scope's
@@ -130,7 +130,7 @@ pub(crate) async fn ask(
         call: (Some(call.0), Some(call.1)),
         turn_id,
     };
-    let asked = put_together(state, schedule, &waits, Some(asker)).await?;
+    let asked = Box::pin(put_together(state, schedule, &waits, Some(asker))).await?;
     Ok(asked.unwrap_or(waits))
 }
 
@@ -140,7 +140,7 @@ pub(crate) async fn ask_as_it_now_is(
     state: &AppState,
     schedule: &Schedule,
 ) -> Result<(), GatewayError> {
-    put_together(state, schedule, &[], None).await?;
+    Box::pin(put_together(state, schedule, &[], None)).await?;
     Ok(())
 }
 
@@ -203,7 +203,7 @@ pub(super) async fn reask_schedule_needs(
     needs: &[Resource],
 ) -> Result<(), GatewayError> {
     let asker = Asker::from_question(conversation, question);
-    put_together(state, schedule, needs, Some(asker)).await?;
+    Box::pin(put_together(state, schedule, needs, Some(asker))).await?;
     Ok(())
 }
 

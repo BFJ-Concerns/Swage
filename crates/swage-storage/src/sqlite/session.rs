@@ -513,7 +513,7 @@ impl SessionStore for SqliteStorage {
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            crate::sqlite::turn_queue::record_discarded_api_requests(
+            crate::sqlite::turn_queue::record_discarded_requests(
                 &tx,
                 crate::sqlite::turn_queue::QueueRemoval::Conversation,
                 id,

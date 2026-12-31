@@ -2800,6 +2800,14 @@
               "content": {
                 "type": "string"
               },
+              "interrupt_turn_id": {
+                "description": "Stop only this turn and run this message first, in a turn of its own.\nIf that turn cannot be stopped, the message is refused.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "no_question_shown": {
                 "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
                 "type": "boolean"
@@ -3676,7 +3684,7 @@
             "description": "How much the session asks before it acts."
           },
           "queued": {
-            "description": "Messages accepted while a turn was running, waiting in arrival order\nto be the next turn's input. Empty when nothing waits.",
+            "description": "Messages accepted while a turn was running, waiting in delivery order\nto be the next turn's input. Empty when nothing waits.",
             "items": {
               "$ref": "#/components/schemas/QueuedMessageView"
             },
@@ -7948,6 +7956,14 @@
           "role": {
             "type": "string"
           },
+          "steer_turn_id": {
+            "description": "The turn the person tried to steer. A different turn took a late correction from the queue.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "steering_sent_to": {
             "description": "A correction sent to this program without confirmation that its model read it.",
             "type": [
@@ -11497,6 +11513,14 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "interrupt_turn_id": {
+            "description": "This message goes first after stopping the named turn.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "origin": {
             "$ref": "#/components/schemas/MessageOrigin"

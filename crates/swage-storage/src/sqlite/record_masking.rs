@@ -100,7 +100,9 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
             | "dispatch_bounds_json",
         )
         | ("threads", "state" | "created_at" | "updated_at")
-        | ("turns", "state" | "isolation_kind" | "created_at" | "completed_at")
+        | ("turns", "state" | "reply_pending" | "isolation_kind" | "created_at" | "completed_at")
+        | ("discarded_chat_inputs", "message_ids")
+        | ("pending_channel_link_commands", "code_digest" | "outcome" | "received_at")
         | ("messages", "role" | "origin" | "created_at")
         | ("turn_queue", "origin" | "created_at")
         | ("tool_calls", "execution" | "status" | "created_at")

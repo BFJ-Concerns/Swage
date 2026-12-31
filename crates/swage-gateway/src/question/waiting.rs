@@ -210,6 +210,8 @@ pub(crate) async fn leave(
     {
         context = swage_storage::model::with_schedule_work(context, &schedule);
     }
+    let routing = crate::resumption::schedule_routing_of(state, conversation, turn_id).await?;
+    context = swage_storage::model::with_schedule_routing(context, &routing);
     let left = state
         .storage
         .create_approval(NewApprovalRequest {
@@ -913,6 +915,8 @@ async fn take_up_again(
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
     let schedule = question.place.as_ref().and_then(|place| place.schedule_id);
+    let schedule_routing =
+        swage_storage::model::schedule_routing_of_context(question.context.as_ref());
     let asked_at = super::chats::chats_for(state, question)
         .await?
         .into_iter()
@@ -930,6 +934,7 @@ async fn take_up_again(
             id: question.id,
             asked_in: asked_in(question),
             schedules: schedule.as_slice(),
+            schedule_routing: schedule_routing.as_deref(),
             asked_at,
             word: &allowed_message(question, question.allowed_for.unwrap_or_default()),
         },

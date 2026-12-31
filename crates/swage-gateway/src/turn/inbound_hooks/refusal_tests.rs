@@ -13,7 +13,7 @@ use super::*;
 use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    MockProvider, MultiRoundMockProvider, make_state_with_session, provider_witness_chunks,
+    MultiRoundMockProvider, make_state_with_session, provider_witness_chunks,
 };
 use crate::turn::{TurnInput, cancel_turn, process_person_turn, process_turn};
 use crate::websocket::ServerEvent;
@@ -69,7 +69,10 @@ pub(super) async fn state_with_inbound_plugin(
     let state = AppState::new_with_config_root(
         storage.clone() as Arc<dyn swage_storage::store::Storage>,
         storage.clone() as Arc<dyn TopicStore>,
-        Arc::new(MockProvider::new(provider_witness_chunks())),
+        Arc::new(MultiRoundMockProvider::new(vec![
+            provider_witness_chunks();
+            4
+        ])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -452,7 +455,7 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
 }
 
 /// A schedule brief refused in a queued batch ends its run on the refusal,
-/// while a brief admitted beside it settles on the turn the batch ran.
+/// while a second queued schedule brief runs on its own turn afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
     use swage_storage::{
@@ -545,7 +548,20 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
         .expect("a turn ran");
 
     let refused_run = storage.get_schedule_run(runs[0].id).await.unwrap().unwrap();
-    let kept_run = storage.get_schedule_run(runs[1].id).await.unwrap().unwrap();
+    let kept_run = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let run = storage.get_schedule_run(runs[1].id).await.unwrap().unwrap();
+            if !matches!(
+                run.state,
+                ScheduleRunState::Pending | ScheduleRunState::Running
+            ) {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second queued schedule run should settle on its own turn");
     assert_eq!(
         refused_run.state,
         ScheduleRunState::Failed,
@@ -567,9 +583,15 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
         storage.get_turn(refused_turn).await.unwrap().unwrap().state,
         TurnState::Failed
     );
-    // The kept brief's run takes the batch's reply as its output; this
-    // schedule has nowhere to deliver it, which is not under test here.
-    assert_eq!(kept_run.turn_id, Some(ran));
+    // The second queued schedule runs on its own turn after the first batch,
+    // taking that turn's reply as its output; this schedule has nowhere to
+    // deliver it, which is not under test here.
+    let kept_turn = kept_run.turn_id.expect("the kept brief names its own turn");
+    assert_ne!(
+        kept_turn, ran,
+        "two queued schedule runs do not share a turn"
+    );
+    assert_ne!(kept_turn, refused_turn);
     assert_eq!(
         kept_run.output_text.as_deref(),
         Some("answer"),
