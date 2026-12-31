@@ -1842,9 +1842,15 @@ restarts. When you answer, the agent is told and takes the work up again, in
 the branch of the conversation it was doing it in. A question with a
 [timer](#timeout-behaviour) keeps it.
 
-A denial is not remembered. If you change your mind, open the call that was
-refused and choose **Allow after all**: the agent is told, as if you had
-allowed it then. It allows that call and not the same one refused another time.
+If you allow a folder **just this once** after the agent has stopped waiting,
+it opens for the turn your answer starts. The agent can use the folder
+throughout that turn, even if it starts with a different file. The permission
+ends with that turn, even if the agent never used it. A yes for one tool
+call, administrator command or login still covers only the call shown.
+
+A denial is not remembered. If you change your mind, open the refused call
+and choose **Allow after all**. Your answer applies to the question you
+chose. Other refusals stand.
 What a schedule was refused is also listed with the schedule on the
 **Schedules** page.
 
@@ -2026,6 +2032,7 @@ the global setting, and an agent-level file can override the topic's.
 | `timeout` | `5` (seconds, at least 1) | How long assembly may take before timing out |
 | `budget` | unset | Token budget for the assembled context; must be positive when set |
 | `compaction_threshold` | unset (100 messages) | When to compact — `{ messages = N }` or `{ tokens = N }` |
+| `diagnose_failures` | true | Let Swage diagnose repeated failures and use its notes in place of older messages |
 | `diagnosis_reader_model` | unset (session's model) | Model for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | unset (session's model) | Model for the diagnosis synthesis during wall succession |
 
@@ -2397,13 +2404,18 @@ When a session's calls or turns keep failing, Swage has models work out what
 went wrong and carries the session on from their account in place of the older
 messages, however small the context still is. Such a repeated failure is
 called a wall. Swage finds one in the six most recent completed, incomplete,
-failed or interrupted turns when there are:
+failed or interrupted turns. A successful tool call, including an edit or
+a passing check, starts both counts afresh. Swage looks for either of
+these patterns since the last success:
 
 - three failures of the identical tool call (same tool, same arguments)
-  anywhere in that window, or
+  even with other failures in between, or
 - at least five failed tool calls and failed turns combined.
 
-Where both hold, the repeated call is the one reported.
+Where both hold, the repeated call is the one reported. Turn off **Diagnose
+repeated failures** in Settings or set `diagnose_failures = false` under
+`[context]` to keep the usual history and size limits even when calls
+keep failing. The limit on repeated calls in a turn still applies.
 
 The older history is then read once. Separate
 readers each report on part of it: what that part established and where the

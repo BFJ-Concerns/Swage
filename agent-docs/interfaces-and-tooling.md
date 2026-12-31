@@ -854,7 +854,7 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
-| `Antigravity`, `ClaudeSubscription` | No | — | Turn runs in the installed program; assembled text only |
+| `Antigravity`, `ClaudeSubscription` | Yes | `Inline` — base64 image `data:` URLs | ACP image blocks when advertised, or Claude Code base64 image blocks |
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
@@ -881,7 +881,7 @@ a `ModelAnswer` like the supplied-reasoning answers: the model's own value,
 else its listing's (`listed.reads_images`), else what a
 [check](#checks-of-a-model) found, else `Protocol::reads_images` (true where
 `carries_images`). The protocol is the ceiling: over a protocol that cannot
-carry images (`codex`, `antigravity`, `claude-subscription`, `plugin`) the
+carry images (`codex`, `plugin`) the
 answer is false whatever is set, and `validation.rs` refuses `reads_images =
 true` there. Consumers:
 
@@ -3230,8 +3230,8 @@ The browser starts with `busy_send` set to `steer`. The setting also
 accepts `queue`. A message waits durably in either case. The
 `message_queued.queued.id` matches `queued_message_sent.queued_id`.
 If the recorded message's `turn_id` matches the target, the correction
-reached that turn after the preceding tool results. Otherwise it ran
-as queued input. A queued acknowledgement alone confirms no delivery.
+went to that turn. Where `steering_sent_to` names a program, delivery to
+its model is unconfirmed. A different turn ID means it ran as queued input. A queued acknowledgement alone confirms no delivery.
 
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
@@ -3526,7 +3526,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and

@@ -22,6 +22,7 @@ pub mod judge;
 pub mod mailbox;
 pub mod message;
 pub mod model_call;
+pub mod repeated_failures;
 pub mod request_input;
 pub mod router;
 pub mod schema_contract;

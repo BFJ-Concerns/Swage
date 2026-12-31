@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 
 use super::Tool;
 use super::lone_command::Stretch;
-use super::program_output::{Capture, report_streams};
+use super::program_output::{Capture, report_page, report_streams};
 use crate::programs::{self, ProgramLinks};
 
 /// Executes shell commands in the turn workspace.
@@ -379,23 +379,7 @@ pub(super) async fn run_process(
         result["output_incomplete"] = json!(reason);
     }
     if let Some(page) = page {
-        // Surrounding bytes are private to the decoder even on interruption.
-        if result["success"] == true && result["partial"] != true && stderr.is_empty() {
-            let mut fields = page.result(stdout.page_bytes());
-            result
-                .as_object_mut()
-                .expect("command_result returns an object")
-                .append(fields.as_object_mut().expect("a file page is an object"));
-        } else {
-            report_streams(
-                ctx,
-                Capture::sharing(cap, "stdout.txt"),
-                stderr,
-                cap,
-                &mut result,
-            )
-            .await;
-        }
+        report_page(ctx, page, stdout, stderr, cap, &mut result).await;
     } else {
         report_streams(ctx, stdout, stderr, cap, &mut result).await;
     }
@@ -569,6 +553,123 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    // Run the command under the same collector as both shells. Supply
+    // exactly the window a saved read gets, including the private prefix.
+    async fn saved_page(script: &str, cap: usize, timeout: Duration) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in_dir_with_ids(&dir);
+        let command = format!("tail -c +5 -- .swage/tool-output/stdout.txt | head -c {cap}");
+        let page = Stretch::saved_page(&command, cap).unwrap();
+        let mut process = Command::new("sh");
+        process.arg("-c").arg(script);
+        run_process(process, "shell", timeout, cap, &ctx, Some(page))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn saved_page_with_warning_keeps_the_read_and_moves_the_cut_clear_of_a_secret() {
+        let mut result = saved_page(
+            "printf 'skipreading secret-key more'; printf warn >&2",
+            16,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(result["success"], true);
+        assert!(
+            result["output"].as_str().unwrap().starts_with("reading "),
+            "{result}"
+        );
+        super::super::cut_edges::settle(&mut result, &["secret-key".into()]);
+        assert_eq!(result["output"], "reading \nstderr: warn");
+        assert_eq!(result["follow_up"]["arguments"]["offset_bytes"], 12);
+        assert_eq!(result["total_bytes"], 27);
+    }
+
+    #[tokio::test]
+    async fn saved_page_in_a_script_keeps_its_own_error_labels() {
+        let result = saved_page(
+            "printf 'skipstderr: ordinary text'",
+            64,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            super::super::program_output::split_streams(&result),
+            ("stderr: ordinary text", "")
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_page_interrupted_inside_a_character_resumes_at_that_character() {
+        let mut result = saved_page(
+            r"printf 'skipone\342\202'; sleep 10",
+            32,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(result["timed_out"], true);
+        assert_eq!(result["partial"], true);
+        super::super::cut_edges::settle(&mut result, &["unrelated".into()]);
+        assert_eq!(result["output"], "one");
+        assert_eq!(result["follow_up"]["arguments"]["offset_bytes"], 7);
+        assert!(result["total_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn stopped_saved_page_hides_a_partial_secret_before_the_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = swage_agent::context::AgentToolContext::new("agent", "session", dir.path());
+        let page = Stretch::saved_page(
+            "tail -c +5 -- .swage/tool-output/stdout.txt | head -c 32",
+            32,
+        )
+        .unwrap();
+        let mut process = Command::new("sh");
+        process
+            .current_dir(dir.path())
+            .arg("-c")
+            .arg("printf 'skipreport QZJK'; printf note >&2; touch ready; sleep 30");
+        let stop = async {
+            while !dir.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ctx.stop.raise();
+        };
+        let call = run_process(
+            process,
+            "shell_read_only",
+            Duration::from_secs(10),
+            32,
+            &ctx,
+            Some(page),
+        );
+        let (result, raised) =
+            tokio::join!(call, tokio::time::timeout(Duration::from_secs(5), stop));
+        raised.unwrap();
+        let mut result = result.unwrap();
+        assert_eq!(result["stopped"], true);
+        super::super::cut_edges::settle(&mut result, &["QZJKVWXY".into()]);
+        assert_eq!(result["output"], "report \nstderr: note");
+        assert_eq!(result["next_offset_bytes"], 11);
+    }
+
+    #[tokio::test]
+    async fn saved_page_and_long_warning_have_independent_continuations() {
+        let result = saved_page(
+            "printf 'skipabcdefghijklmnop'; printf 'warning: incomplete' >&2",
+            12,
+            Duration::from_secs(5),
+        )
+        .await;
+        let (out, err) = super::super::program_output::split_streams(&result);
+        assert_eq!(out, "abcdef\n");
+        assert!(err.starts_with("war") && err.ends_with("ete"), "{err}");
+        assert_eq!(result["next_offset_bytes"], 10);
+        assert_eq!(result["follow_up"]["arguments"]["offset_bytes"], 10);
+        assert_eq!(result["stderr_follow_up"]["arguments"]["offset_bytes"], 3);
     }
 
     fn spawn_group_leader(command: &str) -> Child {

@@ -640,7 +640,8 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(())
     }
 
-    /// Settle an offer when a hosted program confirms its inclusion in a request.
+    /// Record either a confirmed request or a hand-off to a program
+    /// that cannot report what its model read.
     async fn confirm_program_steering(
         &self,
         _receipt: crate::request_input::InputReceipt,
@@ -2263,6 +2264,15 @@ pub trait ApprovalStore: Send + Sync {
         alternative: Option<u32>,
         remember: Vec<RememberedAnswer>,
     ) -> Result<bool, StorageError>;
+
+    /// Spend the one-time permission that starts this turn. The gateway
+    /// supplies the id of the answer admitted as the turn's only input.
+    async fn use_answer_for_resumption(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError>;
 
     /// Take up the oldest yes the person gave to `asked` in one of
     /// `sessions` while nothing was waiting on it, so that it allows this one
@@ -5313,6 +5323,14 @@ mod tests {
             _: Option<u32>,
             _: Vec<RememberedAnswer>,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn use_answer_for_resumption(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError> {
             unimplemented!()
         }
         async fn use_answer_for_change(

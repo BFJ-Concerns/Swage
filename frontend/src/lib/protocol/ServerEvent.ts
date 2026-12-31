@@ -3,6 +3,7 @@ import type { ActiveHelperView } from "./ActiveHelperView";
 import type { AnswerScope } from "./AnswerScope";
 import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
+import type { OnceDuration } from "./OnceDuration";
 import type { ProviderFailure } from "./ProviderFailure";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
@@ -192,6 +193,10 @@ alternatives?: Array<QuestionSubject>,
  * client offers exactly these; a refusal is always open as well.
  */
 offered: Array<AnswerScope>,
+/**
+ * How long a one-time answer lasts, where it covers more than one use.
+ */
+once_duration?: OnceDuration | null,
 /**
  * The tool whose call raised the question, where a call did.
  */

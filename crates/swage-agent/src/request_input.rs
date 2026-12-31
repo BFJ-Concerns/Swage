@@ -9,7 +9,9 @@
 //! [`TurnExecutionContext`], pass each message separately and correlate by
 //! id. A wake or acceptance for later processing proves no receipt. Only
 //! the program's evidence of inclusion in a particular request can supply
-//! [`ReceivedBy::Program`]. Without it, leave the input pending.
+//! [`ReceivedBy::Program`]. Where the program owns a submitted prompt and
+//! cannot report inclusion, record [`ReceivedBy::SentToProgram`] separately
+//! so that the queue never submits that prompt twice.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

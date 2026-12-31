@@ -236,7 +236,7 @@ async fn rebuild_thread_history(
             .steers
             .entry(turn_id)
             .or_default()
-            .push((places[&message.id], input));
+            .push((places[&message.id].0, input));
     }
     for inputs in replay.steers.values_mut() {
         inputs.sort_by_key(|(place, _)| *place);

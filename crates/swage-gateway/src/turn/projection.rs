@@ -462,6 +462,15 @@ pub(super) async fn project_agent_events<T>(
                     }
                 }
             }
+            AgentEvent::RequestInputsSettled => {
+                super::steering::announce(
+                    corrections.as_deref(),
+                    session_id,
+                    prepared_turn_id,
+                    &mut announced,
+                )
+                .await;
+            }
             AgentEvent::ProviderRoundSettled {
                 turn_id: round_turn_id,
                 round,

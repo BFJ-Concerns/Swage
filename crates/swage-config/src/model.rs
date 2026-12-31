@@ -774,7 +774,7 @@ impl Protocol {
             ),
             Self::Codex => (false, "Swage's Codex integration sends text only"),
             Self::Antigravity | Self::ClaudeSubscription => {
-                (false, "Swage hands the installed program text only")
+                (true, "Swage sends the installed program inline images")
             }
             Self::Plugin => (
                 false,
@@ -2612,8 +2612,8 @@ mod tests {
             (Protocol::Google, true),
             (Protocol::OpenRouter, true),
             (Protocol::Codex, false),
-            (Protocol::Antigravity, false),
-            (Protocol::ClaudeSubscription, false),
+            (Protocol::Antigravity, true),
+            (Protocol::ClaudeSubscription, true),
             (Protocol::Plugin, false),
         ] {
             assert_eq!(protocol.carries_images(), reads, "{protocol:?}");
@@ -3243,6 +3243,7 @@ mod tests {
             compaction_threshold: Some(
                 swage_protocol::client::settings::CompactionThresholdConfig::Messages(12),
             ),
+            diagnose_failures: true,
             diagnosis_reader_model: Some("reader".to_string()),
             diagnosis_synthesis_model: Some("synthesis".to_string()),
         };

@@ -2317,11 +2317,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_sandbox_guard = target_dispatcher_build.sandbox_guard;
         let target_dispatcher = target_dispatcher_build.dispatcher;
 
-        // The child's dispatcher determines whether replay can offer a full read.
+        // A fresh opening uses this history directly. Offer retrieval
+        // only if the child's model will receive the reader.
         let existing_child = if let Some(existing) = existing_named_child {
             let name = child.expect("resolved child has a name");
             let retrieval = swage_core::ReplayRetrieval::with_read_tool(
-                target_dispatcher.offers_key("tool_result_read"),
+                super::runtime_launch::tools_withheld(&target_resolved).is_none()
+                    && target_dispatcher.offers_key("tool_result_read"),
             );
             // A delegated child serves the authored delivered-material frame.
             let history = match super::history::rebuild_thread_history_messages_with_retrieval(

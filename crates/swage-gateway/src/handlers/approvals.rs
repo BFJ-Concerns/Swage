@@ -68,6 +68,7 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
     let place = question.place.as_ref();
     ApprovalSummary {
         id: question.id,
+        once_duration: question.once_duration(),
         asked_in_turn: question
             .owner
             .turn_id()

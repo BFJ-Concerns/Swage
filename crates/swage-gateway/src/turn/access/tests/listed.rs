@@ -500,3 +500,43 @@ impl Tool for CallFromProgram {
             .unwrap())
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_readers_remember_each_whole_grant_separately() {
+    let grants = [
+        "docs_read",
+        "material_read",
+        "tool_result_read",
+        "knowledge_orient",
+        "knowledge_search",
+    ];
+    let Some(mut turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["*".into()];
+        config.runtime.tools.permissions.require_approval = grants
+            .iter()
+            .map(|name| serde_json::from_value(json!(name)).unwrap())
+            .collect();
+    })
+    .await
+    else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for grant in grants {
+        turn = turn.next_remembering(&tool_named(grant)).await;
+        waiting.push(
+            turn.dispatcher
+                .enforced_approvals()
+                .into_iter()
+                .filter(|entry| grants.contains(&entry.tool_name.as_str()))
+                .map(|entry| entry.tool_name)
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (index, actual) in waiting.iter().enumerate() {
+        let mut expected = grants[index + 1..].to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, &expected, "{waiting:?}");
+    }
+    turn.end().await;
+}

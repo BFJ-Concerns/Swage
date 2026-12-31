@@ -169,7 +169,7 @@ use uuid::Uuid;
 
 use super::context::AssemblyReport;
 
-use super::question::{AnswerScope, QuestionOwner, QuestionSubject};
+use super::question::{AnswerScope, OnceDuration, QuestionOwner, QuestionSubject};
 
 // ---------------------------------------------------------------------------
 // The upgrade
@@ -823,6 +823,10 @@ pub enum ServerEvent {
         /// The scopes an allowing answer may be given, narrowest first. The
         /// client offers exactly these; a refusal is always open as well.
         offered: Vec<AnswerScope>,
+        /// How long a one-time answer lasts, where it covers more than one use.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        once_duration: Option<OnceDuration>,
         /// The tool whose call raised the question, where a call did.
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,

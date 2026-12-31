@@ -35,7 +35,7 @@ impl Place {
 pub(crate) async fn places(
     storage: &dyn Storage,
     messages: &[Message],
-) -> Result<HashMap<Uuid, Place>, GatewayError> {
+) -> Result<HashMap<Uuid, (Place, Option<String>)>, GatewayError> {
     let candidates: HashMap<_, _> = messages
         .iter()
         .filter(|message| {
@@ -57,22 +57,29 @@ pub(crate) async fn places(
         if candidates.get(&id) != Some(&turn) {
             continue;
         }
-        let (sequence, after_call) = match receipt.request {
+        let (sequence, after_call, sent_to) = match receipt.request {
+            ReceivedBy::SentToProgram {
+                program,
+                after_call_position,
+            } => (0, after_call_position, Some(program)),
             ReceivedBy::Program {
                 sequence,
                 after_call_position,
                 ..
-            } => (sequence, after_call_position),
-            ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None),
+            } => (sequence, after_call_position, None),
+            ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None, None),
         };
         places.insert(
             id,
-            Place {
-                round: receipt.offer.round,
-                sequence,
-                position: receipt.offer.position,
-                after_call,
-            },
+            (
+                Place {
+                    round: receipt.offer.round,
+                    sequence,
+                    position: receipt.offer.position,
+                    after_call,
+                },
+                sent_to,
+            ),
         );
     }
     Ok(places)

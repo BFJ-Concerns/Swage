@@ -69,6 +69,7 @@ fn message_view_of_parts(
         origin: message.origin,
         content: message.content,
         submitted_content: None,
+        steering_sent_to: None,
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
@@ -373,6 +374,7 @@ struct TurnAccounts {
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
+    steering_sent_to: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -401,8 +403,15 @@ impl TurnAccounts {
             if let Some(turn_id) = message.turn_id {
                 if message.role == Role::User && !message.delivered {
                     let previous = previous_input.insert(turn_id, message.id);
-                    if let (Some(&place), Some(owner)) = (places.get(&message.id), previous) {
-                        boundaries.entry(turn_id).or_default().push((place, owner));
+                    if let Some((place, sent_to)) = places.get(&message.id) {
+                        if let Some(owner) = previous {
+                            boundaries.entry(turn_id).or_default().push((*place, owner));
+                        }
+                        if let Some(program) = sent_to {
+                            accounts
+                                .steering_sent_to
+                                .insert(message.id, program.clone());
+                        }
                     }
                 }
                 accounts.last_message.insert(turn_id, message.id);
@@ -551,6 +560,7 @@ impl TurnAccounts {
             );
         }
         let mut view = message_view_of_parts(message, turn_state, parts)?;
+        view.steering_sent_to = self.steering_sent_to.get(&view.id).cloned();
         if let Some(failure) = turn_id
             .filter(|_| is_last)
             .and_then(|id| self.failures.get(&id))

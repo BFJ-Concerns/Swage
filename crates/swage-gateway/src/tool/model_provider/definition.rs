@@ -30,7 +30,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      limit until it next sets up its connections, as any saved change makes it do, and \
      then learns it again.\n\n\
      A provider whose `protocol` is `codex`, `antigravity`, `claude-subscription` or \
-     `plugin` carries no images and takes no reasoning back, and no setting changes that.\n\n\
+     `plugin` takes no reasoning back. Of these, `codex` and `plugin` carry no images. \
+     No setting changes those limits.\n\n\
      `default_model` is the model a new conversation opens on, unless the person or its \
      agent picks another, and that work outside any conversation runs on. No provider is a \
      default by itself: asked to make one the default, make one of its models the default, \
@@ -189,8 +190,7 @@ pub(super) fn parameters() -> Value {
                 "description": "Whether the model reads images. False refuses an image the person \
                     attaches, and gives the model a tool's images only as the paths they are saved \
                     at. Set it where the person says the listed answer is wrong. True is refused \
-                    where the provider's `protocol` is `codex`, `antigravity`, \
-                    `claude-subscription` or `plugin`."
+                    where the provider's `protocol` is `codex` or `plugin`."
             },
             "supports_tools": {
                 "type": ["boolean", "null"],

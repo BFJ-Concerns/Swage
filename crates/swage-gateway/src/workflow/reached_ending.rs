@@ -3,9 +3,9 @@
 //! The supervisor tries a failed ending again until it is written. Should
 //! the gateway stop first, the outcome would otherwise live only in memory
 //! and the next start would replay the script, which can reach a different
-//! ending. So once an ending fails to write, the outcome is recorded as an
-//! `ending_reached` audit event, and a later start writes that ending rather
-//! than replaying the run.
+//! ending. Record an `ending_reached` audit event when the ending fails
+//! to write, or before a script limit stops outstanding work. A later start
+//! can then write that ending without replaying the script.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

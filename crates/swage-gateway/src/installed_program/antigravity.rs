@@ -20,13 +20,13 @@ use swage_protocol::client::conversation::ToolExecution;
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
 use tokio::sync::oneshot;
 
-use super::account;
 use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
 use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
 use super::requests::{
     ActionKind, Asked, COMMAND_TOOL, EDIT_TOOL, OwnAction, OwnSandbox, READ_TOOL, WRITE_TOOL,
 };
+use super::{account, inputs};
 
 /// The program's folder of settings for turns run here, beside its others.
 const SETTINGS_FOLDER: &str = "swage";
@@ -124,6 +124,8 @@ async fn run(task: &Task<'_>, link: &ToolLink) -> Result<(), Failure> {
         home,
         conversation: String::new(),
         answering: false,
+        steer: false,
+        pictures: false,
         counted: CallUsage::default(),
         requests: 0,
         answers: FuturesUnordered::new(),
@@ -162,26 +164,51 @@ struct Work<'a> {
     /// Whether the prompt is being worked on: what the program says before
     /// it is about other things.
     answering: bool,
+    steer: bool,
+    pictures: bool,
     /// What the program has counted for the prompt so far.
     counted: CallUsage,
     requests: u64,
     answers: FuturesUnordered<Answer<'a>>,
 }
 
+/// A complete prompt has gone down the pipe. Even Stop and a lost
+/// connection cannot safely put it back in the queue. Only an explicit
+/// refusal before the hand-off leaves it there.
+struct Submitted<'a> {
+    task: &'a Task<'a>,
+    offer: Option<swage_agent::request_input::InputOffer>,
+}
+
+impl Drop for Submitted<'_> {
+    fn drop(&mut self) {
+        if let Some(offer) = self.offer.take() {
+            self.task.hear(Heard::InputSubmitted(offer));
+        }
+    }
+}
+
 impl Work<'_> {
     async fn through(&mut self) -> Result<(), Failure> {
         let task = self.task;
-        self.request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                },
-            }),
-        )
-        .await?;
+        let hello = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false,
+                    },
+                }),
+            )
+            .await?;
+        // Before 1.5.0 a concurrent session/prompt could end the session.
+        self.steer = inputs::supports(
+            &hello["agentInfo"]["version"],
+            semver::Version::new(1, 5, 0),
+        );
+        self.pictures = hello["agentCapabilities"]["promptCapabilities"]["image"] == true;
         let mut opening = json!({
             "cwd": task.directory,
             "mcpServers": [{
@@ -212,13 +239,7 @@ impl Work<'_> {
         }
         self.answering = true;
         let ended = self
-            .request(
-                "session/prompt",
-                json!({
-                    "sessionId": self.conversation,
-                    "prompt": [{ "type": "text", "text": task.prompt }],
-                }),
-            )
+            .request("session/prompt", self.prompt(&task.opening())?)
             .await?;
         self.count_calls(&ended["usage"]);
         match ended["stopReason"].as_str() {
@@ -230,6 +251,23 @@ impl Work<'_> {
         }
     }
 
+    fn prompt(&self, parts: &[swage_core::ContentPart]) -> Result<Value, Failure> {
+        if !self.pictures
+            && parts
+                .iter()
+                .any(|part| matches!(part, swage_core::ContentPart::ImageUrl { .. }))
+        {
+            return Err(Failure::Failed(
+                "this version does not accept pictures".into(),
+            ));
+        }
+        let blocks = inputs::blocks(
+            parts,
+            |mime, data| json!({"type":"image","mimeType":mime,"data":data}),
+        )?;
+        Ok(json!({"sessionId":self.conversation,"prompt":blocks}))
+    }
+
     async fn choose(&mut self, option: &str, value: &str) -> Result<Value, Failure> {
         self.request(
             "session/set_config_option",
@@ -238,17 +276,28 @@ impl Work<'_> {
         .await
     }
 
-    /// Ask something of the program, serving what it says and asks until its
-    /// answer comes.
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+    async fn send(&mut self, method: &str, params: Value) -> Result<u64, Failure> {
         self.requests += 1;
         let id = self.requests;
         self.running
             .send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await
             .map_err(|_| Failure::closed(&self.running))?;
+        Ok(id)
+    }
+
+    /// An accepted correction closes the previous prompt, even while
+    /// chunks of its answer are still coming. Keep one outstanding
+    /// successor and follow the exchange to the last prompt's answer.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        let mut id = self.send(method, params).await?;
+        let task = self.task;
+        let mut offers = std::pin::pin!(task.offers());
+        let mut submitted = Submitted { task, offer: None };
+        let mut held: Option<inputs::Candidate> = None;
         loop {
             let message = tokio::select! {
+                biased;
                 Some(answer) = self.answers.next() => {
                     if let Some(Reply { message, lets }) = answer {
                         // The program says what came of a call and not that
@@ -266,6 +315,25 @@ impl Work<'_> {
                 message = self.running.next() => message
                     .map_err(|error| Failure::broken(&error))?
                     .ok_or_else(|| Failure::closed(&self.running))?,
+                // Keep listening even while ACP refuses prompts during
+                // a permission question. Only write after the answer.
+                Some(candidate) = offers.next(), if self.answering && self.steer
+                    && held.is_none() && !task.turn.is_closing() => {
+                    held = Some(candidate);
+                    continue;
+                }
+                () = std::future::ready(()), if held.is_some() && submitted.offer.is_none()
+                    && self.answers.is_empty() && !task.turn.is_closing() => {
+                    let Some(candidate) = held.take() else { continue };
+                    let Ok(params) = self.prompt(&candidate.parts) else {
+                        tracing::warn!("Antigravity could not take a picture, leaving the message queued");
+                        continue;
+                    };
+                    if task.turn.is_closing() { continue; }
+                    self.send("session/prompt", params).await?;
+                    submitted.offer = Some(candidate.offer);
+                    continue;
+                }
             };
             match (message["method"].as_str(), message.get("id")) {
                 (Some("session/request_permission"), Some(_)) => self.asked_leave(&message),
@@ -281,7 +349,26 @@ impl Work<'_> {
                 (Some("session/update"), None) if self.answering => {
                     self.heard(&message["params"]["update"]);
                 }
+                (None, Some(answered))
+                    if submitted.offer.is_some() && *answered == self.requests =>
+                {
+                    if message.get("error").is_some() {
+                        // A question crossed our write. The original
+                        // prompt is still running and owns its answer.
+                        submitted.offer = None;
+                        continue;
+                    }
+                    // The successor itself has finished.
+                    return Ok(message["result"].clone());
+                }
                 (None, Some(answered)) if *answered == id => {
+                    if let Some(offer) = submitted.offer.take() {
+                        task.hear(Heard::InputSubmitted(offer));
+                        self.count_calls(&message["result"]["usage"]);
+                        self.counted = CallUsage::default();
+                        id = self.requests;
+                        continue;
+                    }
                     return match message.get("error") {
                         None => Ok(message["result"].clone()),
                         Some(error) if error["code"] == AUTHENTICATION_REQUIRED => {

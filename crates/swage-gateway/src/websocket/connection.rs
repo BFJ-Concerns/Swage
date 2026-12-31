@@ -869,8 +869,17 @@ mod tests {
                 SubscriptionState::new(false),
                 Arc::clone(&state.storage) as Arc<dyn SecretStore>,
             ));
+            let expected = [
+                "turn_complete",
+                "message_queued",
+                "queued_message_sent",
+                "queue_drained",
+                "steering_available",
+                "token",
+                "turn_complete",
+            ];
             let mut events = Vec::new();
-            for _ in 0..6 {
+            for _ in &expected {
                 let message =
                     tokio::time::timeout(std::time::Duration::from_secs(10), output.next())
                         .await
@@ -894,17 +903,11 @@ mod tests {
                 .map(|event| event["type"].as_str().unwrap())
                 .collect();
             assert_eq!(
-                kinds,
-                vec![
-                    "turn_complete",
-                    "message_queued",
-                    "queued_message_sent",
-                    "queue_drained",
-                    "token",
-                    "turn_complete"
-                ],
+                kinds, expected,
                 "the socket must preserve the producer's session event order"
             );
+            assert_eq!(events[4]["turn_id"], events[3]["turn_id"]);
+            assert_eq!(events[4]["thread_id"], thread.id.to_string());
         }
     }
 

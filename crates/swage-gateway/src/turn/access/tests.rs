@@ -255,6 +255,10 @@ async fn turn_built(
             Arc::new(crate::tool::workflows::CONTROL),
             Arc::new(crate::tool::workflows::SCRIPTS),
             Arc::new(listed::CallFromProgram),
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
+                max_output_bytes: 512,
+            }),
+            Arc::new(crate::tool::knowledge::KnowledgeSearchTool),
         ]),
         None,
         data_root,
@@ -618,10 +622,6 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
     let person = allowed.ctx.person.clone().unwrap();
     let asked = person.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert!(
-        asked[0].contains("until the agent finishes this turn"),
-        "{asked:?}"
-    );
     let decided = allowed.decided().await;
     assert_eq!(decided.len(), 2, "{decided:?}");
     assert_eq!(decided[0]["decision"], "asked");

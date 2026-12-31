@@ -112,8 +112,8 @@ pub(super) struct SinceItBegan {
     /// The tools the person reviews whose calls went without a question as
     /// the turn began, by an answer they can take back.
     unreviewed: Vec<String>,
-    /// The tools a call named that the turn already had, which its model may
-    /// not have been told of.
+    /// Tools named or used by the turn. A name makes a tool visible to
+    /// the model without giving permission for another call.
     named_tools: Mutex<Vec<String>>,
 }
 
@@ -157,6 +157,14 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// Count a withdrawal during turn setup, including a retry of sandbox setup.
+    pub(super) fn resumed(resource: Resource, at: Instant) -> Self {
+        Self {
+            at,
+            ..Self::new(resource, &Decision::Allowed(AnswerScope::Once), None)
+        }
+    }
+
     fn new(resource: Resource, decision: &Decision, times_marked: Option<u32>) -> Self {
         Self {
             resource,
@@ -188,7 +196,7 @@ pub(crate) struct NamingCall<'a> {
 }
 
 impl NamingCall<'_> {
-    fn grant(&self) -> Result<&str, ToolError> {
+    pub(crate) fn grant(&self) -> Result<&str, ToolError> {
         operation::permission_name(self.tool.name(), self.arguments)
     }
 
@@ -834,7 +842,7 @@ impl TurnAccess {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
                     if let ResourceItem::Tool { name } = &resource.item {
-                        self.named_tools().push(name.clone());
+                        self.note_tool_named(name);
                     }
                 }
                 Standing::CanTake | Standing::MustAsk => {
@@ -950,7 +958,7 @@ impl TurnAccess {
         self.take(Taken::new(resource, decision, None)).await;
     }
 
-    async fn take(&self, mut had: Taken) {
+    pub(super) async fn take(&self, mut had: Taken) {
         had.by_an_answer = self.now().await.standing(&had.resource) == Standing::Has;
         if !had.by_an_answer || matches!(had.resource.item, ResourceItem::Tool { .. }) {
             // Two calls made at once may each have named it.
@@ -1125,6 +1133,13 @@ impl TurnAccess {
             .named_tools
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn note_tool_named(&self, grant: &str) {
+        let mut names = self.named_tools();
+        if !names.iter().any(|name| name == grant) {
+            names.push(grant.to_owned());
+        }
     }
 
     /// The tools the turn took since it began, or had and named.
@@ -2169,14 +2184,13 @@ fn prompt(
         ResourceItem::Folder { path, access } => {
             let question =
                 crate::tool::workspace::location_question_in(state, Path::new(path), *access);
-            let until = if reply_action {
+            let scope = if reply_action {
                 "for this action"
             } else {
-                "until the agent finishes this turn"
+                "for one turn. If the agent has stopped waiting, that’s the turn your answer starts"
             };
             format!(
-                "{question}\n\nAllow once opens this location {until}, \
-                 even if this command never runs."
+                "{question}\n\nAllow once opens this location {scope}. The agent can use it even if this command never runs."
             )
         }
         ResourceItem::Login { name, .. } => format!(

@@ -174,6 +174,20 @@ pub fn permission_name<'a>(name: &'a str, args: &Value) -> Result<&'a str, ToolE
     Ok(select(name, args)?.map_or(name, |op| op.grant.name))
 }
 
+/// A former name may only select its own grant, even where its
+/// arguments now identify another operation of the same tool.
+pub(crate) fn grant_for_call<'a>(
+    raised: &str,
+    target: &'a str,
+    args: &Value,
+) -> Result<&'a str, ToolError> {
+    let key = permission_name(target, args)?;
+    if raised != target && !matches(raised, key) {
+        return Err(invalid(raised));
+    }
+    Ok(key)
+}
+
 /// The grant and effect come from the same operation. Ordinary tools
 /// retain their own effect calculation.
 pub(crate) fn authority<'a>(

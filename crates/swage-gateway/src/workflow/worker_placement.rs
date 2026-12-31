@@ -123,6 +123,14 @@ pub(super) async fn provision_worker_command(
                 },
             )
             .await?;
+            // A successful call has already finished its checkout. Replaying
+            // the answer must neither recreate a clean worktree nor put a
+            // changed one back under this generation's cleanup.
+            if journal_entry_at(replay, current_seq + 1)
+                .is_some_and(|call| call.kind == "agent_call" && call.status == "completed")
+            {
+                return Ok(Some(placement));
+            }
             let restored = state
                 .worktree_host
                 .restore(
@@ -151,6 +159,7 @@ pub(super) async fn provision_worker_command(
                 topic_id,
                 current_seq,
                 entry.id,
+                true,
                 inherited_worker_placement.as_ref(),
                 cwd.as_deref(),
                 cancellation,
@@ -178,6 +187,7 @@ pub(super) async fn provision_worker_command(
                     topic_id,
                     current_seq,
                     intent.id,
+                    false,
                     inherited_worker_placement.as_ref(),
                     cwd.as_deref(),
                     cancellation,
@@ -404,6 +414,7 @@ async fn complete_worker_placement(
     topic_id: Uuid,
     seq: u64,
     entry_id: Uuid,
+    retry: bool,
     inherited_worker_placement: Option<&ResolvedWorkerPlacement>,
     cwd: Option<&str>,
     cancellation: &CancellationToken,
@@ -411,7 +422,11 @@ async fn complete_worker_placement(
     let repo =
         match cwd {
             _ if cancellation.is_cancelled() => {
-                return fail_placement(state, entry_id, "WorkflowCancelledError".into()).await;
+                let error = "WorkflowCancelledError".to_owned();
+                if state.workflow_shutdown.is_cancelled() {
+                    return Err(error);
+                }
+                return fail_placement(state, entry_id, error).await;
             }
             Some(repo) => repo,
             None => return fail_placement(
@@ -449,7 +464,7 @@ async fn complete_worker_placement(
     };
     match state
         .worktree_host
-        .provision_until(run_id, seq, &repo.path, cancellation)
+        .provision_placement(run_id, seq, &repo.path, retry, cancellation)
         .await
     {
         Ok(worktree) => {
@@ -475,6 +490,9 @@ async fn complete_worker_placement(
                 worktree_seq: Some(seq),
                 worktree_base_commit: Some(worktree.base_commit),
             }))
+        }
+        Err(error) if cancellation.is_cancelled() && state.workflow_shutdown.is_cancelled() => {
+            Err(error)
         }
         Err(error) => fail_placement(state, entry_id, error).await,
     }
