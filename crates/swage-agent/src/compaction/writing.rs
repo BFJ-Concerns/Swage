@@ -66,7 +66,14 @@ impl<'a> Writer<'a> {
             self.focus,
             self.model,
         );
-        request.max_tokens = Some((self.agent.config.planning_window() / 12).clamp(1, 4096) as u32);
+        let allowance = (self.agent.config.planning_window() / 12).clamp(1, 4096) as u32;
+        // The turn leaves an adapter-supplied limit implicit. A summary
+        // names its own allowance, so apply that limit here too.
+        let limit = self.agent.config.max_tokens.or_else(|| {
+            let provider = &self.agent.provider;
+            provider.output_limit(self.model.unwrap_or_else(|| provider.model_id()))
+        });
+        request.max_tokens = Some(limit.map_or(allowance, |tokens| tokens.min(allowance)));
         request
     }
 

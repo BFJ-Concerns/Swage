@@ -55,6 +55,7 @@ impl StreamingProvider {
 }
 
 struct CompactionStreamingProvider {
+    writing_limits: Mutex<Vec<Option<u32>>>,
     stream_rounds: Mutex<Vec<Vec<StreamChunk>>>,
     last_stream_messages: Mutex<Vec<ChatMessage>>,
 }
@@ -62,6 +63,7 @@ struct CompactionStreamingProvider {
 impl CompactionStreamingProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
+            writing_limits: Mutex::default(),
             stream_rounds: Mutex::new(rounds.into_iter().rev().collect()),
             last_stream_messages: Mutex::new(Vec::new()),
         }
@@ -88,10 +90,18 @@ impl LlmProvider for CompactionStreamingProvider {
         "compaction-streaming-mock"
     }
 
+    fn output_limit(&self, model: &str) -> Option<u32> {
+        (model == "adapter-limited").then_some(300)
+    }
+
     async fn complete(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.writing_limits
+            .lock()
+            .expect("summary output limits")
+            .push(request.max_tokens);
         Ok(CompletionResponse {
             content: "summary from compacted history".to_string(),
             usage: Some(swage_core::TokenUsage::new(10, 5)),
@@ -6461,6 +6471,50 @@ mod conversation_compaction {
             .collect::<Vec<_>>();
         steps.push(done());
         steps
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summaries_and_accounts_fit_the_selected_models_output_limit() {
+        for (model, configured, limit) in [
+            ("catalogue-limited", Some(500), 500),
+            ("adapter-limited", None, 300),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(CompactionStreamingProvider::new(counting_rounds(5)));
+            let mut config = resolved_config("agent-a");
+            config.model_id = Some(model.into());
+            config.context_window = Some(10_000);
+            config.max_tokens = configured;
+            config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(4);
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .build()
+                .unwrap();
+            agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, "Count five times", None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            assert!(history.iter().any(|entry| entry.account.is_some()));
+            let limits = provider
+                .writing_limits
+                .lock()
+                .expect("summary output limits");
+            assert!(
+                limits
+                    .iter()
+                    .all(|n| n.is_some_and(|n| n > 0 && n <= limit)),
+                "{model}: {limits:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
