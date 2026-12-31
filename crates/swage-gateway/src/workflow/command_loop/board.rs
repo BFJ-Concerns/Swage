@@ -186,7 +186,12 @@ async fn settle_request(
             session_id,
         ),
         SpecialistResult::Failed { reason } => (
-            format!("This work could not be finished. {reason}"),
+            // People read this beside the agents, and it is also what
+            // `failed_because` gives whoever looks at the request later.
+            format!(
+                "No answer came of this work, and it will not be tried again unless \
+                 somebody asks for it again. What went wrong: {reason}"
+            ),
             SpecialistOutcome::Failed,
             None,
         ),

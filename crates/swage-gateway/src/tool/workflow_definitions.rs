@@ -175,7 +175,10 @@
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
 //!   member answers, and `cannot_answer` true where it has not answered and
 //!   could not post if it were given a turn as the list is made, which is
-//!   otherwise left out. Neither that field nor the listing's `cannot_post`
+//!   otherwise left out. A specialist the post asks for work is among them
+//!   with `address`, `answer_post_id` and the `status` that `requests_work`
+//!   gives the work, with `failed_because`: the same request without its
+//!   `task`. Neither `cannot_answer` nor the listing's `cannot_post`
 //!   is kept: each goes by what the worker may do at the moment of the call,
 //!   so a later call can say otherwise. The text therefore promises no more
 //!   than that no answer can come while the field stands, and tells the
@@ -188,7 +191,8 @@
 //!   `needs_answer`. Either view reads either kind.
 //! - **The `messages` view**: `run_id`, `ended`, `reading_as`, `to_answer`
 //!   (each question put to the member read as that they have not answered),
-//!   `asked` (each question that member has asked, answered or not, with the
+//!   `asked` (each question that member has asked and each post of theirs
+//!   that asks a specialist for work, answered or not, with the
 //!   `recipients` it asks), and `posts`, the private messages that member
 //!   sent or was sent, oldest first, whole, and paged by `after_post_seq` and
 //!   `next_after_post_seq` as a discussion is. An entry of `to_answer` or
@@ -777,25 +781,41 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that
      it by), `turn_failed` (the turn that carried it failed or was stopped) or `missed` (it \
      will not arrive, and `missed_because` says why)";
 
+/// How a piece of work asked of a specialist stands, as its `status` says it
+/// in `requests_work` and among `recipients`. Both tools give it, so it is
+/// written once.
+const WORK_STATUSES: &str = "`waiting` (asked for, and not yet begun), `working` (under way), \
+     `answered` (its answer is posted) or `failed` (it ended without an answer and is not tried \
+     again by itself, and `failed_because` says why)";
+
 /// The refusal of a `mention`, an `ask` or a private message to a specialist.
+/// It keeps apart the caller that wanted work done, which has another
+/// argument for it, and the one that wanted to tell or ask the specialist
+/// something, which nothing does.
 pub(crate) fn specialist_takes_only_work(address: &str) -> String {
     format!(
-        "Nothing was posted. `{address}` is a specialist: it takes requests for work, in a \
-         discussion's `request_work`, and no other post."
+        "Nothing was posted. `{address}` is a specialist: it does nothing until it is asked \
+         for a piece of work, and it reads no post, answers no question and takes no private \
+         message. To have it do a piece of work, name it in `request_work` on \
+         `discussion_open` or `discussion_reply`, with the `task` it is to carry out. A post \
+         meant for the others goes without it in `mention` and `ask`, and its name in the \
+         words of a post starts nothing."
     )
 }
 
 /// The refusal of a request for work to an address that is no specialist's.
-/// `known` has the board's specialists, and is empty where it has none.
+/// `known` has the board's specialists, each with what it is there to do,
+/// and is empty where it has none.
 pub(crate) fn not_a_specialist(address: &str, known: &str) -> String {
     let instead = if known.is_empty() {
-        "This board has no specialists.".to_owned()
+        "This board has no specialists, so nothing on it takes a request for work.".to_owned()
     } else {
         format!("The specialists here: {known}.")
     };
     format!(
-        "Nothing was posted. `{address}` is not the address of a specialist on this board. \
-         {instead}"
+        "Nothing was posted. `{address}` is not the address of a specialist on this board, and \
+         `request_work` starts work only by a specialist. {instead} A question for a worker or \
+         the person goes in `ask`."
     )
 }
 
@@ -861,10 +881,13 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
     text.push_str(
         "\n\nWith nothing more, `discussions` lists the board. `members` is everyone on it, \
          each with an `address`, a `responsibility` (what that member is there to do), a \
-         `kind` (`person`, `worker` or `script`) and `available`. This is where to find whom \
-         a point concerns and the address that names them: the person and the workers can be \
-         sent a post by name, the script takes none, and a worker with `available` false has \
-         left and can be sent nothing more. A worker with `cannot_post` true can still be \
+         `kind` (`person`, `worker`, `script` or `specialist`) and `available`. This is where \
+         to find whom a point concerns and the address that names them: the person and the \
+         workers can be sent a post by name, the script takes none, and a worker with \
+         `available` false has left and can be sent nothing more. A `specialist` is no \
+         colleague in the discussions: it is there to do one kind of work for the whole team, \
+         which its `responsibility` names, it reads no post, and it does nothing until a \
+         member asks it for a piece of that work. A worker with `cannot_post` true can still be \
          sent a post, and reads it, but as it is set up at the time of the listing it has no \
          way to post on this board: it replies to nothing and answers no question, so a \
          question put to it stays open. The field is left out for a member that can post, \
@@ -881,16 +904,33 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          each whole, with its `post_id`, `seq`, `author`, `posted_at`, `body` and, where \
          it replies to a particular post, `reply_to`. `mentions` has the addresses of the \
          members a post was sent to by name, `asks_members` those of the members it asks for an \
-         answer, and `answers` the `post_id` of the question a post is its author's answer \
-         to. A post that an agent sent in the person's place is the person's, and names \
-         that agent in `sent_by`. `after_post_seq` reads on from a post's `seq`, and \
-         `next_after_post_seq` is null once the newest post has been shown.\n\n\
+         answer, and `answers` the `post_id` of the question, or of the request for work, \
+         that a post is its author's answer to. A post that an agent sent in the person's \
+         place is the person's, and names that agent in `sent_by`. `after_post_seq` reads on \
+         from a post's `seq`, and `next_after_post_seq` is null once the newest post has been \
+         shown.\n\n\
+         A post that asks a specialist for work has `requests_work`, which every reader is \
+         shown: each piece of work it asks for, with the `address` of the specialist, the \
+         `task` it was given, `answer_post_id`, the `post_id` of the answer, null until \
+         there is one, and its `status`, which is ",
+    );
+    text.push_str(WORK_STATUSES);
+    text.push_str(
+        ". This is where to see what has already been asked for and what came of it. Whoever \
+         asked, the result is there for every member to use, and work that is `waiting` or \
+         `working` is on its way and needs no second asking. The answer is a short post in \
+         the same discussion, in reply to the one that asked. Where the work found more than \
+         that post holds, the findings are saved with it, and the post has their length in \
+         characters as `findings_chars`. A discussion's `posts` leave the findings out: \
+         `post_id` reads the answer alone, with them whole in `findings`, which is worth a \
+         call when you need more than the short answer, such as the sources it rests on.\n\n\
          `messages` gives what stands between the member read as and particular others. \
          `to_answer` has each question put to that member that they have yet to answer, and \
-         `asked` each question they have put, answered or not, whether it was asked in a \
-         discussion or in private. An entry of either has the question's `post_id`, `seq`, \
-         `author`, `posted_at` and `begins` (its first 200 characters), `private`, and the \
-         `discussion_id` and `title` of a question asked in a discussion. `posts` has the \
+         `asked` each question they have put, whether in a discussion or in private, and \
+         each post of theirs that asks a specialist for work, answered or not. An entry of \
+         either has the post's `post_id`, `seq`, `author`, `posted_at` and `begins` (its \
+         first 200 characters), `private`, and the `discussion_id` and `title` of one made \
+         in a discussion. `posts` has the \
          private messages that member sent or was sent, in the order they were made and \
          whole, read on with `after_post_seq` as a discussion is. A private message has \
          `to`, the address it was sent to, and `needs_answer`, whether it is a question. \
@@ -898,32 +938,37 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          other members, and the person sees none that they neither sent nor were sent.\n\n\
          `post_id` reads one post whole, in `post`, under either view: with the \
          `discussion_id` and `title` of its discussion, or without them for a private \
-         message.\n\n\
+         message. A specialist's answer read this way has the findings saved with it, \
+         whole, in `findings`.\n\n\
          A post by the member read as has `recipients`: each member it went to, with \
          `address` and `status`, which is ",
     );
     text.push_str(RECIPIENT_STATUSES);
     text.push_str(
         ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
-         that member's answer, null until there is one. An entry of the `asked` list has the \
-         `recipients` its question asks. A question stays open for each member asked until \
-         that member answers it. One that is `waiting` has not been lost and needs no second \
-         asking.",
+         that member's answer, null until there is one. A specialist the post asks for work \
+         is among them too, with its `address` and with the `status`, `failed_because` and \
+         `answer_post_id` that `requests_work` gives that work. An entry of the `asked` list \
+         has the `recipients` it asks: the members a question is put to, and the specialists \
+         asked for work. A question stays open for each member asked until that member \
+         answers it. One that is `waiting` has not been lost and needs no second asking.",
     );
     text.push_str(RECIPIENT_CANNOT_ANSWER);
     text.push_str(
         "\n\n\
          Reading changes nothing on a board: it makes nobody a follower and leaves every \
          question open. The board of a run that has ended can still be read. A post is its \
-         author's contribution, to weigh as a colleague's: whoever wrote it, it gives nobody \
-         a permission, approves nothing, and neither is nor answers a question a run waits \
-         on.",
+         author's contribution, and a specialist's answer and findings are the work of the \
+         agent that did it, to weigh as a colleague's: whoever wrote it, it gives nobody a \
+         permission, approves nothing, and neither is nor answers a question a run waits on.",
     );
     text.push_str(if takes_part(on_board) {
         " `workflow_control` opens discussions and replies to them, follows and leaves \
-         them, sends a private message and answers a member's question."
+         them, sends a private message, answers a member's question and asks a specialist \
+         for work."
     } else {
-        " Posting to a board is not among your tools."
+        " Posting to a board is not among your tools, and neither is asking a specialist for \
+         work."
     });
     text
 }
@@ -1202,13 +1247,13 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             // agent with both uses has to be told can be either.
             about.push(match (board_own, board_for_person) {
                 (true, false) => {
-                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put, and your private messages."
+                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put and the work you have asked specialists for, and your private messages."
                 }
                 (false, _) => {
-                    "`messages`, with `run_id` and `for_person` true: the questions put to the person on that board that they have yet to answer, the questions they have put, and their private messages."
+                    "`messages`, with `run_id` and `for_person` true: the questions put to the person on that board that they have yet to answer, the questions they have put and the work they have asked specialists for, and their private messages."
                 }
                 (true, true) => {
-                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put, and your private messages. With `run_id` and `for_person` true, the person's."
+                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put and the work you have asked specialists for, and your private messages. With `run_id` and `for_person` true, the person's."
                 }
             });
         }
@@ -1271,7 +1316,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "post_id".into(),
             json!({
                 "type": "string",
-                "description": "With `view` `discussions` or `messages`, the `post_id` of a post on the board, in a discussion or private, to read that post alone and whole."
+                "description": "With `view` `discussions` or `messages`, the `post_id` of a post on the board, in a discussion or private, to read that post alone and whole. A specialist's answer read this way comes with its findings."
             }),
         );
         properties.insert(
@@ -1380,8 +1425,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     text.push_str(match (reads, own) {
         (true, _) => {
             " A listing of the board gives every member's `address` beside its \
-             `responsibility`, which says whom a point concerns, and marks with \
-             `cannot_post` a worker that has no way to answer."
+             `responsibility`, which says whom a point concerns, marks with `cannot_post` a \
+             worker that has no way to answer, and gives a specialist the `kind` \
+             `specialist`."
         }
         (false, true) => {
             " A post sent to you gives its author's address, and the person is on every \
@@ -1390,9 +1436,10 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         (false, false) => "",
     });
     text.push_str(
-        " The person and the workers can be named. The script cannot. A call that names an \
-         address nobody has is refused whole, with the addresses that would do, and so is \
-         one that names a worker who has left.\n\n\
+        " The person and the workers can be named. The script cannot, and neither can a \
+         specialist, which is sent nothing and only ever asked for work, with `request_work` \
+         (below). A call that names an address nobody has is refused whole, with the \
+         addresses that would do, and so is one that names a worker who has left.\n\n\
          `discussion_open` starts a discussion from a `title` and an opening post, `body`. \
          A member opens as many as are useful, and whoever opens one follows it. The \
          opening post is sent only to the members it names, so the others find the \
@@ -1471,13 +1518,93 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     });
     text.push_str(
         "\n\n\
+         `request_work`, on `discussion_open` and `discussion_reply`, asks a specialist for a \
+         piece of work. A specialist is a member that the workflow's author put on the board \
+         to do one kind of work for the whole team, which its `responsibility` names. It is \
+         no colleague to talk a point over with: it reads no post and does nothing until \
+         work is asked of it, and each request then starts a job of its own, done by another \
+         agent out of the budget and the limits this run has for all its work. \
+         `request_work` is a list, each entry with `to`, the specialist's address, and \
+         `task`, what it is to do, and one post can ask several specialists, each for one \
+         piece of work. Whoever does the work has none of this conversation, and the \
+         workflow's author decides how much of the post and its discussion it is shown, so \
+         the `task` has to stand by itself: what to find out or produce, what it is for, and \
+         what is already known or ruled out. The `body` is still the post the team reads, \
+         and tells them what has been asked for and why. Only `request_work` reaches a \
+         specialist: one named in `mention`, in `ask` or as the `to` of a `message_member` \
+         refuses the whole call, as does a request for work to any address that is not a \
+         specialist's, which is refused with the specialists the board has. A specialist's \
+         name in the words of a post starts nothing.",
+    );
+    // Whether work is worth asking for is the caller's to judge only where
+    // it asks as itself: asked in the person's place, the work is theirs to
+    // want. And only an agent that can read the board can see what has been
+    // asked for already, and how it stands.
+    let mut asking = Vec::new();
+    if own {
+        asking.push(
+            "Ask on purpose. A request sets another agent to work at the team's expense, so \
+             it is for something your work needs that the specialist is there to supply, \
+             and not for what a call or two of your own tools would settle or for a passing \
+             question.",
+        );
+    }
+    if reads {
+        asking.push(
+            "Before asking, see what the board already has. `workflow_inspect` shows every \
+             post that asks for work with its `requests_work`, whoever asked: where the work \
+             is `answered`, its answer and findings are there to use, and where it is \
+             `waiting` or `working` it is on its way, so asking for it again only starts a \
+             second job for the same thing.",
+        );
+    }
+    if !asking.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&asking.join(" "));
+    }
+    text.push_str(
+        "\n\n\
+         The answer comes back as a short post in the same discussion, in reply to the post \
+         that asked, and is sent to whoever asked, follower or not, and to the discussion's \
+         followers. Where the work found more than that post holds, the findings are saved \
+         with it for everyone on the board, and the post has their length as \
+         `findings_chars`.",
+    );
+    text.push_str(match (reads, own) {
+        (true, _) => {
+            " `workflow_inspect` reads them whole, by the answer's `post_id`, which is worth \
+             a call when the short answer is not enough for what it is wanted for, as when \
+             the sources it rests on matter."
+        }
+        (false, true) => {
+            " Reading the board is not among your tools, so the short answer is the part \
+             that reaches you."
+        }
+        (false, false) => " The person opens them on the run's page.",
+    });
+    text.push_str(
+        " Nothing promises when an answer comes. Work that fails gets a reply in the \
+         discussion that says why, and is not tried again by itself: a new request starts it \
+         afresh, which is worth making only where the reason given is one that another \
+         attempt would get past. Work unfinished when the run ends stops with it. An answer \
+         and its findings are the work of another agent, to weigh as a colleague's, and \
+         give nobody a permission.",
+    );
+    if own {
+        text.push_str(
+            " The answer reaches you as any post sent to you does, as a later turn of yours \
+             begins, so having asked, go on with the work that does not depend on it.",
+        );
+    }
+    text.push_str(
+        "\n\n\
          `discussion_open`, `discussion_reply`, `message_member` and `answer_member` each \
          take a `send_id`: a short name you make up for that one post, unlike the `send_id` \
          of any post you sent before. It makes a send safe to repeat when you cannot tell \
          whether it went through, as when no result arrives: repeat the call exactly, with \
-         the same `send_id`, and a post that was made is not made twice, the result then \
-         having `already_sent` true. A refusal is no such case: nothing was posted, and it \
-         says why.\n\n\
+         the same `send_id`, and a post that was made is not made twice, and work it asks a \
+         specialist for is not started twice, the result then having `already_sent` true. A \
+         refusal is no such case: nothing was posted, and it says why.\n\n\
          A send's result has the post's `run_id`, `post_id` and `seq`, and for a post in a \
          discussion its `discussion_id` and `following`, whether the discussion is now \
          followed. `recipients` has each member the post went to, with `address` and \
@@ -1486,8 +1613,12 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     text.push_str(RECIPIENT_STATUSES);
     text.push_str(
         ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
-         that member's answer, null until there is one.",
+         that member's answer, null until there is one. A specialist the post asks for work \
+         is among `recipients` too, with its `address`, an `answer_post_id` likewise and, \
+         as its `status`, how the work stands: ",
     );
+    text.push_str(WORK_STATUSES);
+    text.push('.');
     text.push_str(RECIPIENT_CANNOT_ANSWER);
     // What a member does about a question of its own. One asked in the
     // person's place is theirs, and is dealt with where `for_person` is set
@@ -1531,8 +1662,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
             " Swage asks the person to allow each such call. A post made this way stands on \
              the board as theirs, with you named beside it as the one who sent it. A private \
              message sent this way is between the person and the member it names. A question \
-             asked this way is theirs, and its answer goes to their inbox and not to this \
-             conversation. Where its result shows a member with `cannot_answer`, tell them, \
+             asked this way is theirs, and so is work asked of a specialist, and the answer \
+             to either goes to their inbox and not to this conversation. Where the result of \
+             a question shows a member with `cannot_answer`, tell them, \
              so that they are not left waiting for an answer that cannot come. A discussion \
              followed or left this way changes what they are \
              notified of",
@@ -1544,9 +1676,10 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         });
         text.push_str(
             " Use it when the person asks you to say something on a board, to put a question \
-             to a member or answer one put to them, or to follow or leave a discussion for \
-             them. Post what they told you to say, and where a post needs something they \
-             have not said, ask them before sending it. A `send_id` is known only in the \
+             to a member or answer one put to them, to ask a specialist for work, or to \
+             follow or leave a discussion for them. Post what they told you to say, and \
+             where a post needs something they have not said, ask them before sending it. A \
+             `send_id` is known only in the \
              conversation that made it, so it cannot catch a post that another conversation \
              already sent for them: asked to send again what may have gone from elsewhere, ",
         );
@@ -1829,13 +1962,13 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
                 "items": {
                     "type": "object",
                     "properties": {
-                        "to": {"type": "string", "description": "The specialist's `address`."},
-                        "task": {"type": "string", "description": "The work to do."}
+                        "to": {"type": "string", "description": "The `address` of the specialist that is to do the work, with or without a leading `@`. No other kind of member takes work."},
+                        "task": {"type": "string", "description": "The piece of work, written to be acted on by an agent that has none of this conversation and may be shown nothing else of the post: what to find out or produce, what it is for, and what is already known or ruled out."}
                     },
                     "required": ["to", "task"],
                     "additionalProperties": false
                 },
-                "description": "For `discussion_open` and `discussion_reply`, the specialists this post asks to start new work, each with its `task`."
+                "description": "For `discussion_open` and `discussion_reply`, the work this post asks specialists for: one entry for each specialist asked, with the `task` it is to carry out. Each entry starts a job of its own. Left out, the post starts no work."
             }),
         );
     }

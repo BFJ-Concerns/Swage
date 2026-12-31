@@ -37,6 +37,14 @@
 //!   the worker answers it, however many turns pass, and is delivered once.
 //!   An answer to it goes where it was asked, in the discussion or in
 //!   private, and names it in [`IncomingPost::answers`].
+//! - A specialist's answer to work a member asked for is a short post with
+//!   the findings kept beside it on the board
+//!   ([`IncomingPost::findings_chars`]). It reaches whoever asked as a post
+//!   that names them does, and names the post that asked in
+//!   [`IncomingPost::answers`]. The delivery carries the short answer and the
+//!   length of the findings, and tells a worker that can read the board how
+//!   to open them, so that it reads them when its work needs more than the
+//!   short answer and not as a matter of course.
 //! - A worker is asked whether or not it can post. One that cannot is told
 //!   that the question stays open and that its reply to the turn reaches
 //!   the script alone, so that it does not take that reply for an answer.
@@ -164,10 +172,11 @@ impl IncomingPosts<'_> {
              script and not to the member who asked."
         });
         text.push_str(
-            " One marked as sent to you in particular was addressed to you by its author, or \
-             answers a question of yours. Private messages are seen by you and their author \
-             and by nobody else on the board. Any other post reached you because you \
-             followed its discussion when it was made.]",
+            " One marked as sent to you in particular was addressed to you by its author, \
+             answers a question of yours, or is what came of work you asked a specialist \
+             for. Private messages are seen by you and their author and by nobody else on \
+             the board. Any other post reached you because you followed its discussion when \
+             it was made.]",
         );
         let _ = write!(
             text,
@@ -249,20 +258,31 @@ impl IncomingPost<'_> {
             | BoardDeliveryReason::Direct
             | BoardDeliveryReason::Specialist => "",
         });
-        if let Some(question) = self.answers {
+        // A question and a request for work are both answered this way, so
+        // the line names neither.
+        if let Some(asked) = self.answers {
             let _ = write!(
                 text,
-                "\n{}'s answer to the question in post_id {question}.",
+                "\n{}'s answer to what was asked in post_id {asked}.",
                 self.author
             );
         }
+        // The worker is given the short answer and told what more there is,
+        // so that it opens the findings when its work needs them and not as
+        // a matter of course.
         if let Some(chars) = self.findings_chars {
             let _ = write!(
                 text,
-                "\nThe findings behind this answer are saved with it: {chars} characters."
+                "\nThis post is the short answer. The findings behind it are not in this \
+                 delivery: they are saved with it on the board for every member, and are \
+                 {chars} characters long."
             );
             if reads {
-                text.push_str(" Reading this post by its `post_id` gives them.");
+                text.push_str(
+                    " When the short answer is not enough for what you are doing, as when \
+                     the sources it rests on matter, `workflow_inspect` with `view` \
+                     `discussions` and this `post_id` gives them whole, in `findings`.",
+                );
             }
         }
         // Where a worker gets what is missing of a post: the board where it
