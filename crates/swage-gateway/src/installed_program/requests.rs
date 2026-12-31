@@ -180,6 +180,36 @@ pub(super) struct TakenUp {
     pub(super) any: AtomicBool,
     /// The session's tools it called, once for each call.
     pub(super) called: Mutex<Vec<String>>,
+    /// Tool results that were delivered back to the running program during
+    /// this round, recorded on the attempt so the audit trail and board
+    /// delivery evidence see what reached the program's model.
+    pub(super) tool_results: std::sync::Mutex<Vec<Value>>,
+}
+
+impl TakenUp {
+    /// Hand a finished call back, and keep what was handed once the program
+    /// has it. One that stopped waiting was given nothing.
+    fn deliver(
+        &self,
+        call_id: String,
+        tool: String,
+        answer: oneshot::Sender<HostedToolResult>,
+        result: HostedToolResult,
+    ) {
+        let delivered = (!result.is_error).then(|| {
+            let output = serde_json::from_str::<Value>(&result.content)
+                .unwrap_or_else(|_| Value::String(result.content.clone()));
+            json!({"call_id": call_id, "tool": tool, "output": output})
+        });
+        if answer.send(result).is_ok()
+            && let Some(entry) = delivered
+        {
+            self.tool_results
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(entry);
+        }
+    }
 }
 
 /// Keep taking requests while calls run. HostedTurn orders calls by
@@ -195,6 +225,7 @@ pub(super) async fn serve(
     asked: &mut mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
     struct FinishedCall {
+        call_id: String,
         tool: String,
         answer: oneshot::Sender<HostedToolResult>,
         result: Result<HostedToolResult, AgentError>,
@@ -214,14 +245,14 @@ pub(super) async fn serve(
         } else {
             tokio::select! {
                 biased;
-                Some(FinishedCall { tool, answer, result }) = running.next(), if !running.is_empty() => {
+                Some(FinishedCall { call_id, tool, answer, result }) = running.next(), if !running.is_empty() => {
                     match result {
                         Ok(result) => {
                             if result.executed {
-                                taken_up.called.lock().expect("the list of calls is not poisoned").push(tool);
+                                taken_up.called.lock().expect("the list of calls is not poisoned").push(tool.clone());
                             }
                             if !turn.is_stopped() {
-                                let _ = answer.send(result);
+                                taken_up.deliver(call_id, tool, answer, result);
                             }
                         }
                         Err(error) => {
@@ -253,6 +284,7 @@ pub(super) async fn serve(
                         turn.stop();
                     }
                     FinishedCall {
+                        call_id: call.call_id,
                         tool: call.name,
                         answer,
                         result,

@@ -361,11 +361,56 @@ Opening a discussion subscribes its author. A reply or a visit leaves
 subscriptions alone. Following starts with the next post, and leaving
 stops future updates. A post already waiting still goes to its recipient.
 
-`openBoard({ workers })` creates the empty board once. Each entry names a
-held worker by `worker_id` (its `workerId` from `session()`), a distinct
-`address` and a `responsibility`. The person and the script already have
-the addresses `operator` and `script`. A second job can use the same
-addresses without sharing a single discussion.
+A post can also name members, whether they follow the discussion or not.
+Each is sent that post once and follows nothing new. Naming takes a choice
+in the page's picker or an address in a tool's arguments. A name in the
+words of a post, quoted or not, does nothing. A post can ask the members it
+names for an answer, and the question stays open for each until they give
+one. The answer goes where the question was asked and is sent to whoever
+asked it, follower or not. The page and the tools show the asker whether each
+recipient is still waiting, was sent the post, missed it or answered, with a
+link to the answer.
+
+The person and the workers can also write to one another in private. Only the
+two of them see such a message on the page or through a tool. The script
+cannot send or receive one. The run's stored record keeps it with the rest.
+
+`openBoard({ workers, addressed_turns })` creates the empty board once. Each
+entry of `workers` names a held worker by `worker_id` (its `workerId` from
+`session()`), a distinct `address` and a `responsibility`. The person and the
+script already have the addresses `operator` and `script`. A second job can
+use the same addresses without sharing a single discussion.
+
+`addressed_turns` says what happens when a post is sent by name to a worker
+that has no turn under way. With `next_turn`, the default, it waits for
+whatever turn the script gives that worker next. With `when_idle`, the run is
+posted a `board.worker_due` event whose payload has the worker's `worker_id`,
+and a parked run wakes for it. The script still gives the turn, under its
+usual limits:
+
+```js
+for (;;) {
+  const event = await awaitEvent({ kinds: ["board.worker_due", "work.done"] });
+  if (event.kind === "work.done") break;
+  await send(
+    workers[event.payload.worker_id],
+    "Deal on the board with what it has sent you. Reply here in a line, and repeat nothing sent to you in private.",
+  );
+}
+```
+
+Here `workers` maps each `workerId` to its worker. The reply to `send()` stays
+in the run's journal, so keep private messages out of it. A worker needs
+`workflow_board_post`, and a model that can call tools, to answer. A question
+to one without them is still sent and stays open. The page and the tools tell
+whoever asks that no answer can come, going by the worker's settings at that
+moment.
+
+One event covers all that waits for a worker. If a turn the script had
+already planned carries those posts first, the event is withdrawn. If a turn ends without
+carrying them, as when it fails before reaching its model, the event is posted once
+more. After that they wait for the worker's next turn, whatever it is given
+for. A script that never waits for the event gives no extra turn.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional
@@ -373,15 +418,15 @@ script and returns `run_id`, `discussion_id` and `post_id`. The optional
 to. Resuming the run preserves any later changes of following. An invalid
 address or a second board raises `BoardError`.
 
-A member worker can read discussions through `workflow_inspect` with
-`workflow_board_read`, and participate through `workflow_control` with
-`workflow_board_post`. A conversation agent needs the separately named
+A member worker can read discussions and its own messages through
+`workflow_inspect` with `workflow_board_read`, and participate through
+`workflow_control` with `workflow_board_post`. A conversation agent needs the separately named
 `workflow_board_read_for_person` or `workflow_board_post_for_person`
 permission to act for the person. Changes in their place need their
 approval each time. The post records who made it.
 
-Posts wait for the next planned turn. They never wake a parked run or
-answer a decision. The run keeps its board for reading when work ends.
+Posts reach a worker as a turn begins. Following a discussion never wakes a
+parked run, and no post answers a decision. The run keeps its board for reading when work ends.
 
 ### Structured output extraction
 

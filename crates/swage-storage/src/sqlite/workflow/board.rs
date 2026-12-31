@@ -4,14 +4,30 @@
 //! send checks liveness, resolves targets and writes the post, deliveries
 //! and work due together. Never wait for a worker inside the transaction.
 
+use std::collections::{HashMap, HashSet};
+
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use swage_protocol::client::workflow::board::{
-    AddressedTurns, BoardDirectory, BoardMember, BoardRole,
+use sha2::{Digest, Sha512};
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{
+        AddressedTurns, BoardDelivery, BoardDeliveryReason, BoardDeliveryState, BoardDestination,
+        BoardDirectory, BoardFollowRequest, BoardFollower, BoardMember, BoardPost,
+        BoardPostRequest, BoardReceipt, BoardRole, BoardTarget, WorkflowBoard,
+    },
 };
 use uuid::Uuid;
 
-use super::{JOURNAL_COLUMNS, complete_entry, journal_row, uuid};
-use crate::{BoardPublication, WorkflowJournalRecord};
+use super::{
+    JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry, insert_run_event, journal_row, time, uuid,
+};
+use crate::{
+    BoardPublication, BoardRefusal, BoardResult, BoardWorkerSettings, NewBoardPost,
+    NewWorkflowRunEvent, WorkflowJournalRecord,
+};
+
+pub(super) const BOARD_WORKER_DUE_EVENT: &str = "board.worker_due";
 
 fn settle(
     tx: &rusqlite::Transaction<'_>,
@@ -105,10 +121,12 @@ pub(super) fn directory(
     else {
         return Ok(None);
     };
-    let mut query = conn.prepare(
-        "SELECT id, address, responsibility, role, worker_id FROM workflow_board_members
-         WHERE run_id = ?1 ORDER BY address",
-    )?;
+    let mut query = conn.prepare(&format!(
+        "SELECT m.id, m.address, m.responsibility, m.role, m.worker_id,
+                ({WORKER_CLOSED_BY} IS NULL) AS available
+         FROM workflow_board_members m
+         WHERE m.run_id = ?1 ORDER BY m.address"
+    ))?;
     let members = query
         .query_map([run], |row| {
             Ok(BoardMember {
@@ -124,6 +142,9 @@ pub(super) fn directory(
                     "specialist" => BoardRole::Specialist,
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 },
+                available: row.get(5)?,
+                // The gateway's to say, from the settings of the moment.
+                cannot_post: false,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -134,19 +155,6 @@ pub(super) fn directory(
     }))
 }
 
-use super::{NEVER_GOES_ON, time};
-use crate::{BoardRefusal, BoardResult, NewBoardPost};
-use chrono::Utc;
-use sha2::{Digest, Sha512};
-use swage_protocol::client::workflow::{
-    WorkflowRunEventSource,
-    board::{
-        BoardDelivery, BoardDeliveryReason, BoardDeliveryState, BoardDestination,
-        BoardFollowRequest, BoardFollower, BoardPost, BoardPostRequest, BoardReceipt, BoardTarget,
-        WorkflowBoard,
-    },
-};
-
 fn ended(conn: &Connection, run: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         &format!("SELECT {NEVER_GOES_ON} FROM workflow_runs r WHERE id=?1"),
@@ -155,15 +163,17 @@ fn ended(conn: &Connection, run: &str) -> rusqlite::Result<bool> {
     )
 }
 
-const POST_COLUMNS: &str =
-    "run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at";
+const POST_COLUMNS: &str = "p.run_id,p.id,p.seq,p.author_id,p.source_json,p.request_id,p.discussion_id,p.reply_to_id,p.title,p.body,p.posted_at";
 
 fn read_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardPost> {
-    let destination = match row.get(8)? {
-        Some(title) => BoardDestination::Open { title },
-        None => BoardDestination::Discussion {
-            discussion_id: uuid(row.get(6)?)?,
+    let discussion: Option<String> = row.get(6)?;
+    let title: Option<String> = row.get(8)?;
+    let destination = match (title, discussion) {
+        (Some(title), _) => BoardDestination::Open { title },
+        (None, Some(discussion_id)) => BoardDestination::Discussion {
+            discussion_id: uuid(discussion_id)?,
         },
+        (None, None) => BoardDestination::Direct,
     };
     Ok(BoardPost {
         run_id: uuid(row.get(0)?)?,
@@ -231,64 +241,148 @@ fn followers(
     .collect()
 }
 
-fn read_board(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard> {
+fn parse_reason(reason: &str) -> rusqlite::Result<BoardDeliveryReason> {
+    match reason {
+        "following" => Ok(BoardDeliveryReason::Following),
+        "mention" => Ok(BoardDeliveryReason::Mention),
+        "direct" => Ok(BoardDeliveryReason::Direct),
+        "question" => Ok(BoardDeliveryReason::Question),
+        "specialist" => Ok(BoardDeliveryReason::Specialist),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn delivery_from_row(
+    run_id: Uuid,
+    ended: bool,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(BoardDelivery, Option<String>)> {
+    let reason = parse_reason(&row.get::<_, String>(2)?)?;
+    let task: Option<String> = row.get(3)?;
+    let closed_by: Option<String> = row.get(10)?;
+    let turn_state: Option<String> = row.get(11)?;
+    let delivery = match row.get::<_, String>(4)?.as_str() {
+        "inbox" => BoardDeliveryState::Inbox {
+            at: time(row.get(5)?)?,
+        },
+        "sent" => BoardDeliveryState::Sent {
+            turn_id: uuid(row.get(6)?)?,
+            notice_only: row.get(7)?,
+            turn_failed: matches!(
+                turn_state.as_deref(),
+                Some("failed" | "cancelled" | "interrupted")
+            ),
+        },
+        "missed" => BoardDeliveryState::Missed {
+            reason: row.get(8)?,
+        },
+        "waiting" if closed_by.as_deref() == Some("script") => BoardDeliveryState::Missed {
+            reason: "The worker closed before receiving this post.".into(),
+        },
+        "waiting" if ended || closed_by.is_some() => BoardDeliveryState::Missed {
+            reason: "The run ended before this post reached the worker.".into(),
+        },
+        "waiting" => BoardDeliveryState::Waiting,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok((
+        BoardDelivery {
+            run_id,
+            post_id: uuid(row.get(0)?)?,
+            member_id: uuid(row.get(1)?)?,
+            reason,
+            delivery,
+            answer_post_id: row.get::<_, Option<String>>(9)?.map(uuid).transpose()?,
+        },
+        task,
+    ))
+}
+
+fn read_board(
+    conn: &Connection,
+    run_id: Uuid,
+    viewer: Option<Uuid>,
+) -> rusqlite::Result<WorkflowBoard> {
     let run = run_id.to_string();
     let directory = directory(conn, run_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let ended = ended(conn, &run)?;
-    let posts = conn
+    let viewer_str = viewer.map(|v| v.to_string());
+    let mut posts: Vec<BoardPost> = conn
         .prepare(&format!(
-            "SELECT {POST_COLUMNS} FROM workflow_board_posts
-        WHERE run_id=?1 AND discussion_id IS NOT NULL ORDER BY seq"
+            "SELECT {POST_COLUMNS} FROM workflow_board_posts p
+             WHERE p.run_id=?1
+               AND (?2 IS NULL
+                    OR p.discussion_id IS NOT NULL
+                    OR p.author_id=?2
+                    OR EXISTS(SELECT 1 FROM workflow_board_deliveries d
+                              WHERE d.run_id=p.run_id AND d.post_id=p.id AND d.member_id=?2))
+             ORDER BY p.seq"
         ))?
-        .query_map([&run], read_post)?
+        .query_map(params![&run, viewer_str], read_post)?
         .collect::<rusqlite::Result<_>>()?;
+    let visible: HashSet<Uuid> = posts.iter().map(|p| p.id).collect();
     // The same permanent closing facts also decide which sends are still
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
-        "SELECT d.post_id, d.member_id, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, {WORKER_CLOSED_BY}
+        "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
-         WHERE d.run_id=?1 AND p.discussion_id IS NOT NULL ORDER BY p.seq, m.address"
+         LEFT JOIN turns t ON t.id=d.turn_id
+         WHERE d.run_id=?1
+         ORDER BY p.seq, m.address"
     );
-    let deliveries = conn
+    let mut deliveries = Vec::new();
+    let mut addressed_by_post: HashMap<Uuid, Vec<BoardTarget>> = HashMap::new();
+    let mut answers_by_post: HashMap<Uuid, Uuid> = HashMap::new();
+    for row in conn
         .prepare(&sql)?
-        .query_map([&run], |row| {
-            let delivery = match row.get::<_, String>(2)?.as_str() {
-                "inbox" => BoardDeliveryState::Inbox {
-                    at: time(row.get(3)?)?,
-                },
-                "sent" => BoardDeliveryState::Sent {
-                    turn_id: uuid(row.get(4)?)?,
-                    notice_only: row.get(5)?,
-                },
-                "missed" => BoardDeliveryState::Missed {
-                    reason: row.get(6)?,
-                },
-                "waiting" if row.get::<_, Option<String>>(7)?.as_deref() == Some("script") => {
-                    BoardDeliveryState::Missed {
-                        reason: "The worker closed before receiving this post.".into(),
-                    }
-                }
-                "waiting" if ended || row.get::<_, Option<String>>(7)?.is_some() => {
-                    BoardDeliveryState::Missed {
-                        reason: "The run ended before this post reached the worker.".into(),
-                    }
-                }
-                "waiting" => BoardDeliveryState::Waiting,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok(BoardDelivery {
-                run_id,
-                post_id: uuid(row.get(0)?)?,
-                member_id: uuid(row.get(1)?)?,
-                reason: BoardDeliveryReason::Following,
-                delivery,
-                answer_post_id: None,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        .query_map([&run], |row| delivery_from_row(run_id, ended, row))?
+    {
+        let (delivery, task) = row?;
+        if !visible.contains(&delivery.post_id) {
+            continue;
+        }
+        match delivery.reason {
+            BoardDeliveryReason::Following => {}
+            BoardDeliveryReason::Mention | BoardDeliveryReason::Direct => {
+                addressed_by_post
+                    .entry(delivery.post_id)
+                    .or_default()
+                    .push(BoardTarget::Mention {
+                        member_id: delivery.member_id,
+                    });
+            }
+            BoardDeliveryReason::Question => {
+                addressed_by_post.entry(delivery.post_id).or_default().push(
+                    BoardTarget::Question {
+                        member_id: delivery.member_id,
+                    },
+                );
+            }
+            BoardDeliveryReason::Specialist => {
+                addressed_by_post.entry(delivery.post_id).or_default().push(
+                    BoardTarget::Specialist {
+                        member_id: delivery.member_id,
+                        task: task.unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        if let Some(answer_id) = delivery.answer_post_id {
+            answers_by_post.insert(answer_id, delivery.post_id);
+        }
+        deliveries.push(delivery);
+    }
+    for post in &mut posts {
+        if let Some(targets) = addressed_by_post.remove(&post.id) {
+            post.post.addressed = targets;
+        }
+        if let Some(question_id) = answers_by_post.get(&post.id) {
+            post.post.answers = Some(*question_id);
+        }
+    }
     Ok(WorkflowBoard {
         directory,
         ended,
@@ -298,9 +392,13 @@ fn read_board(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard
     })
 }
 
-pub(super) fn snapshot(conn: &Connection, run_id: Uuid) -> rusqlite::Result<WorkflowBoard> {
+pub(super) fn snapshot(
+    conn: &Connection,
+    run_id: Uuid,
+    viewer: Option<Uuid>,
+) -> rusqlite::Result<WorkflowBoard> {
     let tx = conn.unchecked_transaction()?;
-    let board = read_board(&tx, run_id)?;
+    let board = read_board(&tx, run_id, viewer)?;
     tx.commit()?;
     Ok(board)
 }
@@ -362,53 +460,246 @@ pub(super) fn follow(
             &serde_json::json!(source).to_string(),
         )?;
     }
-    let board = read_board(&tx, run_id)?;
+    let board = read_board(&tx, run_id, Some(member_id))?;
     tx.commit()?;
     Ok(Ok(board))
 }
 
 fn unsupported(request: &BoardPostRequest) -> Option<&'static str> {
-    if matches!(request.destination, BoardDestination::Direct) {
-        return Some("Direct messages");
-    }
-    if request.answers.is_some() {
-        return Some("Answers to questions");
-    }
-    request.addressed.first().map(|target| match target {
-        BoardTarget::Mention { .. } => "Mentions",
-        BoardTarget::Question { .. } => "Questions",
-        BoardTarget::Specialist { .. } => "Specialist requests",
+    request.addressed.iter().find_map(|target| match target {
+        BoardTarget::Specialist { .. } => Some("Specialist requests"),
+        BoardTarget::Mention { .. } | BoardTarget::Question { .. } => None,
     })
 }
 
 fn receipt(
     conn: &Connection,
-    post: BoardPost,
+    mut post: BoardPost,
     already_sent: bool,
 ) -> rusqlite::Result<BoardReceipt> {
-    let discussion = match post.post.destination {
-        BoardDestination::Open { .. } => post.id,
-        BoardDestination::Discussion { discussion_id } => discussion_id,
-        BoardDestination::Direct => return Err(rusqlite::Error::InvalidQuery),
-    };
     let run = post.run_id.to_string();
+    let post_id = post.id.to_string();
+    let run_ended = ended(conn, &run)?;
+    let addressed_turns = conn.query_row(
+        "SELECT addressed_turns FROM workflow_boards WHERE run_id=?1",
+        [&run],
+        |row| match row.get::<_, String>(0)?.as_str() {
+            "next_turn" => Ok(AddressedTurns::NextTurn),
+            "when_idle" => Ok(AddressedTurns::WhenIdle),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        },
+    )?;
     let goes_to = conn
         .prepare(
             "SELECT m.address FROM workflow_board_deliveries d
         JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
         WHERE d.run_id=?1 AND d.post_id=?2 ORDER BY m.address",
         )?
-        .query_map(params![run, post.id.to_string()], |r| r.get(0))?
+        .query_map(params![&run, &post_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let following = followers(conn, &run, Some(&discussion.to_string()))?
-        .iter()
-        .any(|s| s.member_id == post.author_id);
+    let sql = format!(
+        "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+         FROM workflow_board_deliveries d
+         JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
+         LEFT JOIN turns t ON t.id=d.turn_id
+         WHERE d.run_id=?1 AND d.post_id=?2
+         ORDER BY m.address"
+    );
+    let mut deliveries = Vec::new();
+    let mut addressed = Vec::new();
+    for row in conn
+        .prepare(&sql)?
+        .query_map(params![&run, &post_id], |row| {
+            delivery_from_row(post.run_id, run_ended, row)
+        })?
+    {
+        let (delivery, task) = row?;
+        match delivery.reason {
+            BoardDeliveryReason::Following => {}
+            BoardDeliveryReason::Mention | BoardDeliveryReason::Direct => {
+                addressed.push(BoardTarget::Mention {
+                    member_id: delivery.member_id,
+                });
+            }
+            BoardDeliveryReason::Question => {
+                addressed.push(BoardTarget::Question {
+                    member_id: delivery.member_id,
+                });
+            }
+            BoardDeliveryReason::Specialist => {
+                addressed.push(BoardTarget::Specialist {
+                    member_id: delivery.member_id,
+                    task: task.unwrap_or_default(),
+                });
+            }
+        }
+        deliveries.push(delivery);
+    }
+    post.post.addressed = addressed;
+    post.post.answers = conn
+        .query_row(
+            "SELECT post_id FROM workflow_board_deliveries
+             WHERE run_id=?1 AND answer_post_id=?2",
+            params![&run, &post_id],
+            |r| uuid(r.get(0)?),
+        )
+        .optional()?;
+    let following = match post.post.destination {
+        BoardDestination::Open { .. } => followers(conn, &run, Some(&post.id.to_string()))?
+            .iter()
+            .any(|s| s.member_id == post.author_id),
+        BoardDestination::Discussion { discussion_id } => {
+            followers(conn, &run, Some(&discussion_id.to_string()))?
+                .iter()
+                .any(|s| s.member_id == post.author_id)
+        }
+        BoardDestination::Direct => false,
+    };
     Ok(BoardReceipt {
         post,
         already_sent,
         goes_to,
         following,
+        addressed_turns,
+        deliveries,
     })
+}
+
+/// Emit one `board.worker_due` event per idle worker with waiting addressed
+/// mail on a `when_idle` board, waking the run if it is parked. Each post
+/// raises two at most: the second is for a turn that ended without carrying
+/// it. After that it waits for a turn the script gives anyway, or for
+/// another post to raise one. An event still untaken for a worker with no
+/// such mail left, or closed since, is withdrawn.
+fn provision_wakes_for_run(
+    tx: &Connection,
+    run_id: Uuid,
+    only_worker: Option<Uuid>,
+) -> rusqlite::Result<bool> {
+    let run = run_id.to_string();
+    if ended(tx, &run)? {
+        return Ok(false);
+    }
+    let is_when_idle: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_boards WHERE run_id=?1 AND addressed_turns='when_idle')",
+            [&run],
+            |r| r.get(0),
+        )?;
+    if !is_when_idle {
+        return Ok(false);
+    }
+    let only_worker_str = only_worker.map(|w| w.to_string());
+    // A turn the script had planned may have carried the mail before the
+    // script took this event, or the worker may have closed. Withdraw it, or
+    // the script gives an empty turn or sends to nobody. The event stays in
+    // the run's record with no wait named as taking it.
+    tx.execute(
+        &format!(
+            "UPDATE workflow_run_events AS e SET delivered_at=?4
+         WHERE e.run_id=?1 AND e.kind=?3 AND e.delivered_at IS NULL
+           AND (?2 IS NULL OR json_extract(e.payload_json,'$.worker_id')=?2)
+           AND NOT EXISTS(SELECT 1 FROM workflow_board_members m
+                          JOIN workflow_board_deliveries d
+                            ON d.run_id=m.run_id AND d.member_id=m.id
+                          WHERE m.run_id=e.run_id
+                            AND m.worker_id=json_extract(e.payload_json,'$.worker_id')
+                            AND {WORKER_CLOSED_BY} IS NULL
+                            AND d.state='waiting'
+                            AND d.reason IN ('mention','direct','question'))"
+        ),
+        params![
+            &run,
+            only_worker_str,
+            BOARD_WORKER_DUE_EVENT,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+    let due_workers: Vec<(String, String)> = tx
+        .prepare(&format!(
+            "SELECT m.id, m.worker_id
+             FROM workflow_board_members m
+             WHERE m.run_id=?1
+               AND m.role='worker'
+               AND (?2 IS NULL OR m.worker_id=?2)
+               AND {WORKER_CLOSED_BY} IS NULL
+               AND EXISTS(SELECT 1 FROM workflow_board_deliveries d
+                          WHERE d.run_id=m.run_id AND d.member_id=m.id
+                            AND d.state='waiting' AND d.wakes < 2
+                            AND d.reason IN ('mention','direct','question'))
+               AND NOT EXISTS(SELECT 1 FROM workflow_journal j
+                              WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='started'
+                                AND json_extract(j.request_json,'$.worker')=m.worker_id)
+               AND NOT EXISTS(SELECT 1 FROM workflow_run_events e
+                              WHERE e.run_id=m.run_id AND e.kind=?3 AND e.delivered_at IS NULL
+                                AND json_extract(e.payload_json,'$.worker_id')=m.worker_id)
+             ORDER BY m.address"
+        ))?
+        .query_map(
+            params![&run, only_worker_str, BOARD_WORKER_DUE_EVENT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    if due_workers.is_empty() {
+        return Ok(false);
+    }
+    for (member_id, worker_id) in due_workers {
+        insert_run_event(
+            tx,
+            NewWorkflowRunEvent {
+                run_id,
+                journal_entry_id: Uuid::new_v4(),
+                kind: BOARD_WORKER_DUE_EVENT.into(),
+                payload: serde_json::json!({
+                    "worker_id": worker_id,
+                    "member_id": member_id,
+                }),
+                source_surface: "board".into(),
+                source_agent_id: None,
+                source_session_id: None,
+                source_turn_id: None,
+            },
+        )?;
+        tx.execute(
+            "UPDATE workflow_board_deliveries SET wakes=wakes+1
+             WHERE run_id=?1 AND member_id=?2 AND state='waiting' AND wakes < 2
+               AND reason IN ('mention','direct','question')",
+            params![&run, &member_id],
+        )?;
+    }
+    let woken = tx.execute(
+        "UPDATE workflow_runs SET wake_at=?2 WHERE id=?1 AND state='parked'",
+        params![&run, Utc::now().to_rfc3339()],
+    )?;
+    Ok(woken == 1)
+}
+
+pub(super) fn reconsider_wakes(
+    conn: &Connection,
+    run_id: Option<Uuid>,
+    worker_id: Option<Uuid>,
+) -> rusqlite::Result<Vec<Uuid>> {
+    let tx = conn.unchecked_transaction()?;
+    let mut woken = Vec::new();
+    let runs: Vec<Uuid> = match run_id {
+        Some(id) => vec![id],
+        None => tx
+            .prepare(&format!(
+                "SELECT b.run_id FROM workflow_boards b
+                 JOIN workflow_runs r ON r.id=b.run_id
+                 WHERE b.addressed_turns='when_idle' AND NOT ({NEVER_GOES_ON})"
+            ))?
+            .query_map([], |row| uuid(row.get(0)?))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    for id in runs {
+        if provision_wakes_for_run(&tx, id, worker_id)? {
+            woken.push(id);
+        }
+    }
+    tx.commit()?;
+    Ok(woken)
 }
 
 pub(super) fn send(
@@ -431,8 +722,8 @@ pub(super) fn send(
     let lookup = || {
         tx.query_row(
             &format!(
-                "SELECT {POST_COLUMNS},intent_hash FROM workflow_board_posts
-        WHERE run_id=?1 AND author_id=?2 AND request_id=?3"
+                "SELECT {POST_COLUMNS},p.intent_hash FROM workflow_board_posts p
+        WHERE p.run_id=?1 AND p.author_id=?2 AND p.request_id=?3"
             ),
             params![run, author, key],
             |r| Ok((read_post(r)?, r.get::<_, Vec<u8>>(11)?)),
@@ -459,6 +750,7 @@ pub(super) fn send(
         return Ok(Ok(BoardPublication {
             receipt: receipt(&tx, original, true)?,
             journal,
+            wake_provisioned: false,
         }));
     }
     if ended(&tx, &run)? {
@@ -467,9 +759,58 @@ pub(super) fn send(
     if !available(&tx, &run, &author)? {
         return Ok(Err(BoardRefusal::Missing));
     }
+
+    // Deduplicate explicit targets (Question takes precedence over Mention),
+    // and check availability of every recipient before writing anything.
+    let mut explicit_order: Vec<Uuid> = Vec::new();
+    let mut explicit_is_question: HashMap<Uuid, bool> = HashMap::new();
+    for target in &request.addressed {
+        let (member_id, is_question) = match *target {
+            BoardTarget::Mention { member_id } => (member_id, false),
+            BoardTarget::Question { member_id } => (member_id, true),
+            BoardTarget::Specialist { .. } => {
+                return Ok(Err(BoardRefusal::Unsupported("Specialist requests")));
+            }
+        };
+        if member_id == post.author_id {
+            return Ok(Err(BoardRefusal::InvalidTarget(
+                "You cannot address yourself.",
+            )));
+        }
+        let info: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                &format!(
+                    "SELECT m.address, m.role, {WORKER_CLOSED_BY}
+                     FROM workflow_board_members m
+                     WHERE m.run_id=?1 AND m.id=?2"
+                ),
+                params![&run, member_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((address, role, closed_by)) = info else {
+            return Ok(Err(BoardRefusal::UnavailableRecipient(
+                member_id.to_string(),
+            )));
+        };
+        if !matches!(role.as_str(), "operator" | "worker") || closed_by.is_some() {
+            return Ok(Err(BoardRefusal::UnavailableRecipient(address)));
+        }
+        if let Some(existing) = explicit_is_question.get_mut(&member_id) {
+            *existing |= is_question;
+        } else {
+            explicit_order.push(member_id);
+            explicit_is_question.insert(member_id, is_question);
+        }
+    }
+
     let id = Uuid::new_v4().to_string();
     let (discussion, title) = match &request.destination {
-        BoardDestination::Open { title } if request.reply_to.is_none() => (id.clone(), Some(title)),
+        BoardDestination::Open { title }
+            if request.reply_to.is_none() && request.answers.is_none() =>
+        {
+            (Some(id.clone()), Some(title.as_str()))
+        }
         BoardDestination::Discussion { discussion_id } if enrol.is_empty() => {
             let root = discussion_id.to_string();
             if !valid_link(&tx, &run, &root, &root)? {
@@ -480,24 +821,140 @@ pub(super) fn send(
             {
                 return Ok(Err(BoardRefusal::Missing));
             }
-            (root, None)
+            (Some(root), None)
+        }
+        BoardDestination::Direct if enrol.is_empty() => {
+            if explicit_order.len() != 1 {
+                return Ok(Err(BoardRefusal::InvalidTarget(
+                    "A private message goes to one member.",
+                )));
+            }
+            let recipient = explicit_order[0].to_string();
+            if let Some(parent) = request.reply_to {
+                let parent_id = parent.to_string();
+                let parent_info: Option<(Option<String>, String)> = tx
+                    .query_row(
+                        "SELECT discussion_id, author_id FROM workflow_board_posts
+                         WHERE run_id=?1 AND id=?2",
+                        params![&run, &parent_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((parent_discussion, parent_author)) = parent_info else {
+                    return Ok(Err(BoardRefusal::Missing));
+                };
+                if parent_discussion.is_none() {
+                    // Private link: must be between the exact same two correspondents.
+                    let same_pair: bool = if parent_author == author {
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workflow_board_deliveries
+                             WHERE run_id=?1 AND post_id=?2 AND member_id=?3)",
+                            params![&run, &parent_id, &recipient],
+                            |r| r.get(0),
+                        )?
+                    } else if parent_author == recipient {
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workflow_board_deliveries
+                             WHERE run_id=?1 AND post_id=?2 AND member_id=?3)",
+                            params![&run, &parent_id, &author],
+                            |r| r.get(0),
+                        )?
+                    } else {
+                        false
+                    };
+                    if !same_pair {
+                        return Ok(Err(BoardRefusal::Missing));
+                    }
+                }
+            }
+            (None, None)
         }
         _ => return Ok(Err(BoardRefusal::Missing)),
     };
+
+    // Validate explicit answer linkage before writing anything.
+    let answered_asker: Option<Uuid> = if let Some(question_id) = request.answers {
+        let q_row: Option<(String, Option<String>, String, Option<String>)> = tx
+            .query_row(
+                "SELECT p.author_id, p.discussion_id, d.reason, d.answer_post_id
+                 FROM workflow_board_posts p
+                 JOIN workflow_board_deliveries d
+                   ON d.run_id=p.run_id AND d.post_id=p.id AND d.member_id=?3
+                 WHERE p.run_id=?1 AND p.id=?2",
+                params![&run, question_id.to_string(), &author],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((q_author, q_discussion, q_reason, existing_answer)) = q_row else {
+            return Ok(Err(BoardRefusal::InvalidTarget(
+                "Only a member a question was put to can answer it.",
+            )));
+        };
+        if q_reason != "question" {
+            return Ok(Err(BoardRefusal::InvalidTarget(
+                "That post does not ask you for an answer.",
+            )));
+        }
+        if existing_answer.is_some() {
+            return Ok(Err(BoardRefusal::AlreadyAnswered));
+        }
+        let q_author_id = uuid(q_author)?;
+        match (&q_discussion, &discussion) {
+            (Some(q_disc), Some(ans_disc)) if q_disc == ans_disc => Some(q_author_id),
+            (Some(_), _) => {
+                return Ok(Err(BoardRefusal::InvalidTarget(
+                    "Answer a public question in its discussion.",
+                )));
+            }
+            (None, None) if explicit_order.first() == Some(&q_author_id) => Some(q_author_id),
+            (None, _) => {
+                return Ok(Err(BoardRefusal::InvalidTarget(
+                    "Answer a private question in private, to the member who asked it.",
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
     let source = serde_json::json!(post.source).to_string();
     let now = Utc::now().to_rfc3339();
-    tx.execute("INSERT INTO workflow_board_posts(run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at,intent_hash)
-        VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM workflow_board_posts WHERE run_id=?1),?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![run,id,author,source,key,discussion,request.reply_to.map(|p|p.to_string()),title,request.body,now,&fingerprint[..]])?;
+    tx.execute(
+        "INSERT INTO workflow_board_posts(run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at,intent_hash)
+         VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM workflow_board_posts WHERE run_id=?1),?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            run,
+            id,
+            author,
+            source,
+            key,
+            discussion,
+            request.reply_to.map(|p| p.to_string()),
+            title,
+            request.body,
+            now,
+            &fingerprint[..]
+        ],
+    )?;
+
+    if let Some(question_id) = request.answers {
+        tx.execute(
+            "UPDATE workflow_board_deliveries SET answer_post_id=?4
+             WHERE run_id=?1 AND post_id=?2 AND member_id=?3 AND answer_post_id IS NULL",
+            params![&run, question_id.to_string(), &author, &id],
+        )?;
+    }
+
     if title.is_some() {
-        subscribe(&tx, &run, &discussion, &author, true, &source)?;
-        let mut seen = std::collections::HashSet::new();
+        let discussion_id = discussion.as_deref().expect("opening has discussion_id");
+        subscribe(&tx, &run, discussion_id, &author, true, &source)?;
+        let mut seen = HashSet::new();
         for (index, address) in enrol.into_iter().enumerate() {
             let member: Option<String> = tx
                 .query_row(
                     "SELECT id FROM workflow_board_members
-                 WHERE run_id=?1 AND address=?2 AND role IN ('operator','worker')",
-                    params![run, address],
+                     WHERE run_id=?1 AND address=?2 AND role IN ('operator','worker')",
+                    params![&run, address],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -508,21 +965,94 @@ pub(super) fn send(
                 return Ok(Err(BoardRefusal::UnknownFollower(index + 1)));
             }
             if seen.insert(member.clone()) {
-                subscribe(&tx, &run, &discussion, &member, true, &source)?;
+                subscribe(&tx, &run, discussion_id, &member, true, &source)?;
             }
         }
     }
-    // The script authors openings but has no inbox or turns.
-    for follower in followers(&tx, &run, Some(&discussion))? {
-        if follower.member_id == post.author_id {
-            continue;
-        }
-        tx.execute("INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,state,inbox_at)
-            SELECT run_id,?2,id,'following',CASE role WHEN 'operator' THEN 'inbox' ELSE 'waiting' END,
-                   CASE role WHEN 'operator' THEN ?4 END
-            FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
-            params![run,id,follower.member_id.to_string(),now])?;
+
+    // Build deduplicated delivery rows for this post: Question > Mention/Direct > Following.
+    let mut delivered: HashSet<Uuid> = HashSet::new();
+    let is_direct = discussion.is_none();
+    for member_id in &explicit_order {
+        let reason = if explicit_is_question[member_id] {
+            "question"
+        } else if is_direct {
+            "direct"
+        } else {
+            "mention"
+        };
+        delivered.insert(*member_id);
+        tx.execute(
+            "INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,state,inbox_at)
+             SELECT run_id,?2,id,?4,CASE role WHEN 'operator' THEN 'inbox' ELSE 'waiting' END,
+                    CASE role WHEN 'operator' THEN ?5 END
+             FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
+            params![&run, &id, member_id.to_string(), reason, &now],
+        )?;
     }
+
+    // When answering a public question, make sure the asker gets notified even
+    // if they do not follow the discussion (without failing if they closed).
+    if let (Some(_), Some(asker_id)) = (&discussion, answered_asker)
+        && asker_id != post.author_id
+        && delivered.insert(asker_id)
+    {
+        let asker_str = asker_id.to_string();
+        let asker_info: Option<(String, Option<String>)> = tx
+            .query_row(
+                &format!(
+                    "SELECT m.role, {WORKER_CLOSED_BY}
+                     FROM workflow_board_members m
+                     WHERE m.run_id=?1 AND m.id=?2"
+                ),
+                params![&run, &asker_str],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((role, closed_by)) = asker_info
+            && matches!(role.as_str(), "operator" | "worker")
+        {
+            if closed_by.is_some() {
+                tx.execute(
+                    "INSERT INTO workflow_board_deliveries
+                     (run_id,post_id,member_id,reason,state,missed_reason)
+                     VALUES(?1,?2,?3,'mention','missed',?4)",
+                    params![
+                        &run,
+                        &id,
+                        &asker_str,
+                        "The worker closed before receiving this post."
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,state,inbox_at)
+                     SELECT run_id,?2,id,'mention',CASE role WHEN 'operator' THEN 'inbox' ELSE 'waiting' END,
+                            CASE role WHEN 'operator' THEN ?4 END
+                     FROM workflow_board_members WHERE run_id=?1 AND id=?3",
+                    params![&run, &id, &asker_str, &now],
+                )?;
+            }
+        }
+    }
+
+    // The script authors openings but has no inbox or turns.
+    if let Some(discussion_id) = &discussion {
+        for follower in followers(&tx, &run, Some(discussion_id))? {
+            if follower.member_id == post.author_id || !delivered.insert(follower.member_id) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,state,inbox_at)
+                 SELECT run_id,?2,id,'following',CASE role WHEN 'operator' THEN 'inbox' ELSE 'waiting' END,
+                        CASE role WHEN 'operator' THEN ?4 END
+                 FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
+                params![&run, &id, follower.member_id.to_string(), &now],
+            )?;
+        }
+    }
+
+    let wake_provisioned = provision_wakes_for_run(&tx, post.run_id, None)?;
     let receipt = receipt(&tx, lookup()?.0, false)?;
     let journal = if let Some(entry) = post.journal_entry_id {
         Some(settle(
@@ -537,7 +1067,11 @@ pub(super) fn send(
         None
     };
     tx.commit()?;
-    Ok(Ok(BoardPublication { receipt, journal }))
+    Ok(Ok(BoardPublication {
+        receipt,
+        journal,
+        wake_provisioned,
+    }))
 }
 
 // Turn admission refreshes agent_call_scope on every continuation. Only
@@ -563,5 +1097,668 @@ pub(super) fn worker(
     .optional()
 }
 
+pub(super) fn worker_settings(
+    conn: &Connection,
+    run_id: Uuid,
+) -> rusqlite::Result<Vec<BoardWorkerSettings>> {
+    conn.prepare_cached(&format!(
+        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),
+                (SELECT json_extract(j.result_json,'$.session_id') FROM workflow_journal j
+                 WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='completed'
+                   AND json_extract(j.request_json,'$.worker')=m.worker_id
+                 ORDER BY j.seq DESC LIMIT 1)
+         FROM workflow_board_members m
+         JOIN workflow_journal o ON o.run_id=m.run_id AND o.id=m.worker_id
+         WHERE m.run_id=?1 AND {WORKER_CLOSED_BY} IS NULL"
+    ))?
+    .query_map([run_id.to_string()], |row| {
+        Ok(BoardWorkerSettings {
+            worker_id: uuid(row.get(0)?)?,
+            creation: serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+            session_id: row.get::<_, Option<String>>(2)?.map(uuid).transpose()?,
+        })
+    })?
+    .collect()
+}
+
 mod evidence;
 pub(in crate::sqlite) use evidence::record_deliveries;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        NewWorkflowJournalIntent, SqliteStorage, TopicStore, WorkflowStore,
+        fixtures::new_workflow_run,
+    };
+
+    fn source() -> WorkflowRunEventSource {
+        WorkflowRunEventSource {
+            surface: "operator".into(),
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            agent_display_name: None,
+        }
+    }
+
+    async fn setup_board(
+        storage: &SqliteStorage,
+        addressed_turns: AddressedTurns,
+    ) -> (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid) {
+        let topic = storage.general_scope().await.unwrap();
+        let run = storage
+            .create_workflow_run(new_workflow_run(topic.id))
+            .await
+            .unwrap();
+        let open_worker = async |seq| {
+            storage
+                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                    run_id: run.id,
+                    seq,
+                    kind: "worker".into(),
+                    args_hash: format!("open-{seq}"),
+                    request: serde_json::json!({"action": "open"}),
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let w1 = open_worker(1).await;
+        let w2 = open_worker(2).await;
+        let opening = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq: 3,
+                kind: "board".into(),
+                args_hash: "board".into(),
+                request: serde_json::json!({"action": "open"}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let op_id = Uuid::new_v4();
+        let writer_id = Uuid::new_v4();
+        let dev_id = Uuid::new_v4();
+        storage
+            .open_workflow_board(
+                opening,
+                BoardDirectory {
+                    run_id: run.id,
+                    addressed_turns,
+                    members: vec![
+                        BoardMember {
+                            id: op_id,
+                            address: "operator".into(),
+                            responsibility: "Person".into(),
+                            role: BoardRole::Operator,
+                            available: true,
+                            cannot_post: false,
+                        },
+                        BoardMember {
+                            id: writer_id,
+                            address: "writer".into(),
+                            responsibility: "Draft copy".into(),
+                            role: BoardRole::Worker { worker_id: w1 },
+                            available: true,
+                            cannot_post: false,
+                        },
+                        BoardMember {
+                            id: dev_id,
+                            address: "workflow".into(),
+                            responsibility: "Implementation".into(),
+                            role: BoardRole::Worker { worker_id: w2 },
+                            available: true,
+                            cannot_post: false,
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        (run.id, op_id, writer_id, dev_id, w1, w2)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_messages_stay_private_and_questions_link_answers() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, dev, _w1, _w2) =
+            setup_board(&storage, AddressedTurns::NextTurn).await;
+
+        // Open a public discussion; only op follows.
+        let opened = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Open {
+                            title: "Fields".into(),
+                        },
+                        body: "What happens if the last field is missing?".into(),
+                        addressed: vec![BoardTarget::Question { member_id: dev }],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        assert_eq!(opened.goes_to, vec!["workflow"]);
+        assert_eq!(opened.deliveries.len(), 1);
+        assert_eq!(opened.deliveries[0].reason, BoardDeliveryReason::Question);
+
+        // Writer sends a private direct question to dev linking the public post.
+        let dm = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: writer,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "Can we default it to null?".into(),
+                        addressed: vec![BoardTarget::Question { member_id: dev }],
+                        reply_to: Some(opened.post.id),
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        assert_eq!(dm.goes_to, vec!["workflow"]);
+        assert_eq!(dm.deliveries[0].reason, BoardDeliveryReason::Question);
+
+        // Correspondents see the DM; operator (third party) does NOT.
+        let op_view = storage.board_snapshot_for(run, Some(op)).await.unwrap();
+        assert_eq!(op_view.posts.len(), 1);
+        let writer_view = storage.board_snapshot_for(run, Some(writer)).await.unwrap();
+        assert_eq!(writer_view.posts.len(), 2);
+        let dev_view = storage.board_snapshot_for(run, Some(dev)).await.unwrap();
+        assert_eq!(dev_view.posts.len(), 2);
+
+        // Writer cannot answer a question addressed to dev.
+        let wrong_answerer = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: writer,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Discussion {
+                            discussion_id: opened.post.id,
+                        },
+                        body: "Jumping in".into(),
+                        addressed: vec![],
+                        reply_to: Some(opened.post.id),
+                        answers: Some(opened.post.id),
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            wrong_answerer,
+            Err(BoardRefusal::InvalidTarget(_))
+        ));
+
+        // Dev answers the direct question via Direct message back to writer.
+        let dm_ans = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: dev,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "Yes, default it to null.".into(),
+                        addressed: vec![BoardTarget::Mention { member_id: writer }],
+                        reply_to: Some(dm.post.id),
+                        answers: Some(dm.post.id),
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        assert_eq!(dm_ans.post.post.answers, Some(dm.post.id));
+
+        // Answering the same question a second time with a new request_id is refused.
+        let dup_ans = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: dev,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "Second answer".into(),
+                        addressed: vec![BoardTarget::Mention { member_id: writer }],
+                        reply_to: Some(dm.post.id),
+                        answers: Some(dm.post.id),
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_ans.unwrap_err(), BoardRefusal::AlreadyAnswered);
+
+        // Dev answers the public question in the discussion; op left the
+        // discussion first, yet still receives the answer!
+        storage
+            .set_board_following(
+                run,
+                op,
+                BoardFollowRequest {
+                    discussion_id: opened.post.id,
+                    following: false,
+                },
+                source(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let pub_ans = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: dev,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Discussion {
+                            discussion_id: opened.post.id,
+                        },
+                        body: "Missing fields default to null.".into(),
+                        addressed: vec![],
+                        reply_to: Some(opened.post.id),
+                        answers: Some(opened.post.id),
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        assert_eq!(pub_ans.goes_to, vec!["operator"]);
+        assert_eq!(pub_ans.post.post.answers, Some(opened.post.id));
+        let op_after = storage.board_snapshot_for(run, Some(op)).await.unwrap();
+        let q_delivery = op_after
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == opened.post.id && d.member_id == dev)
+            .unwrap();
+        assert_eq!(q_delivery.answer_post_id, Some(pub_ans.post.id));
+        // Neither addressing nor replying enrolled dev as a follower.
+        assert!(op_after.followers.is_empty());
+
+        // Specialist targets remain refused.
+        let spec = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Discussion {
+                            discussion_id: opened.post.id,
+                        },
+                        body: "Check specs".into(),
+                        addressed: vec![BoardTarget::Specialist {
+                            member_id: dev,
+                            task: "check".into(),
+                        }],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spec.unwrap_err(),
+            BoardRefusal::Unsupported("Specialist requests")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_recipient_refuses_send_and_when_idle_wakes_once_per_batch() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, dev, w1, w2) = setup_board(&storage, AddressedTurns::WhenIdle).await;
+
+        // Park the run as if awaiting board.worker_due.
+        storage
+            .set_workflow_run_parked(run, Utc::now() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+
+        // Mark dev as busy (started agent_call).
+        let dev_call = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run,
+                seq: 10,
+                kind: "agent_call".into(),
+                args_hash: "busy-dev".into(),
+                request: serde_json::json!({"worker": w2}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap();
+
+        // Addressing busy dev emits NO wake event yet.
+        let sent_to_busy = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "Question while busy".into(),
+                        addressed: vec![BoardTarget::Question { member_id: dev }],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!sent_to_busy.wake_provisioned);
+        assert!(
+            storage
+                .list_pending_workflow_run_events(run)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Addressing idle writer emits ONE board.worker_due wake and wakes the parked run.
+        let sent_to_idle = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "First question to idle writer".into(),
+                        addressed: vec![BoardTarget::Question { member_id: writer }],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sent_to_idle.wake_provisioned);
+        // Second message while wake is still pending emits no duplicate wake.
+        let second_to_idle = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Direct,
+                        body: "Second question to idle writer".into(),
+                        addressed: vec![BoardTarget::Mention { member_id: writer }],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!second_to_idle.wake_provisioned);
+        let events = storage.list_pending_workflow_run_events(run).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, BOARD_WORKER_DUE_EVENT);
+        assert_eq!(events[0].payload["worker_id"], w1.to_string());
+
+        // When dev's turn finishes without reading the waiting question,
+        // reconsider_board_wakes emits ONE board.worker_due for dev.
+        storage
+            .complete_workflow_journal_entry(dev_call.id, serde_json::json!({"ok": true}))
+            .await
+            .unwrap();
+        let woken = storage
+            .reconsider_board_wakes(Some(run), Some(w2))
+            .await
+            .unwrap();
+        assert_eq!(woken, vec![run]);
+        let events = storage.list_pending_workflow_run_events(run).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["worker_id"], w2.to_string());
+
+        // Closing writer marks it unavailable in the directory and refuses new sends to it.
+        let close_w1 = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run,
+                seq: 11,
+                kind: "worker".into(),
+                args_hash: "close-w1".into(),
+                request: serde_json::json!({"action": "close", "worker_id": w1, "closed_by": "script"}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .complete_workflow_journal_entry(close_w1.id, serde_json::json!({"closed": true}))
+            .await
+            .unwrap();
+        let dir = storage.workflow_board(run).await.unwrap().unwrap();
+        let writer_member = dir.members.iter().find(|m| m.id == writer).unwrap();
+        assert!(!writer_member.available);
+        let refused = storage
+            .send_board_post(
+                NewBoardPost {
+                    run_id: run,
+                    journal_entry_id: None,
+                    author_id: op,
+                    source: source(),
+                    request: BoardPostRequest {
+                        request_id: Uuid::new_v4(),
+                        destination: BoardDestination::Open {
+                            title: "Too late".into(),
+                        },
+                        body: "Ping both".into(),
+                        addressed: vec![
+                            BoardTarget::Mention { member_id: dev },
+                            BoardTarget::Mention { member_id: writer },
+                        ],
+                        reply_to: None,
+                        answers: None,
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.unwrap_err(),
+            BoardRefusal::UnavailableRecipient("writer".into())
+        );
+        // Nothing was posted to dev either!
+        let board = storage.board_snapshot(run).await.unwrap();
+        assert!(!board.posts.iter().any(|p| p.post.body == "Ping both"));
+    }
+
+    /// Mail can arrive while the script is busy, and go out with the turn it
+    /// had already planned. The wake it asked for is then not owed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wake_is_withdrawn_once_a_planned_turn_has_carried_the_mail() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, _dev, w1, _w2) =
+            setup_board(&storage, AddressedTurns::WhenIdle).await;
+        let ask = async |body: &str| {
+            storage
+                .send_board_post(
+                    NewBoardPost {
+                        run_id: run,
+                        journal_entry_id: None,
+                        author_id: op,
+                        source: source(),
+                        request: BoardPostRequest {
+                            request_id: Uuid::new_v4(),
+                            destination: BoardDestination::Direct,
+                            body: body.into(),
+                            addressed: vec![BoardTarget::Question { member_id: writer }],
+                            reply_to: None,
+                            answers: None,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt
+                .post
+                .id
+        };
+        let reconsider = async || {
+            storage
+                .reconsider_board_wakes(Some(run), Some(w1))
+                .await
+                .unwrap();
+            storage.list_pending_workflow_run_events(run).await.unwrap()
+        };
+        let first = ask("Is the last field a date?").await;
+        // Still waiting, so the wake stands and is not repeated.
+        assert_eq!(reconsider().await.len(), 1);
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE workflow_board_deliveries SET state='missed',missed_reason='Test'
+                     WHERE post_id=?1",
+                    [first.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(reconsider().await.is_empty());
+        assert_eq!(
+            storage.list_workflow_run_events(run).await.unwrap().len(),
+            1
+        );
+        // The next question is owed a wake of its own.
+        ask("And the first?").await;
+        assert_eq!(reconsider().await.len(), 1);
+    }
+
+    /// A turn can end before it carries the mail, and a script that catches
+    /// the failure goes back to waiting. One more wake is owed, and no third
+    /// however often the worker is looked at, until something new arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_no_turn_carries_raises_one_more_wake_and_then_waits() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, _dev, w1, _w2) =
+            setup_board(&storage, AddressedTurns::WhenIdle).await;
+        let ask = async |body: &str| {
+            storage
+                .send_board_post(
+                    NewBoardPost {
+                        run_id: run,
+                        journal_entry_id: None,
+                        author_id: op,
+                        source: source(),
+                        request: BoardPostRequest {
+                            request_id: Uuid::new_v4(),
+                            destination: BoardDestination::Direct,
+                            body: body.into(),
+                            addressed: vec![BoardTarget::Question { member_id: writer }],
+                            reply_to: None,
+                            answers: None,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // The script takes each event it is given, and its turn then fails.
+        let taken_wakes = async || {
+            let mut taken = 0;
+            for _ in 0..4 {
+                for event in storage.list_pending_workflow_run_events(run).await.unwrap() {
+                    let id = event.id.to_string();
+                    storage
+                        .with_conn(move |conn| {
+                            conn.execute(
+                                "UPDATE workflow_run_events SET delivered_at='2026-12-31T00:00:00Z'
+                                 WHERE id=?1",
+                                [id],
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    taken += 1;
+                }
+                storage
+                    .reconsider_board_wakes(Some(run), Some(w1))
+                    .await
+                    .unwrap();
+            }
+            taken
+        };
+        ask("Is the last field a date?").await;
+        assert_eq!(taken_wakes().await, 2);
+        ask("And the first?").await;
+        assert_eq!(taken_wakes().await, 2);
+    }
+}

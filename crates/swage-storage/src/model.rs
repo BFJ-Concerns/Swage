@@ -4607,6 +4607,9 @@ pub enum BoardRefusal {
     Missing,
     SendIdUsed,
     UnknownFollower(usize),
+    UnavailableRecipient(String),
+    InvalidTarget(&'static str),
+    AlreadyAnswered,
     Unsupported(&'static str),
 }
 
@@ -4615,14 +4618,29 @@ pub type BoardResult<T> = Result<T, BoardRefusal>;
 /// The part of one board post that came with a worker's task.
 pub struct BoardPrefix {
     pub turn_id: Uuid,
-    pub shown_chars: usize,
+    pub shown_body: String,
+    pub whole: bool,
+}
+
+/// What settles what one worker on a board may call at its next turn.
+#[derive(Debug, Clone)]
+pub struct BoardWorkerSettings {
+    pub worker_id: Uuid,
+    /// What the worker was opened with, as the opening recorded it.
+    pub creation: serde_json::Value,
+    /// The session its next turn continues, once one of its turns has ended.
+    pub session_id: Option<Uuid>,
 }
 
 /// A script opening commits the journal result with the post.
 /// Other authors have only a receipt.
+#[derive(Debug)]
 pub struct BoardPublication {
     pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
     pub journal: Option<WorkflowJournalRecord>,
+    /// The send set a parked run going again, for a script waiting to hear
+    /// that a worker has been written to.
+    pub wake_provisioned: bool,
 }
 
 /// One attributed send. Resolve recipients from this intent in the same

@@ -1180,6 +1180,17 @@ impl Work<'_> {
                 details: None,
             });
         }
+        let tool_results = std::mem::take(
+            &mut *taken_up
+                .tool_results
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        if !tool_results.is_empty()
+            && let Some(body) = &mut attempt.record.request
+        {
+            body["tool_results"] = Value::Array(tool_results);
+        }
         attempt.settle(&now, &outcome);
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,

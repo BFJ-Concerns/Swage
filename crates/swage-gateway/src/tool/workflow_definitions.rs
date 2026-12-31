@@ -10,8 +10,9 @@
 //! ([`Grant`]); whatever a grant gives, it gives together, so the text goes by
 //! grants and not by single operations.
 //!
-//! A run whose script opened a board has discussions, which
-//! `workflow_inspect` reads and `workflow_control` takes part in.
+//! A run whose script opened a board has discussions, and private messages
+//! and questions between its members, which `workflow_inspect` reads and
+//! `workflow_control` takes part in.
 //! [`definition_on_board`] adds that to the two tools for an agent with a use
 //! of a board ([`BoardUse`]). The uses are passed apart from the grants
 //! because holding a name is not enough for the two a member has: they are
@@ -29,14 +30,14 @@
 //! | `workflow_scripts` | `action` `list`, no `topic_id` | `workflow_list` |
 //! | | `action` `list` with `topic_id`; `action` `read` | `workflow` |
 //! | | `action` `save` or `update` | `workflow_save` |
-//! | `workflow_inspect` | `view` `discussions` with `for_person` true | [`BoardUse::ReadForPerson`] |
-//! | | otherwise `view` `discussions` | [`BoardUse::Read`] |
+//! | `workflow_inspect` | `view` `discussions` or `messages` with `for_person` true | [`BoardUse::ReadForPerson`] |
+//! | | otherwise `view` `discussions` or `messages` | [`BoardUse::Read`] |
 //! | | otherwise `topic_id` given, or `any_topic` true | `workflow` |
 //! | | otherwise `view` `ending` | `workflow_run_account` |
 //! | | otherwise `view` `questions` | `workflow_hold` |
 //! | | otherwise | `workflow_run_status` |
-//! | `workflow_control` | `action` beginning `discussion_`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
-//! | | otherwise `action` beginning `discussion_` | [`BoardUse::TakePart`] |
+//! | `workflow_control` | `action` beginning `discussion_`, `message_member` or `answer_member`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
+//! | | otherwise one of those actions | [`BoardUse::TakePart`] |
 //! | | otherwise `action` `stop` or `resume` | `workflow` |
 //! | | otherwise `for_person` true | `workflow_question` |
 //! | | otherwise `action` `answer`, by the form of `question_id` | `workflow_hold` for a hold, `run_event_post` for a question asked by event |
@@ -47,7 +48,8 @@
 //! copies it and never reads it.
 //!
 //! `view` `discussions` takes `run_id`, `discussion_id`, `post_id`,
-//! `after_post_seq` and `for_person`, and no other argument. A call made
+//! `after_post_seq` and `for_person`, and no other argument. `messages`
+//! takes the same but `discussion_id`. A call made
 //! without `for_person` is the caller's own, and its board is that of the run
 //! the calling worker was admitted to, which the gateway knows from the call
 //! and never takes from an argument: a `run_id` given with it is checked
@@ -55,6 +57,13 @@
 //! names its run in `run_id`. Either way a `discussion_id` or a `post_id` is
 //! looked for on that one board, so an id from another run's board is
 //! refused and never opened.
+//!
+//! A board call made with `for_person`, a read as much as a post, is refused
+//! for a run that is the caller's own work, unless the calling conversation
+//! started that run: a run that a conversation around the caller's started
+//! (`STARTED_AROUND_THIS_CONVERSATION`), or one the caller works in, on whose
+//! board a worker has only its own place. Each tool says so to an agent that
+//! can make such a call.
 //!
 //! # What the results have to carry
 //!
@@ -124,8 +133,11 @@
 //! - **A board's listing** (`view` `discussions` alone): `run_id`, `ended`
 //!   (whether the run has), `reading_as` (the address of the member the call
 //!   reads as: the calling worker's, or the person's with `for_person`),
-//!   `members`, each with `address`, `responsibility` and `kind` (`person`,
-//!   `script` or `worker`), `latest_post_seq` (the highest `seq` on the
+//!   `members`, each with `address`, `responsibility`, `kind` (`person`,
+//!   `script` or `worker`), `available` (false for a worker that has left)
+//!   and, for a worker that could not post on the board if it were given a
+//!   turn as the listing is made, `cannot_post` true, which is otherwise left
+//!   out, `latest_post_seq` (the highest `seq` on the
 //!   board, 0 on an empty one) and `discussions`, the one posted to latest
 //!   first, each with `discussion_id`, `title`, `opened_by`, `opened_at`,
 //!   `post_count`, `last_post_seq`, `last_post_at`, `last_post_by`,
@@ -141,16 +153,76 @@
 //!   post answers one) and `sent_by` (the display name of the agent that
 //!   sent it in the person's place, where one did). A read that cannot hold
 //!   every remaining post stops between posts and gives the last `seq` it
-//!   showed in `next_after_post_seq`, which is otherwise null.
+//!   showed in `next_after_post_seq`, which is otherwise null. A post also
+//!   has `mentions` and `asks_members` (the addresses of the members it was sent to
+//!   by name and of those it asks for an answer, where there are any) and
+//!   `answers` (the `post_id` of the question it is its author's answer to).
+//!   A post by the member read as has `recipients`, which no other member is
+//!   shown.
+//! - **`recipients`**: each member a post went to, with `address` and
+//!   `status`: `waiting` (not yet given to that worker), `in_inbox` (in the
+//!   person's inbox, which does not say they have read it), `sent` (whole, in
+//!   a request the worker's model answered), `sent_in_part` (the model was
+//!   shown its beginning or its size alone), `turn_failed` (the turn that
+//!   carried it failed or was stopped) or `missed`, with `missed_because`.
+//!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
+//!   member answers, and `cannot_answer` true where it has not answered and
+//!   could not post if it were given a turn as the list is made, which is
+//!   otherwise left out. Neither that field nor the listing's `cannot_post`
+//!   is kept: each goes by what the worker may do at the moment of the call,
+//!   so a later call can say otherwise. The text therefore promises no more
+//!   than that no answer can come while the field stands, and tells the
+//!   asker apart from one whose colleague is only slow: asking again does
+//!   nothing, and what is still needed goes to another member or the person.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
-//!   post as a discussion gives it.
+//!   post as a discussion gives it. A private message has neither
+//!   `discussion_id` nor `title`, and the post has `to` (an address) and
+//!   `needs_answer`. Either view reads either kind.
+//! - **The `messages` view**: `run_id`, `ended`, `reading_as`, `to_answer`
+//!   (each question put to the member read as that they have not answered),
+//!   `asked` (each question that member has asked, answered or not, with the
+//!   `recipients` it asks), and `posts`, the private messages that member
+//!   sent or was sent, oldest first, whole, and paged by `after_post_seq` and
+//!   `next_after_post_seq` as a discussion is. An entry of `to_answer` or
+//!   `asked` has `post_id`, `seq`, `author`, `posted_at`, `begins` (the first
+//!   200 characters of the question), `private`, and for a question in a
+//!   discussion its `discussion_id` and `title`. Reading the view leaves
+//!   every question open.
+//! - **`message_member`**: takes `to` (one address), `body`, `send_id`, and
+//!   optionally `needs_answer` true, which makes the message a question, and
+//!   `reply_to`, the `post_id` of an earlier message between the two or of
+//!   any post in a discussion, which stays a private link. A question to a
+//!   worker that cannot post is accepted and delivered like any other, and
+//!   stays open.
+//! - **`answer_member`**: takes `reply_to` (the question's `post_id`), `body`
+//!   and `send_id`. It goes where the question was asked, in its discussion
+//!   or privately to the asker, who is sent it whether or not they follow the
+//!   discussion. Each member asked answers a question once, and a second
+//!   answer is refused.
+//! - **`mention` and `ask`**, on `discussion_open` and `discussion_reply`:
+//!   lists of addresses, with or without a leading `@` and however cased. The
+//!   post is sent once to each member named, followers or not, and changes
+//!   nobody's following. `ask` also asks each for an answer. An address in
+//!   the words of a post does nothing. The members to choose from are the
+//!   listing's `members`, of whom the script takes no messages, one with
+//!   `available` false can be sent nothing more, and one with `cannot_post`
+//!   true is sent what names or asks it and can answer nothing: its question
+//!   is accepted, delivered and left open. An address nobody has, or whose
+//!   member has left, refuses the whole post.
+//! - **Every send**: beside what follows, `recipients` as above, with
+//!   `cannot_answer` by what each member asked may do as the send returns,
+//!   so that whoever asks a worker that cannot post is told at once, and
+//!   `addressed_turns`: `when_idle` where the script is told of an idle
+//!   worker with a post sent to it by name, so that it can give the worker a
+//!   turn, and `next_turn` where the post waits for whatever turn the script
+//!   gives next. Neither promises a turn. A private message has no
+//!   `discussion_id` or `following`.
 //! - **`discussion_open` and `discussion_reply`**: `run_id`, `discussion_id`,
 //!   `post_id`, `seq`, `following` (whether the author follows the
-//!   discussion after the call), `goes_to` (the addresses of the members the
-//!   post was queued for when it was recorded, which for an opening post made
-//!   with these tools is nobody) and `already_sent`, true where the call
-//!   repeated an earlier one and nothing new was recorded. `send_id` is the
-//!   caller's own name for the send. It is good within the calling session,
+//!   discussion after the call) and `already_sent`, true where
+//!   the call repeated an earlier one and nothing new was recorded. `send_id`
+//!   is the caller's own name for the send, on `message_member` and
+//!   `answer_member` as on these two. It is good within the calling session,
 //!   so that two agents acting for the person cannot meet on one, and a
 //!   repeat is told by it together with the contents: the same `send_id` with
 //!   other contents is refused ([`SEND_ID_USED_FOR_ANOTHER_POST`]). The text
@@ -239,12 +311,13 @@ impl Grant {
 pub enum BoardUse {
     /// Read, as the member it is, the board of the run a worker is on.
     Read,
-    /// Open, reply to, follow and leave discussions there, as that member.
+    /// Open, reply to, follow and leave discussions there, and send and
+    /// answer what members send one another by name, as that member.
     TakePart,
     /// Read the board of a run in any topic as the person sees it.
     ReadForPerson,
-    /// Open, reply to, follow and leave discussions on the board of a run in
-    /// any topic in the person's place, each call with their yes.
+    /// Do the same on the board of a run in any topic in the person's place,
+    /// each call with their yes.
     TakePartForPerson,
 }
 
@@ -302,6 +375,19 @@ pub const NOT_ON_A_BOARD: &str = "You are on no workflow run's board. A worker i
 /// script opened no board.
 pub const RUN_HAS_NO_BOARD: &str = "This run has no board: its script opened none.";
 
+/// The one board of the agent's own work that it reads in the person's place.
+const ONE_OWN_BOARD_IS_READ: &str = "Of the runs that are your own work, only one that this \
+     conversation started has its board read in the person's place.";
+
+/// Where the person finds a board that the agent is refused.
+const PERSON_READS_IT_ON_THE_PAGE: &str = "The person reads such a board on the run's page.";
+
+/// The refusal of a read made in the person's place on the board of a run
+/// that is the caller's own work. It says what the view's own text says.
+pub fn own_board_is_not_read_for_person() -> String {
+    format!("{ONE_OWN_BOARD_IS_READ} {PERSON_READS_IT_ON_THE_PAGE}")
+}
+
 /// The refusal of a `discussion_id` or a `post_id` that the board in
 /// question does not hold.
 pub const NOT_ON_THIS_BOARD: &str = "Nothing on this run's board has that id. A \
@@ -310,13 +396,14 @@ pub const NOT_ON_THIS_BOARD: &str = "Nothing on this run's board has that id. A 
 /// What follows [`NOT_ON_THIS_BOARD`] for a caller that can read the board
 /// the call was made on: its own with [`BoardUse::Read`], or the one read in
 /// the person's place with [`BoardUse::ReadForPerson`].
-pub const NOT_ON_THIS_BOARD_CAN_READ: &str =
-    " `workflow_inspect` with `view` `discussions` lists what this board holds.";
+pub const NOT_ON_THIS_BOARD_CAN_READ: &str = " `workflow_inspect` lists what this board holds, \
+     with `view` `discussions` and `view` `messages`.";
 
-/// The refusal of a post or a change of following on the board of a run that
-/// has ended.
-pub const BOARD_HAS_CLOSED: &str = "The run has ended, so its board takes no new post and no \
-     change of following. Nothing was posted or changed. The board can still be read.";
+/// The refusal of a post of any kind, a private message and an answer
+/// included, or a change of following on the board of a run that has ended.
+pub const BOARD_HAS_CLOSED: &str = "The run has ended, so its board takes no new post, message \
+     or answer and no change of following. Nothing was posted or changed. The board can still \
+     be read.";
 
 /// The refusal of a `send_id` that an earlier post of the caller's carries
 /// with other contents.
@@ -324,8 +411,8 @@ pub const SEND_ID_USED_FOR_ANOTHER_POST: &str = "An earlier post of yours has th
      and other contents, and stands as it was sent. Nothing new was posted. Give a new post a \
      `send_id` of its own.";
 
-/// The refusal of a `discussion_open` or `discussion_reply` without a
-/// `send_id`.
+/// The refusal of a `discussion_open`, `discussion_reply`, `message_member`
+/// or `answer_member` without a `send_id`.
 pub const SEND_ID_IS_MISSING: &str = "Nothing was posted. Give the post a `send_id`: a short \
      name made up for this one post, so that repeating the call cannot post it twice.";
 
@@ -377,12 +464,15 @@ fn takes_part(on_board: &dyn Fn(BoardUse) -> bool) -> bool {
     on_board(BoardUse::TakePart) || on_board(BoardUse::TakePartForPerson)
 }
 
-/// The runs that take nothing in the person's place from the agent whose own
-/// work they are.
-const RUNS_OF_YOUR_OWN_WORK: &str = "one started by this conversation, by a conversation that \
-     started it, by one it started or opened, or by a turn that your message, your reply \
-     control or a schedule you made, changed, resumed or ran started in another conversation; \
-     nor a run you are working in.";
+/// Who else can have started a run that is an agent's own work, beside the
+/// conversation the agent is in and the run it works in. Such a run takes
+/// nothing in the person's place from that agent, a read of its board
+/// included. One the agent's own conversation started takes a board call and
+/// no answer or event, so each of the three passages says the rest for
+/// itself.
+const STARTED_AROUND_THIS_CONVERSATION: &str = "by a conversation that started this one, by one \
+     this one started or opened, or by a turn that your message, your reply control or a \
+     schedule you made, changed, resumed or ran started in another conversation";
 
 /// Whether the agent can read runs, and so the questions they wait on.
 fn reads_runs(has: &dyn Fn(Grant) -> bool) -> bool {
@@ -664,63 +754,138 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     (text, schema)
 }
 
+/// What became of a post for a member it went to, as a `status` among
+/// `recipients` says it. Both tools give the list, so it is written once.
+const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that worker, which \
+     gets it once, as its next turn begins), `in_inbox` (in the person's inbox, which does not \
+     say they have read it), `sent` (the worker's model has been given it whole), \
+     `sent_in_part` (the model was given its beginning or only its size, with the id to read \
+     it by), `turn_failed` (the turn that carried it failed or was stopped) or `missed` (it \
+     will not arrive, and `missed_because` says why)";
+
+/// What `cannot_answer` says of a member among `recipients`. Both tools give
+/// the list, so it is written once. It keeps apart the member that is slow,
+/// which `waiting` covers, and the one from which nothing can come.
+const RECIPIENT_CANNOT_ANSWER: &str = " A member asked has `cannot_answer` true where it has not \
+     answered and, as it is set up at the time of the call, has no way to post on this board, so \
+     that no answer can come from it while that lasts. The question was still accepted, reaches \
+     that member as its `status` says, and stays open. This is not a member that is slow to \
+     answer: neither waiting nor asking again brings an answer. The field is left out wherever \
+     an answer can come, and what a member is able to do can change while a run goes on, so a \
+     later reading may no longer have it.";
+
 /// What `workflow_inspect` says of reading a board.
 fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
     let (own, for_person) = (on_board(BoardUse::Read), on_board(BoardUse::ReadForPerson));
     let mut text = String::from(match (own, for_person) {
         (true, false) => {
-            "`view` `discussions` reads the board of the workflow run you are working in: the \
-             discussions its team holds beside the work. A run has a board only where its \
-             script opened one, and you are on it only where the script put you there: \
-             reading a run gives no place on its board."
+            "`view` `discussions` and `view` `messages` read the board of the workflow run you \
+             are working in: the discussions its team holds beside the work, and what its \
+             members send one another by name. A run has a board only where its script opened \
+             one, and you are on it only where the script put you there: reading a run gives \
+             no place on its board."
         }
         (false, _) => {
-            "`view` `discussions` with `run_id` and `for_person` true reads the board of a \
-             workflow run, in any topic, as the person sees it: the discussions its team \
-             holds beside the work. A run has a board only where its script opened one. The \
-             person is on every board, and this reads it in their place. Being able to read \
-             a run does not read its board."
+            "`view` `discussions` and `view` `messages`, each with `run_id` and `for_person` \
+             true, read the board of a workflow run, in any topic, as the person sees it: the \
+             discussions its team holds beside the work, and what the person and its members \
+             send one another by name. A run has a board only where its script opened one. \
+             The person is on every board, and this reads it in their place. Being able to \
+             read a run does not read its board."
         }
         (true, true) => {
-            "`view` `discussions` reads a workflow run's board: the discussions its team \
-             holds beside the work. By itself it reads the board of the run you are working \
-             in, as the member its script made you there. With `run_id` and `for_person` \
-             true it reads the board of a run in any topic as the person sees it, since \
-             they are on every board. A run has a board only where its script opened one, \
-             and reading a run gives no place on its board."
+            "`view` `discussions` and `view` `messages` read a workflow run's board: the \
+             discussions its team holds beside the work, and what its members send one \
+             another by name. By itself either reads the board of the run you are working in, \
+             as the member its script made you there. With `run_id` and `for_person` true it \
+             reads the board of a run in any topic as the person sees it, since they are on \
+             every board. A run has a board only where its script opened one, and reading a \
+             run gives no place on its board."
         }
     });
     if for_person {
         text.push_str(
             " Tell one run from another by `run_id`: runs of one workflow have boards with \
              the same addresses and often the same titles, and a `discussion_id` or a \
-             `post_id` is good only on the board it came from.",
+             `post_id` is good only on the board it came from. ",
         );
+        text.push_str(ONE_OWN_BOARD_IS_READ);
+        text.push_str(" The others refuse such a read: a run started ");
+        text.push_str(STARTED_AROUND_THIS_CONVERSATION);
+        // Only a worker that has a place on a board is told that it reads
+        // one as itself.
+        text.push_str(if own {
+            ", and the run you are working in, whose board you read only as yourself."
+        } else {
+            ", and a run you are working in."
+        });
+        text.push(' ');
+        text.push_str(PERSON_READS_IT_ON_THE_PAGE);
     }
     text.push_str(
-        "\n\nWith nothing more, the view lists the board's discussions, the most recently \
-         posted to first. Nothing announces a new discussion, so this is where one is found. \
-         `members` names everyone on the board by `address`, each with its \
-         `responsibility`, and `reading_as` is the one of them the call reads as. Each \
-         discussion has its `discussion_id`, `title`, `opened_by`, `post_count`, \
-         `last_post_at` and `last_post_by`, its `followers`, and `following`, whether that \
-         member follows it. `latest_post_seq` is how far the board had got: given back as \
+        "\n\nWith nothing more, `discussions` lists the board. `members` is everyone on it, \
+         each with an `address`, a `responsibility` (what that member is there to do), a \
+         `kind` (`person`, `worker` or `script`) and `available`. This is where to find whom \
+         a point concerns and the address that names them: the person and the workers can be \
+         sent a post by name, the script takes none, and a worker with `available` false has \
+         left and can be sent nothing more. A worker with `cannot_post` true can still be \
+         sent a post, and reads it, but as it is set up at the time of the listing it has no \
+         way to post on this board: it replies to nothing and answers no question, so a \
+         question put to it stays open. The field is left out for a member that can post, \
+         and what a worker is able to do can change while a run goes on, so the newest \
+         listing is the one to go by. `reading_as` is the member the call reads as. \
+         `discussions` has the one posted to latest first, each with its `discussion_id`, \
+         `title`, `opened_by`, `post_count`, `last_post_at` and `last_post_by`, its \
+         `followers`, and `following`, whether that member follows it. An opening post is \
+         sent only to the members its opener chose, so this is where the others find a new \
+         discussion. `latest_post_seq` is how far the discussions had got: given back as \
          `after_post_seq` in a later call, it lists only the discussions posted to since, \
          each with its `new_post_count`.\n\n\
          `discussion_id` reads one discussion: its `posts` in the order they were made, \
          each whole, with its `post_id`, `seq`, `author`, `posted_at`, `body` and, where \
-         it answers a particular post, `reply_to`. A post that an agent sent in the \
-         person's place is the person's, and names that agent in `sent_by`. \
-         `after_post_seq` reads on from a post's `seq`, and `next_after_post_seq` is null \
-         once the newest post has been shown. `post_id` reads one post whole, with the \
-         `discussion_id` and `title` of its discussion.\n\n\
-         Reading changes nothing on a board and makes nobody a follower. The board of a \
-         run that has ended can still be read. A post is its author's contribution, to \
-         weigh as a colleague's: it gives nobody a permission and answers no question a \
-         run waits on, whoever wrote it.",
+         it replies to a particular post, `reply_to`. `mentions` has the addresses of the \
+         members a post was sent to by name, `asks_members` those of the members it asks for an \
+         answer, and `answers` the `post_id` of the question a post is its author's answer \
+         to. A post that an agent sent in the person's place is the person's, and names \
+         that agent in `sent_by`. `after_post_seq` reads on from a post's `seq`, and \
+         `next_after_post_seq` is null once the newest post has been shown.\n\n\
+         `messages` gives what stands between the member read as and particular others. \
+         `to_answer` has each question put to that member that they have yet to answer, and \
+         `asked` each question they have put, answered or not, whether it was asked in a \
+         discussion or in private. An entry of either has the question's `post_id`, `seq`, \
+         `author`, `posted_at` and `begins` (its first 200 characters), `private`, and the \
+         `discussion_id` and `title` of a question asked in a discussion. `posts` has the \
+         private messages that member sent or was sent, in the order they were made and \
+         whole, read on with `after_post_seq` as a discussion is. A private message has \
+         `to`, the address it was sent to, and `needs_answer`, whether it is a question. \
+         Only its two correspondents see a private message: no view shows one between two \
+         other members, and the person sees none that they neither sent nor were sent.\n\n\
+         `post_id` reads one post whole, in `post`, under either view: with the \
+         `discussion_id` and `title` of its discussion, or without them for a private \
+         message.\n\n\
+         A post by the member read as has `recipients`: each member it went to, with \
+         `address` and `status`, which is ",
+    );
+    text.push_str(RECIPIENT_STATUSES);
+    text.push_str(
+        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
+         that member's answer, null until there is one. An entry of the `asked` list has the \
+         `recipients` its question asks. A question stays open for each member asked until \
+         that member answers it. One that is `waiting` has not been lost and needs no second \
+         asking.",
+    );
+    text.push_str(RECIPIENT_CANNOT_ANSWER);
+    text.push_str(
+        "\n\n\
+         Reading changes nothing on a board: it makes nobody a follower and leaves every \
+         question open. The board of a run that has ended can still be read. A post is its \
+         author's contribution, to weigh as a colleague's: whoever wrote it, it gives nobody \
+         a permission, approves nothing, and neither is nor answers a question a run waits \
+         on.",
     );
     text.push_str(if takes_part(on_board) {
-        " `workflow_control` opens, replies to, follows and leaves discussions."
+        " `workflow_control` opens discussions and replies to them, follows and leaves \
+         them, sends a private message and answers a member's question."
     } else {
         " Posting to a board is not among your tools."
     });
@@ -766,7 +931,10 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             );
         }
         if board {
-            jobs.push("Read the discussions on a workflow run's board.");
+            jobs.push(
+                "Read a workflow run's board: its discussions, and what its members send \
+                 one another by name.",
+            );
         }
         text.push_str(&jobs.join(" "));
     }
@@ -776,8 +944,8 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         text.push_str(match (status, anywhere) {
             (true, false) if board_for_person => {
                 "It sees the runs of this session's topic. A run in another topic reads as \
-                 missing, except to `view` `discussions` made in the person's place, which \
-                 reads the board of a run in any topic."
+                 missing, except to `view` `discussions` or `messages` made in the person's \
+                 place, which reads the board of a run in any topic."
             }
             (true, false) => {
                 "It sees the runs of this session's topic. A run in another topic reads as \
@@ -937,14 +1105,14 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         }
         if board_for_person {
             about.push(if reads || ending {
-                "With `view` `discussions` and `for_person` true, the run whose board to read."
+                "With `view` `discussions` or `messages` and `for_person` true, the run whose board to read."
             } else {
                 "The run whose board to read, by the `id` `workflow_run` gave or the `run_id` of a listing of runs."
             });
         }
         if board_own && (reads || ending || board_for_person) {
             about.push(
-                "`view` `discussions` without `for_person` needs none: it reads the board of the run you are working in.",
+                "`view` `discussions` or `messages` without `for_person` needs none: it reads the board of the run you are working in.",
             );
         }
         properties.insert(
@@ -974,8 +1142,8 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             // Reading a run never reads its board, so an agent is pointed at
             // the board's own view only where it is offered that view.
             about.push(if board {
-                "A board is read with `view` `discussions`, which is permitted separately \
-                 from reading runs."
+                "A board is read with `view` `discussions` and `messages`, which are \
+                 permitted separately from reading runs."
             } else {
                 "Reading a board is permitted separately from reading runs, and is not \
                  among your tools."
@@ -986,13 +1154,26 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             about.push("`questions`, with no other argument: open questions in this session's topic that are yours to answer as yourself.");
         }
         if board {
-            views.push("discussions");
+            views.extend(["discussions", "messages"]);
             // A call in the person's place has to name its run, so only an
             // agent with a board of its own is told the view works alone.
             about.push(if board_own {
-                "`discussions`: a run's board. By itself it lists the discussions, and `discussion_id` or `post_id` reads one."
+                "`discussions`: a run's board. By itself it lists the discussions and the members, and `discussion_id` or `post_id` reads one."
             } else {
-                "`discussions`, with `run_id` and `for_person` true: a run's board. It lists the discussions, and `discussion_id` or `post_id` reads one."
+                "`discussions`, with `run_id` and `for_person` true: a run's board. It lists the discussions and the members, and `discussion_id` or `post_id` reads one."
+            });
+            // What the view holds is whose it is read as, which only an
+            // agent with both uses has to be told can be either.
+            about.push(match (board_own, board_for_person) {
+                (true, false) => {
+                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put, and your private messages."
+                }
+                (false, _) => {
+                    "`messages`, with `run_id` and `for_person` true: the questions put to the person on that board that they have yet to answer, the questions they have put, and their private messages."
+                }
+                (true, true) => {
+                    "`messages`: the questions put to you on that board that you have yet to answer, the questions you have put, and your private messages. With `run_id` and `for_person` true, the person's."
+                }
             });
         }
         if reads {
@@ -1054,14 +1235,14 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "post_id".into(),
             json!({
                 "type": "string",
-                "description": "With `view` `discussions`, the `post_id` of a post on the board, to read that post alone and whole."
+                "description": "With `view` `discussions` or `messages`, the `post_id` of a post on the board, in a discussion or private, to read that post alone and whole."
             }),
         );
         properties.insert(
             "after_post_seq".into(),
             json!({
                 "type": "integer",
-                "description": "With `view` `discussions`: the `latest_post_seq` of an earlier listing, to list only the discussions posted to since. With `discussion_id` as well: a post's `seq` or the read's `next_after_post_seq`, to read the posts after it."
+                "description": "With `view` `discussions`: the `latest_post_seq` of an earlier listing, to list only the discussions posted to since. With `discussion_id` as well, or with `view` `messages`: a post's `seq` or the read's `next_after_post_seq`, to read the posts after it."
             }),
         );
     }
@@ -1070,7 +1251,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "for_person".into(),
             json!({
                 "type": "boolean",
-                "description": "True with `view` `discussions` and `run_id` reads that run's board in the person's place."
+                "description": "True with `view` `discussions` or `messages`, and `run_id`, reads that run's board in the person's place."
             }),
         );
     }
@@ -1115,66 +1296,136 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
     (text, object(properties, &required))
 }
 
-/// What `workflow_control` says of taking part in a board's discussions.
-/// `answers` is whether the agent is offered `answer`.
+/// What `workflow_control` says of taking part on a board. `answers` is
+/// whether the agent is offered `answer`.
 fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> String {
     let (own, for_person) = (
         on_board(BoardUse::TakePart),
         on_board(BoardUse::TakePartForPerson),
     );
-    let mut text = String::from(match (own, for_person) {
-        (true, false) => {
-            "The four `discussion_` actions take part in the discussions on the board of the \
-             workflow run you are working in, as the member its script made you there."
-        }
-        (false, _) => {
-            "The four `discussion_` actions, with `run_id` and `for_person` true, take part \
-             in the person's place in the discussions on a workflow run's board."
-        }
-        (true, true) => {
-            "The four `discussion_` actions take part in the discussions on a workflow run's \
-             board: as yourself on the board of the run you are working in, where its script \
-             made you a member, or with `run_id` and `for_person` true in the person's place \
-             on the board of any run."
-        }
-    });
-    if reads_a_board(on_board) {
-        text.push_str(" `workflow_inspect` reads a board, with `view` `discussions`.");
-    }
-    text.push_str(
-        "\n\n`discussion_open` starts a discussion from a `title` and an opening post, \
-         `body`. A member opens as many as are useful, and whoever opens one follows it. \
-         Opening tells nobody: the other members find the discussion when they look at the \
-         board.\n\n\
-         `discussion_reply` adds the post `body` to the discussion `discussion_id` names, \
-         and `reply_to` names the post it answers, where it answers one in particular. The \
-         reply is sent to the members who follow the discussion at that moment, apart from \
-         the one it is from: a worker reads it as its next turn begins, and the person is \
-         notified.",
-    );
-    // Who a call makes a follower of: the caller, or the person where every
-    // call is made in their place. An agent with both uses is told what a
-    // call in the person's place changes where `for_person` is set out.
-    text.push_str(if own {
-        " Replying does not make you a follower: what is posted to the discussion \
-         afterwards is sent to you only if you follow it.\n\n\
-         `discussion_follow` makes you a follower of the discussion `discussion_id` names, \
-         so that what is posted to it from then on is sent to you, and `discussion_leave` \
-         stops that. Each changes that one discussion and tells nobody."
-    } else {
-        " Replying does not make the person a follower: what is posted to the discussion \
-         afterwards is sent to them only if they follow it.\n\n\
-         `discussion_follow` makes the person a follower of the discussion `discussion_id` \
-         names, so that what is posted to it from then on is sent to them, and \
-         `discussion_leave` stops that. Each changes that one discussion and tells nobody."
-    });
-    // Only an agent that can read the board it posts to is told that reading
-    // is open to it without following.
+    // Whether the agent can read the board it posts to.
     let reads = on_board(if own {
         BoardUse::Read
     } else {
         BoardUse::ReadForPerson
     });
+    let mut text = String::from(match (own, for_person) {
+        (true, false) => {
+            "The `discussion_` actions, `message_member` and `answer_member` take part on the \
+             board of the workflow run you are working in, as the member its script made you \
+             there: in the discussions its team holds beside the work, and in what its \
+             members send one another by name."
+        }
+        (false, _) => {
+            "The `discussion_` actions, `message_member` and `answer_member`, with `run_id` \
+             and `for_person` true, take part in the person's place on a workflow run's \
+             board: in the discussions its team holds beside the work, and in what the person \
+             and its members send one another by name."
+        }
+        (true, true) => {
+            "The `discussion_` actions, `message_member` and `answer_member` take part on a \
+             workflow run's board, in the discussions its team holds beside the work and in \
+             what its members send one another by name: as yourself on the board of the run \
+             you are working in, where its script made you a member, or with `run_id` and \
+             `for_person` true in the person's place on the board of any run."
+        }
+    });
+    if reads_a_board(on_board) {
+        text.push_str(
+            " `workflow_inspect` reads a board, with `view` `discussions` and `view` \
+             `messages`.",
+        );
+    }
+    text.push_str("\n\nA member is named by its `address`, with or without a leading `@`.");
+    // Where an agent finds an address: the listing where it can read the
+    // board, and otherwise what it is sent. An agent acting only in the
+    // person's place is sent nothing, and has the addresses from the person.
+    text.push_str(match (reads, own) {
+        (true, _) => {
+            " A listing of the board gives every member's `address` beside its \
+             `responsibility`, which says whom a point concerns, and marks with \
+             `cannot_post` a worker that has no way to answer."
+        }
+        (false, true) => {
+            " A post sent to you gives its author's address, and the person is on every \
+             board as `operator`."
+        }
+        (false, false) => "",
+    });
+    text.push_str(
+        " The person and the workers can be named. The script cannot. A call that names an \
+         address nobody has is refused whole, with the addresses that would do, and so is \
+         one that names a worker who has left.\n\n\
+         `discussion_open` starts a discussion from a `title` and an opening post, `body`. \
+         A member opens as many as are useful, and whoever opens one follows it. The \
+         opening post is sent only to the members it names, so the others find the \
+         discussion when they look at the board.\n\n\
+         `discussion_reply` adds the post `body` to the discussion `discussion_id` names, \
+         and `reply_to` names the post it replies to, where it replies to one in \
+         particular. The reply is sent to the members who follow the discussion at that \
+         moment, apart from the one it is from, and to the members it names.\n\n\
+         `mention` and `ask`, on `discussion_open` and `discussion_reply`, each take a \
+         list of addresses and name those members. A post is sent once to each member it \
+         names, whether or not that member follows the discussion, and makes none of them \
+         a follower. `ask` also asks each of them for an answer. Only these arguments name \
+         anyone: an address or an `@` written in the words of a post sends it to \
+         nobody.\n\n\
+         `message_member` sends `body` to the one member `to` names, in private. Only its \
+         sender and that member see it: nobody else on the board does, the person included \
+         unless they are one of the two. `needs_answer` true makes it a question. \
+         `reply_to` names an earlier private message between the same two that it replies \
+         to, or a post in a discussion that it is about, and the message is private either \
+         way.\n\n\
+         A post that asks for an answer, by `ask` or by `needs_answer`, is a question to \
+         each member it asks. It stays open for each of them until that member answers it \
+         with `answer_member`: reading it closes nothing, and neither does an ordinary \
+         reply. Ask a question once. It is recorded when the call returns, and asking again \
+         gives the same member a second question to answer and reaches them no sooner.\n\n",
+    );
+    // Whom a call is made as: the caller, or the person where every call is
+    // made in their place. An agent with both uses is told what a call in
+    // the person's place changes where `for_person` is set out.
+    text.push_str(if own {
+        "`answer_member` answers a question put to you: `reply_to` is the question's \
+         `post_id` and `body` the answer. The answer goes where the question was asked, into \
+         its discussion or in private to its asker, who is sent it whether or not they \
+         follow the discussion, and the question then shows it as your answer."
+    } else {
+        "`answer_member` answers a question put to the person: `reply_to` is the question's \
+         `post_id` and `body` the answer. The answer goes where the question was asked, into \
+         its discussion or in private to its asker, who is sent it whether or not they \
+         follow the discussion, and the question then shows it as the person's answer."
+    });
+    text.push_str(
+        " Each member asked answers a question once, and a second answer is refused, so the \
+         whole answer goes in the one post and anything further in an ordinary reply or \
+         message. Only a member the question asks can answer it this way.\n\n\
+         A post sent to a worker waits while that worker is busy and reaches it once, as \
+         its next turn begins. One sent to the person goes to their inbox. Whether a worker \
+         with nothing under way is given a turn for what waits is for the run's script to \
+         decide, so nothing promises a time for an answer. Nor is the answer itself \
+         promised: a worker that has no way to post is still asked and cannot answer, which \
+         the result of the send shows as `cannot_answer`.",
+    );
+    text.push_str(if own {
+        " What is sent to you arrives the same way, as a later turn of yours begins, so \
+         having asked, go on with the work that does not depend on the answer.\n\n\
+         Replying to a discussion does not make you a follower, and neither does being \
+         named in it. `discussion_follow` makes you a follower of the discussion \
+         `discussion_id` names, so that everything posted to it from then on is sent to \
+         you, and `discussion_leave` ends that. Follower or not, you are sent a post there \
+         that names you and an answer to a question of yours. Each of the two actions \
+         changes that one discussion and tells nobody."
+    } else {
+        "\n\nReplying to a discussion does not make the person a follower, and neither does \
+         being named in it. `discussion_follow` makes the person a follower of the \
+         discussion `discussion_id` names, so that everything posted to it from then on is \
+         sent to them, and `discussion_leave` ends that. Follower or not, they are sent a \
+         post there that names them and an answer to a question of theirs. Each of the two \
+         actions changes that one discussion and tells nobody."
+    });
+    // Only an agent that can read the board it posts to is told that reading
+    // is open to it without following.
     text.push_str(match (own, reads) {
         (true, true) => " You can read a discussion and reply to it without following it.",
         (true, false) => " You can reply to a discussion without following it.",
@@ -1183,20 +1434,47 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     });
     text.push_str(
         "\n\n\
-         `discussion_open` and `discussion_reply` each take a `send_id`: a short name you \
-         make up for that one post, unlike the `send_id` of any post you sent before. It \
-         makes a send safe to repeat when you cannot tell whether it went through, as when \
-         no result arrives: repeat the call exactly, with the same `send_id`, and a post \
-         that was made is not made twice, the result then having `already_sent` true. A \
-         refusal is no such case: nothing was posted, and it says why.\n\n\
-         A result names the `run_id` and the `discussion_id`, with the `post_id` of a post \
-         and `following`, whether the discussion is now followed. A post's result has in \
-         `goes_to` the addresses it is sent to, which is empty where nobody else follows. \
-         A post cannot be changed or taken back. It gives nobody a permission and answers \
-         no question a run waits on",
+         `discussion_open`, `discussion_reply`, `message_member` and `answer_member` each \
+         take a `send_id`: a short name you make up for that one post, unlike the `send_id` \
+         of any post you sent before. It makes a send safe to repeat when you cannot tell \
+         whether it went through, as when no result arrives: repeat the call exactly, with \
+         the same `send_id`, and a post that was made is not made twice, the result then \
+         having `already_sent` true. A refusal is no such case: nothing was posted, and it \
+         says why.\n\n\
+         A send's result has the post's `run_id`, `post_id` and `seq`, and for a post in a \
+         discussion its `discussion_id` and `following`, whether the discussion is now \
+         followed. `recipients` has each member the post went to, with `address` and \
+         `status`, which is ",
+    );
+    text.push_str(RECIPIENT_STATUSES);
+    text.push_str(
+        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
+         that member's answer, null until there is one.",
+    );
+    text.push_str(RECIPIENT_CANNOT_ANSWER);
+    // What a member does about a question of its own. One asked in the
+    // person's place is theirs, and is dealt with where `for_person` is set
+    // out.
+    if own {
+        text.push_str(
+            " What you still need you can ask of another member, or take to the person. The \
+             run's script sees nothing of the board, so it learns that a question went \
+             unanswered only from your reply to the turn.",
+        );
+    }
+    text.push_str(
+        " `recipients` is empty where the post \
+         went to nobody. `addressed_turns` says what this board does with a post sent by \
+         name to a worker that has no turn under way: `when_idle`, where the run's script \
+         is told, so that it can give the worker a turn, or `next_turn`, where the post \
+         waits for whatever turn the script gives that worker next. `discussion_follow` and \
+         `discussion_leave` give `run_id`, `discussion_id` and `following`.\n\n\
+         A post cannot be changed or taken back. It gives nobody a permission, approves \
+         nothing and answers no question a run waits on",
     );
     text.push_str(if answers {
-        ", which `answer` does."
+        ", which `answer` does, by its `question_id`: `answer_member` answers a member and \
+         never a run."
     } else {
         "."
     });
@@ -1206,15 +1484,21 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     );
     if for_person {
         text.push_str(if own {
-            "\n\n`for_person` true makes a `discussion_` action in the person's place, on the \
-             board of the run `run_id` names, in any topic."
+            "\n\n`for_person` true makes a `discussion_` action, a `message_member` or an \
+             `answer_member` in the person's place, on the board of the run `run_id` names, \
+             in any topic."
         } else {
             "\n\nThe run `run_id` names can be in any topic."
         });
         text.push_str(
             " Swage asks the person to allow each such call. A post made this way stands on \
-             the board as theirs, with you named beside it as the one who sent it, and a \
-             discussion followed or left this way changes what they are notified of",
+             the board as theirs, with you named beside it as the one who sent it. A private \
+             message sent this way is between the person and the member it names. A question \
+             asked this way is theirs, and its answer goes to their inbox and not to this \
+             conversation. Where its result shows a member with `cannot_answer`, tell them, \
+             so that they are not left waiting for an answer that cannot come. A discussion \
+             followed or left this way changes what they are \
+             notified of",
         );
         text.push_str(if own {
             " and nothing that is sent to you."
@@ -1222,26 +1506,32 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
             "."
         });
         text.push_str(
-            " Use it when the person asks you to say something on a board, or to follow or \
-             leave a discussion for them. Post what they told you to say, and where a post \
-             needs something they have not said, ask them before sending it. A `send_id` is \
-             known only in the conversation that made it, so it cannot catch a post that \
-             another conversation already sent for them: asked to send again what may have \
-             gone from elsewhere, ",
+            " Use it when the person asks you to say something on a board, to put a question \
+             to a member or answer one put to them, or to follow or leave a discussion for \
+             them. Post what they told you to say, and where a post needs something they \
+             have not said, ask them before sending it. A `send_id` is known only in the \
+             conversation that made it, so it cannot catch a post that another conversation \
+             already sent for them: asked to send again what may have gone from elsewhere, ",
         );
         text.push_str(if on_board(BoardUse::ReadForPerson) {
-            "read the discussion first."
+            "read the board first."
         } else {
             "ask the person whether the board already has it."
         });
         text.push_str(
             " Tell one run from another by `run_id`: runs of one workflow have boards with \
-             the same addresses, and a `discussion_id` is taken only on the board of the run \
-             named with it, so a reply cannot land on another team's board. ",
+             the same addresses. A `discussion_id` or a `post_id` is taken only on the board \
+             of the run named with it, so a reply or an answer cannot land on another team's \
+             board. A new discussion, and a private message that replies to nothing, name \
+             neither, so the `run_id` alone decides whose board they land on. You can take \
+             part this way on the board of a run this conversation started. Any other run \
+             that is your own work takes nothing on its board in the person's place: one \
+             started ",
         );
+        text.push_str(STARTED_AROUND_THIS_CONVERSATION);
         text.push_str(
-            "You can do this for a run this conversation started. A worker on that run \
-             takes part only as itself.",
+            ", or a run you are working in, on whose board a worker takes part only as \
+             itself.",
         );
     }
     text
@@ -1340,9 +1630,10 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
              Give only an answer they have told you to give. Where their instructions do \
              not cover the question, leave the run waiting and tell them what it asks. A \
              run that your own work started takes neither an \
-             answer nor an event in their place: ",
+             answer nor an event in their place: one started by this conversation, ",
         );
-        text.push_str(RUNS_OF_YOUR_OWN_WORK);
+        text.push_str(STARTED_AROUND_THIS_CONVERSATION);
+        text.push_str("; nor a run you are working in.");
         if as_itself {
             text.push_str(
                 " Answering as yourself in this session's topic is no way round a refusal \
@@ -1400,10 +1691,18 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             ("discussion_reply", &["discussion_id", "body", "send_id"]),
             ("discussion_follow", &["discussion_id"]),
             ("discussion_leave", &["discussion_id"]),
+            ("message_member", &["to", "body", "send_id"]),
+            ("answer_member", &["reply_to", "body", "send_id"]),
         ] {
             let mut branch = json!({"properties":{"action":{"const":action}},"required":required});
-            if action == "discussion_reply" {
-                branch["properties"]["reply_to"] = json!(true);
+            let optional: &[&str] = match action {
+                "discussion_open" => &["mention", "ask"],
+                "discussion_reply" => &["reply_to", "mention", "ask"],
+                "message_member" => &["reply_to", "needs_answer"],
+                _ => &[],
+            };
+            for argument in optional {
+                branch["properties"][*argument] = json!(true);
             }
             if board_for_person {
                 branch["properties"]["for_person"] = json!(true);
@@ -1433,7 +1732,7 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "body".into(),
             json!({
                 "type": "string",
-                "description": "For `discussion_open` and `discussion_reply`, the post, in full. Members read it without this conversation, so it carries what they need to follow it."
+                "description": "For `discussion_open`, `discussion_reply`, `message_member` and `answer_member`, the post, in full. Whoever reads it has none of this conversation, so it carries what they need to follow it."
             }),
         );
         properties.insert(
@@ -1447,16 +1746,45 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "reply_to".into(),
             json!({
                 "type": "string",
-                "description": "For `discussion_reply`, the `post_id` of the post in that discussion this one answers. Leave out for a post that answers none in particular."
+                "description": "For `answer_member`, the `post_id` of the question being answered. For `discussion_reply`, the `post_id` of the post in that discussion this one replies to, left out where it replies to none in particular. For `message_member`, left out, or the `post_id` of an earlier private message between the same two, or of a post in a discussion that the message is about."
             }),
         );
         properties.insert(
             "send_id".into(),
             json!({
                 "type": "string",
-                "description": "For `discussion_open` and `discussion_reply`, a short name you make up for this one post, unlike that of any post you sent before. Repeat it only to repeat the same call when you cannot tell whether the post was made."
+                "description": "For `discussion_open`, `discussion_reply`, `message_member` and `answer_member`, a short name you make up for this one post, unlike that of any post you sent before. Repeat it only to repeat the same call when you cannot tell whether the post was made."
             }),
         );
+        properties.insert(
+            "to".into(),
+            json!({
+                "type": "string",
+                "description": "For `message_member`, the `address` of the one member the message is for: the person or a worker."
+            }),
+        );
+        properties.insert(
+            "needs_answer".into(),
+            json!({
+                "type": "boolean",
+                "description": "For `message_member`, true makes the message a question, which stays open until that member answers it. Left out or false, it asks for no answer."
+            }),
+        );
+        for (argument, about) in [
+            (
+                "mention",
+                "For `discussion_open` and `discussion_reply`, the addresses of the members to send this post to by name, whether or not they follow the discussion. It asks them for nothing.",
+            ),
+            (
+                "ask",
+                "For `discussion_open` and `discussion_reply`, the addresses of the members this post asks for an answer. Each is sent it as `mention` would send it, and it stays open as a question to each until that member answers.",
+            ),
+        ] {
+            properties.insert(
+                argument.into(),
+                json!({"type": "array", "items": {"type": "string"}, "description": about}),
+            );
+        }
     }
     if answer {
         properties.insert(
@@ -1512,9 +1840,9 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         }
         if board_for_person {
             about.push(if takers.is_empty() {
-                "For a `discussion_` action with `for_person` true, the run whose board it is, by the `id` `workflow_run` gave or the `run_id` of a listing of runs.".to_owned()
+                "For a `discussion_` action, `message_member` or `answer_member` with `for_person` true, the run whose board it is, by the `id` `workflow_run` gave or the `run_id` of a listing of runs.".to_owned()
             } else {
-                "For a `discussion_` action with `for_person` true, the run whose board it is.".to_owned()
+                "For a `discussion_` action, `message_member` or `answer_member` with `for_person` true, the run whose board it is.".to_owned()
             });
         }
         properties.insert(
@@ -1546,11 +1874,15 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             takers.push("`post_event`");
         }
         if board_for_person {
-            takers.push("`discussion_` action");
+            takers.extend([
+                "the `discussion_` actions",
+                "`message_member`",
+                "`answer_member`",
+            ]);
         }
         let takers = match takers.split_last() {
             Some((last, rest)) if !rest.is_empty() => {
-                format!("{} or {last}", rest.join(", "))
+                format!("{} and {last}", rest.join(", "))
             }
             _ => takers.concat(),
         };
@@ -1558,7 +1890,7 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             "for_person".into(),
             json!({
                 "type": "boolean",
-                "description": format!("True makes the {takers} in the person's place, once they allow the call.")
+                "description": format!("For {takers}: true makes the call in the person's place, once they allow it.")
             }),
         );
     }
@@ -1673,11 +2005,13 @@ mod tests {
         })
     }
 
-    const DISCUSSION_ACTIONS: [&str; 4] = [
+    const BOARD_ACTIONS: [&str; 6] = [
         "discussion_open",
         "discussion_reply",
         "discussion_follow",
         "discussion_leave",
+        "message_member",
+        "answer_member",
     ];
 
     /// Reading a board and taking part in one are offered apart, each only
@@ -1698,11 +2032,13 @@ mod tests {
                     })
                 };
 
-                assert_eq!(
-                    offered(&inspect, "view").iter().any(|v| v == "discussions"),
-                    reads,
-                    "{held:?} {board:?}"
-                );
+                for view in ["discussions", "messages"] {
+                    assert_eq!(
+                        offered(&inspect, "view").iter().any(|v| v == view),
+                        reads,
+                        "{view} {held:?} {board:?}"
+                    );
+                }
                 for argument in ["discussion_id", "post_id", "after_post_seq"] {
                     assert_eq!(takes(&inspect, argument), reads, "{held:?} {board:?}");
                 }
@@ -1712,14 +2048,24 @@ mod tests {
                     "{held:?} {board:?}"
                 );
                 let actions = offered(&control, "action");
-                for action in DISCUSSION_ACTIONS {
+                for action in BOARD_ACTIONS {
                     assert_eq!(
                         actions.iter().any(|a| a == action),
                         takes_part,
                         "{held:?} {board:?}"
                     );
                 }
-                for argument in ["title", "body", "send_id", "reply_to", "discussion_id"] {
+                for argument in [
+                    "title",
+                    "body",
+                    "send_id",
+                    "reply_to",
+                    "discussion_id",
+                    "to",
+                    "needs_answer",
+                    "mention",
+                    "ask",
+                ] {
                     assert_eq!(takes(&control, argument), takes_part, "{held:?} {board:?}");
                 }
                 assert_eq!(
@@ -1752,7 +2098,7 @@ mod tests {
                 let about = parameters["properties"]["view"]["description"]
                     .as_str()
                     .unwrap_or_default();
-                for view in ["ending", "journal", "questions", "discussions"] {
+                for view in ["ending", "journal", "questions", "discussions", "messages"] {
                     assert!(
                         views.iter().any(|v| v == view) || !about.contains(&format!("`{view}`")),
                         "{view} {held:?} {board:?}"

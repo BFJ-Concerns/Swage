@@ -3019,6 +3019,16 @@ pub trait WorkflowStore: Send + Sync {
 
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
+    /// Snapshot visible to `viewer` (`None` returns the full local record;
+    /// `Some(member_id)` includes direct messages only for their correspondents).
+    async fn board_snapshot_for(
+        &self,
+        run_id: Uuid,
+        viewer: Option<Uuid>,
+    ) -> Result<WorkflowBoard, StorageError> {
+        let _ = viewer;
+        self.board_snapshot(run_id).await
+    }
 
     /// Earlier task deliveries by post id, excluding reads already in tool history.
     async fn board_prefixes(
@@ -3032,6 +3042,26 @@ pub trait WorkflowStore: Send + Sync {
         post: NewBoardPost,
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError>;
+
+    /// What the workers on a run's board that are still open were opened with.
+    async fn board_worker_settings(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::BoardWorkerSettings>, StorageError> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
+    /// Emit `board.worker_due` wakes for idle workers with waiting addressed
+    /// mail on `when_idle` boards. Returns runs whose parked wake was set.
+    async fn reconsider_board_wakes(
+        &self,
+        run_id: Option<Uuid>,
+        worker_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let _ = (run_id, worker_id);
+        Ok(Vec::new())
+    }
 
     async fn set_board_following(
         &self,
