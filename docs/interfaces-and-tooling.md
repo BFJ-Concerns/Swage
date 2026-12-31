@@ -3796,6 +3796,22 @@ a passage around a search hit. The returned text keeps the file’s line
 endings so it can be used directly in an edit. Starting at line 1 of an
 empty file returns empty text.
 
+`file_read` also opens pictures and PDFs, by what the file holds and not by
+its name:
+
+- A PNG, JPEG, GIF or WebP picture of at most 5 MiB is returned as the
+  result's [image](#images-in-tool-results), with its format and size as text.
+  A larger one is described and not shown.
+- A PDF of at most 256 MiB is returned as the text of its pages, each under a
+  line with its number, and read on like any long text. `page` and
+  `page_count` choose the pages. `as_pictures` returns them as pictures
+  instead: one, or up to three in a result where `page_count` asks for more,
+  with a `follow_up` for the next. Pages that hold no text, as in a scan, come
+  as pictures without being asked for, and `pages_without_text` lists those
+  met among pages that do. A PDF that needs a password isn't opened.
+
+Any other binary file is refused.
+
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
 directory under the turn's own sandbox, as `shell` runs: the same files
@@ -4051,10 +4067,9 @@ every body it fetches whole, whatever its size — `raw-body.html` for HTML,
 inline.
 
 The tool result reports the full path to an artefact in managed scratch.
-`file_read` can open text artefacts directly, but it refuses binary content —
-so a screenshot written by a browser action tool is not readable through
-`file_read`; it reaches a model that reads images as the result's image
-instead. `<record_id>` is the id of the call's record. It keeps two calls of a
+`file_read` can open text artefacts and screenshots directly. A screenshot
+also reaches a model that reads images with the result of the browser action
+that took it. `<record_id>` is the id of the call's record. It keeps two calls of a
 turn apart where the provider gave them the same call id.
 
 The first time a tool writes output, the gateway creates
@@ -4099,7 +4114,8 @@ text says where each went or why it was left out. A slot or hook handler
 cannot call a tool at all: the host refuses its `swage.callTool`. The model
 reads the images with the tool's result only where it reads images (see
 [Models that read images](#models-that-read-images)). Elsewhere the result
-reaches it as text, still naming where each image is saved, and nothing fails.
+reaches it as text, still naming where each image is saved and saying under
+`images_not_shown` that the model was not shown them, and nothing fails.
 Each adapter carries the images in its provider's own form:
 
 | Protocol | Where the images go |

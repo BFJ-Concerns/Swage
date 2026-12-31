@@ -3925,7 +3925,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP; ≤ 5 MiB) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -3978,6 +3978,16 @@ Where neither can read it, the field is absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
+`file_read` tells a picture or a PDF by its first kilobyte
+(`read_opened` in `tool/file_read.rs`). `tool/pdf.rs` reads the PDF
+(≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
+reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
+PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from
+the start of the `page` it names, and the result has `total_pages` and
+`pages_without_text` in place of the byte counts. Pages asked for that hold
+no text at all come drawn. A drawn result has one page, or up to three where
+`page_count` asks for more, together ≤ 5 MiB past the first, and a
+`follow_up` for the next. Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
@@ -4349,7 +4359,9 @@ the `images` of a process's `result` value
   `not_attached`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes the
   settled entries with `settled_result_images` (an entry still holding `data`
-  is marked `not saved`). The result is the stored record and the `ToolEnd`
+  is marked `not saved`). Where the turn carries no result images to its model
+  (`result_images_carried`), a result with images gains `images_not_shown`
+  (`note_images_not_shown`). The result is the stored record and the `ToolEnd`
   content; a record that cannot be settled drops the call's images with its
   result. Each image becomes a `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
@@ -4555,9 +4567,8 @@ fetched body whole, whatever its size — `raw-body.html` for HTML,
 fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open
-text artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`; a browser action's screenshot is its result's
-`images` entry instead (see Images in tool results). `<record_id>` is the UUID
+text artefacts and screenshots directly. A browser action's screenshot is
+also its result's `images` entry (see Images in tool results). `<record_id>` is the UUID
 of the call's stored record, since calls of one turn can share a call id; work
 with no such record (a plugin reply action, a schedule's script) has no such
 level.

@@ -4393,17 +4393,26 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert_eq!(carried(&requests[1]), [(shot(0), true)]);
     assert_eq!(carried(&requests[2]), [(shot(0), false), (shot(1), true)]);
     // The text of each result still names where its image is saved.
-    let results: Vec<String> = requests[2]
+    let results = rendered(&requests[2]);
+    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+    assert!(!results.iter().any(|text| text.contains(NOT_SHOWN)));
+}
+
+const NOT_SHOWN: &str = swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD;
+
+/// Each message of `request` as its text.
+fn rendered(request: &CompletionRequest) -> Vec<String> {
+    request
         .messages
         .iter()
         .map(swage_core::render_message_for_model_context)
-        .collect();
-    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+        .collect()
 }
 
 /// A turn that carries no tool-result images sends each result as its
 /// text: one configured to carry none, and one on a model that reads none,
-/// whatever count it is configured to carry.
+/// whatever count it is configured to carry. Each result says its image was
+/// not shown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
     for (recent, reads_images) in [(0, true), (1, false)] {
@@ -4412,6 +4421,11 @@ async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
             assert!(carried(request).iter().all(|(_, carried)| !carried));
         }
         assert_eq!(carried(&requests[2]).len(), 2);
+        let told = rendered(&requests[2])
+            .iter()
+            .filter(|text| text.contains(NOT_SHOWN))
+            .count();
+        assert_eq!(told, 2);
     }
 }
 

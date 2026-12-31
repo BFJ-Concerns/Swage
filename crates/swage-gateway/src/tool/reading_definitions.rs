@@ -116,6 +116,10 @@
 //! could not be placed. Each takes the tool that would show the agent the
 //! file as it now stands, chosen by whoever knows what the agent holds and
 //! where the file is.
+//!
+//! [`picture_read`] and the functions after it are what `file_read` says of
+//! a picture or a PDF. A picture travels beside that text, and a model that
+//! is not shown it is told so by `swage_tool::result_images`.
 
 use serde_json::{Map, Value, json};
 
@@ -632,6 +636,85 @@ pub fn edit_heading_not_found(heading: &str, read_with: Option<&str>) -> String 
             "give `heading` as one of them stands, without its `#` marks",
             None,
         )
+    )
+}
+
+// ── A picture or a PDF read with `file_read` ─────────────────────────────────
+
+/// What a picture is, beside the picture itself: its format, its size in
+/// pixels where its header gives it, and the size of its file.
+pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> String {
+    let format = match kind.media_type {
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/gif" => "GIF",
+        _ => "WebP",
+    };
+    let pixels = kind
+        .dimensions
+        .map(|(width, height)| format!(", {width} × {height} pixels"))
+        .unwrap_or_default();
+    format!("{path} is a {format} picture{pixels}, {bytes} bytes.")
+}
+
+/// What follows [`picture_read`] where the picture itself is not returned.
+pub fn picture_too_large(most_bytes: u64) -> String {
+    format!(
+        " It is larger than the {} MiB a picture can have to be shown, so it is not \
+         attached. A smaller copy of it can be read.",
+        most_bytes / (1024 * 1024)
+    )
+}
+
+/// What stands above the text of a page of a PDF.
+pub fn pdf_page(page: usize, has_text: bool) -> String {
+    if has_text {
+        format!("[Page {page}]")
+    } else {
+        format!("[Page {page}: no text]")
+    }
+}
+
+/// What pages returned as pictures are. `no_text` is whether they came as
+/// pictures because the pages the call named hold no text.
+pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> String {
+    let pages = if first == last {
+        format!("Page {first} of {of} is attached as a picture.")
+    } else {
+        format!("Pages {first} to {last} of {of} are attached as pictures, in order.")
+    };
+    if no_text {
+        format!("The pages asked for hold no text that can be read. {pages}")
+    } else {
+        pages
+    }
+}
+
+/// The refusal of a page a PDF does not have.
+pub fn pdf_has_no_such_page(path: &str, page: usize, pages: usize) -> String {
+    format!("{path} has no page {page}: its pages are 1 to {pages}")
+}
+
+/// The refusal of a page of a file that has none.
+pub fn has_no_pages(path: &str) -> String {
+    format!("{path} is text and not a PDF, so it has no pages. Leave out page and as_pictures")
+}
+
+/// The refusal of a PDF that opens with a password.
+pub fn pdf_locked(path: &str) -> String {
+    format!("{path} is a PDF that opens only with a password, so nothing in it could be read")
+}
+
+/// The refusal of a file that says it is a PDF and cannot be read as one.
+pub fn pdf_unreadable(path: &str) -> String {
+    format!("{path} is a PDF that could not be read: it is damaged or in a form not known here")
+}
+
+/// The refusal of a PDF larger than is opened.
+pub fn pdf_too_large(path: &str, bytes: u64, most_bytes: u64) -> String {
+    format!(
+        "{path} is a PDF of {bytes} bytes, more than the {} MiB that can be opened",
+        most_bytes / (1024 * 1024)
     )
 }
 

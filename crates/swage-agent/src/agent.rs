@@ -5167,7 +5167,8 @@ impl Agent {
     /// A tool's result with the images it returns taken out for the model
     /// (`swage_tool::result_images`): the result as text, each image entry
     /// naming the copy its image was saved at, and the images. A result
-    /// naming none is returned as it came.
+    /// naming none is returned as it came, and one whose images this turn's
+    /// model is not sent says so.
     fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
         let Ok(mut result) = serde_json::from_str::<Value>(content) else {
             return (content.to_owned(), Vec::new());
@@ -5179,6 +5180,9 @@ impl Agent {
             return (content.to_owned(), Vec::new());
         }
         let images = swage_tool::result_images::settled_result_images(&mut result);
+        if !images.is_empty() && self.result_images_carried() == 0 {
+            swage_tool::result_images::note_images_not_shown(&mut result);
+        }
         (
             serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
             images,
@@ -5196,14 +5200,19 @@ impl Agent {
             .as_deref()
             .unwrap_or(&self.config.working_directory)
             .join(swage_tool::context::TOOL_OUTPUT_ROOT);
-        let count = if self.config.reads_images {
-            self.config.recent_result_images as usize
-        } else {
-            0
-        };
+        let count = self.result_images_carried();
         swage_core::carry_recent_result_images(messages, count, &mut |image| {
             swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
         });
+    }
+
+    /// How many tool-result images a request carries to this turn's model.
+    fn result_images_carried(&self) -> usize {
+        if self.config.reads_images {
+            self.config.recent_result_images as usize
+        } else {
+            0
+        }
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the
