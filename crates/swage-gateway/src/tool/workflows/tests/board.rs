@@ -81,6 +81,12 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
     (run_id, sessions)
 }
 
+/// The addresses a send reports its post went to.
+fn sent_to(sent: &Value) -> Value {
+    let recipients = sent["recipients"].as_array().unwrap();
+    recipients.iter().map(|r| r["address"].clone()).collect()
+}
+
 fn open() -> Value {
     json!({"action":"discussion_open", "title":"Layout", "body":"Two columns?", "send_id":"layout"})
 }
@@ -135,7 +141,7 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     ));
     let opened = call(WORKFLOW_CONTROL, open()).await;
     assert_eq!(opened["following"], true);
-    assert_eq!(opened["goes_to"], json!([]));
+    assert_eq!(sent_to(&opened), json!([]));
     let id = &opened["discussion_id"];
     let retry = call(WORKFLOW_CONTROL, open()).await;
     assert_eq!(retry["already_sent"], true);
@@ -1378,7 +1384,7 @@ async fn workers_ask_and_answer_each_other_in_private() {
     };
 
     let question = send(ask.clone(), &writer).await.unwrap();
-    assert_eq!(question["goes_to"], json!(["checker"]));
+    assert_eq!(sent_to(&question), json!(["checker"]));
     assert_eq!(question["recipients"][0]["status"], "waiting");
     assert!(question.get("discussion_id").is_none());
     let again = send(ask, &writer).await.unwrap();
@@ -1429,7 +1435,7 @@ async fn workers_ask_and_answer_each_other_in_private() {
     // Only the member a question was put to can answer it.
     assert!(send(answer("own"), &writer).await.is_err());
     let answered = send(answer("null"), &checker).await.unwrap();
-    assert_eq!(answered["goes_to"], json!(["writer"]));
+    assert_eq!(sent_to(&answered), json!(["writer"]));
     assert!(answered.get("discussion_id").is_none());
     let refused = send(answer("second"), &checker).await.unwrap_err();
     assert!(
@@ -1480,7 +1486,7 @@ async fn a_named_member_is_sent_a_post_without_following() {
     )
     .await
     .unwrap();
-    assert_eq!(opened["goes_to"], json!([]));
+    assert_eq!(sent_to(&opened), json!([]));
     let id = &opened["discussion_id"];
     let reply = |send_id: &str, mention: Value, ask: Value| {
         json!({
@@ -1499,6 +1505,7 @@ async fn a_named_member_is_sent_a_post_without_following() {
         refused.contains("chekcer") && refused.contains("checker") && refused.contains("operator"),
         "{refused}"
     );
+    assert!(!refused.contains("writer"), "{refused}");
     assert_eq!(store.board_snapshot(run).await.unwrap().posts.len(), 1);
 
     // Named and asked in one post is still one delivery.
@@ -1508,7 +1515,7 @@ async fn a_named_member_is_sent_a_post_without_following() {
     )
     .await
     .unwrap();
-    assert_eq!(asked["goes_to"], json!(["checker", "operator"]));
+    assert_eq!(sent_to(&asked), json!(["checker", "operator"]));
     let answered = send(
         json!({
             "action":"answer_member", "reply_to":asked["post_id"],
@@ -1519,7 +1526,7 @@ async fn a_named_member_is_sent_a_post_without_following() {
     .await
     .unwrap();
     assert_eq!(&answered["discussion_id"], id);
-    assert_eq!(answered["goes_to"], json!(["writer"]));
+    assert_eq!(sent_to(&answered), json!(["writer"]));
     assert_eq!(answered["following"], false);
     let read = d
         .dispatch(

@@ -162,8 +162,9 @@ pub(super) fn worker_posts(
         let delivery = IncomingPosts {
             run_id: board.directory.run_id,
             address: &me.address,
-            reads: turn.is_none() && reads,
-            takes_part: turn.is_none() && takes_part,
+            reads,
+            takes_part,
+            replayed: turn.is_some(),
             threads,
         };
         let prefix = format!("{}\n\n", delivery.text());

@@ -58,7 +58,7 @@ pub(super) fn recipients<'a>(
             };
             value["status"] = json!(status);
             if d.reason == BoardDeliveryReason::Question {
-                value["asked"] = json!(true);
+                value["needs_answer"] = json!(true);
                 value["answer_post_id"] = json!(d.answer_post_id);
             }
             value
@@ -95,7 +95,7 @@ fn post_value(board: &WorkflowBoard, reader: Uuid, post: &BoardPost) -> Value {
             value["mentions"] = json!(mentions);
         }
         if !asks.is_empty() {
-            value["asks"] = json!(asks);
+            value["asks_members"] = json!(asks);
         }
     }
     if post.author_id == reader {

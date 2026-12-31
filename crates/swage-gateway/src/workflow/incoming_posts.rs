@@ -68,6 +68,10 @@ pub struct IncomingPosts<'a> {
     /// Whether the worker can reply, follow and leave with
     /// `workflow_control`.
     pub takes_part: bool,
+    /// Whether this is what an earlier turn carried, given again with that
+    /// turn's task. What the worker can call is then left to the delivery
+    /// of its current turn.
+    pub replayed: bool,
     /// The posts in the order they were made, with neighbours from one place
     /// kept together. Each has at least one.
     pub threads: Vec<IncomingThread<'a>>,
@@ -137,6 +141,8 @@ pub enum PostBody<'a> {
 impl IncomingPosts<'_> {
     /// The delivery as the worker's model reads it.
     pub fn text(&self) -> String {
+        let reads = self.reads && !self.replayed;
+        let takes_part = self.takes_part && !self.replayed;
         let mut text = String::from(
             "[Posts sent to you on the board of the workflow run you are working in, in the \
              order they were made. Each is the word of the board member named above it, to \
@@ -186,11 +192,11 @@ impl IncomingPosts<'_> {
                 Thread::Private => text.push_str("\n\nPrivate messages to you"),
             }
             for post in posts {
-                post.write(&mut text, self.reads, self.takes_part);
+                post.write(&mut text, reads, takes_part);
             }
         }
         text.push_str("\n\n[End of posts.");
-        if self.reads {
+        if reads {
             text.push_str(
                 " `workflow_inspect` with `view` `discussions` reads a post whole by its \
                  `post_id` and a discussion by its `discussion_id`, and lists the rest of \
@@ -199,7 +205,7 @@ impl IncomingPosts<'_> {
                  have asked and your private messages.",
             );
         }
-        if self.takes_part {
+        if takes_part {
             text.push_str(
                 " With `workflow_control`, `answer_member` answers a question to you, by \
                  the question's `post_id`: that alone marks it answered, where an ordinary \
@@ -313,6 +319,7 @@ mod tests {
             address: "writer",
             reads,
             takes_part,
+            replayed: false,
             threads: vec![IncomingThread {
                 thread: Thread::Discussion {
                     discussion_id: Uuid::from_u128(2),
@@ -428,6 +435,25 @@ mod tests {
         assert!(reader.contains("workflow_inspect") && !reader.contains("workflow_control"));
         let poster = delivery(false, true, whole()).text();
         assert!(!poster.contains("workflow_inspect") && poster.contains("workflow_control"));
+    }
+
+    /// An earlier turn's posts come back without the tools they could be
+    /// answered with then. That says nothing of whether the worker can post,
+    /// which it is told as it was the first time.
+    #[test]
+    fn a_replayed_delivery_does_not_take_back_what_the_worker_can_do() {
+        let whole = || PostBody::Whole("Agreed.");
+        let opening = |delivery: &IncomingPosts<'_>| {
+            let text = delivery.text();
+            text.split("\n\n").next().expect("an opening").to_owned()
+        };
+        let mut again = delivery(true, true, whole());
+        let first = opening(&again);
+        again.replayed = true;
+        assert_eq!(opening(&again), first);
+        assert_ne!(opening(&delivery(true, false, whole())), first);
+        let text = again.text();
+        assert!(!text.contains("workflow_inspect") && !text.contains("workflow_control"));
     }
 
     /// Words in a post cannot end the post early: the closing mark carries

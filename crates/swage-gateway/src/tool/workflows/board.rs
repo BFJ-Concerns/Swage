@@ -341,7 +341,13 @@ impl<'a> Call<'a> {
                 mention,
                 ask,
             } => {
-                let mut addressed = targets(state, access.directory(), &mention, &ask)?;
+                let mut addressed = targets(
+                    state,
+                    access.directory(),
+                    access.member_id(),
+                    &mention,
+                    &ask,
+                )?;
                 let (destination, answers) = match destination {
                     Destination::Board(destination) => (destination, None),
                     Destination::Answer => {
@@ -374,7 +380,7 @@ impl<'a> Call<'a> {
                 }
                 let mut sent = json!({
                     "run_id": run_id, "post_id": post.id, "seq": post.seq,
-                    "goes_to": receipt.goes_to, "already_sent": receipt.already_sent,
+                    "already_sent": receipt.already_sent,
                     "recipients": reading::recipients(&directory, &receipt.deliveries),
                     "addressed_turns": receipt.addressed_turns,
                 });
@@ -416,11 +422,12 @@ impl<'a> Call<'a> {
 
 /// The members a send names, in the order given, so that a repeat of the
 /// call makes the same request. An address nobody has is refused here with
-/// those that would do. Whether a member can still be reached is the store's
+/// what each member that would do is there for. Whether a member can still be reached is the store's
 /// to check, together with the send.
 fn targets(
     state: &AppState,
     directory: &BoardDirectory,
+    sender: Uuid,
     mention: &[&str],
     ask: &[&str],
 ) -> Result<Vec<BoardTarget>, ToolError> {
@@ -429,8 +436,8 @@ fn targets(
             let known: Vec<_> = directory
                 .members
                 .iter()
-                .filter(|m| m.available && takes_mail(m))
-                .map(|m| m.address.as_str())
+                .filter(|m| m.available && takes_mail(m) && m.id != sender)
+                .map(|m| format!("{} ({})", m.address, m.responsibility))
                 .collect();
             let mut refusal = format!(
                 "Nothing was posted. `{}` is not the address of a member of this board who \
@@ -516,7 +523,13 @@ pub(super) async fn preflight(
             ask,
             ..
         } => {
-            for target in targets(state, access.directory(), &mention, &ask)? {
+            for target in targets(
+                state,
+                access.directory(),
+                access.member_id(),
+                &mention,
+                &ask,
+            )? {
                 let (BoardTarget::Mention { member_id }
                 | BoardTarget::Question { member_id }
                 | BoardTarget::Specialist { member_id, .. }) = target;

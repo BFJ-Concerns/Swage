@@ -816,7 +816,7 @@ pub(super) fn send(
         BoardDestination::Direct if enrol.is_empty() => {
             if explicit_order.len() != 1 {
                 return Ok(Err(BoardRefusal::InvalidTarget(
-                    "A direct message must have exactly one recipient.",
+                    "A private message goes to one member.",
                 )));
             }
             let recipient = explicit_order[0].to_string();
@@ -877,12 +877,12 @@ pub(super) fn send(
             .optional()?;
         let Some((q_author, q_discussion, q_reason, existing_answer)) = q_row else {
             return Ok(Err(BoardRefusal::InvalidTarget(
-                "Only the intended recipient of a question can answer it.",
+                "Only a member a question was put to can answer it.",
             )));
         };
         if q_reason != "question" {
             return Ok(Err(BoardRefusal::InvalidTarget(
-                "Only a question can be answered with an answer link.",
+                "That post does not ask you for an answer.",
             )));
         }
         if existing_answer.is_some() {
@@ -899,7 +899,7 @@ pub(super) fn send(
             (None, None) if explicit_order.first() == Some(&q_author_id) => Some(q_author_id),
             (None, _) => {
                 return Ok(Err(BoardRefusal::InvalidTarget(
-                    "Answer a direct question with a direct message to the asker.",
+                    "Answer a private question in private, to the member who asked it.",
                 )));
             }
         }

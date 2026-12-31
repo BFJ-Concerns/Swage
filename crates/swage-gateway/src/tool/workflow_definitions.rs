@@ -144,7 +144,7 @@
 //!   sent it in the person's place, where one did). A read that cannot hold
 //!   every remaining post stops between posts and gives the last `seq` it
 //!   showed in `next_after_post_seq`, which is otherwise null. A post also
-//!   has `mentions` and `asks` (the addresses of the members it was sent to
+//!   has `mentions` and `asks_members` (the addresses of the members it was sent to
 //!   by name and of those it asks for an answer, where there are any) and
 //!   `answers` (the `post_id` of the question it is its author's answer to).
 //!   A post by the member read as has `recipients`, which no other member is
@@ -155,7 +155,7 @@
 //!   a request the worker's model answered), `sent_in_part` (the model was
 //!   shown its beginning or its size alone), `turn_failed` (the turn that
 //!   carried it failed or was stopped) or `missed`, with `missed_because`.
-//!   One the post asks has `asked` true and `answer_post_id`, null until that
+//!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
 //!   member answers.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
 //!   post as a discussion gives it. A private message has neither
@@ -196,9 +196,7 @@
 //!   `discussion_id` or `following`.
 //! - **`discussion_open` and `discussion_reply`**: `run_id`, `discussion_id`,
 //!   `post_id`, `seq`, `following` (whether the author follows the
-//!   discussion after the call), `goes_to` (the addresses of the members the
-//!   post was queued for when it was recorded, which the text leaves to
-//!   `recipients`, where each has its status) and `already_sent`, true where
+//!   discussion after the call) and `already_sent`, true where
 //!   the call repeated an earlier one and nothing new was recorded. `send_id`
 //!   is the caller's own name for the send, on `message_member` and
 //!   `answer_member` as on these two. It is good within the calling session,
@@ -781,7 +779,7 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          `discussion_id` reads one discussion: its `posts` in the order they were made, \
          each whole, with its `post_id`, `seq`, `author`, `posted_at`, `body` and, where \
          it replies to a particular post, `reply_to`. `mentions` has the addresses of the \
-         members a post was sent to by name, `asks` those of the members it asks for an \
+         members a post was sent to by name, `asks_members` those of the members it asks for an \
          answer, and `answers` the `post_id` of the question a post is its author's answer \
          to. A post that an agent sent in the person's place is the person's, and names \
          that agent in `sent_by`. `after_post_seq` reads on from a post's `seq`, and \
@@ -805,7 +803,7 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
     );
     text.push_str(RECIPIENT_STATUSES);
     text.push_str(
-        ". A member the post asks has `asked` true and `answer_post_id`, the `post_id` of \
+        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
          that member's answer, null until there is one. An entry of the `asked` list has the \
          `recipients` its question asks. A question stays open for each member asked until \
          that member answers it. One that is `waiting` has not been lost and needs no second \
@@ -1379,7 +1377,7 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     );
     text.push_str(RECIPIENT_STATUSES);
     text.push_str(
-        ". A member the post asks has `asked` true and `answer_post_id`, the `post_id` of \
+        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
          that member's answer, null until there is one. `recipients` is empty where the post \
          went to nobody. `addressed_turns` says what this board does with a post sent by \
          name to a worker that has no turn under way: `when_idle`, where the run's script \
