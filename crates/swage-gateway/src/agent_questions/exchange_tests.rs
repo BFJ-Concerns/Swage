@@ -579,6 +579,64 @@ async fn a_question_a_message_let_go_is_shown_again_as_the_agent_finishes() {
     assert!(question.waiting && question.progress == QuestionProgress::Open);
 }
 
+/// How an agent is asked to settle its questions can be varied, and the
+/// record says what a session was given. One never asked holds no choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_says_how_an_agent_was_asked_to_settle_its_questions() {
+    use crate::experimentation::LOCATION_OPEN_QUESTIONS_REQUEST;
+    use swage_config::model::ExperimentLocationConfig;
+
+    let talk = Conversation::with(vec![
+        says("Measured."),
+        asks("Which wood?", false),
+        says("Built."),
+        says(""),
+        asks("Which colour?", false),
+        says("Painted."),
+        says(""),
+    ])
+    .await;
+    talk.state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .locations
+        .insert(
+            LOCATION_OPEN_QUESTIONS_REQUEST.into(),
+            ExperimentLocationConfig {
+                enabled: true,
+                forced_variant: Some("authored".into()),
+            },
+        );
+
+    talk.send("Measure the wall").await;
+    assert_eq!(talk.replies(1).await, ["Measured."]);
+    talk.send("Build the shelf").await;
+    assert_eq!(talk.replies(2).await, ["Measured.", "Built."]);
+    talk.send("Paint it").await;
+    assert_eq!(talk.replies(3).await, ["Measured.", "Built.", "Painted."]);
+
+    let recorded = talk
+        .state
+        .storage
+        .list_audit_events_by_session(talk.session)
+        .await
+        .unwrap();
+    let choices: Vec<_> = recorded
+        .iter()
+        .filter(|event| event.entity_id == LOCATION_OPEN_QUESTIONS_REQUEST)
+        .collect();
+    assert_eq!(choices.len(), 1);
+    let selection = &choices[0].metadata;
+    assert_eq!(selection["variant"], "authored");
+    assert_eq!(selection["reason"], "forced");
+    assert_eq!(
+        selection["turn_id"],
+        json!(talk.questions().await[0].turn_id)
+    );
+}
+
 /// What the person writes to another agent of the conversation is no word to
 /// the one that asked.
 #[tokio::test(flavor = "multi_thread")]

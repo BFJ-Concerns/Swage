@@ -190,7 +190,8 @@ async fn a_reply_during_review_is_offered_to_the_right_turn_once() {
         .start(run.turn_id, Default::default());
     let asked = ask(&gateway, &run, vec![question(false), question(false)]).await;
     let review = Review {
-        storage: gateway.state.storage.clone(),
+        state: gateway.state.clone(),
+        experimentation: Default::default(),
     };
     let reply = |closing_account_due| CompletedReply {
         execution: &run,
@@ -539,7 +540,8 @@ async fn a_promotion_at_the_end_waits_outside_the_call_and_resumes_once() {
     let run = running(&gateway, true).await;
     let first = ask(&gateway, &run, vec![question(false), question(false)]).await;
     let review = Review {
-        storage: gateway.state.storage.clone(),
+        state: gateway.state.clone(),
+        experimentation: Default::default(),
     };
     assert!(
         review

@@ -5,14 +5,13 @@
 pub(crate) mod chats;
 pub(crate) mod words;
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use swage_agent::{
     AgentError,
     context::TurnExecutionContext,
     continuation::{CompletedReply, Continuation, ContinueTurn, ReplyText},
 };
+use swage_config::model::ExperimentationConfig;
 use swage_core::{GatewayError, StorageError};
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, QuestionWording};
 use swage_storage::{
@@ -22,7 +21,11 @@ use swage_storage::{
 use uuid::Uuid;
 
 use crate::{
-    resumption, service::announce_session_updated, state::AppState, websocket::ServerEvent,
+    experimentation::{LOCATION_OPEN_QUESTIONS_REQUEST, select_session_value},
+    resumption,
+    service::announce_session_updated,
+    state::AppState,
+    websocket::ServerEvent,
 };
 
 /// A question as a call leaves it.
@@ -412,8 +415,13 @@ pub(crate) async fn restore(state: &AppState) -> Result<(), StorageError> {
 /// each of them once. A turn that owes an account of its work gives that
 /// first.
 pub(crate) struct Review {
-    pub(crate) storage: Arc<dyn Storage>,
+    pub(crate) state: AppState,
+    pub(crate) experimentation: ExperimentationConfig,
 }
+
+/// How the request to settle open questions is worded, by variant name.
+type QuestionRequest = fn(&[words::Listed<'_>]) -> String;
+const REQUESTS: [(&str, QuestionRequest); 1] = [("authored", words::open_questions)];
 
 #[async_trait]
 impl ContinueTurn for Review {
@@ -427,10 +435,20 @@ impl ContinueTurn for Review {
         let review = Change::Review {
             turn: reply.execution.turn_id,
         };
-        let rows = match self.storage.change_agent_questions(review).await? {
+        let rows = match self.state.storage.change_agent_questions(review).await? {
             Ok(rows) if !rows.is_empty() => rows,
             _ => return Ok(None),
         };
+        let request = select_session_value(
+            &self.state,
+            &self.experimentation,
+            LOCATION_OPEN_QUESTIONS_REQUEST,
+            &REQUESTS,
+            reply.execution.session_id,
+            Some(reply.execution.turn_id),
+        )
+        .await
+        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         let ids: Vec<_> = rows.iter().map(id_of).collect();
         let listed: Vec<_> = rows
             .iter()
@@ -442,7 +460,7 @@ impl ContinueTurn for Review {
             })
             .collect();
         Ok(Some(Continuation {
-            prompt: words::open_questions(&listed),
+            prompt: request(&listed),
             text: ReplyText::OnlyWithWork {
                 besides: words::TOOL,
             },
@@ -453,7 +471,7 @@ impl ContinueTurn for Review {
         let change = Change::WorkGoesOn {
             turn: execution.turn_id,
         };
-        let _recorded = self.storage.change_agent_questions(change).await?;
+        let _recorded = self.state.storage.change_agent_questions(change).await?;
         Ok(())
     }
 }

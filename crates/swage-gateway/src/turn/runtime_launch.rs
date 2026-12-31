@@ -344,7 +344,8 @@ pub(super) async fn launch_turn_runtime(
     }
     if can_ask {
         agent_builder = agent_builder.continuation(Arc::new(crate::agent_questions::Review {
-            storage: state.storage.clone(),
+            state: state.clone(),
+            experimentation: config.experimentation.clone(),
         }));
     }
     if let Some(hook_registry) = state.hook_registry.clone() {
