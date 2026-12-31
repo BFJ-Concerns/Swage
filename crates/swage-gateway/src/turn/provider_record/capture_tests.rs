@@ -120,6 +120,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
         .store_snapshot(delegated_turn_id, &delegated_report.to_string())
         .await
         .expect("seed delegated snapshot");
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
     for event in [
         AgentEvent::ProviderRequestPrepared {
             turn_id: delegated_turn_id,
@@ -139,11 +140,12 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
             details: Some(serde_json::json!({"source": "provider"})),
         },
     ] {
-        delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
+        recorder
             .record_event(session_id, event)
             .await
             .expect("record delegated provider event");
     }
+    recorder.child_settled(session_id, delegated_turn_id).await;
     let delegated_report: serde_json::Value = serde_json::from_str(
         &storage
             .get_snapshot(delegated_turn_id)
@@ -1033,6 +1035,38 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
     assert_eq!(reasoning.len(), 1);
     let expected: String = (0..50).map(|i| format!("chunk-{i} ")).collect();
     assert_eq!(reasoning[0]["content"], expected);
+}
+
+#[tokio::test]
+async fn a_helpers_reasoning_is_recorded_by_its_end_without_a_write_for_each_piece() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
+    recorder
+        .record(session_id, turn_id, &serde_json::json!({}))
+        .await
+        .unwrap();
+    let before = storage.snapshot_write_count();
+    for i in 0..50 {
+        let event = AgentEvent::ProviderReasoningCaptured {
+            turn_id,
+            round: 1,
+            content: format!("chunk-{i} "),
+            details: None,
+        };
+        recorder.record_event(session_id, event).await.unwrap();
+    }
+    recorder.child_settled(session_id, turn_id).await;
+
+    assert_eq!(storage.snapshot_write_count() - before, 1);
+    let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let expected: String = (0..50).map(|i| format!("chunk-{i} ")).collect();
+    assert_eq!(
+        stored["provider_visible"]["reasoning"][0]["content"],
+        expected
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

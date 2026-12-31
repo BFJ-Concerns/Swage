@@ -207,9 +207,10 @@ pub trait DelegationSnapshotRecorder: Send + Sync {
         Ok(())
     }
 
-    /// The child has ended and its events are recorded. A turn whose record
-    /// was lost is failed here, never under a child still at work on it.
-    async fn child_settled(&self, _turn_id: Uuid) {}
+    /// The child has ended and the recorder has been given all its events.
+    /// What it still holds of them is recorded here, and a turn whose record
+    /// was lost is failed, never under a child still at work on it.
+    async fn child_settled(&self, _session_id: Uuid, _turn_id: Uuid) {}
 }
 
 /// Assembles model context after the delegated child session has been created.
@@ -747,7 +748,7 @@ impl DelegationExecutor {
                     self.record_child_event(session.id, turn_id, event).await;
                 }
                 if let Some(recorder) = &self.snapshot_recorder {
-                    recorder.child_settled(turn_id).await;
+                    recorder.child_settled(session.id, turn_id).await;
                 }
                 // An error that escaped the child before it ended its turn —
                 // a storage write that failed, say — ends the turn with that

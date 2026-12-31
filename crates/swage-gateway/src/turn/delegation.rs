@@ -976,6 +976,26 @@ impl GatewayDelegationSnapshotRecorder {
             &mut held.as_mut().expect("the report was just put here").1
         }))
     }
+
+    /// Write what has changed of `report`. `Err` says why the turn has to
+    /// fail once the child has ended.
+    async fn store(
+        &self,
+        session_id: Uuid,
+        turn_id: Uuid,
+        report: &mut super::TurnReport,
+    ) -> Result<(), String> {
+        let storage = self.state.storage.as_ref();
+        let stored = report.store(storage, turn_id).await;
+        let recorded = record_snapshot_gap(storage, session_id, turn_id, stored).await;
+        if let Err(reason) = &recorded {
+            self.lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| reason.clone());
+        }
+        recorded
+    }
 }
 
 /// Reconstructive record (record_durability.rs): name the gap a failed write
@@ -1134,6 +1154,9 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             | AgentEvent::CompactionApplied { turn_id, .. } => *turn_id,
             _ => return Ok(()),
         };
+        // Reasoning comes in many small pieces. They wait for the next event
+        // that is written, or the child's end, rather than each cost a write.
+        let streamed = matches!(event, AgentEvent::ProviderReasoningCaptured { .. });
         let mut report = self.report(turn_id).await?;
         match event {
             AgentEvent::CompactionApplied { record, .. } => {
@@ -1149,21 +1172,21 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 .await;
             }
         }
-        let storage = self.state.storage.as_ref();
-        let stored = report.store(storage, turn_id).await;
-        record_snapshot_gap(storage, session_id, turn_id, stored)
+        if streamed {
+            return Ok(());
+        }
+        self.store(session_id, turn_id, &mut report)
             .await
-            .map_err(|reason| {
-                let mut lost = self
-                    .lost
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                lost.get_or_insert_with(|| reason.clone());
-                AgentError::InvalidConfig(reason)
-            })
+            .map_err(AgentError::InvalidConfig)
     }
 
-    async fn child_settled(&self, turn_id: Uuid) {
+    async fn child_settled(&self, session_id: Uuid, turn_id: Uuid) {
+        if let Some((held, report)) = &mut *self.report.lock().await
+            && *held == turn_id
+        {
+            // A failure is kept in `lost`.
+            let _ = self.store(session_id, turn_id, report).await;
+        }
         let lost = self
             .lost
             .lock()
