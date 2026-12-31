@@ -45,9 +45,7 @@ pub(super) const READINGS: &[Reading] = &[
             "Find `query.text` (required; one exact phrase, ignoring case) in what people, \
              agents and tools said in every conversation, archived ones and branches \
              included, but not in what an earlier search or reading of a conversation \
-             returned. Each match's `open` is the call that reads its conversation there. \
-             Where an answer has `next_cursor`, repeat the search with it as `query.cursor` \
-             for later matches.",
+             returned. Each match's `open` is the call that reads its conversation there.",
         ),
         present: Presentation::Read(&transcript::Search),
     },
@@ -71,11 +69,17 @@ pub(super) enum Presentation {
 }
 
 /// A view is an optional object of tool arguments, separate from the
-/// request. Supply a self-contained object schema with inline properties.
-/// Omission means the default reading.
+/// request. Its fields are described once for the whole tool, so a name
+/// means the same in every view of a resource. Supply a self-contained
+/// object schema with inline properties. Omission means the default reading.
 #[async_trait]
 pub(super) trait View: Sync {
     fn schema(&self) -> Value;
+    /// Whether the view selects what to read, in place of the route's own
+    /// query, which is then not among the operation's arguments.
+    fn replaces_query(&self) -> bool {
+        false
+    }
     async fn read(
         &self,
         answer: Answer<'_>,
@@ -110,7 +114,7 @@ pub(super) struct Operation {
 }
 
 impl Operation {
-    pub fn new(route: Route, readings: &'static [Reading]) -> Self {
+    pub fn new(mut route: Route, readings: &'static [Reading]) -> Self {
         let reading = readings.iter().find(|r| r.operation == route.operation_id);
         if let Some(r) = reading {
             assert_eq!(
@@ -119,6 +123,9 @@ impl Operation {
                 "wrong reading for {}",
                 r.operation
             );
+            if matches!(r.present, Presentation::Read(view) if view.replaces_query()) {
+                route.query_parameters.clear();
+            }
         }
         Self { route, reading }
     }

@@ -1,4 +1,5 @@
-- Agents looking back through a conversation start with an outline. They can
-  follow a search match, read the messages without the tools or inspect one
-  call at a time. Long replies and workflow records come in parts. The
-  conversation in the browser still shows the full history.
+- An agent reading a conversation no longer gets all of a long one at once. It
+  starts with the summary, where the conversation was compacted, and a list of
+  the messages. From there it can search the conversation, read what was said
+  or open one tool result at a time. A short conversation still comes whole,
+  and the browser still shows the full history.

@@ -6,7 +6,7 @@ import type { QueuedMessageView } from "./QueuedMessageView";
 
 export type ConversationThreadDetail = { id: string, session_id: string, agent_id: string, state: string, messages: Array<MessageView>,
 /**
- * Summaries written on this thread, for the person reading it in full.
+ * Summaries written on this thread, in order. Absent from a part of it.
  */
 compactions?: Array<ConversationCompaction>,
 /**

@@ -103,30 +103,16 @@ pub(super) fn parameters(operations: &[Operation]) -> Value {
         "required": [OPERATION],
         "additionalProperties": false
     });
-    // A single operation can describe its view directly. For the whole
-    // tool keep the selector enum at the root for grants and discovery.
-    if let [op] = operations {
-        if let Some(view) = op.view() {
-            schema["properties"]["view"] = view;
-        }
-    } else {
-        let mut choices = Vec::new();
-        let mut plain = Vec::new();
-        for op in operations {
-            let id = op.route.operation_id;
-            if let Some(view) = op.view() {
-                choices.push(json!({"properties": {OPERATION: {"const": id}, "view": view}}));
-            } else {
-                plain.push(id);
+    // The fields of every view, once each. An operation's line names the
+    // ones it takes, and a call is held to them before it runs.
+    let mut views = operations.iter().filter_map(Operation::view);
+    if let Some(mut view) = views.next() {
+        for other in views {
+            for (name, field) in other["properties"].as_object().into_iter().flatten() {
+                view["properties"][name] = field.clone();
             }
         }
-        if !choices.is_empty() {
-            if !plain.is_empty() {
-                choices.push(json!({"properties": {OPERATION: {"enum": plain}, "view": false}}));
-            }
-            schema["properties"]["view"] = json!({"type":"object"});
-            schema["oneOf"] = Value::Array(choices);
-        }
+        schema["properties"]["view"] = view;
     }
     schema
 }

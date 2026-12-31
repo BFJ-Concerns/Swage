@@ -73,7 +73,6 @@ async fn a_change_can_offer_a_reading_but_cannot_be_continued_as_one() {
     let accepts =
         |args: &Value| validate_tool_schema(tool.name(), &tool.parameters(), args).is_ok();
     let invalid = json!({"operation":"create_conversation", "view":{"agent":true}});
-    assert!(!accepts(&invalid));
     assert!(tool.execute(invalid, &context).await.is_err());
 
     let created = tool

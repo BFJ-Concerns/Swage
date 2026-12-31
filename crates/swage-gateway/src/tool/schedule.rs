@@ -1437,7 +1437,7 @@ impl Tool for ScheduleTool {
                     &mut value,
                     &state.storage.registered_secret_values().current(),
                 );
-                read.page(value, Some("runs"), "")
+                read.page(value, Some("runs"))
             }
             other => Err(invalid(
                 SCHEDULE_TOOL,

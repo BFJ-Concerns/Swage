@@ -172,7 +172,7 @@ pub(super) async fn paged(
         &mut value,
         &state.storage.registered_secret_values().current(),
     );
-    let mut page = read.page(value, rows, "")?;
+    let mut page = read.page(value, rows)?;
     if page["truncated"] == true {
         page.as_object_mut()
             .expect("board page")

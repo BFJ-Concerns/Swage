@@ -1,21 +1,31 @@
-//! Select from the route's masked transcript. Message ids name branch
-//! copies unambiguously. A call's number on that message survives providers
-//! reusing a call id in later rounds.
+//! What an agent reads of the masked transcript a route returns. A thread's
+//! first read is short, or whole where it fits, and `view` goes on from it.
+//! Message ids name branch copies unambiguously. A call's number on its
+//! message survives providers reusing a call id in later rounds.
 
-use serde_json::{Map, json};
-use swage_core::DeliveredMaterialFrame;
+use std::collections::HashSet;
+
+use serde_json::{Map, from_value, json, to_value};
+use swage_protocol::client::conversation::{
+    ConversationCompaction, MessageOrigin, MessagePart, MessageView,
+};
 use swage_tool::operation::invalid;
+use uuid::Uuid;
 
-use super::{Answer, Call, Receipt, ToolError, Value, View, async_trait};
+use super::{Answer, Call, Receipt, ToolError, Value, View, async_trait, wording};
 use crate::{
-    handlers::conversations::ThreadWindow,
-    service::{ConversationService, DeliveredMessages, SearchHits},
-    tool::record_read::{self, Read},
+    handlers::conversations::SummarisedMessages,
+    service::{
+        MessageProvenance, SearchHits, matches_in_thread, result_from_match, text_from_match,
+    },
+    tool::record_read::{self, Item, Read, Record},
 };
 
 pub(super) struct Thread;
 pub(super) struct Search;
 pub(super) struct Turn;
+
+type Row = Map<String, Value>;
 
 async fn request(
     answer: &Answer<'_>,
@@ -39,12 +49,30 @@ fn open(thread: &Value) -> Value {
     json!({"tool":"conversation","arguments":{"operation":"get_thread","path":{"id":thread}}})
 }
 
+fn refuse(tool: &str, message: impl Into<String>) -> ToolError {
+    ToolError::InvalidParameters {
+        name: tool.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn object(value: Value) -> Row {
+    match value {
+        Value::Object(fields) => fields,
+        _ => Row::new(),
+    }
+}
+
+fn note(text: impl Into<String>) -> Row {
+    Row::from_iter([("note".to_owned(), Value::String(text.into()))])
+}
+
 #[async_trait]
 impl Receipt for Thread {
     async fn changed(&self, answer: Answer<'_>) -> Value {
         let thread = &answer.value["id"];
         json!({"id":thread,"state":answer.value["state"],"session_id":answer.value["session_id"],
-            "follow_up":open(thread)})
+            "open":open(thread)})
     }
 }
 
@@ -61,13 +89,20 @@ impl View for Turn {
         view: Option<&Value>,
     ) -> Result<Value, ToolError> {
         let read = request(&answer, call, view).await?;
-        let state = answer.value["state"].clone();
-        let mut page = read.page(answer.value, None, "")?;
-        if page.get("output").is_some() {
-            page["turn_id"] = call.path["id"].clone();
-            page["state"] = state;
+        let mut header = object(answer.value);
+        let mut items = Vec::new();
+        for key in ["assistant_response", "structured_output"] {
+            if header.get(key).is_some_and(|value| !value.is_null())
+                && let Some(value) = header.remove(key)
+            {
+                items.push(Item::one(key, value, false));
+            }
         }
-        Ok(page)
+        read.record(Record {
+            header,
+            items,
+            ..Record::default()
+        })
     }
 }
 
@@ -79,56 +114,105 @@ impl View for Search {
 
     async fn read(
         &self,
-        answer: Answer<'_>,
+        mut answer: Answer<'_>,
         call: &Call,
         view: Option<&Value>,
     ) -> Result<Value, ToolError> {
         let read = request(&answer, call, view).await?;
-        let mut value = answer.value;
-        let text = &read.arguments()["query"]["text"];
         let sources = answer
             .provenance
             .get::<SearchHits>()
             .ok_or_else(|| invalid(answer.caller.tool))?;
-        for (index, hit) in value["matches"]
-            .as_array_mut()
-            .expect("search response")
-            .iter_mut()
-            .enumerate()
-        {
-            let source = &sources.0[index];
+        let find = &read.arguments()["query"]["text"];
+        let mut items = Vec::new();
+        let hits = answer.value["matches"].as_array_mut().into_iter().flatten();
+        for (hit, source) in hits.zip(&sources.0) {
             let mut next = open(&hit["thread_id"]);
-            if let Some(id) = hit.get("call_id") {
-                next["arguments"]["view"] = json!({"call":source.number});
-                next["arguments"]["query"] =
-                    json!({"around_message_id":hit["message_id"],"around_call_id":id,"text":text});
-            } else {
-                next["arguments"]["view"] = json!({"message_id":hit["message_id"],"find":text});
+            next["arguments"]["view"] = json!({"message_id":hit["message_id"],"find":find});
+            if let Some(number) = source.number {
+                next["arguments"]["view"]["call"] = json!(number);
             }
-            if source.delivered || hit["speaker"] == "tool" {
-                wrap(&read.frame, &mut hit["excerpt"]);
+            let outside = source.delivered || source.number.is_some();
+            if outside && let Some(excerpt) = hit["excerpt"].as_str() {
+                hit["excerpt"] = json!(read.frame.wrap(excerpt));
             }
             hit["open"] = next;
+            items.push(Item::row("matches", hit.take(), outside));
         }
-        let mut page = read.page(value, Some("matches"), "")?;
-        // The service cursor advances past the entire batch. Only expose
-        // it with the final fragment of that batch.
-        if page["truncated"] == true {
-            page.as_object_mut()
-                .expect("search page")
-                .remove("next_cursor");
-        }
-        Ok(page)
+        let later = answer.value["next_cursor"].as_str().map(|cursor| {
+            let mut args = read.arguments().clone();
+            args["query"]["cursor"] = json!(cursor);
+            if let Some(view) = args.get_mut("view").and_then(Value::as_object_mut) {
+                view.remove("cursor");
+            }
+            args
+        });
+        let first = call.query.get("cursor").is_none_or(Value::is_null);
+        let tail = if items.is_empty() && first {
+            note(wording::NO_CONVERSATION_HOLDS_IT)
+        } else {
+            Row::new()
+        };
+        read.record(Record {
+            header: Row::new(),
+            items,
+            empty: Some("matches"),
+            tail,
+            then: later,
+        })
     }
 }
 
-fn wrap(frame: &DeliveredMaterialFrame, value: &mut Value) {
-    if !value.is_null() {
-        let text = match value.take() {
-            Value::String(s) => s,
-            other => other.to_string(),
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Outline,
+    Speech,
+}
+
+/// What a `view` asks for.
+enum Choice<'a> {
+    First,
+    Find(&'a str),
+    Message(&'a str),
+    Passage(&'a str, &'a str),
+    Call(&'a str, u64, Option<&'a str>),
+    From(&'a str, Detail),
+    Stretch(u64),
+    StretchMessages(u64, Detail),
+    All(Detail),
+    Queued,
+}
+
+impl<'a> Choice<'a> {
+    fn of(view: &'a Value) -> Result<Self, &'static str> {
+        let detail = match view["detail"].as_str() {
+            None => None,
+            Some("queued") => Some(None),
+            Some("speech") => Some(Some(Detail::Speech)),
+            Some(_) => Some(Some(Detail::Outline)),
         };
-        *value = Value::String(frame.wrap(&text));
+        Ok(
+            match (
+                view["message_id"].as_str(),
+                view["call"].as_u64(),
+                view["find"].as_str(),
+                view["stretch"].as_u64(),
+                detail,
+            ) {
+                (None, Some(_), ..) => return Err(wording::CALL_NEEDS_MESSAGE),
+                (None, None, None, None, None) => Self::First,
+                (None, None, None, None, Some(None)) => Self::Queued,
+                (None, None, None, None, Some(Some(detail))) => Self::All(detail),
+                (None, None, None, Some(n), None) => Self::Stretch(n),
+                (None, None, None, Some(n), Some(Some(detail))) => Self::StretchMessages(n, detail),
+                (None, None, Some(find), None, None) => Self::Find(find),
+                (Some(id), None, None, None, None) => Self::Message(id),
+                (Some(id), None, None, None, Some(Some(detail))) => Self::From(id, detail),
+                (Some(id), None, Some(find), None, None) => Self::Passage(id, find),
+                (Some(id), Some(call), find, None, None) => Self::Call(id, call, find),
+                _ => return Err(wording::FIELDS_APART),
+            },
+        )
     }
 }
 
@@ -137,7 +221,7 @@ impl View for Thread {
     fn schema(&self) -> Value {
         let mut schema = record_read::schema();
         let fields = &mut schema["properties"];
-        fields["detail"] = json!({"enum":["outline","speech","message","queued"],
+        fields["detail"] = json!({"enum":["outline","speech","queued"],
             "description":"`outline`: a short row for each message. `speech`: the messages \
                 whole, as sending one again needs, with their calls only counted. \
                 `queued`, sent alone: the messages waiting to be sent."});
@@ -154,308 +238,633 @@ impl View for Thread {
                 lists where the thread read holds it, in messages and in call results, \
                 each with `open`, the call that reads it there. With `message_id`, and \
                 `call` for a result: reads that one from the match."});
+        fields["stretch"] =
+            json!({"type":"integer","minimum":1,"description":wording::STRETCH_FIELD});
         schema
+    }
+
+    fn replaces_query(&self) -> bool {
+        true
     }
 
     async fn read(
         &self,
-        answer: Answer<'_>,
+        mut answer: Answer<'_>,
         call: &Call,
         view: Option<&Value>,
     ) -> Result<Value, ToolError> {
         let read = request(&answer, call, view).await?;
-        let view = view.unwrap_or(&Value::Null);
-        let own = own_thread(&answer).await?;
-        let mut value = answer.value;
-        let bad = || invalid(answer.caller.tool);
-        let window = answer.provenance.get::<ThreadWindow>();
-        let focused =
-            call.query.contains_key("around_call_id") && !call.query["around_call_id"].is_null();
-        let around = call.query.get("around_message_id").filter(|v| !v.is_null());
-        let selected = view.get("message_id");
-        let one = selected.or(around);
-        let number = view.get("call").and_then(Value::as_u64);
-        let find = view["find"].as_str();
-        let detail = view["detail"].as_str().unwrap_or(
-            if selected.is_some() || number.is_some() || focused {
-                "message"
-            } else if around.is_some() {
-                "speech"
-            } else {
-                "outline"
-            },
-        );
-        if (selected.is_some() && around.is_some())
-            || (detail == "message" && one.is_none())
-            || (detail != "message" && (focused || number.is_some() || find.is_some()))
-            || (detail == "queued" && one.is_some())
-            || (find.is_some() && (number.is_some() || focused))
-        {
-            return Err(bad());
-        }
-        // A socket opening a view does not move a message.
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("arriving");
-            fields.remove("view");
-        }
-        // Every read is itself a new call on the current turn. Its growing
-        // account must not move a reader paging through earlier messages.
-        // Keep message identities and text, and inspect the current account
-        // only when explicitly selected.
-        if own && let Some(turn_id) = answer.caller.turn_id {
-            let turn = json!(turn_id);
-            for message in value["messages"].as_array_mut().ok_or_else(bad)? {
-                if message["turn_id"] == turn
-                    && !(detail == "message" && one == Some(&message["id"]))
-                {
-                    message["parts"] = json!([]);
-                    message["current_turn_calls_omitted"] = json!(true);
-                }
+        // A text to find is repeated in the calls that open its matches, so
+        // it is taken from the arguments once they are masked.
+        let choice = Choice::of(&read.arguments()["view"])
+            .map_err(|message| refuse(answer.caller.tool, message))?;
+        let value = answer.value.take();
+        let thread = Transcript::of(value, &answer, &read).await?;
+        let record = match choice {
+            Choice::First => thread.first_read(&read)?,
+            Choice::Find(find) => thread.find(find, call)?,
+            Choice::Message(id) => thread.message(id)?,
+            Choice::Passage(id, find) => thread.passage(id, find)?,
+            Choice::Call(id, number, find) => thread.call(id, number, find)?,
+            Choice::From(id, detail) => {
+                let from = thread.position(id)?;
+                thread.rows(detail, |index, _| index >= from)?
             }
-        }
-        let source = swage_core::replay_digest(&value.to_string());
-        let mut messages = value["messages"].take();
-        let messages = messages.as_array_mut().expect("thread");
-        let total = window.map_or(messages.len(), |w| w.total);
-        value["message_count"] = json!(total);
-        value["queued_count"] = json!(value["queued"].as_array().map_or(0, Vec::len));
-        if let Some(w) = window {
-            value["first_message"] = json!(w.first);
-            value["last_message_id"] = json!(w.last_id);
-        }
-        let header = value.as_object_mut().expect("thread detail");
-
-        if detail == "queued" {
-            header.remove("messages");
-            let waiting = header.entry("queued").or_insert_with(|| json!([]));
-            for queued in waiting.as_array_mut().ok_or_else(bad)? {
-                if queued["origin"] != "user" {
-                    wrap(&read.frame, &mut queued["content"]);
-                }
+            Choice::Stretch(number) => thread.stretch(number)?,
+            Choice::StretchMessages(number, detail) => {
+                let (_, held) = thread.numbered_stretch(number)?;
+                thread.rows(detail, |_, message| held.contains(&message.id))?
             }
-            return read.page(value, Some("queued"), &source);
-        }
-        header.remove("queued");
-        if let Some(id) = one.filter(|_| detail == "message" || selected.is_some()) {
-            let at = messages
-                .iter()
-                .position(|m| m["id"] == *id)
-                .ok_or_else(bad)?;
-            value["first_message"] = json!(window.map_or(0, |w| w.first) + at);
-            messages.drain(..at);
-            if detail == "message" {
-                messages.truncate(1);
-            }
-        }
-        if own && detail == "outline" {
-            value["own_conversation"] = json!(true);
-        }
-        value["detail"] = json!(detail);
-        let delivered = answer
-            .provenance
-            .get::<DeliveredMessages>()
-            .ok_or_else(bad)?;
-        let selection = Selection {
-            delivered,
-            detail,
-            own,
-            number,
-            find,
-            window,
-            focused,
-            frame: &read.frame,
+            Choice::All(detail) => thread.rows(detail, |_, _| true)?,
+            Choice::Queued => thread.queued(),
         };
-        for message in messages.iter_mut() {
-            selection.project(message).ok_or_else(bad)?;
-        }
-        value["messages"] = Value::Array(std::mem::take(messages));
-        read.page(value, Some("messages"), &source)
+        read.record(record)
     }
 }
 
-async fn own_thread(answer: &Answer<'_>) -> Result<bool, ToolError> {
-    let value = &answer.value;
-    let caller = answer.caller;
-    if value["session_id"] != json!(caller.session_id) && value["id"] != json!(caller.session_id) {
-        return Ok(false);
-    }
-    let Some(id) = caller.turn_id else {
-        return Ok(true);
-    };
-    let state = crate::tool::require_gateway_state(
-        answer.context,
-        caller.tool,
-        "This tool needs a gateway session.",
-    )?;
-    let turn = state
-        .storage
-        .get_turn(id)
-        .await
-        .map_err(|error| ToolError::ExecutionFailed {
+/// A thread as its route returned it, taken apart.
+struct Transcript<'a> {
+    tool: &'static str,
+    /// What the route says of the thread beside its messages.
+    header: Row,
+    /// The thread's id, for a reading of a part of it.
+    id: Value,
+    /// Its conversation, and how many other threads that has.
+    session: Value,
+    others: usize,
+    messages: Vec<MessageView>,
+    queued: Vec<Value>,
+    stretches: Vec<(ConversationCompaction, HashSet<Uuid>)>,
+    /// The messages whose text one of them covers.
+    summarised: &'a HashSet<Uuid>,
+    provenance: &'a MessageProvenance,
+    frame: &'a swage_core::DeliveredMaterialFrame,
+    /// Whether the agent reads the thread its own turn runs on, and the turn.
+    own: bool,
+    own_turn: Option<Uuid>,
+}
+
+impl<'a> Transcript<'a> {
+    async fn of(value: Value, answer: &'a Answer<'_>, read: &'a Read) -> Result<Self, ToolError> {
+        let caller = answer.caller;
+        let unread = |error: serde_json::Error| ToolError::ExecutionFailed {
             name: caller.tool.to_owned(),
             message: error.to_string(),
-        })?;
-    let thread = value.get("root_thread_id").unwrap_or(&value["id"]);
-    Ok(turn.is_none_or(|t| *thread == json!(t.thread_id)))
-}
-
-struct Selection<'a> {
-    detail: &'a str,
-    own: bool,
-    number: Option<u64>,
-    find: Option<&'a str>,
-    window: Option<&'a ThreadWindow>,
-    focused: bool,
-    frame: &'a DeliveredMaterialFrame,
-    delivered: &'a DeliveredMessages,
-}
-
-type Row = Map<String, Value>;
-
-impl Selection<'_> {
-    fn project(&self, message: &mut Value) -> Option<()> {
-        let row = message.as_object_mut()?;
-        let Value::Array(parts) = row.remove("parts")? else {
-            return None;
         };
-        let count = parts.iter().filter(|p| p.get("call").is_some()).count();
-        row.retain(|_, v| !v.is_null());
-        if !row.contains_key("current_turn_calls_omitted") {
-            row.insert("call_count".into(), json!(count));
+        let mut header = object(value);
+        // A socket opening a view, or a message on its way through one, is
+        // the page's affair.
+        header.remove("arriving");
+        header.remove("view");
+        let mut taken = |key: &str| header.remove(key).unwrap_or_else(|| json!([]));
+        let messages: Vec<MessageView> = from_value(taken("messages")).map_err(unread)?;
+        let texts: Vec<ConversationCompaction> =
+            from_value(taken("compactions")).map_err(unread)?;
+        let queued: Vec<Value> = from_value(taken("queued")).map_err(unread)?;
+        let provenance = answer.provenance.get::<MessageProvenance>();
+        let summarised = answer.provenance.get::<SummarisedMessages>();
+        let (Some(provenance), Some(summarised)) = (provenance, summarised) else {
+            return Err(invalid(caller.tool));
+        };
+        let id = header
+            .get("root_thread_id")
+            .unwrap_or(&header["id"])
+            .clone();
+        let session = header.get("session_id").unwrap_or(&header["id"]).clone();
+        header.insert("message_count".into(), json!(messages.len()));
+        header.insert("queued_count".into(), json!(queued.len()));
+
+        let state = crate::tool::require_gateway_state(
+            answer.context,
+            caller.tool,
+            "This tool needs a gateway session.",
+        )?;
+        let failed = |error: swage_core::StorageError| ToolError::ExecutionFailed {
+            name: caller.tool.to_owned(),
+            message: error.to_string(),
+        };
+        let threads = match session.as_str().and_then(|id| id.parse().ok()) {
+            Some(id) => state.storage.list_by_session(id).await.map_err(failed)?,
+            None => Vec::new(),
+        };
+        let mut own = session == json!(caller.session_id);
+        if own && let Some(turn) = caller.turn_id {
+            let turn = state.storage.get_turn(turn).await.map_err(failed)?;
+            own = turn.is_none_or(|turn| id == json!(turn.thread_id));
         }
-        if count > 0 && !self.focused && self.number.is_none() {
-            row.insert("call_results_omitted".into(), json!(true));
-        }
-        match self.detail {
-            "outline" => self.outline(row, &parts),
-            "speech" => (),
-            "message" => {
-                if let Some(query) = self.find {
-                    Self::passage(row, query)?;
-                } else if self.focused || self.number.is_some() {
-                    self.calls(row, parts)?;
-                } else {
-                    row.insert("parts".into(), call_index(parts));
-                }
-            }
-            _ => return None,
-        }
-        let id = message["id"].as_str()?.parse().ok()?;
-        if self.delivered.contains(id) || message["origin"] == "tool" {
-            for key in ["content", "submitted_content"] {
-                if let Some(text) = message.get_mut(key) {
-                    wrap(self.frame, text);
-                }
-            }
-        }
-        Some(())
+        Ok(Self {
+            tool: caller.tool,
+            header,
+            id,
+            session,
+            others: threads.len().saturating_sub(1),
+            messages,
+            queued,
+            stretches: texts
+                .into_iter()
+                .zip(summarised.each.iter().cloned())
+                .collect(),
+            summarised: &summarised.texts,
+            provenance,
+            frame: &read.frame,
+            own,
+            own_turn: caller.turn_id.filter(|_| own),
+        })
     }
 
-    fn outline(&self, row: &mut Row, parts: &[Value]) {
-        row.retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "position"
-                    | "id"
-                    | "origin"
-                    | "role"
-                    | "current_turn_calls_omitted"
-                    | "turn_id"
-                    | "timestamp"
-                    | "turn_state"
-                    | "call_count"
-                    | "call_results_omitted"
-                    | "content"
-            )
-        });
-        if self.own {
-            row.remove("content");
-        } else if let Some(Value::String(content)) = row.get_mut("content") {
-            let len = content.len();
-            if len > 160 {
-                content.truncate(content.floor_char_boundary(160));
-                row.insert("content_bytes".into(), json!(len));
-            }
-        }
-        let mut tools = std::collections::BTreeMap::<&str, usize>::new();
-        for name in parts.iter().filter_map(|p| p["call"]["tool"].as_str()) {
-            *tools.entry(name).or_default() += 1;
-        }
-        if !tools.is_empty() {
-            row.insert("tools".into(), json!(tools));
-        }
-    }
-
-    fn identity(row: &mut Row) {
-        row.retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "id" | "turn_id" | "origin" | "timestamp" | "position"
-            )
-        });
-    }
-
-    fn passage(row: &mut Row, query: &str) -> Option<()> {
-        let (key, offset, text) = ["submitted_content", "content"]
-            .into_iter()
-            .find_map(|key| {
-                let content = row.get(key)?.as_str()?;
-                let text = ConversationService::matching_text(content, query)?;
-                Some((key, content.len() - text.len(), text))
-            })?;
-        Self::identity(row);
-        row.insert("start_bytes".into(), json!(offset));
-        row.insert(key.into(), Value::String(text));
-        Some(())
-    }
-
-    fn calls(&self, row: &mut Row, parts: Vec<Value>) -> Option<()> {
-        let mut selected = Vec::new();
-        let calls = parts.into_iter().filter(|p| p.get("call").is_some());
-        for (index, mut part) in calls.enumerate() {
-            let ordinal = self
-                .window
-                .and_then(|w| w.calls.get(index))
-                .copied()
-                .unwrap_or(index + 1);
-            if self.number.is_some_and(|n| n != ordinal as u64) {
-                continue;
-            }
-            let item = &mut part["call"];
-            if self.focused {
-                item.as_object_mut()?.retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "tool" | "call_id" | "result" | "truncated" | "status"
-                    )
+    /// The whole thread where that fits, and otherwise what it is about and
+    /// what came since, with how to read what is left out.
+    fn first_read(&self, read: &Read) -> Result<Record, ToolError> {
+        // What an agent's own conversation holds is before it already, so
+        // that is an outline however short it is.
+        if !self.own {
+            let rows = self
+                .messages
+                .iter()
+                .map(|message| self.whole(message))
+                .collect::<Result<Vec<_>, _>>()?;
+            let bytes: usize = rows.iter().map(|row| row.to_string().len() + 1).sum();
+            if bytes <= read.limit() {
+                return Ok(Record {
+                    header: self.header.clone(),
+                    items: self.items(self.messages.iter().zip(rows)),
+                    empty: Some("messages"),
+                    tail: self.first_note(wording::WHOLE.to_owned()),
+                    then: None,
                 });
             }
-            item["number"] = json!(ordinal);
-            wrap(self.frame, &mut item["result"]);
-            selected.push(part);
         }
-        if selected.is_empty() {
-            return None;
+        let mut record = self.rows(Detail::Outline, |_, message| {
+            !self.summarised.contains(&message.id)
+        })?;
+        let mut items = Vec::new();
+        if !self.own {
+            // As the agent working in it is given it: the last account, and
+            // the summaries it does not take in yet.
+            let account = self
+                .stretches
+                .iter()
+                .rev()
+                .find_map(|(text, _)| Some((text.sequence, text.account.clone()?)));
+            let through = account.as_ref().map_or(0, |(sequence, _)| *sequence);
+            if let Some((sequence, account)) = account {
+                record
+                    .header
+                    .insert("account_through_stretch".into(), json!(sequence));
+                items.push(Item::text("account", account, false));
+            }
+            let since: Vec<_> = self
+                .stretches
+                .iter()
+                .filter(|(text, _)| text.sequence > through)
+                .map(|(text, _)| text.summary.as_str())
+                .collect();
+            if !since.is_empty() {
+                items.push(Item::text("summary", since.join("\n\n"), false));
+            }
         }
-        Self::identity(row);
-        row.insert("parts".into(), Value::Array(selected));
-        Some(())
+        items.extend(self.stretches.iter().map(|(text, held)| {
+            let mut row = Row::from_iter([("number".to_owned(), json!(text.sequence))]);
+            row.extend(self.ends(held));
+            Item::row("stretches", Value::Object(row), false)
+        }));
+        items.append(&mut record.items);
+        record.items = items;
+        if !self.own && !self.stretches.is_empty() {
+            record.tail = self.first_note(wording::compacted());
+        }
+        Ok(record)
     }
-}
 
-// Text is already present once as content. Keep reasoning and skills,
-// with the calls numbered in the order they ran.
-fn call_index(parts: Vec<Value>) -> Value {
-    let mut number = 0;
-    let mut displayed = Vec::new();
-    for part in parts {
-        if let Some(call) = part.get("call") {
-            number += 1;
-            displayed.push(json!({"type":"tool_call","number":number,
-                "tool":call["tool"],"call_id":call["call_id"],"status":call["status"]}));
-        } else if part["type"] != "text" {
-            displayed.push(part);
+    fn ends(&self, held: &HashSet<Uuid>) -> Row {
+        let mut within = self.messages.iter().filter(|m| held.contains(&m.id));
+        let first = within.next();
+        let mut ends = Row::new();
+        for (name, message) in [("first", first), ("last", within.next_back().or(first))] {
+            if let Some(m) = message {
+                ends.insert(
+                    name.into(),
+                    json!({"position":m.position,"id":m.id,"timestamp":m.timestamp}),
+                );
+            }
+        }
+        ends
+    }
+
+    /// The note of a reading that might be taken for all there is.
+    fn first_note(&self, text: String) -> Row {
+        let mut tail = note(text + &wording::other_threads(self.others));
+        if self.others > 0 {
+            tail.insert(
+                "other_threads".into(),
+                json!({"tool":"conversation","arguments":{
+                    "operation":"list_conversation_branches","path":{"id":self.session}}}),
+            );
+        }
+        tail
+    }
+
+    fn rows(
+        &self,
+        detail: Detail,
+        kept: impl Fn(usize, &MessageView) -> bool,
+    ) -> Result<Record, ToolError> {
+        let mut header = self.header.clone();
+        if self.own {
+            header.insert("own_conversation".into(), json!(true));
+        }
+        let rows = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| kept(*index, message))
+            .map(|(_, message)| {
+                let row = match detail {
+                    Detail::Outline => self.outline(message),
+                    Detail::Speech => self.speech(message)?,
+                };
+                Ok((message, row))
+            })
+            .collect::<Result<Vec<_>, ToolError>>()?;
+        let calls = self.messages.iter().map(|m| m.tool_calls().count()).sum();
+        let tail = match detail {
+            Detail::Outline if self.own => {
+                self.first_note(wording::own(!self.stretches.is_empty()))
+            }
+            Detail::Outline => self.first_note(wording::outline(calls)),
+            Detail::Speech if calls > 0 => self.first_note(wording::speech(calls)),
+            Detail::Speech => Row::new(),
+        };
+        Ok(Record {
+            header,
+            items: self.items(rows),
+            empty: Some("messages"),
+            tail,
+            then: None,
+        })
+    }
+
+    fn items<'m>(&self, rows: impl IntoIterator<Item = (&'m MessageView, Value)>) -> Vec<Item> {
+        rows.into_iter()
+            .map(|(message, row)| {
+                // A whole message has its calls' results in it.
+                let outside = self.is_delivered(message) || row.get("parts").is_some();
+                Item::row("messages", row, outside)
+            })
+            .collect()
+    }
+
+    fn queued(&self) -> Record {
+        let items = self.queued.iter().map(|queued| {
+            let mut queued = queued.clone();
+            let outside = queued["origin"] != "user";
+            if outside && let Some(text) = queued["content"].as_str() {
+                queued["content"] = json!(self.frame.wrap(text));
+            }
+            Item::row("queued", queued, outside)
+        });
+        Record {
+            header: self.header.clone(),
+            items: items.collect(),
+            empty: Some("queued"),
+            ..Record::default()
         }
     }
-    Value::Array(displayed)
+
+    fn find(&self, find: &str, call: &Call) -> Result<Record, ToolError> {
+        let matches = matches_in_thread(self.messages.clone(), find)
+            .map_err(|error| refuse(self.tool, error.to_string()))?;
+        let mut items = Vec::new();
+        for hit in matches.found {
+            let message = &self.messages[hit.message];
+            let outside = hit.call.is_some() || self.is_delivered(message);
+            let mut row = Row::from_iter([
+                ("message_id".to_owned(), json!(message.id)),
+                ("position".to_owned(), json!(message.position)),
+                ("timestamp".to_owned(), json!(message.timestamp)),
+            ]);
+            let mut view = json!({"message_id":message.id,"find":matches.holds});
+            if let Some(number) = hit.call {
+                row.insert("call".into(), json!(number));
+                let tool = message.tool_calls().nth(number - 1).map(|call| &call.tool);
+                row.insert("tool".into(), json!(tool));
+                view["call"] = json!(number);
+            } else {
+                row.insert("origin".into(), json!(message.origin));
+            }
+            let excerpt = if outside {
+                self.frame.wrap(&hit.excerpt)
+            } else {
+                hit.excerpt
+            };
+            row.insert("excerpt".into(), json!(excerpt));
+            row.insert(
+                "open".into(),
+                json!({"tool":self.tool,"arguments":{
+                    "operation":call.operation,"path":call.path,"view":view}}),
+            );
+            items.push(Item::row("matches", Value::Object(row), outside));
+        }
+        let tail = if items.is_empty() {
+            self.first_note(wording::NOTHING_FOUND.to_owned())
+        } else if matches.words_apart {
+            note(wording::WORDS_FOUND_APART)
+        } else {
+            Row::new()
+        };
+        Ok(Record {
+            header: self.part(),
+            items,
+            empty: Some("matches"),
+            tail,
+            then: None,
+        })
+    }
+
+    fn stretch(&self, number: u64) -> Result<Record, ToolError> {
+        let (text, held) = self.numbered_stretch(number)?;
+        let mut header = self.part();
+        header.insert("number".into(), json!(text.sequence));
+        header.extend(self.ends(held));
+        Ok(Record {
+            header,
+            items: vec![Item::text("summary", text.summary.clone(), false)],
+            ..Record::default()
+        })
+    }
+
+    fn numbered_stretch(
+        &self,
+        number: u64,
+    ) -> Result<&(ConversationCompaction, HashSet<Uuid>), ToolError> {
+        self.stretches
+            .iter()
+            .find(|(text, _)| text.sequence as u64 == number)
+            .ok_or_else(|| refuse(self.tool, wording::no_such_stretch(self.stretches.len())))
+    }
+
+    /// The header of a reading of one part of the thread.
+    fn part(&self) -> Row {
+        Row::from_iter([("thread_id".to_owned(), self.id.clone())])
+    }
+
+    fn position(&self, id: &str) -> Result<usize, ToolError> {
+        id.parse::<Uuid>()
+            .ok()
+            .and_then(|id| self.messages.iter().position(|message| message.id == id))
+            .ok_or_else(|| refuse(self.tool, wording::NO_SUCH_MESSAGE))
+    }
+
+    /// A message by itself: what is known of it, each of its texts, its
+    /// calls by number, and then the reasoning and skills recorded with it.
+    /// Those are part of the message and nothing else reads them, so they
+    /// stay, after what the agent is likely to have come for.
+    fn message(&self, id: &str) -> Result<Record, ToolError> {
+        let message = &self.messages[self.position(id)?];
+        let delivered = self.is_delivered(message);
+        let mut fields = self.fields(message)?;
+        let mut items = Vec::new();
+        for (key, value) in ["submitted_content", "content", "attachments"]
+            .into_iter()
+            .filter_map(|key| Some((key, fields.remove(key)?)))
+            .collect::<Vec<_>>()
+        {
+            items.push(Item::one(key, value, delivered));
+        }
+        if message.tool_calls().next().is_some() {
+            fields.insert("call_results_omitted".into(), json!(true));
+        }
+        items.insert(0, Item::one("message", Value::Object(fields), delivered));
+        for (index, call) in message.tool_calls().enumerate() {
+            items.push(Item::row(
+                "calls",
+                json!({"number":index + 1,"tool":call.tool,"call_id":call.call_id,
+                    "status":call.status}),
+                false,
+            ));
+        }
+        for part in &message.parts {
+            if !matches!(
+                part,
+                MessagePart::Text { .. } | MessagePart::ToolCall { .. }
+            ) {
+                items.push(Item::row("parts", self.written(part)?, false));
+            }
+        }
+        Ok(Record {
+            header: self.part(),
+            items,
+            ..Record::default()
+        })
+    }
+
+    fn passage(&self, id: &str, find: &str) -> Result<Record, ToolError> {
+        let message = &self.messages[self.position(id)?];
+        for (key, text) in [
+            ("submitted_content", message.submitted_content.as_ref()),
+            ("content", Some(&message.content)),
+        ] {
+            if let Some(text) = text
+                && let Some(passage) = text_from_match(text, find)
+                    .map_err(|error| refuse(self.tool, error.to_string()))?
+            {
+                return Ok(self.found_in(
+                    message,
+                    vec![Item::text(key, passage, self.is_delivered(message))],
+                ));
+            }
+        }
+        Ok(self.not_found_in(message))
+    }
+
+    fn call(&self, id: &str, number: u64, find: Option<&str>) -> Result<Record, ToolError> {
+        let message = &self.messages[self.position(id)?];
+        let calls = message.tool_calls().count();
+        let call = usize::try_from(number)
+            .ok()
+            .and_then(|number| message.tool_calls().nth(number.checked_sub(1)?))
+            .ok_or_else(|| refuse(self.tool, wording::no_such_call(calls)))?;
+        let mut fields = object(self.written(call)?);
+        let result = fields.remove("result").filter(|result| !result.is_null());
+        fields.retain(|_, value| !value.is_null());
+        fields.insert("number".into(), json!(number));
+        if let Some(find) = find {
+            let passage = match &result {
+                Some(result) => result_from_match(result, find)
+                    .map_err(|error| refuse(self.tool, error.to_string()))?,
+                None => None,
+            };
+            let Some(passage) = passage else {
+                return Ok(self.not_found_in(message));
+            };
+            // The arguments were not asked for and can be long.
+            fields.retain(|key, _| matches!(key.as_str(), "number" | "tool" | "call_id"));
+            return Ok(self.found_in(
+                message,
+                vec![
+                    Item::one("call", Value::Object(fields), false),
+                    Item::text("result", passage, true),
+                ],
+            ));
+        }
+        let mut items = vec![Item::one("call", Value::Object(fields), false)];
+        items.extend(result.map(|result| match result {
+            Value::String(text) => Item::text("result", text, true),
+            other => Item::text("result", other.to_string(), true),
+        }));
+        Ok(Record {
+            header: self.around(message),
+            items,
+            ..Record::default()
+        })
+    }
+
+    fn found_in(&self, message: &MessageView, items: Vec<Item>) -> Record {
+        let mut header = self.around(message);
+        header.insert("starts_at_match".into(), json!(true));
+        Record {
+            header,
+            items,
+            ..Record::default()
+        }
+    }
+
+    fn not_found_in(&self, message: &MessageView) -> Record {
+        Record {
+            header: self.around(message),
+            tail: note(wording::NOT_FOUND_THERE),
+            ..Record::default()
+        }
+    }
+
+    /// The header of a reading of one part of `message`.
+    fn around(&self, message: &MessageView) -> Row {
+        let mut header = self.part();
+        header.insert(
+            "message".into(),
+            json!({"id":message.id,"position":message.position,"origin":message.origin,
+                "turn_id":message.turn_id,"timestamp":message.timestamp}),
+        );
+        header
+    }
+
+    fn is_delivered(&self, message: &MessageView) -> bool {
+        self.provenance.is_delivered(message.id) || message.origin == MessageOrigin::Tool
+    }
+
+    fn written(&self, value: &impl serde::Serialize) -> Result<Value, ToolError> {
+        to_value(value).map_err(|error| ToolError::ExecutionFailed {
+            name: self.tool.to_owned(),
+            message: error.to_string(),
+        })
+    }
+
+    /// A message without its parts, which hold its text a second time.
+    fn fields(&self, message: &MessageView) -> Result<Row, ToolError> {
+        let mut row = object(self.written(message)?);
+        row.remove("parts");
+        row.remove("thread_id");
+        row.retain(|_, value| !value.is_null());
+        Ok(row)
+    }
+
+    /// Every read is itself a call of the current turn. Its growing account
+    /// is before the agent already, and must not move a reader paging
+    /// through earlier messages.
+    fn grows_as_it_is_read(&self, message: &MessageView) -> bool {
+        self.own_turn.is_some() && message.turn_id == self.own_turn
+    }
+
+    fn outline(&self, message: &MessageView) -> Value {
+        const PREVIEW: usize = 160;
+        let mut row = Row::from_iter([
+            ("position".to_owned(), json!(message.position)),
+            ("id".to_owned(), json!(message.id)),
+            ("origin".to_owned(), json!(message.origin)),
+            ("role".to_owned(), json!(message.role)),
+            ("turn_id".to_owned(), json!(message.turn_id)),
+            ("turn_state".to_owned(), json!(message.turn_state)),
+            ("timestamp".to_owned(), json!(message.timestamp)),
+        ]);
+        row.retain(|_, value| !value.is_null());
+        if !self.own {
+            let cut = message.content.floor_char_boundary(PREVIEW);
+            let preview = &message.content[..cut];
+            let preview = if self.is_delivered(message) {
+                self.frame.wrap(preview)
+            } else {
+                preview.to_owned()
+            };
+            row.insert("content".into(), json!(preview));
+            if cut < message.content.len() {
+                row.insert("content_bytes".into(), json!(message.content.len()));
+            }
+        }
+        self.count_calls(message, &mut row);
+        Value::Object(row)
+    }
+
+    fn speech(&self, message: &MessageView) -> Result<Value, ToolError> {
+        let mut row = self.framed_fields(message)?;
+        self.count_calls(message, &mut row);
+        Ok(Value::Object(row))
+    }
+
+    fn whole(&self, message: &MessageView) -> Result<Value, ToolError> {
+        let mut row = self.framed_fields(message)?;
+        let mut parts = Vec::new();
+        let mut number = 0;
+        for part in &message.parts {
+            if matches!(part, MessagePart::Text { .. }) {
+                continue;
+            }
+            let mut part = self.written(part)?;
+            if let Some(call) = part.get_mut("call").and_then(Value::as_object_mut) {
+                number += 1;
+                call.retain(|_, value| !value.is_null());
+                if let Some(result) = call.get_mut("result") {
+                    let text = match result.take() {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
+                    *result = json!(self.frame.wrap(&text));
+                }
+                call.insert("number".into(), json!(number));
+            }
+            parts.push(part);
+        }
+        if !parts.is_empty() {
+            row.insert("parts".into(), Value::Array(parts));
+        }
+        Ok(Value::Object(row))
+    }
+
+    fn framed_fields(&self, message: &MessageView) -> Result<Row, ToolError> {
+        let mut row = self.fields(message)?;
+        if self.is_delivered(message) {
+            for key in ["content", "submitted_content"] {
+                if let Some(Value::String(text)) = row.get_mut(key) {
+                    *text = self.frame.wrap(text);
+                }
+            }
+        }
+        Ok(row)
+    }
+
+    fn count_calls(&self, message: &MessageView, row: &mut Row) {
+        if self.grows_as_it_is_read(message) {
+            row.insert("current_turn_calls_omitted".into(), json!(true));
+            return;
+        }
+        let mut tools = std::collections::BTreeMap::<&str, usize>::new();
+        for call in message.tool_calls() {
+            *tools.entry(&call.tool).or_default() += 1;
+        }
+        let count: usize = tools.values().sum();
+        row.insert("call_count".into(), json!(count));
+        if count > 0 {
+            row.insert("tools".into(), json!(tools));
+            row.insert("call_results_omitted".into(), json!(true));
+        }
+    }
 }
