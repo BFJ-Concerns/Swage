@@ -251,11 +251,22 @@ impl HelperResults {
     ) -> Arc<Self> {
         let unconfirmed_by =
             matches!(config.default_provider_protocol(), Protocol::Plugin).then(|| {
-                config
+                // The hand-off needs a non-blank name even when Settings
+                // kept an empty display name for the provider.
+                let name = config
                     .default_provider_endpoint()
-                    .and_then(|provider| provider.display_name.clone())
-                    .or_else(|| Some(config.models.default_model()?.provider_id.clone()))
-                    .unwrap_or_else(|| "the provider".into())
+                    .and_then(|provider| provider.display_name.as_deref());
+                let id = config
+                    .models
+                    .default_model()
+                    .map(|model| model.provider_id.as_str());
+                [name, id]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .find(|name| !name.is_empty())
+                    .unwrap_or("the provider")
+                    .to_owned()
             });
         Arc::new(Self {
             state: state.clone(),

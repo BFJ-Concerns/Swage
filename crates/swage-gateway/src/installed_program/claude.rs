@@ -666,7 +666,9 @@ async fn listen(
             "stream_event" => {
                 let event = &message["event"];
                 if event["type"] == "message_start"
-                    && let Some(id) = event["message"]["id"].as_str().filter(|id| !id.is_empty())
+                    && let Some(id) = event["message"]["id"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
                     && responses.insert(id.to_owned())
                 {
                     task.hear(Heard::InputsAnswered {

@@ -735,6 +735,7 @@ async fn ask_plugin(
     adapter: Adapter,
     address: &str,
     retry: bool,
+    display_name: Option<&str>,
 ) -> (Uuid, Result<(), AgentError>) {
     use swage_provider::{
         ProviderConfig, TranslatedProvider,
@@ -769,7 +770,7 @@ async fn ask_plugin(
         "p".into(),
         swage_config::ProviderEndpointConfig {
             protocol: swage_config::Protocol::Plugin,
-            display_name: Some("Acme".into()),
+            display_name: display_name.map(str::to_owned),
             ..Default::default()
         },
     );
@@ -856,10 +857,13 @@ async fn a_plugins_provider_is_sent_a_result_once() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for (retry, final_adapter) in [
-        (false, Adapter::Serving),
-        (true, Adapter::Serving),
-        (true, Adapter::CannotReadReply),
+    for (retry, final_adapter, display_name, expected_name) in [
+        (false, Adapter::Serving, Some("Acme"), "Acme"),
+        (true, Adapter::Serving, Some("  Acme "), "Acme"),
+        (false, Adapter::Serving, Some(""), "p"),
+        (true, Adapter::Serving, Some("  \t "), "p"),
+        (true, Adapter::Serving, None, "p"),
+        (true, Adapter::CannotReadReply, Some(""), "p"),
     ] {
         let conversation = Beside::new().await;
         conversation
@@ -875,7 +879,8 @@ async fn a_plugins_provider_is_sent_a_result_once() {
             (Adapter::Serving, "invalid address"),
             (Adapter::Serving, "http://127.0.0.1:0/"),
         ] {
-            let (turn, result) = ask_plugin(&conversation, adapter, endpoint, retry).await;
+            let (turn, result) =
+                ask_plugin(&conversation, adapter, endpoint, retry, display_name).await;
             assert!(result.is_err(), "{adapter:?} {endpoint}");
             assert!(requests.try_recv().is_err());
             assert!(
@@ -899,7 +904,8 @@ async fn a_plugins_provider_is_sent_a_result_once() {
             );
         }
 
-        let (turn, result) = ask_plugin(&conversation, final_adapter, &address, retry).await;
+        let (turn, result) =
+            ask_plugin(&conversation, final_adapter, &address, retry, display_name).await;
         match final_adapter {
             Adapter::CannotReadReply => assert!(result.is_err()),
             _ => result.unwrap(),
@@ -924,10 +930,24 @@ async fn a_plugins_provider_is_sent_a_result_once() {
         assert_eq!(receipts.len(), 1);
         assert!(
             matches!(&receipts[0].request,
-                swage_agent::request_input::ReceivedBy::SentToProgram { program, .. } if program == "Acme"
+                swage_agent::request_input::ReceivedBy::SentToProgram { program, .. } if program == expected_name
             ),
             "{receipts:?}"
         );
+
+        // Another request must not pick up a second copy from the mailbox.
+        let (_, next) = ask_plugin(
+            &conversation,
+            Adapter::Serving,
+            &address,
+            retry,
+            display_name,
+        )
+        .await;
+        next.unwrap();
+        let next_body = requests.try_recv().unwrap().to_string();
+        assert!(!next_body.contains(SendsAHelper::FOUND), "{next_body}");
+        assert!(requests.try_recv().is_err());
     }
     server.abort();
     let _ = server.await;

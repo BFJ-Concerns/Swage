@@ -495,6 +495,8 @@ async fn claude_is_given_a_helpers_result_while_it_works_and_says_which_request_
                 let result = stage.hear().await.unwrap();
                 assert_framed(&result["message"]["content"], "32 wide");
                 stage.say(requesting(&[&first, &result["uuid"]])).await;
+                // An unnamed response cannot identify the request that read it.
+                stage.say(claude_starts("  \t")).await;
                 claude_says(&mut stage, "read-it", "It fits").await;
                 stage.say(claude_done()).await;
                 assert!(stage.hear().await.is_none());
