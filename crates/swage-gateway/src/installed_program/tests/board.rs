@@ -144,6 +144,22 @@ impl Team {
             .post
     }
 
+    async fn check_transcript(&self, ran: &Ran, unconfirmed: bool) {
+        use swage_protocol::client::conversation::MessagePart;
+        let posts = crate::workflow::joined_posts(self.storage.as_ref(), &[ran.turn_id])
+            .await
+            .unwrap();
+        assert_eq!(posts.len(), 1);
+        let MessagePart::BoardPost {
+            unconfirmed: warning,
+            ..
+        } = &posts[0].transcript
+        else {
+            panic!("expected the post in the transcript");
+        };
+        assert_eq!(*warning, unconfirmed);
+    }
+
     /// What became of the only post, once the turn's record is stored.
     async fn delivery(&self, ran: &Ran) -> BoardDeliveryState {
         let report = json!({"provider_attempts": attempts(&ran.events)});
@@ -287,6 +303,7 @@ async fn a_post_joins_the_request_claude_code_says_it_went_into() {
     assert_eq!(ran.reply(), "Wide gutters it is.");
     let delivery = team.delivery(&ran).await;
     assert!(whole_in(&ran, &delivery, true), "{delivery:?}");
+    team.check_transcript(&ran, false).await;
 }
 
 /// Antigravity never says which request took a prompt. Even after its
@@ -325,6 +342,24 @@ async fn a_post_handed_to_antigravity_is_unconfirmed_even_when_its_model_says_mo
                 matches!(&delivery, BoardDeliveryState::Unconfirmed { via, .. } if via == "Antigravity"),
                 "{delivery:?}"
             );
+            team.check_transcript(&ran, true).await;
+            // A later board read in this turn can confirm the post, but
+            // says nothing about when the earlier prompt was seen.
+            let board = team.storage.board_snapshot(team.run).await.unwrap();
+            let post = &board.posts[0];
+            let read =
+                json!({"run_id":team.run, "post":{"post_id":post.id, "body":post.post.body}});
+            let report = json!({"provider_attempts":[{
+                "id":"later", "round":2, "outcome":"succeeded",
+                "request":{"tool_results":[{"read":true, "output":read}]}
+            }]});
+            team.storage
+                .store_snapshot(ran.turn_id, &report.to_string())
+                .await
+                .unwrap();
+            let board = team.storage.board_snapshot(team.run).await.unwrap();
+            assert!(whole_in(&ran, &board.deliveries[0].delivery, true));
+            team.check_transcript(&ran, true).await;
         } else {
             assert!(
                 matches!(delivery, BoardDeliveryState::Waiting),

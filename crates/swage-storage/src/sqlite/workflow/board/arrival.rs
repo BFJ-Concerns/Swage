@@ -143,7 +143,8 @@ pub(in crate::sqlite) fn confirm(
         "UPDATE workflow_board_deliveries AS d SET state='sent',turn_id=o.turn_id,
             notice_only=NOT (o.shown_body=swage_mask(p.body)),carried_turn_id=o.turn_id,
             carried_body=o.shown_body,carried_whole=(o.shown_body=swage_mask(p.body)),
-            joined_round=o.round,joined_position=o.position,joined_request=?7,unconfirmed_by=?8
+            joined_round=o.round,joined_position=o.position,joined_request=?7,unconfirmed_by=?8,
+            carried_unconfirmed=(?8 IS NOT NULL)
          FROM workflow_board_offers o JOIN workflow_board_posts p
            ON p.run_id=o.run_id AND p.id=o.post_id
          WHERE o.run_id=?1 AND o.post_id=?2 AND o.member_id=?3 AND o.turn_id=?4

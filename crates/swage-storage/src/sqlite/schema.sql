@@ -1971,6 +1971,7 @@ CREATE TABLE workflow_board_deliveries (
     carried_turn_id TEXT,
     carried_body TEXT,
     carried_whole INTEGER CHECK (carried_whole IN (0, 1)),
+    carried_unconfirmed INTEGER NOT NULL DEFAULT 0 CHECK (carried_unconfirmed IN (0, 1)),
     -- Set where the post joined that turn once it was under way: the request
     -- that first carried it, and its place there. Replay puts it back there.
     -- Unset where it came with the turn's task.

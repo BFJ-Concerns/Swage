@@ -1156,7 +1156,7 @@ pub(super) fn carried(
     member_id: Uuid,
 ) -> rusqlite::Result<HashMap<Uuid, crate::BoardCarried>> {
     conn.prepare_cached(
-        "SELECT post_id,carried_turn_id,swage_mask(carried_body),carried_whole,joined_round IS NOT NULL
+        "SELECT post_id,carried_turn_id,swage_mask(carried_body),carried_whole,joined_round IS NOT NULL,carried_unconfirmed
          FROM workflow_board_deliveries
          WHERE run_id=?1 AND member_id=?2 AND carried_turn_id IS NOT NULL",
     )?
@@ -1168,6 +1168,7 @@ pub(super) fn carried(
                 shown_body: row.get(2)?,
                 whole: row.get(3)?,
                 joined: row.get(4)?,
+                unconfirmed: row.get(5)?,
             },
         ))
     })?

@@ -1083,6 +1083,68 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
             matches!(item.delivery,BoardDeliveryState::Sent{turn_id,notice_only:false,..} if turn_id==turn.id)
         );
     }
+
+    // A later tool read and an earlier, opaque handover can reach the
+    // store together. Only the read establishes full delivery.
+    use swage_storage::{
+        BoardOffer,
+        request_input::{InputOffer, InputOrigin},
+    };
+    let third = send("Use wide margins.", None).await;
+    let board = store.board_snapshot(run).await.unwrap();
+    let post = board.posts.iter().find(|p| p.id == third).unwrap();
+    let (_, member_id) = store.board_mail(writer).await.unwrap().unwrap();
+    store
+        .offer_board_posts(vec![BoardOffer {
+            offer: InputOffer {
+                turn_id: turn.id,
+                round: 2,
+                position: 3,
+                origin: InputOrigin::Board {
+                    run_id: run,
+                    post_id: third,
+                    member_id,
+                    author_id: post.author_id,
+                    source: post.source.clone(),
+                },
+            },
+            shown_body: "Use wide".into(),
+        }])
+        .await
+        .unwrap();
+    let read = inspect(json!({"view":"discussions","post_id":third})).await;
+    let report = json!({"provider_attempts":[
+        {"id":"encoded","round":2,"outcome":"succeeded",
+         "request":{"provider":"adapter", "board_handover":[third], "body":{"encoded":"opaque"}}},
+        {"id":"read","round":3,"outcome":"succeeded",
+         "request":{"body":{"messages":[{"role":"tool","content":read.to_string()}]}}}
+    ]});
+    store
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let board = store.board_snapshot(run).await.unwrap();
+    let receipt = board
+        .deliveries
+        .iter()
+        .find(|d| d.post_id == third)
+        .unwrap();
+    assert!(matches!(
+        receipt.delivery,
+        BoardDeliveryState::Sent {
+            notice_only: false,
+            ..
+        }
+    ));
+    let posts = crate::workflow::joined_posts(store, &[turn.id])
+        .await
+        .unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].receipt.offer.round, 2);
+    assert!(matches!(&posts[0].transcript,
+        swage_protocol::client::conversation::MessagePart::BoardPost {
+            text, partial: true, unconfirmed: true, ..
+        } if text == "Use wide"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -85,51 +85,47 @@ pub(in crate::sqlite) fn record_deliveries(
             body: &body,
         };
         let mut whole = false;
-        // Later requests carry the same delivery again, as history.
-        let mut delivered = None;
-        let mut handed_to = None;
+        // The board reports the strongest evidence so far. The transcript
+        // keeps the first handover, even when a later request in this same
+        // snapshot proves the model eventually saw the post.
+        let mut confirmed = false;
+        let mut first = None;
         for answer in &requests {
             let request = answer.request;
-            // No field of the adapter's local account proves what the
-            // endpoint saw. Only its outgoing document can do that.
+            // Only the adapter's outgoing document can prove delivery.
             let carried = post.carried(request.get("body").unwrap_or(request));
-            if request["board_handover"]
-                .as_array()
-                .is_some_and(|posts| posts.iter().any(|post| post == &id))
-                && let Some(provider) = request["provider"].as_str()
-            {
-                handed_to.get_or_insert((provider, answer));
-            }
             whole |= carried.whole;
-            if let (None, Some(shown)) = (&delivered, carried.delivered) {
-                delivered = Some((shown, answer));
+            confirmed |= carried.is_any();
+            if first.is_none() {
+                if let Some(shown) = carried.delivered {
+                    first = Some((answer, Some(shown), None));
+                } else if !confirmed
+                    && request["board_handover"]
+                        .as_array()
+                        .is_some_and(|posts| posts.iter().any(|post| post == &id))
+                    && let Some(provider) = request["provider"].as_str()
+                {
+                    first = Some((answer, None, Some(provider)));
+                }
             }
         }
-        // An answered, opaque translation establishes only that the
-        // adapter took the post. Keep its place in the transcript without
-        // advertising it as delivered or announcing it again. A later
-        // evidenced request (including a manual read) can still settle it.
-        let (via, request) = if let Some((_, answer)) = delivered {
-            (None, Some(answer))
-        } else if whole {
-            (None, None)
-        } else if let Some((provider, answer)) = handed_to {
-            (Some(provider), Some(answer))
-        } else {
-            continue;
+        let (joined, delivered, handover) = match first {
+            Some((answer, shown, via)) => (
+                arrival::place(conn, &run, &id, &member, turn, answer)?,
+                shown,
+                via,
+            ),
+            None if whole => (None, None, None), // Read with a tool.
+            None => continue,
         };
-        let joined = match request {
-            Some(answer) => arrival::place(conn, &run, &id, &member, turn, answer)?,
-            None => None,
-        };
-        let shown = delivered
-            .map(|(shown, _)| shown)
-            .or_else(|| joined.as_ref().map(|j| j.shown_body.as_str()));
+        let via = if confirmed { None } else { handover };
+        let shown = delivered.or_else(|| joined.as_ref().map(|j| j.shown_body.as_str()));
         conn.execute(
             "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,unconfirmed_by=?11,
              carried_turn_id=CASE WHEN carried_turn_id IS NULL AND ?6 IS NOT NULL THEN ?4 ELSE carried_turn_id END,
              carried_body=CASE WHEN carried_turn_id IS NULL THEN ?6 ELSE carried_body END,
              carried_whole=CASE WHEN carried_turn_id IS NULL THEN ?7 ELSE carried_whole END,
+             carried_unconfirmed=CASE WHEN carried_turn_id IS NULL THEN ?12 ELSE carried_unconfirmed END,
              joined_round=CASE WHEN carried_turn_id IS NULL THEN ?8 ELSE joined_round END,
              joined_position=CASE WHEN carried_turn_id IS NULL THEN ?9 ELSE joined_position END,
              joined_request=CASE WHEN carried_turn_id IS NULL THEN ?10 ELSE joined_request END
@@ -147,6 +143,7 @@ pub(in crate::sqlite) fn record_deliveries(
                 joined.as_ref().map(|j| j.position),
                 joined.as_ref().map(|j| &j.request),
                 via,
+                handover.is_some(),
             ],
         )?;
         arrival::forget(conn, &run, &id, &member)?;

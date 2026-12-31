@@ -221,10 +221,7 @@ impl<'a> Mailbox<'a> {
             text: carried.shown_body.clone(),
             private: Self::discussion_of(post).is_none(),
             partial: !carried.whole,
-            unconfirmed: matches!(
-                self.mine[&post.id].delivery,
-                BoardDeliveryState::Unconfirmed { .. }
-            ),
+            unconfirmed: carried.unconfirmed,
         }
     }
 

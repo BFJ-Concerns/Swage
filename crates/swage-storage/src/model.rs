@@ -4598,6 +4598,8 @@ pub struct BoardCarried {
     pub turn_id: Uuid,
     pub shown_body: String,
     pub whole: bool,
+    /// Whether the original handover lacked proof, even if a later read succeeded.
+    pub unconfirmed: bool,
     /// Whether it joined the turn once that was under way, as a message of
     /// its own, or came with the turn's task.
     pub joined: bool,

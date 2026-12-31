@@ -1509,6 +1509,7 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
             assert_eq!(post["author"], author);
             assert_eq!(post["text"], body);
             assert_eq!(post["private"], true);
+            assert_eq!(post["unconfirmed"], false);
             assert!(parts[..at].iter().any(|p| p["type"] == "tool_call"));
             assert!(parts[at + 1..].iter().any(|p| p["type"] == "text"));
         }
@@ -1671,10 +1672,15 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
         gateway.wait(run, "stage.next").await;
         let board = gateway.board(run).await;
         let receipt = delivery_to(&board, &post.post.body, "writer");
-        assert!(
-            matches!(&receipt, BoardDeliveryState::Unconfirmed{via,..} if via=="test adapter"),
-            "{receipt:?}"
-        );
+        let BoardDeliveryState::Unconfirmed {
+            turn_id: first,
+            via,
+            ..
+        } = receipt
+        else {
+            panic!("{receipt:?}");
+        };
+        assert_eq!(via, "test adapter");
         // A separately requested turn contains the earlier exchange as
         // history, never a fresh announcement with its task.
         gateway
@@ -1694,8 +1700,53 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
                 .text_content()
                 .contains(&post.post.body)
         );
-        next.answer(text_round("Page ready."));
+        let mut reply = text_round("Page ready.");
+        reply.insert(
+            0,
+            StreamChunk::ProviderRequestSent {
+                request: json!({"provider":"test adapter","model_id":"writer","stream":false,
+                "body":{"messages":next.request.messages},"board_handover":[post.id]}),
+                destination: None,
+            },
+        );
+        next.answer(reply);
         gateway.wait(run, "stage.next").await;
+
+        // The later request proves delivery then, never retrospectively.
+        let latest = delivery_to(&gateway.board(run).await, &post.post.body, "writer");
+        assert!(
+            matches!(latest, BoardDeliveryState::Sent {
+            turn_id, notice_only: false, joined: false, ..
+        } if turn_id != first),
+            "{latest:?}"
+        );
+        use swage_storage::{ThreadStore, TurnStore};
+        let turn = storage.get_turn(first).await.unwrap().unwrap();
+        let thread = ThreadStore::get(storage.as_ref(), turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let transcript = gateway
+            .request(&format!("/api/conversations/{}", thread.session_id), None)
+            .await;
+        let posts: Vec<_> = transcript["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| {
+                message["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |part| (&message["turn_id"], part))
+            })
+            .filter(|(_, part)| part["type"] == "board_post")
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let (turn_id, part) = posts[0];
+        assert_eq!(*turn_id, json!(first));
+        assert_eq!(part["post_id"], json!(post.id));
+        assert_eq!(part["unconfirmed"], true);
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
