@@ -214,6 +214,121 @@ async fn repairing_tests_keeps_history_until_a_new_loop_starts() {
 }
 
 #[tokio::test]
+async fn a_diagnosis_sent_and_saved_after_a_repair_counts_only_later_failures() {
+    for repeated in [true, false] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider::default());
+        let (state, session) = make_state_with_provider_and_root(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Arc::clone(&storage),
+            None,
+        )
+        .await;
+        let thread = seed_history(&storage, session, 8).await;
+        let read = |n, status| {
+            (
+                "file_read",
+                serde_json::json!({"path": format!("private-note-{n}")}),
+                status,
+            )
+        };
+        seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Failed,
+            &[read(0, "error")],
+            false,
+        )
+        .await;
+        let (turn, first) = seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Completed,
+            &[
+                read(0, "error"),
+                read(0, "success"),
+                read(0, "error"),
+                read(0, "rejected"),
+                read(0, "cancelled"),
+                read(0, "interrupted"),
+            ],
+            false,
+        )
+        .await;
+        // A nested call succeeded, but the read that asked for it failed.
+        storage
+            .create_tool_call(swage_storage::NewToolCall {
+                execution: None,
+                turn_id: turn,
+                agent_id: "gateway".into(),
+                call_id: "nested".into(),
+                parent_call_id: Some("call-2".into()),
+                tool: "file_stat".into(),
+                arguments: "{}".into(),
+                result: Some("exists".into()),
+                model_result: None,
+                status: Some("success".into()),
+                duration_ms: Some(1),
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: 6,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        let (more, expected) = if repeated {
+            (
+                vec![read(0, "error"); 2],
+                WallSignal::RepeatedFailingCall {
+                    tool: "file_read".into(),
+                    failures: 3,
+                },
+            )
+        } else {
+            (
+                (1..=4).map(|n| read(n, "error")).collect(),
+                WallSignal::RepeatedFailures {
+                    failed_calls: 5,
+                    failed_turns: 0,
+                },
+            )
+        };
+        let (_, later) =
+            seed_finished_turn(&storage, thread, TurnState::Completed, &more, false).await;
+        let mut evidence = vec![format!("tool_call:{}", first[2])];
+        evidence.extend(later.iter().map(|id| format!("tool_call:{id}")));
+        evidence.sort();
+        assert_eq!(
+            recent_degradation(storage.as_ref(), thread)
+                .await
+                .unwrap()
+                .signal,
+            expected
+        );
+
+        run_continue_turn(&state, session).await;
+        let records = only_snapshot_records(&*storage.db.lock().await);
+        let diagnosis = &records[0]["diagnosis"];
+        assert_eq!(diagnosis["walls"], serde_json::json!(evidence));
+        let signal = diagnosis["signal"].as_str().unwrap();
+        assert!(!signal.is_empty() && !signal.contains("private-note"));
+        let requests = provider.asked.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request
+                    .messages
+                    .iter()
+                    .any(|message| message.text_content().contains(signal)))
+                .count(),
+            1,
+            "only the diagnosis writer needs the recorded failures"
+        );
+    }
+}
+
+#[tokio::test]
 async fn switching_off_diagnosis_keeps_history_even_for_a_loop() {
     let storage = Arc::new(MockStorage::new());
     let provider = Arc::new(SummarisingCapturingProvider::default());
