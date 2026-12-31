@@ -103,6 +103,13 @@ pub(super) struct Size {
     pub confirmed: bool,
 }
 
+impl Size {
+    /// Estimate a part of a request in the same units as its first count.
+    pub(super) fn scaled(&self, part: u64, whole: u64) -> u64 {
+        self.tokens.saturating_mul(part) / whole.max(1)
+    }
+}
+
 /// Measure the same tools, output rules, reasoning and media the model gets.
 /// A cheap upper bound avoids a network round trip for short requests.
 pub(super) async fn measure(

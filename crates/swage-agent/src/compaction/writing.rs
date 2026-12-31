@@ -12,6 +12,10 @@ use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, resolv
 use swage_protocol::client::context::SuccessionStage;
 use swage_storage::model::ConversationStretch;
 
+pub(super) fn text_allowance(window: u64) -> u64 {
+    (window / 12).clamp(1, 4096)
+}
+
 pub(super) struct Writer<'a> {
     agent: &'a Agent,
     model: Option<&'a str>,
@@ -106,7 +110,7 @@ impl<'a> Writer<'a> {
 
     fn request(&self, pieces: &[Piece], beside: Beside<'_>) -> CompletionRequest {
         let window = self.window();
-        let text = (window / 12).clamp(1, 4096) as u32;
+        let text = text_allowance(window as u64) as u32;
         // A model that can't be kept from thinking does it in the same reply
         // and would leave no room for the text.
         let thinking = match self.effort.control {

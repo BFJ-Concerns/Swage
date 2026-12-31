@@ -6564,6 +6564,184 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_opening_leaves_short_rounds_alone_until_there_is_room_to_gain() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(20)));
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(8192);
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(8192, None);
+        let writer = Arc::new(Notes::default());
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count twenty times", None);
+        // The opening alone exceeds the automatic threshold (5,243 tokens).
+        request
+            .assembled_context
+            .insert(0, ChatMessage::new(Role::System, " rule".repeat(5400)));
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(reply.response, "Finished.");
+        let sent = provider.requests();
+        assert_eq!(sent.len(), 21);
+        let early = swage_core::transcript_for_model_context(&sent[4].messages);
+        for i in 1..=4 {
+            assert!(early.contains(&format!("count-{i}")));
+        }
+        let calls = writer.0.lock().unwrap();
+        assert!(
+            calls.len() < 5,
+            "{} writing requests in twenty rounds",
+            calls.len()
+        );
+    }
+
+    struct InvoiceReader;
+
+    #[async_trait]
+    impl Tool for InvoiceReader {
+        fn name(&self) -> &str {
+            "invoice"
+        }
+        fn description(&self) -> &str {
+            "Reads a numbered invoice."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {"number": {"type": "integer"}},
+                "required": ["number"]
+            })
+        }
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let number = params["number"].as_u64().expect("an invoice number");
+            Ok(json!({
+                "terms": " clause".repeat(500),
+                "receipt": format!("invoice-{number:02}-paid")
+            }))
+        }
+    }
+
+    // Carry through the receipts each portion actually shows. Even one
+    // missing portion would leave the next request short of an invoice.
+    struct Receipts;
+
+    #[async_trait]
+    impl CompactionSummariser for Receipts {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let source = swage_core::transcript_for_model_context(&request.messages);
+            let mut notes = vec!["Checked".to_owned()];
+            if source.contains("previous deliveries") {
+                notes.push("previous deliveries".into());
+            }
+            for number in 1..=18 {
+                let receipt = format!("invoice-{number:02}-paid");
+                notes.extend(source.matches(&receipt).map(str::to_owned));
+            }
+            Ok(SummaryAnswer {
+                summary: Ok(notes.join(" ")),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
+        for (window, earlier) in [(Some(8192), false), (Some(8192), true), (None, false)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let mut batch = (1..=18)
+                .map(|number| StreamChunk::ToolUse {
+                    call_id: format!("read-{number}"),
+                    name: "invoice".into(),
+                    arguments: json!({"number":number}),
+                })
+                .collect::<Vec<_>>();
+            batch.push(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            });
+            let mut steps = vec![batch];
+            if window.is_none() {
+                steps.push(length_refusal());
+            }
+            steps.push(done());
+            let provider = Arc::new(StreamingProvider::new(steps));
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            config.compaction_threshold =
+                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None);
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(InvoiceReader) as Arc<dyn Tool>
+                ]))
+                .compaction_summariser(Arc::new(Receipts))
+                .build()
+                .unwrap();
+            let task = "Check all eighteen invoices.";
+            let mut request = test_request(topic.id, session.id, thread.id, task, None);
+            if earlier {
+                request.assembled_context.insert(
+                    0,
+                    ChatMessage::new(
+                        Role::Assistant,
+                        "I checked the previous deliveries. ".repeat(100),
+                    ),
+                );
+            }
+            let result = agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .unwrap();
+            assert_eq!(result.response, "Finished.");
+            assert_eq!(
+                storage
+                    .list_tool_calls_by_turn(result.turn_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                18
+            );
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            assert_eq!(history.len(), 1);
+            let sent = provider.requests();
+            assert_eq!(sent.len(), if window.is_some() { 2 } else { 3 });
+            let last = &sent.last().unwrap().messages;
+            let transcript = swage_core::transcript_for_model_context(last);
+            assert!(transcript.contains(task) && transcript.contains(&history[0].summary));
+            assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
+            if earlier {
+                assert!(transcript.contains("previous deliveries"));
+            }
+            for number in 1..=18 {
+                assert_eq!(
+                    transcript
+                        .matches(&format!("invoice-{number:02}-paid"))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn summaries_and_accounts_fit_the_selected_models_output_limit() {
         for (model, configured, limit) in [
             ("catalogue-limited", Some(500), 500),

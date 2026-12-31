@@ -295,7 +295,7 @@ impl Conversation {
             )
             .await
         };
-        let before = count(request).await?;
+        let first = count(request).await?;
         if matches!(
             config.compaction_threshold,
             CompactionThreshold::MessageCount(0)
@@ -304,8 +304,11 @@ impl Conversation {
                 "No room was allowed for the current request.".into(),
             ));
         }
-        let by_messages = matches!(config.compaction_threshold,CompactionThreshold::MessageCount(max) if request.messages.len()>max as usize);
-        let due = refused || by_messages || before.tokens > limit;
+        let by_messages = matches!(
+            config.compaction_threshold,
+            CompactionThreshold::MessageCount(max) if request.messages.len() > max as usize
+        );
+        let due = refused || by_messages || first.tokens > limit;
         let pending = !self.tried_account
             && self.stretches.last().is_some_and(|s| {
                 s.sequence > 1 && s.account.is_none() && s.turn_id != execution.turn_id
@@ -314,8 +317,6 @@ impl Conversation {
             return Ok(());
         }
         self.readable_thread = readable(agent, execution.thread_id);
-        let started = std::time::Instant::now();
-        let original = request.messages.clone();
         let estimate = |req: &CompletionRequest| {
             size::estimate(
                 req,
@@ -324,72 +325,157 @@ impl Conversation {
             )
         };
         let whole = estimate(request);
-        let mut cut = Cut::default();
-        if due {
-            restate(agent, &mut request.messages, self.current);
-            cut = self.cut(&request.messages, execution, agent).await?;
-            if cut.is_empty()
-                && !pending
-                && (self.opening.is_none() || (!refused && !exceeds_window(before.tokens)))
-            {
-                request.messages = original;
-                return if refused || exceeds_window(before.tokens) {
-                    Err(AgentError::ContextTooLong)
-                } else {
-                    Ok(())
-                };
+        // Keep the newest exchange whenever the rest of the conversation
+        // can make enough room. If even the measured result won't fit, the
+        // whole exchange can still go into a stretch before we send it.
+        let mut before = first.tokens;
+        let model = request.model.clone();
+        let mut include_latest = false;
+        loop {
+            let started = std::time::Instant::now();
+            let original = request.messages.clone();
+            let mut cut = Cut::default();
+            let must_shorten = refused || exceeds_window(before);
+            if due || include_latest {
+                restate(agent, &mut request.messages, self.current);
+                cut = self
+                    .cut(&request.messages, execution, agent, include_latest)
+                    .await?;
+                let removable = cut.tokens(request, agent);
+                let retained = first.scaled(whole.saturating_sub(removable), whole);
+                // Don't ask for a separate summary of earlier rounds when
+                // even removing them outright couldn't make this batch fit.
+                if cut.held_latest && (exceeds_window(retained) || (refused && cut.is_empty())) {
+                    request.messages = original;
+                    include_latest = true;
+                    continue;
+                }
+                // If the material that stays already crosses the token
+                // threshold, a few more tool results would pay for another
+                // summary and account every round. Wait for at least a
+                // summary's worth of work, unless we need the room now.
+                if !must_shorten
+                    && !by_messages
+                    && retained >= limit
+                    && removable < writing::text_allowance(config.planning_window()).min(limit)
+                {
+                    cut = Cut::default();
+                }
+                if cut.is_empty() && !pending && (self.opening.is_none() || !must_shorten) {
+                    request.messages = original;
+                    return if must_shorten {
+                        Err(AgentError::ContextTooLong)
+                    } else {
+                        Ok(())
+                    };
+                }
             }
+            let held_latest = cut.held_latest;
+            let reason = if refused {
+                "The provider refused the request because it was too long."
+            } else if by_messages {
+                "The conversation passed its message threshold."
+            } else {
+                "The request reached its token threshold."
+            };
+            let focus = self.focus.clone();
+            let wording = self
+                .wording(agent)
+                .await
+                .map_err(AgentError::RequiredStepFailed)?;
+            let mut work = Compaction {
+                writer: writing::Writer::new(agent, model.as_deref(), focus.as_deref(), wording),
+                events,
+                execution,
+                round,
+                reason,
+                allow_truncation: round == 1
+                    && !refused
+                    && !include_latest
+                    && self.stretches.is_empty(),
+                started,
+                settled: false,
+                record: CompactionRecord {
+                    element: "history".into(),
+                    requested_strategy: succession::THRESHOLD_STRATEGY.into(),
+                    actual_strategy: "none".into(),
+                    messages_removed: 0,
+                    tokens_before: before as usize,
+                    tokens_after: before as usize,
+                    source_message_range: None,
+                    budget: Some(limit as usize),
+                    failure_reason: None,
+                    focus: focus.clone(),
+                    wording: Some(wording.id.into()),
+                    diagnosis: None,
+                    calls: Vec::new(),
+                    duration_ms: None,
+                },
+            };
+            let failure = self
+                .apply_cut(
+                    agent,
+                    request,
+                    pending && !self.tried_account,
+                    cut,
+                    original,
+                    &mut work,
+                    |req| first.scaled(estimate(req), whole),
+                )
+                .await?;
+            let shortened = estimate(request);
+            let counted = count(request).await?;
+            // A count can be had for one request and not for the next. The
+            // first then says how far the estimate is out.
+            let after = if first.confirmed && !counted.confirmed {
+                first.scaled(shortened, whole)
+            } else {
+                counted.tokens
+            };
+            work.record.tokens_after = after as usize;
+            work.record.failure_reason.clone_from(&failure);
+            work.settled = true;
+            drop(work);
+            let shorter = if first.confirmed && counted.confirmed {
+                counted.tokens < first.tokens
+            } else {
+                shortened < whole
+            };
+            if exceeds_window(after) || (refused && !shorter) {
+                if held_latest && failure.is_none() {
+                    include_latest = true;
+                    before = after;
+                    continue;
+                }
+                return Err(
+                    failure.map_or(AgentError::ContextTooLong, AgentError::CompactionFailed)
+                );
+            }
+            return Ok(());
         }
-        let reason = if refused {
-            "The provider refused the request because it was too long."
-        } else if by_messages {
-            "The conversation passed its message threshold."
-        } else {
-            "The request reached its token threshold."
-        };
-        let focus = self.focus.clone();
-        let wording = self
-            .wording(agent)
-            .await
-            .map_err(AgentError::RequiredStepFailed)?;
-        let mut work = Compaction {
-            writer: writing::Writer::new(
-                agent,
-                request.model.as_deref(),
-                focus.as_deref(),
-                wording,
-            ),
-            events,
-            turn_id: execution.turn_id,
-            started,
-            settled: false,
-            record: CompactionRecord {
-                element: "history".into(),
-                requested_strategy: succession::THRESHOLD_STRATEGY.into(),
-                actual_strategy: "none".into(),
-                messages_removed: 0,
-                tokens_before: before.tokens as usize,
-                tokens_after: before.tokens as usize,
-                source_message_range: None,
-                budget: Some(limit as usize),
-                failure_reason: None,
-                focus: focus.clone(),
-                wording: Some(wording.id.into()),
-                diagnosis: None,
-                calls: Vec::new(),
-                duration_ms: None,
-            },
-        };
+    }
+
+    async fn apply_cut(
+        &mut self,
+        agent: &Agent,
+        request: &mut CompletionRequest,
+        pending: bool,
+        cut: Cut,
+        original: Vec<ChatMessage>,
+        work: &mut Compaction<'_>,
+        estimated_size: impl Fn(&CompletionRequest) -> u64,
+    ) -> Result<Option<String>, AgentError> {
+        let config = &agent.config;
+        let execution = work.execution;
         let mut failure = None;
         let mut gone = Vec::new();
-        // Whatever the counts are taken with, the two estimates are alike.
-        let expected = |shortened: u64| before.tokens * shortened / whole.max(1);
         let Cut {
             mut covered,
             stored,
             passing,
             carried,
             kept,
+            ..
         } = cut;
         let saves = !stored.is_empty();
         let supplied = !passing.is_empty();
@@ -417,11 +503,11 @@ impl Conversation {
                         thread_id: execution.thread_id,
                         sequence: self.stretches.len() + 1,
                         turn_id: execution.turn_id,
-                        round,
+                        round: work.round,
                         covered: std::mem::take(&mut covered),
                         summary: text,
                         account: None,
-                        reason: reason.into(),
+                        reason: work.reason.into(),
                     };
                     agent.storage.save_stretch(stretch.clone()).await?;
                     self.stretches.push(stretch);
@@ -448,9 +534,7 @@ impl Conversation {
         if failure.is_some()
             && !updated
             && matches!(config.compaction_threshold, CompactionThreshold::MessageCount(n) if kept >= n as usize)
-            && round == 1
-            && !refused
-            && self.stretches.is_empty()
+            && work.allow_truncation
         {
             gone = [stored, passing].concat();
             work.record.actual_strategy = "truncation".into();
@@ -470,7 +554,7 @@ impl Conversation {
             // Stop can end the turn while an account is written. What was
             // cut by then is already so.
             self.place_opening(&mut request.messages);
-            work.record.tokens_after = expected(estimate(request)) as usize;
+            work.record.tokens_after = estimated_size(request) as usize;
         }
         let mut synthesised = false;
         if updated && supplied && self.passing.len() > 1 {
@@ -547,15 +631,6 @@ impl Conversation {
                 Err(error) => return Err(error),
             }
         }
-        let shortened = estimate(request);
-        let counted = count(request).await?;
-        // A count can be had for one request and not for the next. The
-        // first then says how far the estimate is out.
-        let after = if before.confirmed && !counted.confirmed {
-            expected(shortened)
-        } else {
-            counted.tokens
-        };
         if removed > 0
             && let Some(dispatcher) = &agent.tool_dispatcher
         {
@@ -564,19 +639,7 @@ impl Conversation {
         if synthesised {
             work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
         }
-        work.record.tokens_after = after as usize;
-        work.record.failure_reason.clone_from(&failure);
-        work.settled = true;
-        drop(work);
-        let shorter = if before.confirmed && counted.confirmed {
-            counted.tokens < before.tokens
-        } else {
-            shortened < whole
-        };
-        if exceeds_window(after) || (refused && !shorter) {
-            return Err(failure.map_or(AgentError::ContextTooLong, AgentError::CompactionFailed));
-        }
-        Ok(())
+        Ok(failure)
     }
 
     async fn cut(
@@ -584,6 +647,7 @@ impl Conversation {
         messages: &[ChatMessage],
         execution: &TurnExecutionContext,
         agent: &Agent,
+        include_latest: bool,
     ) -> Result<Cut, AgentError> {
         let mut cut = Cut::default();
         let mut pinned = self.pinned.clone();
@@ -622,9 +686,10 @@ impl Conversation {
                 if first.role() != Role::System {
                     cut.kept.extend(range);
                 }
-            } else if range.start < last_request
-                || (Some(range.start) != latest && first.role() != Role::User)
+            } else if range.start >= last_request && Some(range.start) == latest && !include_latest
             {
+                cut.held_latest = true;
+            } else if range.start < last_request || first.role() != Role::User {
                 let recorded = stored.contains(&first.id())
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
@@ -643,6 +708,8 @@ impl Conversation {
 /// What a cut takes, by place in the messages it was made for.
 #[derive(Default)]
 struct Cut {
+    /// An exchange left whole that could still be summarised if necessary.
+    held_latest: bool,
     /// The records `stored` replays.
     covered: Vec<Uuid>,
     stored: Vec<usize>,
@@ -655,6 +722,25 @@ struct Cut {
 }
 
 impl Cut {
+    fn tokens(&self, request: &CompletionRequest, agent: &Agent) -> u64 {
+        use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+        let model = request
+            .model
+            .as_deref()
+            .unwrap_or_else(|| agent.provider.model_id());
+        let codec = TiktokenTokeniser::new(model)
+            .for_supplied_reasoning(agent.config.accepts_supplied_reasoning);
+        let priming = codec.count_messages(&[]);
+        self.stored
+            .iter()
+            .chain(&self.passing)
+            .map(|&index| {
+                let one = std::slice::from_ref(&request.messages[index]);
+                (codec.count_messages(one) - priming) as u64
+            })
+            .sum()
+    }
+
     fn is_empty(&self) -> bool {
         self.stored.is_empty() && self.passing.is_empty()
     }
@@ -667,7 +753,10 @@ struct Compaction<'a> {
     writer: writing::Writer<'a>,
     record: CompactionRecord,
     events: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-    turn_id: Uuid,
+    execution: &'a TurnExecutionContext,
+    round: usize,
+    reason: &'static str,
+    allow_truncation: bool,
     started: std::time::Instant,
     settled: bool,
 }
@@ -681,7 +770,7 @@ impl Drop for Compaction<'_> {
             record.failure_reason = Some("The turn ended before this was finished.".into());
         }
         let _ = self.events.send(AgentEvent::CompactionApplied {
-            turn_id: self.turn_id,
+            turn_id: self.execution.turn_id,
             record,
         });
     }

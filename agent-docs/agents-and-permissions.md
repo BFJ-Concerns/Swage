@@ -2561,15 +2561,20 @@ Swage uses the estimate to decide when to compact and lets the provider
 decide whether the remaining request fits.
 
 When the request passes the threshold, Swage saves a summary of the
-work since the last cut. The first summary opens the conversation after
+work since the last cut. If what has to stay already fills the token
+threshold, Swage waits for a summary’s worth of work to accumulate,
+unless the request needs shortening now.
+
+The first summary opens the conversation after
 the standing instructions. From the second cut onwards an account drawn
 from the individual summaries takes its place. A summary holds the
 details of its own stretch and is never rewritten. The account is short:
 where the work stands now, and the person's rules and decisions with
 their reasons. The agent is told which of the two it has been given, and
 an agent with the `conversation` tool is told to look up what it leaves
-out. The current request,
-corrections and the latest tool exchange stay together. Changes to the
+out. The current request and corrections stay in full. Swage keeps the
+latest tool calls and results together, summarising that exchange too
+if the request would otherwise be too long. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
