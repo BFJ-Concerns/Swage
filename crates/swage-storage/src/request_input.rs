@@ -1,4 +1,5 @@
-//! Where an arrival first reached the model during a turn.
+//! Where an arrival reached the model, or was handed to a program that
+//! cannot confirm which request read it.
 //!
 //! Keep the offer with its source row until there is evidence for that
 //! particular item in that request. Commit the first receipt with the
@@ -68,6 +69,12 @@ pub struct InputReceipt {
 pub enum ReceivedBy {
     Attempt {
         id: String,
+    },
+    /// The program took responsibility for the prompt. It can already
+    /// have acted on it but cannot identify which model request saw it.
+    SentToProgram {
+        program: String,
+        after_call_position: Option<i32>,
     },
     /// A generic provider answered this round without reporting attempts.
     Generic,
