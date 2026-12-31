@@ -553,6 +553,32 @@ async fn a_message_sent_in_place_of_an_answer_reaches_the_agent_that_waits() {
     assert!(last(&requests[1]).contains("Paint the old one"));
 }
 
+/// The agent waited for this question after it was shown it, and the person's
+/// message ended that wait. So it says again what becomes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_a_message_let_go_is_shown_again_as_the_agent_finishes() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", false),
+        says("The shelf is up."),
+        calls("measure", json!({})),
+        calls(TOOL, json!({"change": [{"id": "q1", "wait": true}]})),
+        says(" Painted."),
+        calls(TOOL, json!({"change": [{"id": "q1", "wait": true}]})),
+        says(""),
+    ])
+    .await;
+    talk.measured.notify_one();
+    talk.send("Build the shelf").await;
+    talk.comes_to("the wait", async || {
+        talk.first_question().await.waiting.then_some(())
+    })
+    .await;
+    talk.send("Paint the old one").await;
+    assert_eq!(talk.replies(1).await, ["The shelf is up. Painted."]);
+    let question = talk.first_question().await;
+    assert!(question.waiting && question.progress == QuestionProgress::Open);
+}
+
 /// What the person writes to another agent of the conversation is no word to
 /// the one that asked.
 #[tokio::test(flavor = "multi_thread")]

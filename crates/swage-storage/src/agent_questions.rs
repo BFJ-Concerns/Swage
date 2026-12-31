@@ -442,6 +442,10 @@ impl AskingTurn {
                             continue;
                         }
                         row.leave_wait();
+                        // The message can change what the agent decided when
+                        // it was shown this, so it is shown again.
+                        row.reviewed_at = None;
+                        row.worked_on = false;
                     }
                     changed.push(row);
                 }
