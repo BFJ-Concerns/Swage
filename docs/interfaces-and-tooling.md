@@ -3826,8 +3826,8 @@ its name:
   3.75 MiB, as many a phone or camera takes, or longer than 8000 pixels, is
   more than some providers take, so a smaller copy is returned in its place,
   at most 1568 pixels long and the right way up, and the text gives both
-  sizes. Your file stays as it is. One that can't be made smaller, because it
-  is damaged or over 256 MiB, is described and not shown.
+  sizes. Your file stays as it is. One that is damaged or over 256 MiB is
+  described and not shown.
 - A PDF of at most 256 MiB is returned as the text of its pages, each under a
   line with its number, and read on like any long text. `page` and
   `page_count` choose the pages. `as_pictures` returns them as pictures
@@ -3836,6 +3836,10 @@ its name:
   a result has no more than that. Pages that hold no text, as in a scan, come
   as pictures without being asked for, and `pages_without_text` lists those
   met among pages that do. A PDF that needs a password isn't opened.
+- `part` looks closer at part of a picture, or of one page of a PDF, for small
+  print that is lost in the whole. It takes `left`, `top`, `right` and
+  `bottom` in percent of the whole, and the part comes as sharp as the file
+  has it, up to 1568 pixels long.
 
 Any other binary file is refused.
 
@@ -4001,7 +4005,9 @@ service for a later page. `max_results` limits the number shown from that
 page and defaults to ten. `url_fetch` opens a page on this machine or a private
 network where the conversation may have that site (see
 [When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
-and never Swage's own address.
+and never Swage's own address. It reads a PDF or a picture at an address as
+`file_read` reads one in a file, and takes the same `page`, `page_count`,
+`as_pictures` and `part`.
 
 **Reading by reference** — `reference_read` takes a [document name](#hosted-documentation),
 an active material's ID or a finished tool result's `full_result_ref` as
@@ -4046,10 +4052,11 @@ of a document, reference material or stored tool result.
 The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. A long command's output is saved, and carrying on reads the
-saved copy. Web searches and pages are requested again, so results may shift
-if the source changes. An HTML page has no next
-page: the result gives the path of the saved raw body, and where the page
-was longer than the part shown, a `raw_body_follow_up` call that reads it.
+saved copy. So does carrying on with a web search or a fetched page: the
+rest is of the same answer, and nothing is requested twice. Only an agent
+that has no tool to read the saved copy with makes the request again, and
+what it gets may have changed. Of an HTML page over 8 MiB the first 8 MiB
+are made readable, and a `raw_body_follow_up` call reads its source.
 Python saves a long printout, as the bytes the program wrote, and offers a
 call for the rest when it is text. A saved stream's next call reads
 from the end of the opening text shown. Swage offers a file read or an
@@ -4090,8 +4097,11 @@ snapshot as `snapshot.txt` only when the snapshot it returns was cut down;
 otherwise the snapshot is inline and no snapshot file is written, though a
 click, selection or scroll can still save a screenshot. `url_fetch` keeps
 every body it fetches whole, whatever its size — `raw-body.html` for HTML,
-`raw-body.txt` for other text — and reports the file even when the body fits
-inline.
+`raw-body.txt` for other text, `raw-body.pdf` for a PDF and the picture's own
+ending for a picture — and reports the file even when the body fits inline.
+Where the text of a page or a search is longer than the result, all of it is
+saved too, as `page-text.txt` or `search-results.txt`, named by
+`text_artifact_path`.
 
 The tool result reports the full path to an artefact in managed scratch.
 `file_read` can open text artefacts and screenshots directly. A screenshot

@@ -79,9 +79,9 @@ def _make_python_execute_module(connection, reader, request_id):
     module.shell = lambda command, timeout_secs=None, *, needs=None: call(
         "shell", command=command, timeout_secs=timeout_secs, needs=needs
     )
-    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None, justification=None: call(
+    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None, page=None, page_count=None, as_pictures=None, part=None, justification=None: call(
         "file_read", justification=justification, path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
-        max_output_bytes=max_output_bytes
+        max_output_bytes=max_output_bytes, page=page, page_count=page_count, as_pictures=as_pictures, part=part
     )
     module.write_file = lambda path, content, *, append=None, justification=None: call(
         "file_write", justification=justification, path=path, content=content, append=append
@@ -91,9 +91,10 @@ def _make_python_execute_module(connection, reader, request_id):
         "web_search", query=query, max_results=max_results, page=page,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs, offset_bytes=offset_bytes
     )
-    module.fetch_url = lambda url, *, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
+    module.fetch_url = lambda url, *, offset_bytes=None, max_output_bytes=None, timeout_secs=None, page=None, page_count=None, as_pictures=None, part=None: call(
         "url_fetch", url=url, offset_bytes=offset_bytes,
-        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
+        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs,
+        page=page, page_count=page_count, as_pictures=as_pictures, part=part
     )
     return module
 

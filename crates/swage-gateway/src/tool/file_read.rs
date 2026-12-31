@@ -9,7 +9,7 @@ use super::call_limits;
 use super::cut_edges::{AROUND, TextCut, note_cut};
 use super::output_window::optional_offset_bytes;
 use super::pdf::{self, Document, Unopened};
-use super::picture;
+use super::picture::{self, Part};
 use super::reading_definitions as wording;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -121,6 +121,7 @@ impl Tool for FileReadTool {
                     "type": "boolean",
                     "description": "In a PDF, true returns the pages as pictures in place of their text: for a layout, table, formula, chart, figure, form or handwriting, which the text loses or carries out of place. Omit for text."
                 },
+                "part": wording::part_schema(),
                 "justification": {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
@@ -136,7 +137,7 @@ impl Tool for FileReadTool {
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         call_limits::page_size(params, self.name(), self.max_output_bytes)?;
-        ReadSelection::parse(params).map(|_| ())
+        ReadSelection::parse(self.name(), params).map(|_| ())
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -147,11 +148,7 @@ impl Tool for FileReadTool {
                 message: "Missing required argument: path".to_owned(),
             })?
             .to_string();
-        let mut selection = ReadSelection::parse(&params)?;
-        // A model that is sent none still has the pages where they are saved.
-        if let Some(carried) = ctx.result_images_carried().filter(|&count| count > 0) {
-            selection.most_pictures = carried.min(MOST_PAGES_DRAWN);
-        }
+        let selection = ReadSelection::for_call(self.name(), &params, ctx)?;
 
         let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
             location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, false)
@@ -185,7 +182,12 @@ impl Tool for FileReadTool {
                 .len();
             // Window validation follows file inspection, so a bad offset
             // discovered here was rejected after the tool ran.
-            let mut result = read_opened(file, len, &path_str, selection, max_bytes)?;
+            let source = Source {
+                tool: "file_read",
+                path: &path_str,
+                name: &path_str,
+            };
+            let mut result = read_opened(file, len, &source, selection, max_bytes)?;
             if let Some(size) = requested_size
                 && let Some(follow) = result.get_mut("follow_up")
             {
@@ -201,22 +203,40 @@ impl Tool for FileReadTool {
     }
 }
 
+/// What part of a file a call asks for.
 #[derive(Default)]
-struct ReadSelection {
+pub(super) struct ReadSelection {
     offset: usize,
     start_line: Option<usize>,
     line_count: Option<usize>,
     page: Option<usize>,
     page_count: Option<usize>,
     as_pictures: bool,
+    /// The part of a picture or of one page to look at.
+    part: Option<Part>,
     /// The most pages returned as pictures at once.
     most_pictures: usize,
 }
 
 impl ReadSelection {
-    fn parse(params: &Value) -> Result<Self, ToolError> {
+    /// The selection `params` make, with no more pictures than the turn's
+    /// model is sent.
+    pub(super) fn for_call(
+        tool: &str,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Self, ToolError> {
+        let mut selection = Self::parse(tool, params)?;
+        // A model that is sent none still has the pages where they are saved.
+        if let Some(carried) = ctx.result_images_carried().filter(|&count| count > 0) {
+            selection.most_pictures = carried.min(MOST_PAGES_DRAWN);
+        }
+        Ok(selection)
+    }
+
+    pub(super) fn parse(tool: &str, params: &Value) -> Result<Self, ToolError> {
         let invalid = |message: String| ToolError::InvalidParameters {
-            name: "file_read".into(),
+            name: tool.into(),
             message,
         };
         let positive = |name: &str| {
@@ -241,15 +261,35 @@ impl ReadSelection {
                 .as_bool()
                 .ok_or_else(|| invalid("as_pictures must be true or false".into()))?,
         };
+        let part = match params.get("part") {
+            None | Some(Value::Null) => None,
+            Some(value) => Part::parse(value).map_err(invalid)?,
+        };
+        let page_count = positive("page_count")?;
+        if part.is_some() && page_count.is_some_and(|count| count > 1) {
+            return Err(invalid(
+                "part is of one page: leave out page_count, and give the page in `page`".into(),
+            ));
+        }
         Ok(Self {
-            offset: optional_offset_bytes(params, "file_read")?,
+            offset: optional_offset_bytes(params, tool)?,
             start_line,
             line_count: positive("line_count")?,
             page: positive("page")?,
-            page_count: positive("page_count")?,
+            page_count,
             as_pictures,
+            part,
             most_pictures: MOST_PAGES_DRAWN,
         })
+    }
+
+    pub(super) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Whether only a picture or a PDF has what is asked for.
+    pub(super) fn is_of_pages(&self) -> bool {
+        self.as_pictures || self.part.is_some() || self.page.is_some_and(|page| page > 1)
     }
 
     /// Whether `text`, the beginning of what is read, already holds all that
@@ -266,40 +306,70 @@ impl ReadSelection {
     }
 }
 
-fn read_failed(message: impl std::fmt::Display) -> ToolError {
-    ToolError::ExecutionFailed {
-        name: "file_read".into(),
-        message: message.to_string(),
-    }
-    .after_execution()
+/// A file a call has opened, by the names its result uses for it.
+pub(super) struct Source<'a> {
+    /// The tool that opened it.
+    pub tool: &'a str,
+    /// Where `file_read` finds it, for the call that reads on.
+    pub path: &'a str,
+    /// What the text calls it.
+    pub name: &'a str,
 }
 
-/// A call whose arguments do not suit what the file turned out to be. The
-/// model is told to correct them, so a file that no arguments open is a
-/// [`read_failed`].
-fn refused_after_reading(message: String) -> ToolError {
-    ToolError::InvalidParameters {
-        name: "file_read".into(),
-        message,
+impl Source<'_> {
+    fn failed(&self, message: impl std::fmt::Display) -> ToolError {
+        ToolError::ExecutionFailed {
+            name: self.tool.into(),
+            message: message.to_string(),
+        }
+        .after_execution()
     }
-    .after_execution()
+
+    /// A call whose arguments do not suit what the file turned out to be. The
+    /// model is told to correct them, so a file that no arguments open is
+    /// [`failed`](Self::failed).
+    pub(super) fn refused(&self, message: String) -> ToolError {
+        ToolError::InvalidParameters {
+            name: self.tool.into(),
+            message,
+        }
+        .after_execution()
+    }
+
+    /// The last part of its name, for a refusal that goes on to say what can
+    /// still be read: a model is given only so much of an error, and a long
+    /// path would take the room of its end.
+    pub(super) fn short_name(&self) -> &str {
+        std::path::Path::new(self.name)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or(self.name)
+    }
 }
 
-/// The last part of `path`, for a refusal that goes on to say what can still
-/// be read: a model is given only so much of an error, and a long path would
-/// take the room of its end.
-fn file_name(path: &str) -> &str {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or(path)
+/// A file that is looked at, or read a page at a time.
+pub(super) enum Pages {
+    Picture(swage_core::ImageKind),
+    Pdf,
+}
+
+/// What a file that opens with `opening` is, where it is one of these.
+pub(super) fn pages_in(opening: &[u8]) -> Option<Pages> {
+    // Text can begin with the letters a GIF or a WebP does, but not with the
+    // first byte of a JPEG or a PNG.
+    let could_be_text = opening.first().is_some_and(u8::is_ascii) && !opening.contains(&0);
+    // Before a PDF, whose mark can stand in a picture's own comment.
+    if !could_be_text && let Some(kind) = sniff_image(opening) {
+        return Some(Pages::Picture(kind));
+    }
+    pdf::is_pdf(opening).then_some(Pages::Pdf)
 }
 
 /// Read an opened file as what its first bytes say it is.
-fn read_opened(
+pub(super) fn read_opened(
     mut file: std::fs::File,
     total_bytes: u64,
-    path: &str,
+    source: &Source<'_>,
     selection: ReadSelection,
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
@@ -309,30 +379,27 @@ fn read_opened(
     file.by_ref()
         .take(OPENING_BYTES)
         .read_to_end(&mut opening)
-        .map_err(read_failed)?;
-    file.rewind().map_err(read_failed)?;
-    // Text can begin with the letters a GIF or a WebP does, but not with the
-    // first byte of a JPEG or a PNG.
-    let could_be_text = opening.first().is_some_and(u8::is_ascii) && !opening.contains(&0);
-    // Before a PDF, whose mark can stand in a picture's own comment.
-    if !could_be_text && sniff_image(&opening).is_some() {
-        return read_picture(file, total_bytes, path);
+        .map_err(|error| source.failed(error))?;
+    file.rewind().map_err(|error| source.failed(error))?;
+    match pages_in(&opening) {
+        Some(Pages::Picture(_)) => {
+            return read_picture(file, total_bytes, source, selection.part);
+        }
+        Some(Pages::Pdf) => return read_pdf(file, total_bytes, source, selection, max_bytes),
+        None => {}
     }
-    if pdf::is_pdf(&opening) {
-        return read_pdf(file, total_bytes, path, selection, max_bytes);
+    if selection.is_of_pages() {
+        let sample = read_text_sample(&mut file).map_err(|error| source.failed(error))?;
+        return Err(match sample {
+            Some(_) => source.refused(wording::has_no_pages(source.short_name())),
+            None => source.failed(binary_refusal(total_bytes)),
+        });
     }
-    if selection.as_pictures || selection.page.is_some_and(|page| page > 1) {
-        let refusal = match read_text_sample(&mut file).map_err(read_failed)? {
-            Some(_) => wording::has_no_pages(file_name(path)),
-            None => return Err(read_failed(binary_refusal(total_bytes))),
-        };
-        return Err(refused_after_reading(refusal));
-    }
-    read_window(file, total_bytes, path, selection, max_bytes)
+    read_window(file, total_bytes, source, selection, max_bytes)
 }
 
 /// How much of a file tells a picture or a PDF from anything else.
-const OPENING_BYTES: u64 = 1024;
+pub(super) const OPENING_BYTES: u64 = 1024;
 
 fn binary_refusal(total_bytes: u64) -> String {
     format!(
@@ -343,7 +410,12 @@ fn binary_refusal(total_bytes: u64) -> String {
 
 /// The picture as the result's image, with what it is as the text. One too
 /// large to be sent to a model is returned as a smaller copy.
-fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Value, ToolError> {
+fn read_picture(
+    file: std::fs::File,
+    total_bytes: u64,
+    source: &Source<'_>,
+    part: Option<Part>,
+) -> Result<Value, ToolError> {
     use std::io::Read;
 
     // Of one too large to copy, only what says how large it is.
@@ -355,14 +427,28 @@ fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Val
     let mut bytes = Vec::new();
     file.take(wanted)
         .read_to_end(&mut bytes)
-        .map_err(read_failed)?;
+        .map_err(|error| source.failed(error))?;
     let size = total_bytes.max(bytes.len() as u64);
     let Some(kind) = sniff_image(&bytes) else {
-        return Err(read_failed(format!("{path} changed while it was read")));
+        return Err(source.failed(format!("{} changed while it was read", source.name)));
     };
-    let mut told = wording::picture_read(path, &kind, size);
+    let mut told = wording::picture_read(source.name, &kind, size);
     let whole = bytes.len() as u64 == size;
-    let shown = if whole && picture::can_be_sent(&bytes, &kind) {
+    let shown = if let Some(part) = part.filter(|_| whole) {
+        let cut = picture::cut_out(&bytes, &part);
+        told += &match &cut {
+            Some(cut) => wording::picture_part_shown(cut.whole, cut.at, cut.size, cut.shown),
+            None if picture::is_damaged(&bytes) => wording::PICTURE_DAMAGED.to_owned(),
+            None => wording::PICTURE_PART_NOT_SHOWN.to_owned(),
+        };
+        cut.map(|cut| cut.bytes)
+    } else if whole && picture::can_be_sent(&bytes, &kind) && picture::is_damaged(&bytes) {
+        told += wording::PICTURE_DAMAGED;
+        None
+    } else if whole && picture::can_be_sent(&bytes, &kind) {
+        if picture::is_read_smaller(&kind) {
+            told += wording::PICTURE_MAY_BE_READ_SMALLER;
+        }
         Some(bytes)
     } else {
         let copy = whole.then(|| picture::smaller_copy(&bytes)).flatten();
@@ -394,7 +480,7 @@ fn image_entry(bytes: &[u8]) -> Option<Value> {
 fn read_pdf(
     file: std::fs::File,
     total_bytes: u64,
-    path: &str,
+    source: &Source<'_>,
     selection: ReadSelection,
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
@@ -403,39 +489,39 @@ fn read_pdf(
     let mut bytes = Vec::new();
     file.take(pdf::MOST_PDF_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(read_failed)?;
+        .map_err(|error| source.failed(error))?;
     let size = bytes.len() as u64;
     if size > pdf::MOST_PDF_BYTES {
-        return Err(read_failed(wording::pdf_too_large(
-            file_name(path),
+        return Err(source.failed(wording::pdf_too_large(
+            source.short_name(),
             total_bytes.max(size),
             pdf::MOST_PDF_BYTES,
         )));
     }
-    pdf::apart(|| read_pages(bytes, path, selection, max_bytes))
-        .unwrap_or_else(|| Err(read_failed(wording::pdf_unreadable(file_name(path)))))
+    pdf::apart(|| read_pages(bytes, source, selection, max_bytes))
+        .unwrap_or_else(|| Err(source.failed(wording::pdf_unreadable(source.short_name()))))
 }
 
 fn read_pages(
     bytes: Vec<u8>,
-    path: &str,
+    source: &Source<'_>,
     selection: ReadSelection,
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     let document = Document::open(bytes).map_err(|why| {
-        read_failed(match why {
-            Unopened::Locked => wording::pdf_locked(file_name(path)),
-            Unopened::Unreadable => wording::pdf_unreadable(file_name(path)),
+        source.failed(match why {
+            Unopened::Locked => wording::pdf_locked(source.short_name()),
+            Unopened::Unreadable => wording::pdf_unreadable(source.short_name()),
         })
     })?;
     let pages = document.page_count();
     let first = selection.page.unwrap_or(1);
     if pages == 0 {
-        return Err(read_failed(wording::pdf_unreadable(file_name(path))));
+        return Err(source.failed(wording::pdf_unreadable(source.short_name())));
     }
     if first > pages {
-        return Err(refused_after_reading(wording::pdf_has_no_such_page(
-            file_name(path),
+        return Err(source.refused(wording::pdf_has_no_such_page(
+            source.short_name(),
             first,
             pages,
         )));
@@ -449,11 +535,14 @@ fn read_pages(
         most_pictures: selection.most_pictures,
         of: pages,
     };
-    if selection.as_pictures {
-        return pages_drawn(&document, path, &asked, false);
+    if let Some(part) = selection.part {
+        return page_part_drawn(&document, source, &asked, part);
     }
-    match pages_as_text(&document, path, &asked, selection, max_bytes)? {
-        PagesRead::NoText => pages_drawn(&document, path, &asked, true),
+    if selection.as_pictures {
+        return pages_drawn(&document, source, &asked, false);
+    }
+    match pages_as_text(&document, source, &asked, selection, max_bytes)? {
+        PagesRead::NoText => pages_drawn(&document, source, &asked, true),
         PagesRead::Text(result) => Ok(result),
     }
 }
@@ -481,7 +570,7 @@ enum PagesRead {
 /// that reading on opens no page already read.
 fn pages_as_text(
     document: &Document,
-    path: &str,
+    source: &Source<'_>,
     asked: &PagesAsked,
     selection: ReadSelection,
     max_bytes: usize,
@@ -523,7 +612,7 @@ fn pages_as_text(
         std::io::Cursor::new(text.into_bytes()),
         // Not known until every page has been read.
         if whole { length as u64 } else { 0 },
-        path,
+        source,
         selection,
         max_bytes,
     )?;
@@ -567,10 +656,46 @@ fn pages_as_text(
 /// states. A turn whose model is sent fewer images is shown fewer.
 const MOST_PAGES_DRAWN: usize = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
 
+/// Part of the first page asked for, as a picture.
+fn page_part_drawn(
+    document: &Document,
+    source: &Source<'_>,
+    asked: &PagesAsked,
+    part: Part,
+) -> Result<Value, ToolError> {
+    let drawn = document.pictures(asked.first, Some(part)).next();
+    let mut image = sendable(drawn, source)?;
+    image["page"] = json!(asked.first);
+    Ok(json!({
+        "output": wording::pdf_page_part_drawn(asked.first, asked.of),
+        "total_pages": asked.of,
+        (RESULT_IMAGES_FIELD): [image],
+    }))
+}
+
+/// A drawn page as an image every provider takes.
+fn sendable(
+    drawn: Option<Result<Vec<u8>, String>>,
+    source: &Source<'_>,
+) -> Result<Value, ToolError> {
+    let unreadable = || source.failed(wording::pdf_unreadable(source.short_name()));
+    let mut picture = drawn.ok_or_else(unreadable)?.map_err(|error| {
+        tracing::debug!(%error, "a page of a PDF could not be drawn");
+        unreadable()
+    })?;
+    // A page that is one photograph hardly compresses as it is drawn.
+    if sniff_image(&picture).is_none_or(|kind| !picture::can_be_sent(&picture, &kind)) {
+        picture = picture::smaller_copy(&picture)
+            .ok_or_else(unreadable)?
+            .bytes;
+    }
+    image_entry(&picture).ok_or_else(unreadable)
+}
+
 /// The pages as pictures, one where the call does not say how many.
 fn pages_drawn(
     document: &Document,
-    path: &str,
+    source: &Source<'_>,
     asked: &PagesAsked,
     no_text: bool,
 ) -> Result<Value, ToolError> {
@@ -581,33 +706,21 @@ fn pages_drawn(
     };
     let mut images = Vec::new();
     let mut bytes = 0;
-    for picture in document
-        .pictures(asked.first)
+    for drawn in document
+        .pictures(asked.first, None)
         .take(wanted.min(asked.most_pictures))
     {
-        let unreadable = || read_failed(wording::pdf_unreadable(file_name(path)));
-        let mut picture = picture.map_err(|error| {
-            tracing::debug!(%error, "a page of a PDF could not be drawn");
-            unreadable()
-        })?;
-        // A page that is one photograph hardly compresses as it is drawn.
-        if sniff_image(&picture).is_none_or(|kind| !picture::can_be_sent(&picture, &kind)) {
-            picture = picture::smaller_copy(&picture)
-                .ok_or_else(unreadable)?
-                .bytes;
-        }
-        bytes += picture.len() as u64;
+        let mut image = sendable(Some(drawn), source)?;
+        // In base64, which takes four bytes for three.
+        bytes += image["data"].as_str().map_or(0, str::len) as u64 / 4 * 3;
         // One result has to pass between two machines in one message.
         if !images.is_empty() && bytes > MOST_RESULT_IMAGE_BYTES {
             break;
         }
         // Which page a saved copy shows, for a model that is sent some of
         // the pictures and reads the paths of the rest.
-        let page = asked.first + images.len();
-        images.extend(image_entry(&picture).map(|mut entry| {
-            entry["page"] = json!(page);
-            entry
-        }));
+        image["page"] = json!(asked.first + images.len());
+        images.push(image);
     }
     let shown = asked.first + images.len() - 1;
     let mut result = json!({
@@ -616,7 +729,7 @@ fn pages_drawn(
         (RESULT_IMAGES_FIELD): images,
     });
     if shown < asked.last {
-        let mut arguments = json!({"path": path, "page": shown + 1, "as_pictures": true});
+        let mut arguments = json!({"path": source.path, "page": shown + 1, "as_pictures": true});
         if asked.counted {
             arguments["page_count"] = json!(asked.last - shown);
             result["truncated"] = json!(true);
@@ -627,15 +740,15 @@ fn pages_drawn(
 }
 
 fn read_window(
-    mut source: impl std::io::Read + std::io::Seek,
+    mut file: impl std::io::Read + std::io::Seek,
     total_bytes: u64,
-    path: &str,
+    source: &Source<'_>,
     selection: ReadSelection,
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
-    let Some(sample) = read_text_sample(&mut source).map_err(read_failed)? else {
-        return Err(read_failed(binary_refusal(total_bytes)));
+    let Some(sample) = read_text_sample(&mut file).map_err(|error| source.failed(error))? else {
+        return Err(source.failed(binary_refusal(total_bytes)));
     };
     let known_total = if total_bytes == 0 && !sample.is_empty() {
         None
@@ -645,43 +758,47 @@ fn read_window(
     let mut offset = selection.offset;
     if let Some(line) = selection.start_line.filter(|&line| line > 1) {
         use std::io::{BufRead, BufReader};
-        source.seek(SeekFrom::Start(0)).map_err(read_failed)?;
-        let mut reader = BufReader::new(&mut source);
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| source.failed(error))?;
+        let mut reader = BufReader::new(&mut file);
         for _ in 1..line {
-            let skipped = reader.skip_until(b'\n').map_err(read_failed)?;
+            let skipped = reader
+                .skip_until(b'\n')
+                .map_err(|error| source.failed(error))?;
             if skipped == 0 {
                 break;
             }
             offset += skipped;
         }
-        if reader.fill_buf().map_err(read_failed)?.is_empty() {
-            return Err(refused_after_reading(format!(
-                "start_line {line} is beyond the end of {path}"
+        if reader
+            .fill_buf()
+            .map_err(|error| source.failed(error))?
+            .is_empty()
+        {
+            return Err(source.refused(format!(
+                "start_line {line} is beyond the end of {}",
+                source.name
             )));
         }
     }
     if known_total.is_some_and(|total| offset as u64 > total) {
-        return Err(refused_after_reading(
-            "offset_bytes must be within the file".into(),
-        ));
+        return Err(source.refused("offset_bytes must be within the file".into()));
     }
     let before = offset.min(AROUND);
-    source
-        .seek(SeekFrom::Start((offset - before) as u64))
-        .map_err(read_failed)?;
+    file.seek(SeekFrom::Start((offset - before) as u64))
+        .map_err(|error| source.failed(error))?;
     let mut around = Vec::with_capacity(before + max_bytes.min(8192));
     let wanted = window_size(max_bytes, before);
-    source
-        .take(wanted as u64)
+    file.take(wanted as u64)
         .read_to_end(&mut around)
-        .map_err(read_failed)?;
+        .map_err(|error| source.failed(error))?;
     Ok(page(
         Window {
             bytes: &around,
             goes_on: around.len() == wanted,
             stdout: false,
         },
-        path,
+        source.path,
         offset,
         max_bytes,
         selection.line_count,
@@ -1059,6 +1176,153 @@ mod tests {
         );
     }
 
+    fn first_image(result: &Value) -> image::RgbImage {
+        let data = result["images"][0]["data"].as_str().unwrap();
+        image::load_from_memory(&BASE64.decode(data).unwrap())
+            .unwrap()
+            .into_rgb8()
+    }
+
+    /// What the smaller copy of a large picture loses is there in a part of it.
+    #[tokio::test]
+    async fn a_part_of_a_large_picture_comes_as_sharp_as_the_file_has_it() {
+        let dir = TempDir::new().unwrap();
+        // Lines one pixel wide, which no smaller copy can hold.
+        let line = |x: u32| image::Rgb([if x.is_multiple_of(2) { 0 } else { 255 }; 3]);
+        image::RgbImage::from_fn(9000, 1000, |x, _| line(x))
+            .save(dir.path().join("plan.png"))
+            .unwrap();
+        let look = async |part: Value| {
+            tool(&dir)
+                .execute(json!({"path": "plan.png", "part": part}), &ctx(&dir))
+                .await
+        };
+
+        let whole = first_image(&look(Value::Null).await.unwrap());
+        assert!(whole.width() < 9000);
+        let part = look(json!({"left": 50, "top": 20, "right": 60, "bottom": 70}))
+            .await
+            .unwrap();
+        let shown = first_image(&part);
+        assert_eq!(shown.dimensions(), (900, 500));
+        assert!((0..900).all(|x| *shown.get_pixel(x, 250) == line(4500 + x)));
+        // Where it is in the original, in the original's own pixels.
+        let told = part["output"].as_str().unwrap();
+        for number in ["9000", "4500", "200", "900", "500"] {
+            assert!(told.contains(number), "{number}: {told}");
+        }
+
+        // One still too large is made smaller, and the size it has is told.
+        let wide = look(json!({"left": 0, "top": 0, "right": 50, "bottom": 100}))
+            .await
+            .unwrap();
+        let shown = first_image(&wide);
+        assert!(shown.width() < 4500 && shown.width() > shown.height());
+        let told = wide["output"].as_str().unwrap();
+        assert!(told.contains(&shown.width().to_string()), "{told}");
+
+        for wrong in [
+            json!({"left": 60, "top": 0, "right": 50, "bottom": 100}),
+            json!({"left": 0, "top": 0, "right": 101, "bottom": 100}),
+            json!({"left": 0, "top": 0, "right": 50}),
+        ] {
+            assert!(look(wrong).await.is_err());
+        }
+    }
+
+    /// Where a page's small print is too small in the whole page, the part of
+    /// the page it stands in is drawn larger.
+    #[tokio::test]
+    async fn a_part_of_a_pdf_page_is_drawn_larger() {
+        use crate::tool::pdf::tests::BLUE_SQUARE;
+
+        let dir = TempDir::new().unwrap();
+        // The square is from 100 to 500 of the page's 612 points across, and
+        // from 292 to 692 of its 792 down.
+        write_pdf(&dir, &["", BLUE_SQUARE]);
+        let look = async |left: u32, top: u32, right: u32, bottom: u32| {
+            let part = json!({"left": left, "top": top, "right": right, "bottom": bottom});
+            let result = tool(&dir)
+                .execute(
+                    json!({"path": "report.pdf", "page": 2, "part": part}),
+                    &ctx(&dir),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["images"][0]["page"], 2);
+            first_image(&result)
+        };
+        let (white, blue) = (image::Rgb([255; 3]), image::Rgb([0, 0, 255]));
+        assert!(
+            look(20, 40, 80, 85)
+                .await
+                .pixels()
+                .all(|pixel| *pixel == blue)
+        );
+        assert!(
+            look(0, 0, 100, 36)
+                .await
+                .pixels()
+                .all(|pixel| *pixel == white)
+        );
+
+        // A tenth of the page has as many pixels as the whole does.
+        let corner = look(12, 32, 22, 42).await;
+        assert!(corner.width() > 900 && corner.height() > 900);
+        assert_eq!(*corner.get_pixel(0, 0), white);
+        assert_eq!(
+            *corner.get_pixel(corner.width() - 1, corner.height() - 1),
+            blue
+        );
+    }
+
+    /// A provider refuses the whole request over a picture it cannot open,
+    /// and would refuse each one after it.
+    #[tokio::test]
+    async fn a_damaged_picture_is_told_of_and_not_attached() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("chart.png");
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 7]))
+            .save(&path)
+            .unwrap();
+        let sound = std::fs::read(&path).unwrap();
+        let mut altered = sound.clone();
+        altered[sound.len() / 2] ^= 1;
+        let part = json!({"left": 0, "top": 0, "right": 50, "bottom": 50});
+        for damaged in [&sound[..sound.len() / 2], &altered] {
+            std::fs::write(&path, damaged).unwrap();
+            for part in [Value::Null, part.clone()] {
+                let result = tool(&dir)
+                    .execute(json!({"path": "chart.png", "part": part}), &ctx(&dir))
+                    .await
+                    .unwrap();
+                assert!(result.get("images").is_none());
+                let told = result["output"].as_str().unwrap();
+                assert!(told.contains("damaged"), "{told}");
+            }
+        }
+    }
+
+    /// A picture is sent as it is up to a size at which a provider makes it
+    /// smaller without a word, so the agent is told how to look closer.
+    #[tokio::test]
+    async fn an_agent_is_told_of_a_picture_that_may_reach_it_smaller() {
+        let dir = TempDir::new().unwrap();
+        let told = async |width: u32| {
+            image::RgbImage::new(width, 900)
+                .save(dir.path().join("plan.png"))
+                .unwrap();
+            let result = tool(&dir)
+                .execute(json!({"path": "plan.png"}), &ctx(&dir))
+                .await
+                .unwrap();
+            assert_eq!(first_image(&result).width(), width, "sent as it is");
+            result["output"].as_str().unwrap().contains("`part`")
+        };
+        assert!(told(2400).await);
+        assert!(!told(1200).await);
+    }
+
     fn write_pdf(dir: &TempDir, pages: &[&str]) {
         let bytes = crate::tool::pdf::tests::pdf(pages);
         std::fs::write(dir.path().join("report.pdf"), bytes).unwrap();
@@ -1265,6 +1529,7 @@ mod tests {
         for arguments in [
             json!({"path": "report.pdf"}),
             json!({"path": "notes", "page": 2}),
+            json!({"path": "notes", "part": {"left": 0, "top": 0, "right": 9, "bottom": 9}}),
         ] {
             assert!(tool(&dir).execute(arguments, &ctx(&dir)).await.is_err());
         }
@@ -1383,6 +1648,11 @@ mod tests {
 mod regression_tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
+    const NOTES: Source<'static> = Source {
+        tool: "file_read",
+        path: "notes",
+        name: "notes",
+    };
     struct Guarded {
         inner: std::io::Cursor<Vec<u8>>,
         consumed: usize,
@@ -1414,7 +1684,7 @@ mod regression_tests {
         let result = read_window(
             source,
             1_000_000,
-            "notes",
+            &NOTES,
             ReadSelection {
                 offset: 900_000,
                 ..Default::default()
@@ -1434,7 +1704,7 @@ mod regression_tests {
         let result = read_window(
             std::io::Cursor::new(file),
             1_000_000,
-            "notes",
+            &NOTES,
             ReadSelection {
                 line_count: Some(1),
                 ..Default::default()
@@ -1452,8 +1722,7 @@ mod regression_tests {
             consumed: 0,
             allowance: 8192,
         };
-        let error =
-            read_window(source, 20_000, "binary", ReadSelection::default(), 16).unwrap_err();
+        let error = read_window(source, 20_000, &NOTES, ReadSelection::default(), 16).unwrap_err();
         assert!(error.to_string().contains("20000 bytes"), "{error}");
     }
     #[tokio::test(flavor = "multi_thread")]

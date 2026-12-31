@@ -1,8 +1,11 @@
 //! UTF-8 byte windows for streamed tool output and continuation calls.
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_tool::context::ToolContext;
+use tokio::io::AsyncWriteExt;
 
 use super::cut_edges::{AROUND, TextCut, note_cut};
+use super::workspace::{create_pending_tool_output_artifact, tool_output_artifact_path};
 
 pub(super) fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
     match params.get("offset_bytes") {
@@ -30,10 +33,11 @@ pub(super) fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<u
 pub(super) struct OutputWindow {
     pub(super) output: String,
     pub(super) total_bytes: usize,
-    pub(super) matches: usize,
     pub(super) offset: usize,
     pub(super) limit: usize,
     pub(super) boundary: bool,
+    /// Whether the text itself was broken off where it ends here.
+    pub(super) broken_off: bool,
     /// What stands in the stream just before and just behind the slice
     /// ([`AROUND`] at most of each).
     before: String,
@@ -45,10 +49,10 @@ impl OutputWindow {
         Self {
             output: String::new(),
             total_bytes: 0,
-            matches: 0,
             offset,
             limit,
             boundary: offset == 0,
+            broken_off: false,
             before: String::new(),
             after: String::new(),
         }
@@ -89,14 +93,6 @@ impl OutputWindow {
         self.push_after(&text[end..]);
     }
 
-    pub(super) fn entry(&mut self, text: &str) {
-        if self.matches > 0 {
-            self.push("\n");
-        }
-        self.push(text);
-        self.matches += 1;
-    }
-
     pub(super) fn result(
         self,
         tool: &str,
@@ -122,8 +118,8 @@ impl OutputWindow {
         }
         let next = self.offset + self.output.len();
         let mut result = json!({"output": self.output});
-        if !self.before.is_empty() || !self.after.is_empty() {
-            let goes_on = self.after.len() + 3 >= AROUND;
+        if !self.before.is_empty() || !self.after.is_empty() || self.broken_off {
+            let goes_on = self.broken_off || self.after.len() + 3 >= AROUND;
             note_cut(
                 &mut result,
                 TextCut::Page {
@@ -139,6 +135,9 @@ impl OutputWindow {
             result["offset_bytes"] = json!(self.offset);
             result["total_bytes"] = json!(self.total_bytes);
         }
+        if self.broken_off {
+            result["truncated"] = json!(true);
+        }
         if next < self.total_bytes {
             args.as_object_mut()
                 .expect("tool arguments")
@@ -150,6 +149,79 @@ impl OutputWindow {
         }
         Ok(result)
     }
+}
+
+/// Where a result says its whole text was saved.
+pub(super) const TEXT_ARTIFACT_FIELD: &str = "text_artifact_path";
+
+/// The window of `text` a call of `tool` with `params` asked for. Where it
+/// does not reach the end, the whole of `text` is saved beside the call's
+/// other output as `filename`, and `file_read` goes on in that: asking for the
+/// text again could bring another. Where it cannot be saved it is asked for
+/// again all the same.
+pub(super) async fn page_of_saved(
+    ctx: &dyn ToolContext,
+    tool: &str,
+    params: &Value,
+    window: OutputWindow,
+    text: &str,
+    filename: &str,
+    empty: String,
+) -> Result<Value, ToolError> {
+    let mut result = window.result(tool, params.clone(), empty)?;
+    // `file_read` takes a text that holds a NUL for a binary file.
+    if result.get("follow_up").is_none() || text.contains('\0') {
+        return Ok(result);
+    }
+    let artifact = tool_output_artifact_path(ctx, filename);
+    let saved = async {
+        let (mut file, pending) =
+            create_pending_tool_output_artifact(ctx, &artifact.absolute).await?;
+        file.write_all(text.as_bytes()).await?;
+        file.flush().await?;
+        Ok::<_, std::io::Error>(pending)
+    };
+    match saved.await {
+        Ok(pending) => {
+            result[TEXT_ARTIFACT_FIELD] = json!(artifact.reported);
+            go_on_in_file(&mut result, &artifact.reported, params);
+            swage_tool::output::keep_with_result(
+                ctx,
+                &format!("/{TEXT_ARTIFACT_FIELD}"),
+                &artifact.reported,
+                move || pending.commit(),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, tool, "a cut answer could not be saved whole");
+        }
+    }
+    Ok(result)
+}
+
+/// Have a cut `result` of a call with `params` go on in the file at `path`,
+/// which holds its text from the first byte.
+pub(super) fn go_on_in_file(result: &mut Value, path: &str, params: &Value) {
+    let mut arguments = json!({"path": path, "offset_bytes": result["next_offset_bytes"]});
+    if let Some(size) = params.get("max_output_bytes") {
+        arguments["max_output_bytes"] = size.clone();
+    }
+    result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
+}
+
+/// `params` with the place `next` goes on from, for a tool that makes its
+/// request again. `places` are the arguments that name a place in what it
+/// fetched.
+pub(super) fn from_place(params: &Value, next: &Value, places: &[&str]) -> Option<Value> {
+    let mut again = params.clone();
+    let arguments = again.as_object_mut()?;
+    for &place in places {
+        arguments.remove(place);
+        if let Some(value) = next["arguments"].get(place) {
+            arguments.insert(place.into(), value.clone());
+        }
+    }
+    Some(again)
 }
 
 /// Page an already decoded text with the same boundaries as streamed output.

@@ -1580,12 +1580,15 @@ impl ToolDispatcher {
         // If an execution strategy is set, delegate to it; otherwise call the
         // tool directly.
         let start = Instant::now();
+        let asked = (!tool.continuation_fields().is_empty()).then(|| params.clone());
         let mut raw_output = match &self.execution_strategy {
             Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
             None => execute_direct(tool, params, ctx).await,
         }
         .map_err(ToolError::execution_uncertain)?;
-        self.point_to_tools_held(tool, &mut raw_output);
+        if let Some(asked) = asked {
+            self.point_to_tools_held(tool, &asked, &mut raw_output);
+        }
         let execution = tool.execution_outcome(&raw_output);
         if let Some(stop) = ctx.call_stop() {
             stop.report_execution(execution);
@@ -1662,7 +1665,7 @@ impl ToolDispatcher {
     }
 
     /// A field resembling a call in somebody else's output is ordinary data.
-    fn point_to_tools_held(&self, producer: &dyn Tool, result: &mut Value) {
+    fn point_to_tools_held(&self, producer: &dyn Tool, asked: &Value, result: &mut Value) {
         let Some(fields) = result.as_object_mut() else {
             return;
         };
@@ -1673,7 +1676,11 @@ impl ToolDispatcher {
             let Some(name) = next["tool"].as_str() else {
                 continue;
             };
-            match self.continuation(name, &next["arguments"]) {
+            let call = self.continuation(name, &next["arguments"]).or_else(|| {
+                let again = producer.asked_again(field, asked, next)?;
+                self.continuation(producer.name(), &again)
+            });
+            match call {
                 Some((target, arguments)) if target != name => {
                     next["tool"] = Value::from(target);
                     next["arguments"] = arguments;

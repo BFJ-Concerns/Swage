@@ -149,6 +149,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The arguments with which this tool, called again after a call with
+    /// `params`, gives what `next`, the call its result names under `field`,
+    /// would read. The dispatcher names that call to an agent that has no
+    /// tool for `next`. A repeated request can answer differently from the
+    /// first, so this is only what is left when nothing the agent has reads
+    /// what was saved.
+    fn asked_again(&self, _field: &str, _params: &Value, _next: &Value) -> Option<Value> {
+        None
+    }
+
     /// The call's arguments in the form this tool reads them in: `params`
     /// without whatever the call's action never reads. The dispatcher calls
     /// this once, after any hook rewrite and before every check, and what it

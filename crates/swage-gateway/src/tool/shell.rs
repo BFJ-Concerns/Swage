@@ -71,10 +71,12 @@ pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Va
     }
     let mut from = 0;
     let mut path = None;
+    let mut length = cap as u64;
     for (name, value) in arguments.as_object()? {
         match name.as_str() {
             "path" => path = value.as_str(),
             "offset_bytes" => from = value.as_u64()?,
+            "max_output_bytes" => length = length.min(value.as_u64()?),
             _ => return None,
         }
     }
@@ -88,7 +90,7 @@ pub(super) fn reading_as(tool: &str, arguments: &Value, cap: usize) -> Option<Va
     let command = Stretch {
         path: path.to_owned(),
         from,
-        length: cap as u64,
+        length,
     }
     .command()?;
     Some(json!({ "command": command }))

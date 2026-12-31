@@ -6794,7 +6794,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. `part` (`left`, `top`, `right`, `bottom` in percent of the whole as seen) returns that part of a picture or of the one `page`, as sharp as the file has it. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -6843,7 +6843,9 @@ tool checked against its own remembered answers.
 Only fields declared by the producer as continuations are adapted. A saved
 text read uses `file_read` or a shell the agent holds (`Tool::stands_in_for`),
 preferring a call that goes ahead without asking on the target machine.
-Where neither can read it, the field is absent.
+Where neither can read it, the producer may make its own request again
+(`Tool::asked_again`, for `web_search` and `url_fetch`); otherwise the field is
+absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
@@ -6853,7 +6855,11 @@ Pass `timeout_secs` (1–3,600) to override one of these calls.
 side > 8000 pixels) is returned as a smaller copy (`smaller_copy`: ≤ 1568
 pixels and 1.7 megapixels, turned by its EXIF orientation, JPEG, or PNG where
 it is see-through), or described where none can be made (damaged, > 256 MiB, or
-past the decoder's memory limit). `tool/pdf.rs` reads the PDF
+past the decoder's memory limit). A damaged one is never attached
+(`is_damaged`): providers refuse the whole request over it. A picture that is
+sent as it is and is longer than a provider shows one says so. `part` cuts from
+the original (`cut_out`; PNG, or JPEG where that is too large) or draws that
+part of the page, up to the size of a copy. `tool/pdf.rs` reads the PDF
 (≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
 reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
 Text keeps the order it is drawn in, so columns are read one after the other;
@@ -6872,12 +6878,16 @@ machine). Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
-page, which can repeat a fetch. An HTML `url_fetch` result has no
-`follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
-body in `raw_body_artifact_path`, and where the body ran past the part
-rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
-`file_read` call that opens the saved body at its start; follow that call's
-own `follow_up` for the rest.
+page. A cut `web_search` or `url_fetch` result saves its whole readable text
+(`page_of_saved` in `tool/output_window.rs`; `text_artifact_path`) and its
+`follow_up` is a `file_read` of that, so the rest is of the same answer. Text
+served as UTF-8 is read on in the raw body itself. Offsets are the same in the
+text, the saved file and a repeated request. An agent that can open neither
+repeats the request at that place. `url_fetch` tells a picture or a PDF by the
+body's first kilobyte, whatever type the server declares, saves it and reads it
+with `file_read`'s own `read_opened`. An HTML page is converted whole up to
+8 MiB (`MOST_HTML_BYTES`); past that, `raw_body_follow_up` is a `file_read` of
+the saved source.
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
@@ -7190,7 +7200,7 @@ alone does not establish failure.
 
 | Tool | Use |
 |---|---|
-| `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
+| `url_fetch` | Fetch content from a URL. A PDF or a picture reads as `file_read` reads one, with the same `page`, `page_count`, `as_pictures` and `part`. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Reading by reference
@@ -7455,8 +7465,9 @@ result's `full_snapshot`, only when the returned snapshot was elided or cut;
 otherwise the snapshot is inline with no full-snapshot artefact, though a
 screenshot can still come with it. `url_fetch` keeps every successfully
 fetched body whole, whatever its size — `raw-body.html` for HTML,
-`raw-body.txt` for other text — and reports the artefact even when the body
-fits inline.
+`raw-body.txt` for other text, `raw-body.pdf`, `.png`, `.jpg`, `.gif` or
+`.webp` — and reports the artefact even when the body fits inline.
+`knowledge_record` takes a fetched PDF's page text as a citable extraction.
 
 The local tool result reports the artefact's full path. `file_read` can open
 text artefacts and screenshots directly. A browser action's screenshot is

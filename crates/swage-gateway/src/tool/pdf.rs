@@ -15,17 +15,22 @@ use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::{RenderCache, RenderSettings, render_into};
 use icu_normalizer::ComposingNormalizer;
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
-use super::picture::{LONGEST_EDGE, MOST_PIXELS};
+use super::picture::{LONGEST_EDGE, MOST_PIXELS, Part};
 
 /// The largest PDF opened. It is held in memory while it is read.
 pub(super) const MOST_PDF_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How far a small page is enlarged at most.
 const MOST_ENLARGED: f32 = 4.0;
+
+/// How far a part of a page is. A page is measured in points, and at this a
+/// scan of 1,200 dots to the inch still gives every one of its dots.
+const MOST_ENLARGED_PART: f32 = 1200.0 / 72.0;
 
 /// The units a glyph is measured in, to the size of its font.
 const EM: f64 = 1000.0;
@@ -65,6 +70,16 @@ pub(super) enum Unopened {
     Unreadable,
 }
 
+/// The text of every page, in order. `None` for a file that is not opened.
+pub(super) fn whole_text(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.to_vec();
+    apart(move || {
+        let document = Document::open(bytes).ok()?;
+        let pages: Vec<String> = document.texts(1).flatten().collect();
+        Some(pages.join("\n\n"))
+    })?
+}
+
 pub(super) struct Document {
     pdf: Pdf,
 }
@@ -95,38 +110,64 @@ impl Document {
             .map(move |page| page_text(page, &cache))
     }
 
-    /// Each page from `first`, counted from 1, drawn as a PNG.
+    /// Each page from `first`, counted from 1, drawn as a PNG, or the `part`
+    /// of it.
     pub(super) fn pictures(
         &self,
         first: usize,
+        part: Option<Part>,
     ) -> impl Iterator<Item = Result<Vec<u8>, String>> + '_ {
         let cache = RenderCache::new();
         self.pdf
             .pages()
             .iter()
             .skip(first.saturating_sub(1))
-            .map(move |page| page_picture(page, &cache))
+            .map(move |page| page_picture(page, &cache, part))
     }
 }
 
-fn page_picture<'a>(page: &'a Page<'a>, cache: &RenderCache<'a>) -> Result<Vec<u8>, String> {
+fn page_picture<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    part: Option<Part>,
+) -> Result<Vec<u8>, String> {
     let (width, height) = page.render_dimensions();
+    let (left, top, width, height, most_enlarged) = match part {
+        None => (0.0, 0.0, width, height, MOST_ENLARGED),
+        Some(part) => (
+            part.left * f64::from(width),
+            part.top * f64::from(height),
+            (part.right - part.left) as f32 * width,
+            (part.bottom - part.top) as f32 * height,
+            MOST_ENLARGED_PART,
+        ),
+    };
     let scale = (LONGEST_EDGE / width.max(height))
         .min((MOST_PIXELS / (width * height)).sqrt())
-        .min(MOST_ENLARGED);
-    render(
+        .min(most_enlarged);
+    let edge = |length: f32| ((length * scale) as u16).max(1);
+    let mut drawing = RenderContext::new(edge(width), edge(height));
+    render_into(
         page,
         cache,
         &InterpreterSettings::default(),
         &RenderSettings::default(),
-        &PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
+        &mut drawing,
+        Affine::scale(f64::from(scale))
+            * Affine::translate((-left, -top))
+            * page.initial_transform(true).to_kurbo(),
+    );
+    drawing.flush();
+    let mut picture = Pixmap::new(drawing.width(), drawing.height());
+    drawing.render_with(
+        &mut picture,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
         },
-    )
-    .into_png()
-    .map_err(|error| error.to_string())
+    );
+    picture.into_png().map_err(|error| error.to_string())
 }
 
 fn page_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> Option<String> {
@@ -647,7 +688,7 @@ pub(super) mod tests {
         let document = Document::open(pdf(&[BLUE_SQUARE])).unwrap();
         assert_eq!(document.texts(1).next(), Some(None));
 
-        let bytes = document.pictures(1).next().unwrap().unwrap();
+        let bytes = document.pictures(1, None).next().unwrap().unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
             .read_info()
             .unwrap();

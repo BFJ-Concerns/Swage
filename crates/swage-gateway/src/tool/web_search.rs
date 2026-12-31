@@ -167,6 +167,10 @@ impl Tool for WebSearchTool {
         &["follow_up"]
     }
 
+    fn asked_again(&self, _field: &str, params: &Value, next: &Value) -> Option<Value> {
+        super::output_window::from_place(params, next, &["offset_bytes"])
+    }
+
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
@@ -247,7 +251,7 @@ impl Tool for WebSearchTool {
         Ok(())
     }
 
-    async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         // Require search to be configured.
         let config = self.provider_config.as_ref().ok_or_else(|| {
             ToolError::ExecutionFailed {
@@ -286,12 +290,22 @@ impl Tool for WebSearchTool {
             super::output_window::optional_offset_bytes(&params, self.name())?,
             call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
         );
-        for result in results {
-            window.entry(&format!("## {}\n{}\n", result.title, result.url));
-            window.push(&result.snippet);
-            window.push("\n");
-        }
-        window.result(self.name(), params, empty)
+        let text = results
+            .iter()
+            .map(|result| format!("## {}\n{}\n{}\n", result.title, result.url, result.snippet))
+            .collect::<Vec<_>>()
+            .join("\n");
+        window.push(&text);
+        super::output_window::page_of_saved(
+            ctx,
+            self.name(),
+            &params,
+            window,
+            &text,
+            "search-results.txt",
+            empty,
+        )
+        .await
     }
 }
 
@@ -369,18 +383,6 @@ mod tests {
         let result = tool
             .execute(json!({"query": "test","page":2}), &ctx())
             .await;
-        let first = tool
-            .execute(
-                json!({"query":"test","page":2,"max_output_bytes":9}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        let args = first["follow_up"]["arguments"].clone();
-        assert_eq!(args["page"], 2);
-        let second = tool.execute(args, &ctx()).await.unwrap();
-        assert_eq!(first["output"], "## Backen");
-        assert_eq!(second["output"], "d result\n");
         server.abort();
         assert!(
             result.unwrap()["output"]
@@ -388,7 +390,87 @@ mod tests {
                 .unwrap()
                 .contains("Backend result")
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A search service seldom answers the same twice.
+    #[tokio::test]
+    async fn the_rest_of_a_search_is_the_rest_of_the_same_answer() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let changing = Arc::new(AtomicUsize::new(1));
+        let (seen, step) = (requests.clone(), changing.clone());
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let nth = seen.fetch_add(1, Ordering::SeqCst) * step.load(Ordering::SeqCst);
+                async move {
+                    axum::Json(json!({"results": [
+                        {"title": format!("Café {nth}"), "url": "https://a.invalid", "content": "one"},
+                        {"title": format!("Tea {nth}"), "url": "https://b.invalid", "content": "two"},
+                    ]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let read_through = async |with_file_read: bool, size: usize| {
+            let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(WebSearchTool {
+                max_output_bytes: 100_000,
+                chosen_by: swage_config::EndpointChosenBy::Person,
+                provider_config: Some(SearchProviderConfig {
+                    provider_type: SearchBackend::SearxNg,
+                    base_url: base_url.clone(),
+                }),
+            })];
+            if with_file_read {
+                tools.push(Arc::new(crate::tool::file_read::FileReadTool {
+                    max_output_bytes: 100_000,
+                }));
+            }
+            let dispatcher = crate::tool::ToolDispatcher::allow_all(tools);
+            let mut ctx = ctx();
+            ctx.working_directory = home.path().to_owned();
+            let mut call = json!({"tool": "web_search", "arguments": {
+                "query": "tea", "page": 3, "max_output_bytes": size,
+            }});
+            let mut text = String::new();
+            loop {
+                let result = dispatcher
+                    .dispatch(
+                        call["tool"].as_str().unwrap(),
+                        call["arguments"].clone(),
+                        &ctx,
+                        "agent-test",
+                    )
+                    .await
+                    .unwrap()
+                    .result;
+                text.push_str(result["output"].as_str().unwrap());
+                match result.get("follow_up") {
+                    Some(next) => call = next.clone(),
+                    None => return text,
+                }
+            }
+        };
+
+        let first = read_through(true, 9).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let place = |text: &str| first.find(text).unwrap_or_else(|| panic!("{first}"));
+        assert!(place("Café 0") < place("https://a.invalid"));
+        assert!(place("https://a.invalid") < place("Tea 0"));
+
+        // An agent with no tool that opens the saved copy searches again.
+        changing.store(0, Ordering::SeqCst);
+        assert_eq!(read_through(false, 9).await, first);
+        assert!(requests.load(Ordering::SeqCst) > 2);
+        server.abort();
     }
 
     #[tokio::test]
@@ -429,26 +511,6 @@ mod tests {
         let params = tool.parameters();
         assert!(params["properties"]["query"].is_object());
         assert!(params["properties"]["max_results"].is_object());
-    }
-
-    #[tokio::test]
-    async fn formats_results_correctly() {
-        // Test the formatting logic directly.
-        let results = [SearchResult {
-            title: "Rust Programming Language".to_string(),
-            url: "https://www.rust-lang.org".to_string(),
-            snippet: "A systems programming language".to_string(),
-        }];
-
-        let content = results
-            .iter()
-            .map(|r| format!("## {}\n{}\n{}\n", r.title, r.url, r.snippet))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(content.contains("## Rust Programming Language"));
-        assert!(content.contains("https://www.rust-lang.org"));
-        assert!(content.contains("A systems programming language"));
     }
 
     #[tokio::test]

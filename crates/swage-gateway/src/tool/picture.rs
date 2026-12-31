@@ -1,11 +1,12 @@
-//! A smaller copy of a picture that is too large to be sent to a model.
+//! What a model is sent of a picture: the picture, a smaller copy of one that
+//! is too large, or a part of one as sharp as its file has it.
 
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult};
 use swage_core::ImageKind;
 
 /// A picture is drawn or copied no longer than this in pixels, which is as
@@ -34,6 +35,121 @@ pub(super) fn can_be_sent(bytes: &[u8], kind: &ImageKind) -> bool {
             .is_none_or(|(width, height)| width.max(height) <= MOST_EDGE_SENT)
 }
 
+/// Whether a provider that is sent this picture reads it smaller than it is,
+/// and says nothing of it.
+pub(super) fn is_read_smaller(kind: &ImageKind) -> bool {
+    kind.dimensions
+        .is_some_and(|(width, height)| shown_scale(width as f32, height as f32) < 1.0)
+}
+
+/// How much smaller a picture of this size is drawn or copied.
+fn shown_scale(width: f32, height: f32) -> f32 {
+    (LONGEST_EDGE / width.max(height)).min((MOST_PIXELS / (width * height)).sqrt())
+}
+
+/// Whether the file is broken inside, whatever its first bytes say. A
+/// provider refuses the whole request over a picture it cannot open, and the
+/// conversation with it. One that only this reader does not know, or has no
+/// room for, is not called broken.
+pub(super) fn is_damaged(bytes: &[u8]) -> bool {
+    matches!(
+        decoded(bytes),
+        Err(ImageError::Decoding(_) | ImageError::IoError(_))
+    )
+}
+
+/// The picture as its pixels are stored, and how it is turned to be seen. An
+/// animation gives its first frame.
+fn decoded(bytes: &[u8]) -> ImageResult<(DynamicImage, Orientation)> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    Ok((DynamicImage::from_decoder(decoder)?, orientation))
+}
+
+/// A part of a picture or a page as it is seen, each edge as a share of the
+/// whole's width or height, counted from the left and the top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Part {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Part {
+    /// The part `value` names in percent. `None` for the whole.
+    pub(super) fn parse(value: &serde_json::Value) -> Result<Option<Self>, String> {
+        let edge = |name: &str| {
+            value[name]
+                .as_f64()
+                .filter(|percent| (0.0..=100.0).contains(percent))
+                .map(|percent| percent / 100.0)
+                .ok_or_else(|| format!("part needs `{name}`, a number from 0 to 100"))
+        };
+        let part = Self {
+            left: edge("left")?,
+            top: edge("top")?,
+            right: edge("right")?,
+            bottom: edge("bottom")?,
+        };
+        if part.left >= part.right || part.top >= part.bottom {
+            return Err("part needs `left` below `right`, and `top` below `bottom`".into());
+        }
+        let whole = (part.left, part.top, part.right, part.bottom) == (0.0, 0.0, 1.0, 1.0);
+        Ok((!whole).then_some(part))
+    }
+}
+
+/// A part of a picture, cut out of it.
+pub(super) struct CutOut {
+    pub bytes: Vec<u8>,
+    /// The size of the whole picture as it is seen.
+    pub whole: (u32, u32),
+    /// Where the part begins in it, from the left and the top.
+    pub at: (u32, u32),
+    /// The size of the part there.
+    pub size: (u32, u32),
+    /// The size it is returned in, which is smaller where the part is still
+    /// larger than a model is shown.
+    pub shown: (u32, u32),
+}
+
+/// `part` of a picture. `None` where [`smaller_copy`] has none.
+pub(super) fn cut_out(bytes: &[u8], part: &Part) -> Option<CutOut> {
+    let (mut picture, orientation) = decoded(bytes).ok()?;
+    picture.apply_orientation(orientation);
+    let whole = (picture.width(), picture.height());
+    let span = |from: f64, to: f64, of: u32| {
+        let first = ((from * f64::from(of)) as u32).min(of - 1);
+        let last = ((to * f64::from(of)).ceil() as u32).clamp(first + 1, of);
+        (first, last - first)
+    };
+    let (left, width) = span(part.left, part.right, whole.0);
+    let (top, height) = span(part.top, part.bottom, whole.1);
+    let mut taken = picture.crop_imm(left, top, width, height);
+    drop(picture);
+    let scale = shown_scale(width as f32, height as f32);
+    if scale < 1.0 {
+        taken = scaled(&taken, scale);
+    }
+    // Every pixel as the file has it, where there is room for that.
+    let mut exact = Cursor::new(Vec::new());
+    taken.write_to(&mut exact, ImageFormat::Png).ok()?;
+    let mut bytes = exact.into_inner();
+    if bytes.len() > MOST_BYTES_SENT {
+        (taken, bytes) = encoded_to_send(taken)?;
+    }
+    Some(CutOut {
+        bytes,
+        whole,
+        at: (left, top),
+        size: (width, height),
+        shown: (taken.width(), taken.height()),
+    })
+}
+
 /// A copy of a picture that can be sent in its place.
 pub(super) struct SmallerCopy {
     pub bytes: Vec<u8>,
@@ -46,30 +162,29 @@ pub(super) struct SmallerCopy {
 /// its file says. An animation gives its first frame. `None` for a file that
 /// cannot be decoded, or not within the memory a picture may take.
 pub(super) fn smaller_copy(bytes: &[u8]) -> Option<SmallerCopy> {
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    let orientation = decoder.orientation().ok()?;
-    let mut picture = DynamicImage::from_decoder(decoder).ok()?;
-    let (width, height) = (picture.width() as f32, picture.height() as f32);
-    let scale = (LONGEST_EDGE / width.max(height)).min((MOST_PIXELS / (width * height)).sqrt());
+    let (mut picture, orientation) = decoded(bytes).ok()?;
+    let scale = shown_scale(picture.width() as f32, picture.height() as f32);
     if scale < 1.0 {
         picture = scaled(&picture, scale);
     }
     picture.apply_orientation(orientation);
 
+    let (_, bytes) = encoded_to_send(picture)?;
+    Some(SmallerCopy {
+        bytes,
+        turned: orientation != Orientation::NoTransforms,
+    })
+}
+
+/// The picture as a file no larger than is sent, and as it stands in it.
+fn encoded_to_send(mut picture: DynamicImage) -> Option<(DynamicImage, Vec<u8>)> {
     let mut bytes = encoded(&picture)?;
     // One that is see-through and full of detail hardly compresses.
     while bytes.len() > MOST_BYTES_SENT {
         picture = scaled(&picture, 0.75);
         bytes = encoded(&picture)?;
     }
-    Some(SmallerCopy {
-        bytes,
-        turned: orientation != Orientation::NoTransforms,
-    })
+    Some((picture, bytes))
 }
 
 fn scaled(picture: &DynamicImage, scale: f32) -> DynamicImage {

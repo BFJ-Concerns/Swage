@@ -745,6 +745,76 @@ pub fn picture_not_shown(most_bytes: Option<u64>) -> String {
     )
 }
 
+/// The argument that picks a part of a picture, or of one page of a PDF, to
+/// look at. Each edge is a percentage of the whole as it is seen, so it can be
+/// read off any copy of it whatever its size.
+pub fn part_schema() -> Value {
+    let edge = |from: &str, of: &str| {
+        json!({
+            "type": "number", "minimum": 0, "maximum": 100,
+            "description": format!("Percent of the whole {of}, counted from the {from}.")
+        })
+    };
+    json!({
+        "type": "object",
+        "description": "A part of a picture, or of one page of a PDF, to see closer: it comes as sharp as the file has it. Omit for the whole.",
+        "properties": {
+            "left": edge("left", "width"),
+            "top": edge("top", "height"),
+            "right": edge("left", "width"),
+            "bottom": edge("top", "height")
+        },
+        // A small model now and then adds a key of its own beside these, and
+        // means nothing by it.
+        "required": ["left", "top", "right", "bottom"]
+    })
+}
+
+/// What follows [`picture_read`] where the picture is attached as it is and is
+/// larger than most models are shown one: whoever runs the model may make it
+/// smaller on the way, and says nothing of it.
+pub const PICTURE_MAY_BE_READ_SMALLER: &str = " It is attached as it is, but a picture of this \
+    size can be made smaller on its way to you, so small print read off it can be wrong. Use \
+    `part` to see a part of it closer.";
+
+/// What follows [`picture_read`] where the file is broken inside. A request
+/// that carries it is refused whole.
+pub const PICTURE_DAMAGED: &str = " The file is damaged and cannot be opened, so no image is \
+    attached, and this result says nothing of what the picture shows.";
+
+/// What follows [`picture_read`] where the part asked for could not be cut
+/// out: the picture takes more memory than is allowed, or is stored in a way
+/// that cannot be opened here.
+pub const PICTURE_PART_NOT_SHOWN: &str = " The part asked for could not be taken out of it, so no \
+    image is attached: opening the picture would take more memory than is allowed, or it is \
+    stored in a way this tool does not read.";
+
+/// What follows [`picture_read`] where a part of the picture is returned.
+/// Sizes and places are in pixels of the picture as it is seen, `whole` its
+/// size, `at` where the part begins from the left and the top, and `size` the
+/// part's. `shown` is the size the part is returned in, smaller than `size`
+/// where the part is itself too large to be shown pixel for pixel.
+pub fn picture_part_shown(
+    whole: (u32, u32),
+    at: (u32, u32),
+    size: (u32, u32),
+    shown: (u32, u32),
+) -> String {
+    let part = format!(
+        " The image attached is a part of it, {} × {} pixels, that begins {} from the left and {} \
+         from the top of the whole {} × {}",
+        size.0, size.1, at.0, at.1, whole.0, whole.1
+    );
+    if shown == size {
+        format!("{part}, as sharp as the file has it.")
+    } else {
+        format!(
+            "{part}, made smaller to {} × {}. A smaller part comes sharper.",
+            shown.0, shown.1
+        )
+    }
+}
+
 /// What stands above the text of a page of a PDF.
 pub fn pdf_page(page: usize, has_text: bool) -> String {
     if has_text {
@@ -792,6 +862,11 @@ pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> S
     }
 }
 
+/// What a part of a page returned as a picture is.
+pub fn pdf_page_part_drawn(page: usize, of: usize) -> String {
+    format!("The part asked for of page {page} of {of} is returned as a picture.")
+}
+
 /// The refusal of a page a PDF does not have.
 pub fn pdf_has_no_such_page(path: &str, page: usize, pages: usize) -> String {
     format!("{path} has no page {page}: its last page is {pages}")
@@ -802,6 +877,14 @@ pub fn has_no_pages(path: &str) -> String {
     format!(
         "{path} is a text file, not a PDF, so it has no pages. Leave out `page` and \
          `as_pictures`: `start_line` and `line_count` choose a passage of it"
+    )
+}
+
+/// The refusal of a page, a picture or a part of an answer that is text.
+pub fn address_has_no_pages(url: &str) -> String {
+    format!(
+        "{url} answers with text, not a PDF or a picture, so it has no pages. Leave out `page`, \
+         `as_pictures` and `part`"
     )
 }
 

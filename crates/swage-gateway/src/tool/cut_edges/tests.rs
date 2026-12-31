@@ -535,14 +535,12 @@ async fn a_fetched_page_whose_body_was_cut_in_a_value_shows_none_of_it() {
     let body = format!("<p>the key is {WORD} and more</p>");
     let begins = body.find(WORD).unwrap();
     for held in begins + 1..begins + WORD.len() {
-        let page = crate::tool::url_fetch::html_page_cut_at(&body, held);
+        let page = crate::tool::url_fetch::html_page_cut_at(&body, held).await;
         assert!(page["output"].as_str().unwrap().contains('Q'), "{page}");
         let result = machine.call(&Fetched(page), json!({})).await;
-        assert_eq!(
-            result["output"].as_str().unwrap().trim(),
-            "the key is",
-            "{held}"
-        );
+        let shown = result["output"].as_str().unwrap();
+        let rest = shown.trim().strip_prefix("the key is").unwrap();
+        assert!(matches!(rest.trim(), "" | MARKER), "{held}: {shown}");
         assert_eq!(result["truncated"], true);
     }
 }

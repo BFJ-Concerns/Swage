@@ -1,15 +1,20 @@
-//! URL fetch tool — fetches web surface content and extracts readable text.
+//! URL fetch tool — fetches what a web address serves and makes it readable.
 //!
-//! HTML responses are converted to plain text. JSON and plain text are
-//! returned as-is. Binary content types are rejected. Output is truncated
-//! to the configured byte limit.
+//! An HTML page is converted to plain text, and JSON and plain text are
+//! returned as they are. A picture and a PDF are read as `file_read` reads
+//! one, by the same code, from the body the fetch saves. Any other kind of
+//! content is refused. What is longer than one result holds is saved whole,
+//! and read on from there, so that the rest is of the same answer.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::call_limits;
-use super::cut_edges::{TextCut, note_cut};
-use super::output_window::{OutputWindow, optional_offset_bytes};
+use super::file_read::{OPENING_BYTES, Pages, ReadSelection, Source, pages_in, read_opened};
+use super::output_window::{
+    OutputWindow, TEXT_ARTIFACT_FIELD, from_place, go_on_in_file, page_of_saved,
+};
+use super::reading_definitions as wording;
 use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use serde_json::{Value, json};
@@ -22,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
-    create_pending_tool_output_artifact, tool_output_artifact_path, truncated_output_value,
+    create_pending_tool_output_artifact, open_for_read, tool_output_artifact_path,
 };
 
 // ---------------------------------------------------------------------------
@@ -36,8 +41,10 @@ pub struct UrlFetchTool {
 
 const MAX_REDIRECTS: usize = 10;
 const BLOCKED_HOSTNAMES: &[&str] = &["localhost", "metadata.google.internal"];
-const RAW_HTML_ARTIFACT_FILENAME: &str = "raw-body.html";
-const RAW_TEXT_ARTIFACT_FILENAME: &str = "raw-body.txt";
+/// The most of an HTML page that is made readable, in the bytes of its source
+/// as decoded. Doing it takes about a hundred times that in memory: a page of
+/// 11 MB took 1 GB and six seconds.
+const MOST_HTML_BYTES: usize = 8 * 1024 * 1024;
 
 impl Default for UrlFetchTool {
     fn default() -> Self {
@@ -52,6 +59,16 @@ impl Default for UrlFetchTool {
 impl Tool for UrlFetchTool {
     fn continuation_fields(&self) -> &[&str] {
         &["follow_up", "raw_body_follow_up"]
+    }
+
+    fn asked_again(&self, field: &str, params: &Value, next: &Value) -> Option<Value> {
+        // What a fetch gives again is the readable text, never the source.
+        (field == "follow_up")
+            .then(|| {
+                let places = ["offset_bytes", "page", "page_count", "as_pictures", "part"];
+                from_place(params, next, &places)
+            })
+            .flatten()
     }
 
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
@@ -117,7 +134,20 @@ impl Tool for UrlFetchTool {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Where to carry on a cut text or JSON response: its `next_offset_bytes`, given with the same `url`, which is fetched again. An HTML page cannot be carried on this way."
-                }
+                },
+                "page": {
+                    "type": "integer", "minimum": 1,
+                    "description": "In a PDF, the first page to read, counting from 1. Omit to start at the first page."
+                },
+                "page_count": {
+                    "type": "integer", "minimum": 1,
+                    "description": "In a PDF, the most pages to read, starting at `page`."
+                },
+                "as_pictures": {
+                    "type": "boolean",
+                    "description": "In a PDF, true returns the pages as pictures in place of their text."
+                },
+                "part": wording::part_schema()
             },
             "required": ["url"]
         })
@@ -130,7 +160,7 @@ impl Tool for UrlFetchTool {
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         call_limits::page_size(params, self.name(), self.max_output_bytes)?;
         call_limits::timeout(params, self.name(), self.timeout)?;
-        optional_offset_bytes(params, self.name())?;
+        ReadSelection::parse(self.name(), params)?;
         if let Some(url) = params["url"].as_str() {
             parse_fetch_url(url, self.name())?;
         }
@@ -145,7 +175,7 @@ impl Tool for UrlFetchTool {
                 message: "Missing required argument: url".to_owned(),
             })?
             .to_string();
-        let offset_bytes = optional_offset_bytes(&params, self.name())?;
+        let selection = ReadSelection::for_call(self.name(), &params, ctx)?;
 
         let parsed_url = parse_fetch_url(&url, self.name())?;
         let first = self.allow(&parsed_url, &params, ctx).await?;
@@ -159,18 +189,9 @@ impl Tool for UrlFetchTool {
             timeout: call_limits::timeout(&params, self.name(), self.timeout)?,
             max_output_bytes: call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
         };
-        let mut value = call
-            .fetch_and_retain(client, (parsed_url, first), url, offset_bytes, &params, ctx)
+        call.fetch_and_retain(client, (parsed_url, first), selection, &params, ctx)
             .await
-            .map_err(ToolError::after_execution)?;
-        if let Some(follow) = value.get_mut("follow_up") {
-            for key in ["timeout_secs", "max_output_bytes"] {
-                if let Some(setting) = params.get(key) {
-                    follow["arguments"][key] = setting.clone();
-                }
-            }
-        }
-        Ok(value)
+            .map_err(ToolError::after_execution)
     }
 }
 
@@ -319,8 +340,7 @@ impl UrlFetchTool {
         &self,
         client: reqwest::Client,
         first: (reqwest::Url, Destination),
-        url: String,
-        offset_bytes: usize,
+        selection: ReadSelection,
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
@@ -331,81 +351,261 @@ impl UrlFetchTool {
             return Err(self.fetch_error(format!("HTTP {status}: {final_url}")));
         }
 
-        let content_type = response
+        let declared = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream");
-        let Some(is_html) = text_content_type(content_type) else {
-            return Err(self.fetch_error(format!("Unsupported content type: {content_type}")));
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let read_failed = |error: reqwest::Error| {
+            self.fetch_error(format!(
+                "Failed to read response body at {final_url}: {error}"
+            ))
         };
-        let content_type = content_type.to_owned();
-        if offset_bytes > 0 && is_html {
+        // Enough to tell what it is, before the rest of a body that is
+        // refused is fetched.
+        let mut opening = Vec::new();
+        while (opening.len() as u64) < OPENING_BYTES {
+            let Some(chunk) = response.chunk().await.map_err(read_failed)? else {
+                break;
+            };
+            opening.extend_from_slice(&chunk);
+        }
+        let Some(kind) = BodyKind::of(&declared, &opening) else {
+            return Err(self.fetch_error(format!("Unsupported content type: {declared}")));
+        };
+        if matches!(kind, BodyKind::Html | BodyKind::Text) && selection.is_of_pages() {
             return Err(ToolError::InvalidParameters {
                 name: self.name().to_owned(),
-                message: "offset_bytes is only supported for text and JSON responses".to_owned(),
+                message: wording::address_has_no_pages(&final_url),
             });
         }
 
-        let mut body = CapturedBody::new(&content_type, offset_bytes, self.max_output_bytes);
         // Every body is retained as fetched, whatever its size: the file is
         // what a later knowledge_record captures, so the knowledge base holds
         // the bytes the platform fetched and never the model's retelling.
-        let raw_body_artifact_path = tool_output_artifact_path(
-            ctx,
-            if is_html {
-                RAW_HTML_ARTIFACT_FILENAME
-            } else {
-                RAW_TEXT_ARTIFACT_FILENAME
-            },
-        );
-        let (mut writer, pending) =
-            create_pending_tool_output_artifact(ctx, &raw_body_artifact_path.absolute)
+        let raw = tool_output_artifact_path(ctx, kind.filename());
+        let create = async |path: &std::path::Path| {
+            create_pending_tool_output_artifact(ctx, path)
                 .await
                 .map_err(|error| {
                     self.fetch_error(format!("Failed to create raw body artifact: {error}"))
-                })?;
-        loop {
-            let chunk = response
-                .chunk()
-                .await
-                .map_err(|e| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Failed to read response body at {final_url}: {e}"),
-                })?;
-            let Some(chunk) = chunk else { break };
-            writer.write_all(&chunk).await.map_err(|error| {
-                self.fetch_error(format!("Failed to write raw body artifact: {error}"))
-            })?;
-            body.decode(&chunk, false);
-        }
-        writer.flush().await.map_err(|error| {
+                })
+        };
+        let write_failed = |error: std::io::Error| {
             self.fetch_error(format!("Failed to write raw body artifact: {error}"))
-        })?;
+        };
+        let (mut writer, pending) = create(&raw.absolute).await?;
+        let mut text = kind.is_text().then(|| {
+            let (offset, limit) = match kind {
+                BodyKind::Html => (0, MOST_HTML_BYTES),
+                _ => (selection.offset(), self.max_output_bytes),
+            };
+            CapturedBody::new(&declared, offset, limit)
+        });
+        // The text of a body that is not UTF-8 is saved beside it as it is
+        // decoded, since `file_read` goes by the bytes it is shown.
+        let own_text = tool_output_artifact_path(ctx, PAGE_TEXT_FILENAME);
+        let mut own_writer = match kind {
+            BodyKind::Text => Some(create(&own_text.absolute).await?),
+            _ => None,
+        };
+        let mut chunk = Some(bytes::Bytes::from(opening));
+        loop {
+            let last = chunk.is_none();
+            let bytes = chunk.unwrap_or_default();
+            writer.write_all(&bytes).await.map_err(write_failed)?;
+            if let Some(text) = &mut text {
+                let decoded = text.decode(&bytes, last);
+                if let Some((writer, _)) = &mut own_writer {
+                    writer
+                        .write_all(decoded.as_bytes())
+                        .await
+                        .map_err(write_failed)?;
+                }
+            }
+            if last {
+                break;
+            }
+            chunk = response.chunk().await.map_err(read_failed)?;
+        }
+        writer.flush().await.map_err(write_failed)?;
         drop(writer);
 
-        body.decode(&[], true);
-
+        let mut value = match (kind, text) {
+            (BodyKind::Html, Some(body)) => {
+                let (window, text) =
+                    html_window(body.window, selection.offset(), self.max_output_bytes).await?;
+                let cut = window.broken_off;
+                let mut value = page_of_saved(
+                    ctx,
+                    self.name(),
+                    params,
+                    window,
+                    &text,
+                    PAGE_TEXT_FILENAME,
+                    String::new(),
+                )
+                .await?;
+                if cut {
+                    value["raw_body_follow_up"] = file_read_follow_up(&raw.reported);
+                }
+                value
+            }
+            (BodyKind::Text, Some(body)) => {
+                let as_served = body.is_as_served();
+                let file_read_opens_it = !body.holds_nul;
+                let mut value = body
+                    .window
+                    .result(self.name(), params.clone(), String::new())?;
+                if value.get("follow_up").is_some()
+                    && file_read_opens_it
+                    && let Some((mut writer, pending)) = own_writer
+                {
+                    if as_served {
+                        go_on_in_file(&mut value, &raw.reported, params);
+                    } else {
+                        writer.flush().await.map_err(write_failed)?;
+                        value[TEXT_ARTIFACT_FIELD] = json!(own_text.reported);
+                        go_on_in_file(&mut value, &own_text.reported, params);
+                        swage_tool::output::keep_with_result(
+                            ctx,
+                            &format!("/{TEXT_ARTIFACT_FIELD}"),
+                            &own_text.reported,
+                            move || pending.commit(),
+                        );
+                    }
+                }
+                value
+            }
+            _ => self.read_saved(&raw, &final_url, selection, params).await?,
+        };
         let retained = RetainedBody {
-            artifact_path: &raw_body_artifact_path.reported,
-            media_type: &content_type,
+            artifact_path: &raw.reported,
+            media_type: kind.media_type().unwrap_or(&declared),
             capture: capture_hint(ctx),
         };
-        let mut value = if is_html {
-            fetch_html_output_value(
-                &html_to_text(body.window.output.as_bytes()),
-                self.max_output_bytes,
-                body.window.total_bytes,
-                body.window.output.len(),
-                &retained,
-            )
-        } else {
-            fetch_text_output_value(body.window, &url, &retained)?
-        };
+        describe_retained_body(&mut value, &retained);
         value["final_url"] = json!(final_url);
         pending.commit();
         Ok(value)
     }
+
+    /// Read a saved picture or PDF as `file_read` does.
+    async fn read_saved(
+        &self,
+        saved: &crate::tool::workspace::ToolOutputArtifactPath,
+        url: &str,
+        selection: ReadSelection,
+        params: &Value,
+    ) -> Result<Value, ToolError> {
+        let (saved, url, limit) = (saved.clone(), url.to_owned(), self.max_output_bytes);
+        let failed = |error: String| self.fetch_error(format!("Failed to read {url}: {error}"));
+        let read = {
+            let url = url.clone();
+            move || {
+                let file = open_for_read(&saved.absolute)?;
+                let length = file.metadata()?.len();
+                let source = Source {
+                    tool: "url_fetch",
+                    path: &saved.reported,
+                    name: &url,
+                };
+                Ok::<_, std::io::Error>(read_opened(file, length, &source, selection, limit))
+            }
+        };
+        let mut value = tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .map_err(|error| failed(error.to_string()))??;
+        if let (Some(follow), Some(size)) =
+            (value.get_mut("follow_up"), params.get("max_output_bytes"))
+        {
+            follow["arguments"]["max_output_bytes"] = size.clone();
+        }
+        Ok(value)
+    }
+}
+
+/// What a body is read as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Html,
+    Text,
+    Pdf,
+    /// A picture of this media type.
+    Picture(&'static str),
+}
+
+/// The name an answer's readable text is saved under.
+const PAGE_TEXT_FILENAME: &str = "page-text.txt";
+
+impl BodyKind {
+    /// What a body is that opens so. A server's word for a file is often no
+    /// more than that it is one, so a picture and a PDF are known by their
+    /// own bytes, as in a file.
+    fn of(declared: &str, opening: &[u8]) -> Option<Self> {
+        // As much as is looked at of a file.
+        let opening = &opening[..opening.len().min(OPENING_BYTES as usize)];
+        match pages_in(opening) {
+            Some(Pages::Pdf) => return Some(Self::Pdf),
+            Some(Pages::Picture(kind)) => return Some(Self::Picture(kind.media_type)),
+            None => {}
+        }
+        text_content_type(declared).map(|html| if html { Self::Html } else { Self::Text })
+    }
+
+    fn is_text(self) -> bool {
+        matches!(self, Self::Html | Self::Text)
+    }
+
+    /// What it is by its bytes, where they say.
+    fn media_type(self) -> Option<&'static str> {
+        match self {
+            Self::Html | Self::Text => None,
+            Self::Pdf => Some(PDF_MEDIA_TYPE),
+            Self::Picture(media_type) => Some(media_type),
+        }
+    }
+
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Html => "raw-body.html",
+            Self::Text => "raw-body.txt",
+            Self::Pdf => "raw-body.pdf",
+            Self::Picture("image/png") => "raw-body.png",
+            Self::Picture("image/jpeg") => "raw-body.jpg",
+            Self::Picture("image/gif") => "raw-body.gif",
+            Self::Picture(_) => "raw-body.webp",
+        }
+    }
+}
+
+pub(super) const PDF_MEDIA_TYPE: &str = "application/pdf";
+
+/// The window of an HTML page's readable text a call asks for, and all of
+/// that text.
+async fn html_window(
+    source: OutputWindow,
+    offset: usize,
+    limit: usize,
+) -> Result<(OutputWindow, String), ToolError> {
+    let broken_off = source.total_bytes > source.output.len();
+    let mut text = tokio::task::spawn_blocking(move || html_to_text(source.output.as_bytes()))
+        .await
+        .map_err(|error| ToolError::ExecutionFailed {
+            name: "url_fetch".into(),
+            message: format!("The page could not be made readable: {error}"),
+        })?;
+    if broken_off {
+        // The line end that closes the page's text would stand between a
+        // stored value the page was cut inside and the end.
+        text.truncate(text.trim_end().len());
+    }
+    let mut window = OutputWindow::new(offset, limit);
+    window.broken_off = broken_off;
+    window.push(&text);
+    Ok((window, text))
 }
 
 /// Classify the media type separately from its charset.
@@ -510,33 +710,6 @@ fn describe_retained_body(value: &mut Value, retained: &RetainedBody<'_>) {
     }
 }
 
-fn fetch_html_output_value(
-    text: &str,
-    max_output_bytes: usize,
-    total_body_bytes: usize,
-    stored_body_bytes: usize,
-    retained: &RetainedBody<'_>,
-) -> Value {
-    let body_cut = total_body_bytes > stored_body_bytes;
-    // The line end that closes the page's text would stand between a stored
-    // value the body was cut inside and the end.
-    let text = if body_cut { text.trim_end() } else { text };
-    let mut value = truncated_output_value(text, max_output_bytes);
-    describe_retained_body(&mut value, retained);
-    if body_cut {
-        note_cut(
-            &mut value,
-            TextCut::Leading {
-                replacement_widths: Vec::new(),
-            },
-        );
-        value["truncated"] = json!(true);
-        value["total_bytes"] = json!(total_body_bytes);
-        value["raw_body_follow_up"] = file_read_follow_up(retained.artifact_path);
-    }
-    value
-}
-
 fn content_type_encoding(content_type: &str) -> Option<&'static Encoding> {
     let media_type = content_type.trim().parse::<mime::Mime>().ok()?;
     Encoding::for_label_no_replacement(media_type.get_param(mime::CHARSET)?.as_str().as_bytes())
@@ -600,6 +773,11 @@ struct CapturedBody {
     prefix: Vec<u8>,
     buffer: String,
     window: OutputWindow,
+    served_bytes: usize,
+    /// Whether any byte had to be replaced.
+    replaced: bool,
+    /// Whether it holds a NUL, by which `file_read` takes a file for binary.
+    holds_nul: bool,
 }
 
 impl CapturedBody {
@@ -612,10 +790,33 @@ impl CapturedBody {
             prefix: Vec::new(),
             buffer: String::with_capacity(8192),
             window: OutputWindow::new(offset, limit),
+            served_bytes: 0,
+            replaced: false,
+            holds_nul: false,
         }
     }
 
-    fn decode(&mut self, bytes: &[u8], last: bool) {
+    /// Whether the text is, byte for byte, what was served.
+    fn is_as_served(&self) -> bool {
+        !self.replaced
+            && self.served_bytes == self.window.total_bytes
+            && self
+                .decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.encoding() == UTF_8)
+    }
+
+    /// Take in the next of the body, answering what text it added.
+    fn decode(&mut self, bytes: &[u8], last: bool) -> &str {
+        self.served_bytes += bytes.len();
+        self.buffer.clear();
+        self.take_in(bytes, last);
+        self.holds_nul |= self.buffer.contains('\0');
+        self.window.push(&self.buffer);
+        &self.buffer
+    }
+
+    fn take_in(&mut self, bytes: &[u8], last: bool) {
         if self.decoder.is_some() {
             self.decode_bytes(bytes, last);
             return;
@@ -642,13 +843,13 @@ impl CapturedBody {
     fn decode_bytes(&mut self, mut bytes: &[u8], last: bool) {
         let decoder = self.decoder.as_mut().expect("body encoding is selected");
         loop {
-            self.buffer.clear();
-            let (result, read, _) = decoder.decode_to_string(bytes, &mut self.buffer, last);
-            self.window.push(&self.buffer);
+            let (result, read, replaced) = decoder.decode_to_string(bytes, &mut self.buffer, last);
+            self.replaced |= replaced;
             if result == CoderResult::InputEmpty {
                 break;
             }
             bytes = &bytes[read..];
+            self.buffer.reserve(self.buffer.capacity().max(8192));
         }
     }
 }
@@ -658,16 +859,6 @@ pub(super) fn decode_retained_body(content_type: &str, bytes: &[u8]) -> String {
     let mut body = CapturedBody::new(content_type, 0, usize::MAX);
     body.decode(bytes, true);
     body.window.output
-}
-
-fn fetch_text_output_value(
-    window: OutputWindow,
-    url: &str,
-    retained: &RetainedBody<'_>,
-) -> Result<Value, ToolError> {
-    let mut value = window.result("url_fetch", json!({"url":url}), String::new())?;
-    describe_retained_body(&mut value, retained);
-    Ok(value)
 }
 
 fn file_read_follow_up(path: &str) -> Value {
@@ -930,20 +1121,13 @@ fn laid_out_as(node: &html2text::Handle, block: bool) -> html2text::Handle {
 
 /// What a fetch answers for an HTML `body` of which it held `held` bytes.
 #[cfg(test)]
-pub(super) fn html_page_cut_at(body: &str, held: usize) -> Value {
+pub(super) async fn html_page_cut_at(body: &str, held: usize) -> Value {
     let mut captured = CapturedBody::new("text/html; charset=utf-8", 0, held);
     captured.decode(body.as_bytes(), true);
-    fetch_html_output_value(
-        &html_to_text(captured.window.output.as_bytes()),
-        held,
-        captured.window.total_bytes,
-        captured.window.output.len(),
-        &RetainedBody {
-            artifact_path: "raw-body.html",
-            media_type: "text/html",
-            capture: None,
-        },
-    )
+    let (window, _) = html_window(captured.window, 0, 1000).await.unwrap();
+    window
+        .result("url_fetch", json!({}), String::new())
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,28 +1522,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn truncates_large_response() {
-        let capped_text = "a".repeat(100);
-        let value = fetch_html_output_value(
-            &capped_text,
-            100,
-            200,
-            100,
-            &retained(".swage/tool-output/turn/call/raw-body.html", "text/html"),
-        );
-
-        assert_eq!(value["output"].as_str().unwrap().len(), 100);
-        assert_eq!(value["truncated"], json!(true));
-        assert_eq!(value["total_bytes"], json!(200));
-    }
-
-    fn page(text: &str, offset: usize, limit: usize) -> OutputWindow {
-        let mut window = OutputWindow::new(offset, limit);
-        window.push(text);
-        window
-    }
-
     #[test]
     fn late_page_skips_the_decoded_prefix_and_rejects_a_split_offset() {
         let mut body = CapturedBody::new("text/plain", 100_000, 1);
@@ -1368,129 +1530,9 @@ mod tests {
         body.decode("😀z".as_bytes(), true);
         assert_eq!(body.window.output, "😀");
         assert_eq!(body.window.total_bytes, 100_005);
-        assert!(
-            fetch_text_output_value(
-                page("😀", 2, 4),
-                "https://example.com",
-                &retained("file", "text/plain")
-            )
-            .is_err()
-        );
-    }
-
-    fn retained(path: &'static str, media_type: &'static str) -> RetainedBody<'static> {
-        RetainedBody {
-            artifact_path: path,
-            media_type,
-            capture: Some(json!({
-                "tool": "knowledge_record",
-                "arguments": { "fetch_call": "tool_call:turn:call:result" },
-            })),
-        }
-    }
-
-    #[test]
-    fn html_fetch_output_returns_raw_body_follow_up() {
-        let value = fetch_html_output_value(
-            "Rendered text",
-            100,
-            200,
-            100,
-            &retained(".swage/tool-output/turn/call/raw-body.html", "text/html"),
-        );
-
-        assert_eq!(
-            value["raw_body_artifact_path"],
-            json!(".swage/tool-output/turn/call/raw-body.html")
-        );
-        assert_eq!(value["raw_body_follow_up"]["tool"], json!("file_read"));
-        assert_eq!(
-            value["raw_body_follow_up"]["arguments"]["path"],
-            json!(".swage/tool-output/turn/call/raw-body.html")
-        );
-    }
-
-    #[test]
-    fn every_fetch_names_its_retained_body_and_the_call_that_captures_it() {
-        let value = fetch_html_output_value(
-            "Rendered text",
-            100,
-            13,
-            13,
-            &retained(".swage/tool-output/turn/call/raw-body.html", "text/html"),
-        );
-        assert_eq!(
-            value["raw_body_artifact_path"],
-            json!(".swage/tool-output/turn/call/raw-body.html")
-        );
-        assert_eq!(value["media_type"], json!("text/html"));
-        assert_eq!(value["capture"]["tool"], json!("knowledge_record"));
-        assert_eq!(
-            value["capture"]["arguments"]["fetch_call"],
-            json!("tool_call:turn:call:result")
-        );
-        assert!(
-            value.get("raw_body_follow_up").is_none(),
-            "a body that fit needs no follow-up read; it is still retained"
-        );
-
-        let text = fetch_text_output_value(
-            page("abc", 0, 100),
-            "https://example.com/data.txt",
-            &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
-        )
-        .expect("small text output");
-        assert_eq!(text["output"], json!("abc"));
-        assert_eq!(
-            text["raw_body_artifact_path"],
-            json!(".swage/tool-output/turn/call/raw-body.txt")
-        );
-        assert_eq!(
-            text["capture"]["arguments"]["fetch_call"],
-            json!("tool_call:turn:call:result")
-        );
-    }
-
-    /// Decode the full response while retaining just this page.
-    fn fetch_body_from(body: &str, max_output_bytes: usize, offset: usize) -> Value {
-        let mut captured = CapturedBody::new("text/plain", offset, max_output_bytes);
-        captured.decode(body.as_bytes(), true);
-        fetch_text_output_value(
-            captured.window,
-            "https://example.com",
-            &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
-        )
-        .expect("continuable text output")
-    }
-
-    #[test]
-    fn a_declared_legacy_charset_uses_decoded_continuation_offsets() {
-        for charset in ["ISO-8859-1", "windows-1252"] {
-            let mut offset = 0;
-            let mut read = String::new();
-            loop {
-                let mut body =
-                    CapturedBody::new(&format!("text/plain; Charset=\"{charset}\""), offset, 3);
-                for chunk in [b"caf\xe9 ".as_slice(), b"d\xe9j\xe0 \x80"] {
-                    body.decode(chunk, false);
-                }
-                body.decode(&[], true);
-                let value = fetch_text_output_value(
-                    body.window,
-                    "https://example.com",
-                    &retained("raw-body.txt", "text/plain"),
-                )
-                .unwrap();
-                read.push_str(value["output"].as_str().unwrap());
-                let Some(next) = value["next_offset_bytes"].as_u64() else {
-                    break;
-                };
-                offset = next as usize;
-                assert_eq!(offset, read.len());
-                assert_eq!(value["total_bytes"], json!("café déjà €".len()));
-            }
-            assert_eq!(read, "café déjà €");
-        }
+        let mut split = OutputWindow::new(2, 4);
+        split.push("😀");
+        assert!(split.result("url_fetch", json!({}), String::new()).is_err());
     }
 
     fn read_html(content_type: &str, chunks: &[&[u8]]) -> String {
@@ -1568,28 +1610,6 @@ mod tests {
         assert_eq!(text.window.output, "<meta charset=windows-1252>caf�");
     }
 
-    /// A text body whose capture limit falls inside a character is read to
-    /// its end by following each continuation, with every character whole.
-    #[test]
-    fn continuations_through_multibyte_text_return_every_character_whole() {
-        let body = "a😀b€c😀ü😀 end";
-        for max_output_bytes in 1..=9 {
-            let mut offset = 0;
-            let mut read = String::new();
-            loop {
-                let value = fetch_body_from(body, max_output_bytes, offset);
-                read.push_str(value["output"].as_str().unwrap());
-                let Some(next) = value["next_offset_bytes"].as_u64() else {
-                    break;
-                };
-                assert!(body.is_char_boundary(next as usize));
-                assert!(next as usize > offset, "each continuation moves on");
-                offset = next as usize;
-            }
-            assert_eq!(read, body, "limit {max_output_bytes}");
-        }
-    }
-
     #[test]
     fn utf8_decoding_keeps_a_character_split_across_chunks() {
         let emoji = "😀".as_bytes();
@@ -1604,65 +1624,342 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_fetch_output_returns_follow_up_offset() {
-        let value = fetch_text_output_value(
-            page("abcdefghij", 0, 4),
-            "https://example.com/data.txt",
-            &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
-        )
-        .expect("continuable text output");
+    /// The tool, let through to the test's own server on this machine.
+    struct LocalFetch(UrlFetchTool);
 
-        assert_eq!(value["output"], json!("abcd"));
-        assert_eq!(value["truncated"], json!(true));
-        assert_eq!(value["total_bytes"], json!(10));
-        assert_eq!(value["offset_bytes"], json!(0));
-        assert_eq!(value["next_offset_bytes"], json!(4));
-        assert_eq!(value["follow_up"]["tool"], json!("url_fetch"));
-        assert_eq!(
-            value["follow_up"]["arguments"]["url"],
-            json!("https://example.com/data.txt")
-        );
-        assert_eq!(value["follow_up"]["arguments"]["offset_bytes"], json!(4));
+    #[async_trait]
+    impl Tool for LocalFetch {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn description(&self) -> &str {
+            self.0.description()
+        }
+        fn parameters(&self) -> Value {
+            self.0.parameters()
+        }
+        fn continuation_fields(&self) -> &[&str] {
+            self.0.continuation_fields()
+        }
+        fn asked_again(&self, field: &str, params: &Value, next: &Value) -> Option<Value> {
+            self.0.asked_again(field, params, next)
+        }
+        fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
+            self.0.fixed_effect()
+        }
+        fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+            self.0.validate_call(params)
+        }
+        async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            let url: reqwest::Url = params["url"].as_str().unwrap().parse().unwrap();
+            let call = UrlFetchTool {
+                timeout: self.0.timeout,
+                max_output_bytes: call_limits::page_size(
+                    &params,
+                    self.name(),
+                    self.0.max_output_bytes,
+                )?,
+            };
+            let selection = ReadSelection::for_call(self.name(), &params, ctx)?;
+            call.fetch_and_retain(
+                fetch_client(&url).unwrap(),
+                (url, Destination::Private),
+                selection,
+                &params,
+                ctx,
+            )
+            .await
+        }
     }
 
-    #[test]
-    fn offset_text_fetch_output_continues_from_prior_truncation() {
-        let value = fetch_text_output_value(
-            page("abcdefghij", 4, 4),
-            "https://example.com/data.txt",
-            &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
-        )
-        .expect("continuable text output");
-
-        assert_eq!(value["output"], json!("efgh"));
-        assert_eq!(value["truncated"], json!(true));
-        assert_eq!(value["total_bytes"], json!(10));
-        assert_eq!(value["offset_bytes"], json!(4));
-        assert_eq!(value["next_offset_bytes"], json!(8));
+    /// An address, and an agent that holds the web's tools, with `file_read`
+    /// or without.
+    struct Site {
+        url: String,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+        home: tempfile::TempDir,
     }
 
-    #[test]
-    fn small_text_fetch_output_keeps_simple_shape() {
-        let value = fetch_text_output_value(
-            page("abc", 0, 100),
-            "https://example.com/data.txt",
-            &RetainedBody {
-                artifact_path: ".swage/tool-output/adhoc/call/raw-body.txt",
-                media_type: "text/plain",
-                capture: None,
-            },
-        )
-        .expect("small text output");
+    impl Drop for Site {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
 
-        assert_eq!(
-            value,
-            json!({
-                "output": "abc",
-                "raw_body_artifact_path": ".swage/tool-output/adhoc/call/raw-body.txt",
-                "media_type": "text/plain",
-            }),
-            "outside a recorded turn there is no call to reference, so no capture hint"
-        );
+    impl Site {
+        /// Serves `body` to the first request. Every later one gets
+        /// `changed`, as a page that is not the same twice.
+        async fn serving(media_type: &str, body: Vec<u8>, changed: Vec<u8>) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let requests = std::sync::Arc::new(AtomicUsize::new(0));
+            let (seen, media_type) = (requests.clone(), media_type.to_owned());
+            let app = axum::Router::new().route(
+                "/{name}",
+                axum::routing::get(move || {
+                    let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                    let body = if first { body.clone() } else { changed.clone() };
+                    let header = [(axum::http::header::CONTENT_TYPE, media_type.clone())];
+                    async move { (header, body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/answer", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                url,
+                requests,
+                server,
+                home: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn call(
+            &self,
+            with_file_read: bool,
+            name: &str,
+            arguments: Value,
+        ) -> Result<Value, ToolError> {
+            let mut tools: Vec<std::sync::Arc<dyn Tool>> =
+                vec![std::sync::Arc::new(LocalFetch(tool()))];
+            if with_file_read {
+                tools.push(std::sync::Arc::new(crate::tool::file_read::FileReadTool {
+                    max_output_bytes: 1_000_000,
+                }));
+            }
+            let mut ctx = ctx();
+            ctx.working_directory = self.home.path().to_owned();
+            crate::tool::ToolDispatcher::allow_all(tools)
+                .dispatch(name, arguments, &ctx, "agent-test")
+                .await
+                .map(|output| output.result)
+        }
+
+        /// The text of the whole answer, by the calls each result names, and
+        /// the tools that gave it.
+        async fn read_through(&self, with_file_read: bool, size: usize) -> (String, Vec<String>) {
+            let mut call = json!({"tool": "url_fetch", "arguments": {"url": self.url, "max_output_bytes": size}});
+            let (mut text, mut tools) = (String::new(), Vec::new());
+            loop {
+                let name = call["tool"].as_str().unwrap().to_owned();
+                let result = self
+                    .call(with_file_read, &name, call["arguments"].clone())
+                    .await
+                    .unwrap();
+                tools.push(name);
+                text.push_str(result["output"].as_str().unwrap());
+                match result.get("follow_up") {
+                    Some(next) => call = next.clone(),
+                    None => return (text, tools),
+                }
+            }
+        }
+    }
+
+    const PAGE: &str = "<html><body><h1>Ferry</h1><p>Café crossings, 😀 daily.</p>\
+        <ul><li>07:15<li>23:40</ul><p>The last one is late.</p></body></html>";
+
+    /// However the text was sent, and wherever the parts fall, an agent that
+    /// can open files reads the rest of the answer it was given, though the
+    /// address now answers with something else.
+    #[tokio::test]
+    async fn the_rest_of_a_page_is_the_rest_of_the_same_answer() {
+        let words = "Café crossings, 😀 daily. ".repeat(4);
+        let latin = b"caf\xe9 cr\xe8me \x80 ".repeat(6);
+        let broken = [b"one \xff two ".repeat(6), words.clone().into_bytes()].concat();
+        let marked = ["\u{feff}", &words].concat();
+        for (media_type, body, expected) in [
+            ("text/html", PAGE.into(), html_to_text(PAGE.as_bytes())),
+            ("text/plain", words.clone().into_bytes(), words.clone()),
+            (
+                "text/plain; charset=windows-1252",
+                latin,
+                "café crème € ".repeat(6),
+            ),
+            (
+                "text/plain",
+                broken,
+                ["one \u{fffd} two ".repeat(6), words.clone()].concat(),
+            ),
+            ("text/plain", marked.into_bytes(), words.clone()),
+        ] {
+            for size in [1, 7, 40] {
+                let site = Site::serving(media_type, body.clone(), b"changed".into()).await;
+                let (text, tools) = site.read_through(true, size).await;
+                assert_eq!(text, expected, "{media_type} in parts of {size}");
+                assert_eq!(site.requests(), 1);
+                assert!(tools[1..].iter().all(|tool| tool == "file_read"));
+            }
+        }
+    }
+
+    /// With the web's tools alone, the request is made again, and every kind
+    /// of answer is still read to its end.
+    #[tokio::test]
+    async fn an_agent_that_opens_no_files_reads_on_by_fetching_again() {
+        use crate::tool::pdf::tests::{lines, pdf};
+
+        let pages = [lines(&["Alpha first", "Alpha second"]), lines(&["Beta"])];
+        let report = pdf(&pages.each_ref().map(String::as_str));
+        for (media_type, body) in [
+            ("text/html", PAGE.as_bytes().to_vec()),
+            ("text/plain", "Café crossings".into()),
+            ("application/pdf", report),
+        ] {
+            let site = Site::serving(media_type, body.clone(), body).await;
+            let (whole, _) = site.read_through(false, 1_000_000).await;
+            assert!(whole.contains("Beta") || whole.contains("Café"), "{whole}");
+            for size in [5, 11] {
+                let (text, tools) = site.read_through(false, size).await;
+                assert_eq!(text, whole, "{media_type} in parts of {size}");
+                assert!(tools.len() > 1 && tools.iter().all(|tool| tool == "url_fetch"));
+            }
+        }
+    }
+
+    /// `file_read` takes a file with a NUL in it for no text, so it is not
+    /// what such an answer is read on with.
+    #[tokio::test]
+    async fn a_text_that_file_read_refuses_is_still_read_to_its_end() {
+        for media_type in ["text/plain", "text/plain; charset=windows-1252"] {
+            let body = b"one\0two three four".to_vec();
+            let site = Site::serving(media_type, body.clone(), body).await;
+            let (text, _) = site.read_through(true, 6).await;
+            assert_eq!(text, "one\0two three four");
+        }
+    }
+
+    /// A PDF and a picture at an address read as the same bytes in a file do,
+    /// also where the server only says that it is some file.
+    #[tokio::test]
+    async fn a_pdf_or_a_picture_at_an_address_reads_as_it_does_in_a_file() {
+        use crate::tool::pdf::tests::{BLUE_SQUARE, lines, pdf};
+
+        let mut picture = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(200, 100, |x, _| image::Rgb([x as u8, 0, 0]))
+            .write_to(&mut picture, image::ImageFormat::Png)
+            .unwrap();
+        let alpha = lines(&["Alpha"]);
+        let part = json!({"left": 50, "top": 0, "right": 100, "bottom": 50});
+        for (declared, body, media_type, asked) in [
+            (
+                "application/pdf",
+                pdf(&[&alpha, &alpha]),
+                PDF_MEDIA_TYPE,
+                json!({}),
+            ),
+            (
+                "application/octet-stream",
+                pdf(&[&alpha, BLUE_SQUARE]),
+                PDF_MEDIA_TYPE,
+                json!({"page": 2}),
+            ),
+            (
+                "application/pdf",
+                pdf(&[&alpha, &alpha]),
+                PDF_MEDIA_TYPE,
+                json!({"as_pictures": true}),
+            ),
+            (
+                "image/png",
+                picture.get_ref().clone(),
+                "image/png",
+                json!({}),
+            ),
+            (
+                "binary/octet-stream",
+                picture.get_ref().clone(),
+                "image/png",
+                json!({"part": part}),
+            ),
+        ] {
+            let site = Site::serving(declared, body.clone(), b"changed".into()).await;
+            let mut arguments = asked.clone();
+            arguments["url"] = json!(site.url);
+            let fetched = site.call(true, "url_fetch", arguments).await.unwrap();
+            assert_eq!(fetched["media_type"], media_type);
+            let path = fetched["raw_body_artifact_path"].clone();
+            assert_eq!(
+                std::fs::read(site.home.path().join(path.as_str().unwrap())).unwrap(),
+                body
+            );
+
+            let mut arguments = asked.clone();
+            arguments["path"] = path;
+            let read = site.call(true, "file_read", arguments).await.unwrap();
+            for field in ["images", "total_pages", "follow_up"] {
+                assert_eq!(fetched.get(field), read.get(field), "{field} of {asked}");
+            }
+            if read.get("images").is_none() {
+                assert_eq!(fetched["output"], read["output"]);
+            } else {
+                assert_eq!(fetched["images"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_is_refused_and_leaves_no_file() {
+        let archive = [b"PK\x03\x04".as_slice(), &[0; 5000]].concat();
+        for (media_type, body, asked) in [
+            ("application/zip", archive.clone(), json!({})),
+            ("application/octet-stream", archive, json!({})),
+            (
+                "application/pdf",
+                b"%PDF-1.7\nnothing more".to_vec(),
+                json!({}),
+            ),
+            ("text/html", PAGE.into(), json!({"page": 2})),
+        ] {
+            let site = Site::serving(media_type, body, Vec::new()).await;
+            let mut arguments = asked;
+            arguments["url"] = json!(site.url);
+            let error = site.call(true, "url_fetch", arguments).await.unwrap_err();
+            assert!(error.to_string().contains("url_fetch"), "{error}");
+            let left = walkdir(site.home.path());
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    /// The files under `path`, without the one that keeps them out of git.
+    fn walkdir(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(path)
+            .unwrap()
+            .flat_map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walkdir(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .filter(|path| !path.ends_with(".gitignore"))
+            .collect()
+    }
+
+    /// An answer that fits is only itself and the body it came from.
+    #[tokio::test]
+    async fn a_short_answer_has_no_next_call_and_no_second_file() {
+        for (media_type, body) in [("text/html", "<p>abc</p>"), ("text/plain", "abc")] {
+            let site = Site::serving(media_type, body.into(), Vec::new()).await;
+            let result = site
+                .call(true, "url_fetch", json!({"url": site.url}))
+                .await
+                .unwrap();
+            assert_eq!(result["output"].as_str().unwrap().trim(), "abc");
+            for field in ["follow_up", "truncated", TEXT_ARTIFACT_FIELD, "capture"] {
+                assert!(result.get(field).is_none(), "{field}: {result}");
+            }
+            let raw = site
+                .home
+                .path()
+                .join(result["raw_body_artifact_path"].as_str().unwrap());
+            assert_eq!(walkdir(site.home.path()), [raw]);
+        }
     }
 }

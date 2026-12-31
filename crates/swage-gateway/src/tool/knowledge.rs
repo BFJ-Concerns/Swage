@@ -39,7 +39,9 @@ use crate::knowledge;
 use crate::state::AppState;
 use crate::tool::Tool;
 use crate::tool::tool_result_read::stored_tool_call_in_current_thread;
-use crate::tool::url_fetch::{decode_retained_body, html_to_text, text_content_type};
+use crate::tool::url_fetch::{
+    PDF_MEDIA_TYPE, decode_retained_body, html_to_text, text_content_type,
+};
 use crate::tool::workspace::validate_path;
 
 const SEARCH_TOOL: &str = wording::KNOWLEDGE_SEARCH;
@@ -421,11 +423,22 @@ impl Tool for KnowledgeRecordTool {
         let (bytes, url, media_type, derived) = match source {
             CaptureSource::Fetched { reference } => {
                 let fetched = retained_fetch(ctx, reference).await?;
-                let (text, extractor) = platform_extraction(&fetched.media_type, &fetched.bytes);
+                let RetainedFetch {
+                    url,
+                    media_type,
+                    bytes,
+                } = fetched;
+                // A long PDF takes a while to read.
+                let (bytes, media_type, text, extractor) = tokio::task::spawn_blocking(move || {
+                    let (text, extractor) = platform_extraction(&media_type, &bytes);
+                    (bytes, media_type, text, extractor)
+                })
+                .await
+                .map_err(|error| failed(RECORD_TOOL, error))?;
                 (
-                    fetched.bytes,
-                    Some(fetched.url),
-                    fetched.media_type,
+                    bytes,
+                    Some(url),
+                    media_type,
                     (!text.trim().is_empty()).then_some((text, extractor.to_owned())),
                 )
             }
@@ -643,8 +656,18 @@ async fn retained_fetch(
     })
 }
 
-/// The platform's own extraction of a retained body, and its label.
+/// The platform's own extraction of a retained body, and its label. A picture
+/// has no text, and neither has a PDF that is only a scan.
 fn platform_extraction(media_type: &str, bytes: &[u8]) -> (String, &'static str) {
+    if media_type == PDF_MEDIA_TYPE {
+        return (
+            crate::tool::pdf::whole_text(bytes).unwrap_or_default(),
+            "platform:pdf-to-text",
+        );
+    }
+    if media_type.starts_with("image/") {
+        return (String::new(), "platform:none");
+    }
     let text = decode_retained_body(media_type, bytes);
     if text_content_type(media_type) == Some(true) {
         (html_to_text(text.as_bytes()), "platform:html-to-text")
@@ -1069,6 +1092,23 @@ mod tests {
             let (text, _) = super::platform_extraction(media_type, bytes);
             assert_eq!(text.trim(), expected, "{media_type}");
         }
+    }
+
+    /// A quote is looked for in the text of a fetched PDF's pages, and a
+    /// picture offers none.
+    #[test]
+    fn a_fetched_pdf_is_recorded_with_the_text_of_its_pages() {
+        use crate::tool::pdf::tests::{lines, pdf};
+
+        let report = pdf(&[&lines(&["Alpha first"]), &lines(&["Beta second"])]);
+        let (text, extractor) = super::platform_extraction("application/pdf", &report);
+        assert!(
+            text.contains("Alpha first") && text.contains("Beta second"),
+            "{text}"
+        );
+        assert_ne!(extractor, swage_storage::AGENT_SUPPLIED_EXTRACTOR);
+        let (text, _) = super::platform_extraction("image/png", b"\x89PNG\r\n\x1a\n and so on");
+        assert_eq!(text, "");
     }
 
     use std::sync::Arc;
