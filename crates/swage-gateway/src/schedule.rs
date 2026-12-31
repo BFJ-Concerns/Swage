@@ -1637,6 +1637,9 @@ async fn validate_schedule_delivery_targets(
 /// and the run together before spawning. If the process stops here recovery
 /// finds the run, and the next tick cannot take its time again.
 ///
+/// Once Swage is stopping nothing more is claimed, and what is due stays due
+/// for the next start.
+///
 /// The returned handles are the spawned runs. Each run records its own
 /// outcome on its run row, a panic in its work included, and logs an
 /// execution error itself, so the handles are not needed to see failures —
@@ -1651,7 +1654,17 @@ pub async fn tick_once(
     crossing::after_read().await;
     let mut handles = Vec::with_capacity(schedules.len());
     for schedule in schedules {
-        let parsed = ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
+        if stopping(state) {
+            break;
+        }
+        let parsed = match ParsedSpec::parse_stored(schedule.kind, &schedule.expression) {
+            Ok(parsed) => parsed,
+            // One schedule's timing is no reason to hold up the others.
+            Err(error) => {
+                tracing::warn!(schedule_id = %schedule.id, %error, "a due schedule was passed over because its timing could not be read");
+                continue;
+            }
+        };
         let run = match state
             .storage
             .claim_due_schedule(
@@ -1810,6 +1823,17 @@ struct RunFailure {
     message: String,
     output: Option<String>,
     delivery_attempted: bool,
+}
+
+impl RunFailure {
+    /// Swage stopped before the run was done.
+    fn interrupted() -> Self {
+        Self {
+            message: crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
+            output: None,
+            delivery_attempted: false,
+        }
+    }
 }
 
 impl From<GatewayError> for RunFailure {
@@ -2058,7 +2082,6 @@ async fn carry_run(
     let opened = Arc::new(OnceLock::new());
     let work = tokio::spawn({
         let state = state.clone();
-        let schedule = schedule.clone();
         let opened = Arc::clone(&opened);
         async move {
             Box::pin(run_body(
@@ -2086,25 +2109,15 @@ async fn carry_run(
             message,
             output,
             delivery_attempted,
-        }) => {
-            fail_run(
-                state,
-                &schedule,
-                run_id,
-                message,
-                output,
-                delivery_attempted,
-            )
-            .await
-        }
+        }) => fail_run(state, run_id, message, output, delivery_attempted).await,
         Ok(RunOutcome::Queued) => fetch_run(state, run_id).await,
         Ok(RunOutcome::Completed { output }) => complete_run(state, run_id, output).await,
         Ok(RunOutcome::Skipped {
             reason,
             gate,
             message,
-        }) => skip_run(state, &schedule, run_id, reason, gate, message).await,
-        Ok(RunOutcome::Stopped { message }) => stop_run(state, &schedule, run_id, message).await,
+        }) => skip_run(state, run_id, reason, gate, message).await,
+        Ok(RunOutcome::Stopped { message }) => stop_run(state, run_id, message).await,
     }
 }
 
@@ -2184,6 +2197,36 @@ pub(crate) async fn access_of_runs(
     crate::turn::access_at(state, script::command_place(schedule), schedule.id, &work).await
 }
 
+/// Whether Swage is stopping. The next process answers for whatever is not
+/// yet under way.
+fn stopping(state: &AppState) -> bool {
+    state
+        .turn_shutdown_started
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The run as it stands, where it may still go on. A script and a gate can
+/// take long enough for the schedule to be deleted, for the run's
+/// conversation to be deleted and end it, or for Swage to begin stopping. A
+/// pause is about the runs after this one, and holds nothing back here.
+async fn run_still_going(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, RunFailure> {
+    if stopping(state) {
+        return Err(RunFailure::interrupted());
+    }
+    let run = fetch_run(state, run_id).await?;
+    if run.state.is_terminal() {
+        // Its own ending is on the record already, and is not replaced.
+        return Err(RunFailure {
+            message: run
+                .error_message
+                .unwrap_or_else(|| "The run had already ended.".into()),
+            output: None,
+            delivery_attempted: false,
+        });
+    }
+    Ok(run)
+}
+
 /// Everything between a fresh pending run and its terminal outcome: script,
 /// gate check, session resolution, turn creation, turn execution, delivery.
 /// Every fallible step propagates its error as a [`RunFailure`] to the
@@ -2199,6 +2242,7 @@ async fn run_body(
     begun: Option<oneshot::Sender<ScheduleRun>>,
     opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
+    run_still_going(state, run.id).await?;
     let fired_sessions = fired_in.requested().to_vec();
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
@@ -2235,7 +2279,10 @@ async fn run_body(
         },
     };
 
+    let mut weighed_endings = None;
     if let Some(gate) = &schedule.gate {
+        // The script may have taken a while, and this asks a model.
+        run_still_going(state, run.id).await?;
         let withheld = withheld_from_gate(state, schedule, gate, run.id, &work).await?;
         let mut gate_sessions = fired_sessions;
         for session_id in work.behind.requested() {
@@ -2262,11 +2309,10 @@ async fn run_body(
         })?;
 
         record_gate_decision(state, schedule, run.id, &decision).await?;
-        // Only now: a check that failed, or that a restart cut off, has
-        // weighed nothing, and the next one is given the same endings.
-        weighed.acknowledge(&state.storage).await?;
-
         if decision.verdict == GateVerdict::Skip {
+            // Only now: a check that failed, or that a restart cut off, has
+            // weighed nothing, and the next one is given the same endings.
+            weighed.acknowledge(&state.storage).await?;
             return Ok(RunOutcome::Skipped {
                 reason: SkipReason::Gate,
                 gate: Some(decision),
@@ -2283,8 +2329,15 @@ async fn run_body(
                 },
             )
             .await?;
+        weighed_endings = Some(weighed);
     }
 
+    run_still_going(state, run.id).await?;
+    // The check woke the agent over these, so they are used up only by a run
+    // that goes on to it.
+    if let Some(weighed) = weighed_endings {
+        weighed.acknowledge(&state.storage).await?;
+    }
     // The script and the gate can take long enough for the agent to have been
     // deleted meanwhile.
     refuse_missing_agent(state, schedule, run.id).await?;
@@ -2426,8 +2479,11 @@ async fn run_body(
         &work.behind,
     )
     .await?;
+    // Filling in a run that has gone changes nothing and reports nothing, so
+    // it is read back before the model is asked, whoever fired it.
+    let running = run_still_going(state, run.id).await?;
     if let Some(begun) = begun {
-        let _ = begun.send(fetch_run(state, run.id).await?);
+        let _ = begun.send(running);
     }
 
     // The brief is the platform's, not the person's: the recorded row says so,
@@ -2447,6 +2503,9 @@ async fn run_body(
             .into());
     };
     if !turn.state.is_terminal() {
+        if stopping(state) {
+            return Err(RunFailure::interrupted());
+        }
         return Err(output
             .err()
             .unwrap_or_else(|| GatewayError::RuntimeError("The agent's turn did not end.".into()))
@@ -2486,15 +2545,12 @@ async fn agent_outcome(
         return Ok(output);
     }
     let stopped_by_shutdown = turn.state == TurnState::Interrupted
-        && (state
-            .turn_shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
+        && (stopping(state)
             || turn.failure_message.as_deref() == Some(crate::shutdown::TURN_SHUTDOWN_REASON));
     if stopped_by_shutdown {
         return Err(RunFailure {
-            message: crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
             output: turn.assistant_response.clone(),
-            delivery_attempted: false,
+            ..RunFailure::interrupted()
         });
     }
     if turn.state == TurnState::Cancelled {
@@ -2604,7 +2660,6 @@ pub(crate) async fn admit_queued_run(state: &AppState, run_id: Uuid) -> Result<(
     if let Err(failure) = refuse_missing_agent(state, &schedule, run_id).await {
         fail_run(
             state,
-            &schedule,
             run_id,
             failure.message.clone(),
             failure.output,
@@ -2791,12 +2846,15 @@ pub(crate) async fn settle_queued_run(
     run_id: Uuid,
     turn: &swage_storage::Turn,
 ) -> Result<(), GatewayError> {
-    let run = fetch_run(state, run_id).await?;
-    let schedule = state
-        .storage
-        .get_schedule(run.schedule_id)
-        .await?
-        .ok_or_else(|| GatewayError::ValidationError("queued schedule no longer exists".into()))?;
+    // The turn is over and nothing has been sent, so a store that cannot be
+    // read now is asked again rather than leaving the run open.
+    let mut patience = crate::turn_queue::StorePatience::default();
+    let (run, schedule) = loop {
+        match queued_run_of(state, run_id).await {
+            Err(GatewayError::Storage(error)) => patience.wait(state, error).await?,
+            read => break read?,
+        }
+    };
     if run.state.is_terminal() {
         return Ok(());
     }
@@ -2810,7 +2868,6 @@ pub(crate) async fn settle_queued_run(
         Err(failure) => {
             fail_run(
                 state,
-                &schedule,
                 run_id,
                 failure.message,
                 failure.output,
@@ -2820,6 +2877,77 @@ pub(crate) async fn settle_queued_run(
         }
     }
     Ok(())
+}
+
+async fn queued_run_of(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<(ScheduleRun, Schedule), GatewayError> {
+    let run = fetch_run(state, run_id).await?;
+    let schedule = state
+        .storage
+        .get_schedule(run.schedule_id)
+        .await?
+        .ok_or_else(|| GatewayError::ValidationError("queued schedule no longer exists".into()))?;
+    Ok((run, schedule))
+}
+
+/// Record how a run ended, and return it as it then stands. A run that has
+/// ended already keeps the account it ended with.
+///
+/// An open run keeps every later occurrence of its schedule from starting,
+/// so an ending the store refuses is offered again until it is taken. Only
+/// the record is tried again, never the run's work or what it sent. Once
+/// Swage is stopping, the next start ends whatever is still open.
+async fn end_run(
+    state: &AppState,
+    run_id: Uuid,
+    ending: ScheduleRunUpdate,
+) -> Result<ScheduleRun, GatewayError> {
+    let mut patience = crate::turn_queue::StorePatience::default();
+    loop {
+        match try_to_end_run(state, run_id, ending.clone()).await {
+            Err(GatewayError::Storage(error)) => patience.wait(state, error).await?,
+            ended => return ended,
+        }
+    }
+}
+
+async fn try_to_end_run(
+    state: &AppState,
+    run_id: Uuid,
+    mut ending: ScheduleRunUpdate,
+) -> Result<ScheduleRun, GatewayError> {
+    let recorded = fetch_run(state, run_id).await?;
+    if recorded.state.is_terminal() {
+        return Ok(recorded);
+    }
+    // Word of a failure is not what the run's work produced, so nothing of
+    // that was cut short.
+    if recorded.sending_notice {
+        ending.delivery_interruption = None;
+    }
+    // A script whose ending never reached the record is over all the same,
+    // and would otherwise read as running for good.
+    ending.script = recorded
+        .script
+        .filter(|script| script.result.is_none())
+        .map(|script| ScriptRun {
+            ended_at: Some(Utc::now()),
+            result: Some(ScriptResult::Failed),
+            problem: Some("How it ended could not be recorded.".into()),
+            ..script
+        });
+    state.storage.update_schedule_run(run_id, ending).await?;
+    notify_schedules_changed(state);
+    let ended = fetch_run(state, run_id).await?;
+    let schedule_id = ended.schedule_id;
+    if ended.state == ScheduleRunState::Failed {
+        tracing::warn!(%schedule_id, %run_id, "schedule run failed");
+    } else {
+        tracing::info!(%schedule_id, %run_id, state = %ended.state, "schedule run ended");
+    }
+    Ok(ended)
 }
 
 /// Mark a completed run and return the recorded row.
@@ -2833,114 +2961,67 @@ async fn complete_run(
     } else {
         ScheduleRunState::Completed
     };
-    state
-        .storage
-        .update_schedule_run(
-            run_id,
-            ScheduleRunUpdate {
-                state: Some(state_value),
-                no_delivery: (state_value == ScheduleRunState::CompletedEmpty)
-                    .then(|| "the run wrote nothing to send".into()),
-                output_text: Some(output),
-                ..Default::default()
-            },
-        )
-        .await?;
-    notify_schedules_changed(state);
-    fetch_run(state, run_id).await
+    end_run(
+        state,
+        run_id,
+        ScheduleRunUpdate {
+            state: Some(state_value),
+            no_delivery: (state_value == ScheduleRunState::CompletedEmpty)
+                .then(|| "the run wrote nothing to send".into()),
+            output_text: Some(output),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Land a run terminally failed — preserving any output produced before the
 /// failure — and return the recorded row. The failure lives on the run, not
 /// in an `Err`: a manual trigger returns the failed run, and the tick loop
-/// moves on to the next schedule.
+/// moves on to the next schedule. A run whose conversation was deleted has
+/// ended with that account, which the ending of the turn it stopped does not
+/// replace.
 async fn fail_run(
     state: &AppState,
-    schedule: &Schedule,
     run_id: Uuid,
     message: String,
     output: Option<String>,
     delivery_attempted: bool,
 ) -> Result<ScheduleRun, GatewayError> {
-    // Deleting the run's conversation ends the run with its own account,
-    // which the ending of the turn it stopped does not replace.
-    let recorded = fetch_run(state, run_id).await?;
-    if recorded.state.is_terminal() {
-        return Ok(recorded);
-    }
-    // A script whose ending never reached the record is over all the same,
-    // and would otherwise read as running for good.
-    let script = recorded
-        .script
-        .filter(|script| script.result.is_none())
-        .map(|script| ScriptRun {
-            ended_at: Some(Utc::now()),
-            result: Some(ScriptResult::Failed),
-            problem: Some("How it ended could not be recorded.".into()),
-            ..script
-        });
-    state
-        .storage
-        .update_schedule_run(
-            run_id,
-            ScheduleRunUpdate {
-                state: Some(ScheduleRunState::Failed),
-                delivery_interruption: (delivery_attempted
-                    && !recorded.sending_notice
-                    && state
-                        .turn_shutdown_started
-                        .load(std::sync::atomic::Ordering::Acquire))
+    end_run(
+        state,
+        run_id,
+        ScheduleRunUpdate {
+            state: Some(ScheduleRunState::Failed),
+            delivery_interruption: (delivery_attempted && stopping(state))
                 .then(|| crate::shutdown::SCHEDULE_INTERRUPTION_REASON.to_owned()),
-                no_delivery: (!delivery_attempted).then(|| message.clone()),
-                error_message: Some(message),
-                output_text: output,
-                script,
-                ..Default::default()
-            },
-        )
-        .await?;
-    notify_schedules_changed(state);
-    tracing::warn!(
-        schedule_id = %schedule.id,
-        run_id = %run_id,
-        "schedule run failed"
-    );
-    fetch_run(state, run_id).await
+            no_delivery: (!delivery_attempted).then(|| message.clone()),
+            error_message: Some(message),
+            output_text: output,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// End a run whose script was stopped before it finished. Nothing went wrong
 /// with it, so it is no failure, and `message` says who or what stopped it.
 async fn stop_run(
     state: &AppState,
-    schedule: &Schedule,
     run_id: Uuid,
     message: String,
 ) -> Result<ScheduleRun, GatewayError> {
-    // As with a failure, a run already ended keeps the account it ended with.
-    let recorded = fetch_run(state, run_id).await?;
-    if recorded.state.is_terminal() {
-        return Ok(recorded);
-    }
-    state
-        .storage
-        .update_schedule_run(
-            run_id,
-            ScheduleRunUpdate {
-                state: Some(ScheduleRunState::Stopped),
-                no_delivery: Some(message.clone()),
-                error_message: Some(message.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    notify_schedules_changed(state);
-    tracing::info!(
-        schedule_id = %schedule.id,
-        run_id = %run_id,
-        reason = %message,
-        "schedule run stopped"
-    );
-    fetch_run(state, run_id).await
+    end_run(
+        state,
+        run_id,
+        ScheduleRunUpdate {
+            state: Some(ScheduleRunState::Stopped),
+            no_delivery: Some(message.clone()),
+            error_message: Some(message),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Where the runs of a schedule send their output: nowhere, once it is
@@ -2973,7 +3054,6 @@ pub(crate) fn routing_targets(
 
 async fn skip_run(
     state: &AppState,
-    schedule: &Schedule,
     run_id: Uuid,
     reason: SkipReason,
     gate: Option<GateDecision>,
@@ -2984,28 +3064,19 @@ async fn skip_run(
         SkipReason::Script => "the schedule's script found nothing to do",
         SkipReason::Overlap => "schedule run overlapped an in-flight run",
     });
-    state
-        .storage
-        .update_schedule_run(
-            run_id,
-            ScheduleRunUpdate {
-                state: Some(ScheduleRunState::Skipped),
-                skip_reason: Some(reason),
-                gate,
-                no_delivery: Some(explanation.to_owned()),
-                error_message: message.clone(),
-                ..Default::default()
-            },
-        )
-        .await?;
-    notify_schedules_changed(state);
-    tracing::info!(
-        schedule_id = %schedule.id,
-        run_id = %run_id,
-        reason = %explanation,
-        "schedule run skipped"
-    );
-    fetch_run(state, run_id).await
+    end_run(
+        state,
+        run_id,
+        ScheduleRunUpdate {
+            state: Some(ScheduleRunState::Skipped),
+            skip_reason: Some(reason),
+            gate,
+            no_delivery: Some(explanation.to_owned()),
+            error_message: message,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, GatewayError> {

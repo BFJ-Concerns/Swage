@@ -245,6 +245,17 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 .claim()
                 .await
                 .ok_or(GatewayError::TurnInProgress { session_id })?;
+            // Shutdown reads the turns holding sessions after raising its
+            // flag. Asked under the claim, either it finds this turn and
+            // stops it, or the turn never starts.
+            if state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(GatewayError::RuntimeError(
+                    crate::shutdown::TURN_SHUTDOWN_REASON.into(),
+                ));
+            }
             held = Some(claim.start(turn_id, CancellationToken::new()));
             None
         }

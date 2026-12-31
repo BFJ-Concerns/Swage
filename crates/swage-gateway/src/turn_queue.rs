@@ -175,6 +175,7 @@ pub(crate) async fn queue_input_with_attribution(
         channel_message_ids,
         limits_handed_on: limits.stored(),
     };
+    let scheduled = input.schedule_run_id.is_some();
     let state = state.clone();
     tokio::spawn(async move {
         if let Some(target) = input
@@ -184,15 +185,25 @@ pub(crate) async fn queue_input_with_attribution(
         {
             return interrupt_and_send(&state, target, input).await;
         }
-        queue_arrival(
-            &state,
-            session_id,
-            found_holding,
-            state.storage.enqueue_turn_inputs(vec![input]),
-        )
-        .await?
-        .pop()
-        .ok_or_else(|| GatewayError::ValidationError("enqueue returned no input".into()))
+        // A person's message sent as Swage stops waits for the next start.
+        // A schedule's run ends with the process that started it, and has to
+        // end now rather than leave its brief to be carried out later.
+        let persist = async {
+            if scheduled
+                && state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(GatewayError::ValidationError(
+                    crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
+                ));
+            }
+            Ok(state.storage.enqueue_turn_inputs(vec![input]).await?)
+        };
+        queue_arrival(&state, session_id, found_holding, persist)
+            .await?
+            .pop()
+            .ok_or_else(|| GatewayError::ValidationError("enqueue returned no input".into()))
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(format!("queueing the message failed: {error}")))?
@@ -235,14 +246,14 @@ async fn interrupt_and_send(
 
 /// Commit and announce an arrival before the drain can take it. A
 /// running turn's hand-off will claim the queue if the arrival cannot.
-pub(crate) async fn queue_arrival(
+pub(crate) async fn queue_arrival<E: Into<GatewayError>>(
     state: &AppState,
     session_id: Uuid,
     found_holding: Option<Uuid>,
-    persist: impl std::future::Future<Output = Result<Vec<QueuedTurnInput>, swage_core::StorageError>>,
+    persist: impl std::future::Future<Output = Result<Vec<QueuedTurnInput>, E>>,
 ) -> Result<Vec<QueuedMessageView>, GatewayError> {
     let arrival = state.queue_arrivals.lock().await;
-    let queued = persist.await?;
+    let queued = persist.await.map_err(Into::into)?;
     if queued.is_empty() {
         return Ok(Vec::new());
     }
@@ -695,7 +706,7 @@ pub(crate) async fn settle_inputs(
         let ended_on = if account.turn_id == settled.id {
             settled.clone()
         } else {
-            match state.storage.get_turn(account.turn_id).await? {
+            match turn_settled_on(state, account.turn_id).await? {
                 Some(turn) => turn,
                 None => settled.clone(),
             }
@@ -747,6 +758,38 @@ pub(crate) async fn settle_inputs(
     delivery_error.map_or(Ok(()), Err)
 }
 
+/// How long to leave a store that has just failed before asking it again,
+/// for work that is over and needs only its account read or written.
+pub(crate) struct StorePatience {
+    delay: tokio::time::Duration,
+}
+
+impl Default for StorePatience {
+    fn default() -> Self {
+        Self {
+            delay: tokio::time::Duration::from_millis(100),
+        }
+    }
+}
+
+impl StorePatience {
+    /// Return when it is time to try again, or answer with `error` once
+    /// Swage is stopping: the next start accounts for what is left.
+    pub(crate) async fn wait(
+        &mut self,
+        state: &AppState,
+        error: swage_core::StorageError,
+    ) -> Result<(), GatewayError> {
+        tracing::warn!(%error, "the store could not account for finished work, retrying");
+        tokio::select! {
+            () = state.queue_takes_stopped.cancelled() => return Err(error.into()),
+            () = tokio::time::sleep(self.delay) => {}
+        }
+        self.delay = (self.delay * 2).min(tokio::time::Duration::from_secs(5));
+        Ok(())
+    }
+}
+
 /// The queue has already given up its inputs and the turn has ended.
 /// Retry the read alone, before any delivery, so that a transient failure
 /// cannot strand its schedules or replay the work.
@@ -754,18 +797,23 @@ async fn settled_inputs(
     state: &AppState,
     turn_id: Uuid,
 ) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, GatewayError> {
-    let mut delay = tokio::time::Duration::from_millis(100);
+    let mut patience = StorePatience::default();
     loop {
         match state.storage.turn_input_accounts(turn_id).await {
             Ok(inputs) => return Ok(inputs),
-            Err(error) => {
-                tracing::warn!(%turn_id, %error, "retrying the read of a settled turn's inputs");
-                tokio::select! {
-                    () = state.queue_takes_stopped.cancelled() => return Err(error.into()),
-                    () = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(tokio::time::Duration::from_secs(5));
-            }
+            Err(error) => patience.wait(state, error).await?,
+        }
+    }
+}
+
+/// The turn an input was settled on, read as patiently as its account was:
+/// the runs of the inputs after it wait on this one too.
+async fn turn_settled_on(state: &AppState, turn_id: Uuid) -> Result<Option<Turn>, GatewayError> {
+    let mut patience = StorePatience::default();
+    loop {
+        match state.storage.get_turn(turn_id).await {
+            Ok(turn) => return Ok(turn),
+            Err(error) => patience.wait(state, error).await?,
         }
     }
 }

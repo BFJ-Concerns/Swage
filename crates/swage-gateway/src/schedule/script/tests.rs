@@ -360,7 +360,7 @@ impl Fixture {
         records
     }
 
-    fn times_asked(&self) -> usize {
+    pub(in crate::schedule) fn times_asked(&self) -> usize {
         self.asked.lock().unwrap().len()
     }
 }

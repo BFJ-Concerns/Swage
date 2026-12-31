@@ -375,7 +375,6 @@ async fn a_resumed_interval_starts_when_the_change_takes_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_failure_is_accounted_for_after_restart() {
     let (state, id, _, storage) = interval().await;
-    let schedule = get_schedule(&state, id).await.unwrap();
     let run = state
         .storage
         .create_schedule_run(NewScheduleRun::pending(
@@ -388,8 +387,10 @@ async fn an_interrupted_failure_is_accounted_for_after_restart() {
     storage.with_conn(|conn| conn.execute_batch(
         "CREATE TRIGGER interrupted BEFORE INSERT ON delivery_records BEGIN SELECT RAISE(ABORT, 'no'); END;"
     )).await.unwrap();
+    // The process goes before the store takes anything.
+    state.queue_takes_stopped.cancel();
     assert!(
-        fail_run(&state, &schedule, run.id, "No agent".into(), None, false)
+        fail_run(&state, run.id, "No agent".into(), None, false)
             .await
             .is_err()
     );
@@ -781,4 +782,257 @@ async fn restart_between_an_empty_script_and_its_run_ending_keeps_the_success() 
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].status, "not_delivered");
     assert!(log[0].error.as_deref().unwrap().contains("nothing"));
+}
+
+fn stop_begins(state: &AppState) {
+    state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+async fn all_of(handles: Vec<JoinHandle<()>>) {
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    })
+    .await
+    .expect("every run comes to its end");
+}
+
+/// Wait until the schedule's latest run answers to `is`.
+async fn until_run(state: &AppState, id: Uuid, is: impl Fn(&ScheduleRun) -> bool) -> ScheduleRun {
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        loop {
+            let runs = state.storage.list_schedule_runs(id).await.unwrap();
+            if let Some(run) = runs.into_iter().next_back().filter(|run| is(run)) {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the run gets there")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_that_a_stop_overtakes_leaves_the_work_due() {
+    let (state, id, _, _) = interval().await;
+    let before = get_schedule(&state, id).await.unwrap();
+    let tick = tick_once(&state, Utc::now() + Duration::hours(2));
+    let runs = across(tick, async { stop_begins(&state) }).await.unwrap();
+    assert!(runs.is_empty());
+    let saved = get_schedule(&state, id).await.unwrap();
+    assert_eq!(saved.next_run_at, before.next_run_at);
+    assert_eq!(saved.last_run_at, None);
+    assert!(
+        state
+            .storage
+            .list_schedule_runs(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A script goes on while Swage begins to stop, and what it wrote is then for
+/// an agent nobody may start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_outlasts_the_beginning_of_a_stop_wakes_no_agent() {
+    let fixture = script::tests::fixture(1, |_| {}).await;
+    let state = &fixture.state;
+    let go = fixture._dir.path().join("go");
+    let schedule = create_schedule(
+        state,
+        script::tests::request(
+            &format!("until [ -e '{}' ]; do sleep 0.02; done", go.display()),
+            ScriptFollowUp::WakeAgent,
+        ),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let handles = tick_once(state, schedule.next_run_at.unwrap())
+        .await
+        .unwrap();
+    until_run(state, schedule.id, |run| run.script.is_some()).await;
+    stop_begins(state);
+    std::fs::write(&go, "").unwrap();
+    all_of(handles).await;
+
+    let run = until_run(state, schedule.id, |run| run.state.is_terminal()).await;
+    assert_eq!(run.state, ScheduleRunState::Failed);
+    assert_eq!(
+        run.error_message.as_deref(),
+        Some(crate::shutdown::SCHEDULE_INTERRUPTION_REASON)
+    );
+    assert_eq!(run.session_id, None);
+    assert_eq!(fixture.times_asked(), 0);
+}
+
+/// The turn was recorded, and the stop began before it held its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_recorded_before_a_stop_does_not_begin_after_it() {
+    let (state, _, session_id, _) = interval().await;
+    let turn =
+        crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Read")
+            .await
+            .unwrap();
+    stop_begins(&state);
+    crate::automated_turn::run_placeholder_turn(&state, session_id, "Read", turn)
+        .await
+        .expect_err("nothing starts once a stop has begun");
+    let turn = state.storage.get_turn(turn).await.unwrap().unwrap();
+    assert_eq!(turn.state, swage_storage::TurnState::Pending);
+    assert!(!state.session_is_occupied(session_id).await);
+}
+
+/// A person's message waits for the next start. A schedule's brief would be
+/// carried out by a process that never heard of its run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_keeps_a_schedules_brief_out_of_the_queue() {
+    let (state, id, session_id, _) = interval().await;
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(id, ScheduleRunTrigger::Tick, None))
+        .await
+        .unwrap();
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    stop_begins(&state);
+    for (run_id, queued) in [(Some(run.id), 0), (None, 1)] {
+        let sent = crate::turn_queue::queue_input_with_attribution(
+            &state,
+            session_id,
+            thread.id,
+            scheduled_input("Read"),
+            None,
+            None,
+            run_id,
+            Vec::new(),
+            crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
+            Vec::new(),
+            None,
+            Limits::NONE,
+        )
+        .await;
+        assert_eq!(sent.is_ok(), queued == 1);
+        assert_eq!(
+            state
+                .storage
+                .list_queued_turn_inputs(session_id)
+                .await
+                .unwrap()
+                .len(),
+            queued
+        );
+    }
+}
+
+/// While the store will not take a run's ending the run holds its schedule.
+/// Once it will, the run ends, its script has run once, and the schedule goes
+/// on without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ending_the_store_refuses_is_recorded_when_it_recovers_and_frees_the_schedule() {
+    let fixture = script::tests::fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let ran = fixture._dir.path().join("ran");
+    let schedule = create_schedule(
+        state,
+        script::tests::request(
+            &format!("echo once >> '{}'", ran.display()),
+            ScriptFollowUp::DeliverOutput,
+        ),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    fixture
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_ending BEFORE UPDATE ON schedule_runs
+                 WHEN NEW.state = 'completed_empty' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let due = schedule.next_run_at.unwrap();
+    let first = tick_once(state, due).await.unwrap();
+    let held = until_run(state, schedule.id, |run| {
+        run.script
+            .as_ref()
+            .is_some_and(|script| script.result == Some(ScriptResult::Done))
+    })
+    .await;
+    // Long enough for the ending to have been refused at least once.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !fetch_run(state, held.id).await.unwrap().state.is_terminal(),
+        "the store has taken no ending"
+    );
+    fixture
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_ending"))
+        .await
+        .unwrap();
+    all_of(first).await;
+
+    let ended = fetch_run(state, held.id).await.unwrap();
+    assert_eq!(ended.state, ScheduleRunState::CompletedEmpty);
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "once\n");
+    let records = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].run_id, Some(held.id));
+
+    all_of(tick_once(state, due + Duration::hours(1)).await.unwrap()).await;
+    let history = state.storage.list_schedule_runs(schedule.id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(
+        history
+            .iter()
+            .all(|run| run.state == ScheduleRunState::CompletedEmpty)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timing_that_cannot_be_read_holds_up_no_other_schedule() {
+    let fixture = script::tests::fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let schedule = create_schedule(
+            state,
+            script::tests::request("true", ScriptFollowUp::DeliverOutput),
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        ids.push(schedule.id);
+    }
+    let unreadable = ids[0].to_string();
+    fixture
+        .storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE schedules SET expression = 'now and then' WHERE id = ?1",
+                [unreadable],
+            )
+        })
+        .await
+        .unwrap();
+    all_of(
+        tick_once(state, Utc::now() + Duration::hours(1))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ran = async |id| state.storage.list_schedule_runs(id).await.unwrap().len();
+    assert_eq!(ran(ids[0]).await, 0);
+    assert_eq!(ran(ids[1]).await, 1);
 }

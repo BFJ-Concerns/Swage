@@ -168,6 +168,187 @@ async fn a_workflows_ending_is_weighed_until_a_check_has_decided() {
     assert_eq!(*checker.unseen.lock().unwrap(), [1, 1, 0]);
 }
 
+/// What becomes of Swage or the schedule while its check is asked.
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    ScheduleDeleted,
+    SwageStopping,
+}
+
+/// Has `meanwhile` happen as it is asked, then wakes the agent, and counts
+/// how often the agent asks anything.
+struct WakesTooLate {
+    meanwhile: Meanwhile,
+    storage: Arc<SqliteStorage>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    agent_asked: std::sync::atomic::AtomicUsize,
+}
+
+impl WakesTooLate {
+    fn asked_by_the_agent(&self) {
+        self.agent_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl LlmProvider for WakesTooLate {
+    fn model_id(&self) -> &str {
+        "checker"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        match self.meanwhile {
+            Meanwhile::ScheduleDeleted => {
+                let schedule = self.storage.list_schedules().await.unwrap()[0].id;
+                assert!(self.storage.delete_schedule(schedule).await.unwrap());
+            }
+            Meanwhile::SwageStopping => self
+                .stopping
+                .store(true, std::sync::atomic::Ordering::Release),
+        }
+        Ok(CompletionResponse {
+            content: r#"{"decision":"run","reasoning":"there is an ending to read"}"#.into(),
+            usage: None,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+            upstream: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, ProviderError> {
+        self.asked_by_the_agent();
+        Err(ProviderError::Network {
+            provider: "mock".into(),
+            message: "nothing answered".into(),
+        })
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        self.asked_by_the_agent();
+        Box::pin(futures::stream::empty())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_overtaken_by_a_deletion_or_a_stop_wakes_no_agent() {
+    for meanwhile in [Meanwhile::ScheduleDeleted, Meanwhile::SwageStopping] {
+        let fixture = fixture(0, |config| {
+            config.providers.entries.insert(
+                "mock".into(),
+                swage_config::ProviderEndpointConfig::default(),
+            );
+            config.models.entries.insert(
+                "small".into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: "mock".into(),
+                    model_id: "small-model".into(),
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+        let state = &fixture.state;
+        let topic = fixture.storage.general_scope().await.unwrap().id;
+        let schedule = create_schedule(
+            state,
+            wire::CreateScheduleRequest {
+                gate: Some(GateConfig {
+                    model: "small".into(),
+                    criteria: None,
+                    observations: Vec::new(),
+                }),
+                script: None,
+                ..request("true", ScriptFollowUp::WakeAgent)
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let ended = fixture
+            .storage
+            .create_workflow_run(NewWorkflowRun {
+                inline_workflow_name: Some("docs-update".into()),
+                source: Some("return null;".into()),
+                source_hash: "hash".into(),
+                budget: serde_json::Value::Null,
+                ..swage_storage::fixtures::new_workflow_run(topic)
+            })
+            .await
+            .unwrap();
+        fixture
+            .storage
+            .update_workflow_run_state(ended.id, "completed", None, None, None)
+            .await
+            .unwrap();
+        let provider = Arc::new(WakesTooLate {
+            meanwhile,
+            storage: Arc::clone(&fixture.storage),
+            stopping: Arc::clone(&state.turn_shutdown_started),
+            agent_asked: Default::default(),
+        });
+        state.replace_provider(Arc::clone(&provider) as _);
+        let sessions = state.storage.list_by_topic(topic).await.unwrap().len();
+
+        for run in tick_once(state, schedule.next_run_at.unwrap())
+            .await
+            .unwrap()
+        {
+            run.await.unwrap();
+        }
+
+        assert_eq!(
+            provider
+                .agent_asked
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            state.storage.list_by_topic(topic).await.unwrap().len(),
+            sessions,
+            "no conversation is opened for an agent that does not start"
+        );
+        let runs = fixture
+            .storage
+            .list_schedule_runs(schedule.id)
+            .await
+            .unwrap();
+        if meanwhile == Meanwhile::ScheduleDeleted {
+            assert!(runs.is_empty(), "the history goes with its schedule");
+            continue;
+        }
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, ScheduleRunState::Failed);
+        assert_eq!(
+            runs[0].error_message.as_deref(),
+            Some(crate::shutdown::SCHEDULE_INTERRUPTION_REASON)
+        );
+        assert_eq!(
+            runs[0].gate.as_ref().map(|gate| gate.verdict),
+            Some(GateVerdict::Run)
+        );
+        // No agent read the ending the check woke it for, so the next check
+        // is given it again.
+        assert_eq!(
+            fixture
+                .storage
+                .list_unacknowledged_workflow_runs(topic, &format!("schedule:{}", schedule.id), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
 fn state_in(prompt: &str) -> serde_json::Value {
     let (_, data) = prompt.split_once("\n```json\n").expect("the state");
     let (json, _) = data.split_once("\n```\n").expect("its end");
