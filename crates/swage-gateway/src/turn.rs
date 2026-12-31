@@ -2223,6 +2223,7 @@ async fn coordinate_turn(
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
         SandboxedSsh::status_for(dispatcher_build.ssh.as_ref(), &offered_tools).await;
+    environment.person_time_zone = context::person_time_zone(state).await;
     let available_skills = available_skills_for_agent(
         &scope,
         &session.agent_id,

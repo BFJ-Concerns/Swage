@@ -49,6 +49,10 @@ pub struct SessionEnvironment {
     /// Session start time. Rendered to the minute — stable across the
     /// session's turns, so the assembled prefix stays cache-friendly.
     pub started_at: DateTime<Utc>,
+    /// The IANA name of the time zone the person was last seen in, where one
+    /// is known. The times a session is told are UTC, so without it the
+    /// person's "today" can be taken for the wrong day.
+    pub person_time_zone: Option<String>,
     /// Present when the session speaks through a channel (Telegram first):
     /// the model should know whose voice it is using and what that surface
     /// can render.
@@ -732,6 +736,9 @@ impl OrientationElement {
             "Session started: {}\n",
             self.environment.started_at.format("%Y-%m-%d %H:%M UTC")
         ));
+        if let Some(zone) = &self.environment.person_time_zone {
+            place.push_str(&format!("Operator's time zone: {zone}\n"));
+        }
         if let Some(channel) = &self.environment.channel {
             place.push_str(&format!(
                 "You are speaking with your operator over {}. {}\n",
@@ -852,6 +859,7 @@ mod tests {
                 .with_timezone(&Utc),
             workspaces: vec![],
             missing_workspaces: vec![],
+            person_time_zone: None,
             channel: None,
             sandboxed_ssh: None,
         }

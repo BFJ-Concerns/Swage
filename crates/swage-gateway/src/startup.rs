@@ -5707,6 +5707,7 @@ mod tests {
                     "/scratch/session".into(),
                 ),
                 started_at: chrono::Utc::now(),
+                person_time_zone: None,
                 channel: None,
                 sandboxed_ssh: None,
             },

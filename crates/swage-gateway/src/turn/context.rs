@@ -261,9 +261,23 @@ pub(crate) fn build_session_environment(
         // renders identically on every turn of the session, keeping the
         // assembled prefix stable.
         started_at: session.created_at,
+        person_time_zone: None,
         channel,
         sandboxed_ssh: None,
     }
+}
+
+/// The time zone the person was last seen in, for a session's environment. A
+/// turn goes on without it where it cannot be read.
+pub(crate) async fn person_time_zone(state: &AppState) -> Option<String> {
+    state
+        .storage
+        .person_time_zone()
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the person's time zone could not be read");
+            None
+        })
 }
 
 /// List the skills a session could activate — the catalogue for the

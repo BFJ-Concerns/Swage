@@ -137,6 +137,7 @@ fn test_environment() -> swage_context::orientation::SessionEnvironment {
         workspaces: vec![],
         missing_workspaces: vec![],
         started_at: chrono::Utc::now(),
+        person_time_zone: None,
         channel: None,
         sandboxed_ssh: None,
     }

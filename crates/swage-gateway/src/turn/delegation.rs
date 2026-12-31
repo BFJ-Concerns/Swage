@@ -650,6 +650,7 @@ impl GatewayDelegatedContextAssembler {
             &offered_tools,
         )
         .await;
+        environment.person_time_zone = super::context::person_time_zone(&self.state).await;
         let available_skills = available_skills_for_agent(
             &self.topic.location(),
             &self.agent_id,

@@ -258,6 +258,56 @@ async fn ssh_guidance_reaches_the_provider_only_for_sandboxed_commands() {
     }
 }
 
+/// The time a turn began is told in UTC, so what "today" is to the person can
+/// only be worked out by an agent that knows their time zone.
+#[tokio::test]
+async fn an_agent_is_told_the_persons_time_zone_where_it_is_known() {
+    for zone in [None, Some("Asia/Tokyo")] {
+        let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]]);
+        let (state, session_id, _) =
+            make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+        if let Some(zone) = zone {
+            state.storage.set_person_time_zone(zone).await.unwrap();
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Remind me at five today",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = captured.lock().unwrap();
+        let told = requests[0]
+            .messages
+            .iter()
+            .filter(|message| message.role() == Role::System)
+            .flat_map(|message| {
+                message
+                    .text_content()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .find(|line| line.contains("time zone"));
+        assert_eq!(told.is_some(), zone.is_some(), "{told:?}");
+        if let Some(zone) = zone {
+            assert!(told.unwrap().contains(zone));
+        }
+    }
+}
+
 /// A turn under a definition that names a tool the installation does not
 /// allow tells its agent so, and says nothing of it once the installation
 /// allows the tool.

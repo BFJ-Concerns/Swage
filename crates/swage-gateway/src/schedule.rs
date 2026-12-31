@@ -295,8 +295,8 @@ pub(crate) fn one_off_moment(
         .ok_or_else(unreadable)?;
     zone.ok_or_else(|| {
         GatewayError::ValidationError(format!(
-            "“{at}” does not say whose clock it is on. Name its time zone, or give its offset \
-             from UTC."
+            "“{at}” does not say whose clock it is on. Name the time zone of the person it is \
+             for, such as Europe/London, in `time_zone`."
         ))
     })?
     .moment_of(time)
