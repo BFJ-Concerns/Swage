@@ -923,7 +923,7 @@
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
-          {@const target = message.id && stream?.steeringTargets?.get(message.id)}
+          {@const target = message.steer_turn_id ?? (message.id && stream?.steeringTargets?.get(message.id))}
           {#if message.steering_sent_to}
             <p class="waiting-note" role="status">
               Sent to {message.steering_sent_to}. It doesn’t confirm whether the model read this message. Swage won’t send it again.
@@ -1167,7 +1167,8 @@
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
-          <span class="margin-note" role="status">{held.steer_turn_id && !queueStands &&
+          <span class="margin-note" role="status">{held.interrupt_turn_id && !queueStands
+            ? "first after this turn stops" : held.steer_turn_id && !queueStands &&
             (!stream?.turnId || held.steer_turn_id === stream.turnId)
             ? "waiting to steer this turn" : "held for the next turn"}</span>
         </header>

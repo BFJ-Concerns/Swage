@@ -131,22 +131,22 @@ async fn answered_in_words(
     Ok(None)
 }
 
-/// Parse and dispatch a raw text frame from the client.
-///
-/// Subscribe/Unsubscribe update per-connection [`SubscriptionState`].
-/// SendMessage intercepts slash commands before spawning a turn.
-/// ActivateSkill and DeactivateSkill delegate to [`crate::skill::SkillManager`].
-/// Run a person's message as a turn on its own task. A message that finds a
-/// turn already running is not an error to the person: it is queued for the
-/// next turn and announced as queued. A turn that waits for an answer then
-/// goes on without it, and the question can still be answered.
+/// Only a normal message can also be an answer to a pending question.
+#[derive(Clone, Copy)]
+enum SendTiming {
+    Normal,
+    Queue,
+    Steer(Uuid),
+    Interrupt(Uuid),
+}
+
+/// Start a new turn or queue the message with the timing the person chose.
 async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
     mut input: turn::TurnInput,
-    steer_turn_id: Option<Uuid>,
-    queue_only: bool,
+    timing: SendTiming,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     // A send that fails before it has a turn is that send's failure: it
@@ -160,10 +160,9 @@ async fn submit_person_turn(
             message: error.to_string(),
         });
     };
-    // Even if the intended turn ended while the frame was in flight, keep
-    // the same queued identity. The drain can take it immediately and its
-    // acknowledgement identifies the turn that actually got it.
-    let found_holding = if steer_turn_id.is_some() {
+    // Addressed messages always use the queue. A late steer becomes a
+    // normal queued message. A late interrupt must go back to its sender.
+    let found_holding = if matches!(timing, SendTiming::Steer(_) | SendTiming::Interrupt(_)) {
         state.turn_ownership.session(session_id).holder().await
     } else {
         match turn::claim_person_turn(state, session_id, thread_id, &input).await {
@@ -196,6 +195,16 @@ async fn submit_person_turn(
         Ok(thread) => thread,
         Err(error) => return send_failed(error),
     };
+    if let SendTiming::Interrupt(target) = timing {
+        if found_holding != Some(target) {
+            return send_failed(turn::ownership::interrupt_missed());
+        }
+        match state.storage.get_turn(target).await {
+            Ok(Some(turn)) if turn.thread_id == thread.id && !turn.state.is_terminal() => {}
+            Ok(_) => return send_failed(turn::ownership::interrupt_missed()),
+            Err(error) => return send_failed(error.into()),
+        }
+    }
     // A message that waits takes its choice of model now, as the
     // conversation's, and waits holding the key it was sent for, so a later
     // message's choice does not move it.
@@ -205,7 +214,18 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error),
         }
     }
-    let queued = if let Some(target) = steer_turn_id {
+    let options = match timing {
+        SendTiming::Interrupt(target) => Some(swage_storage::QueuedTurnOptions {
+            interrupt_turn_id: Some(target),
+            ..Default::default()
+        }),
+        SendTiming::Steer(target) => Some(swage_storage::QueuedTurnOptions {
+            steer_turn_id: Some(target),
+            ..Default::default()
+        }),
+        SendTiming::Normal | SendTiming::Queue => None,
+    };
+    let queued = if options.is_some() {
         let model = input.model_choice.clone();
         crate::turn_queue::queue_input_with_options(
             state,
@@ -213,10 +233,7 @@ async fn submit_person_turn(
             thread.id,
             input,
             model,
-            Some(swage_storage::QueuedTurnOptions {
-                steer_turn_id: Some(target),
-                ..Default::default()
-            }),
+            options,
             crate::turn_queue::QueueAttendance::Attended,
             found_holding,
         )
@@ -230,10 +247,13 @@ async fn submit_person_turn(
     // A queued assignment can wait for a decision. A correction lets the
     // intended turn go on without a yes, never a successor on another thread.
     let Some(holding) = found_holding else { return };
-    if queue_only || steer_turn_id.is_some_and(|target| target != holding) {
+    if matches!(timing, SendTiming::Queue | SendTiming::Interrupt(_)) {
         return;
     }
-    if steer_turn_id.is_some() {
+    if let SendTiming::Steer(target) = timing {
+        if target != holding {
+            return;
+        }
         match state.storage.get_turn(holding).await {
             Ok(Some(turn)) if turn.thread_id == thread.id => {}
             Ok(_) => return,
@@ -315,6 +335,7 @@ pub(crate) async fn dispatch_client_message(
         }
 
         ClientEvent::SendMessage {
+            interrupt_turn_id,
             steer_turn_id,
             queue_only,
             client_id,
@@ -341,17 +362,22 @@ pub(crate) async fn dispatch_client_message(
             // Retrying a failed turn ("Try again") or sending when the view
             // confirmed no question card was showing repeats or sends that
             // message to the agent and never answers a pending question.
-            if steer_turn_id.is_some() && (queue_only || retry_of.is_some()) {
-                let _ = tx.send(ServerEvent::MessageRefused {
-                    client_id,
-                    code: error_codes::REQUEST_FAILED.to_string(),
-                    message:
-                        "Choose either Steer or Queue for this message. A retry starts a new turn."
+            let timing = match (interrupt_turn_id, steer_turn_id, queue_only) {
+                (None, None, false) => SendTiming::Normal,
+                (None, None, true) => SendTiming::Queue,
+                (None, Some(id), false) if retry_of.is_none() => SendTiming::Steer(id),
+                (Some(id), None, false) if retry_of.is_none() => SendTiming::Interrupt(id),
+                _ => {
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code: error_codes::REQUEST_FAILED.to_string(),
+                        message: "Choose one way to send this message. A retry starts a new turn."
                             .into(),
-                });
-                return;
-            }
-            if retry_of.is_none() && !no_question_shown && steer_turn_id.is_none() && !queue_only {
+                    });
+                    return;
+                }
+            };
+            if retry_of.is_none() && !no_question_shown && matches!(timing, SendTiming::Normal) {
                 let answered = answered_in_words(
                     state,
                     session_id,
@@ -401,8 +427,7 @@ pub(crate) async fn dispatch_client_message(
                     .with_retry_of(retry_of)
                     .with_model_choice(model_choice)
                     .with_skill_names(skill_names),
-                steer_turn_id,
-                queue_only,
+                timing,
                 tx.clone(),
             )
             .await;

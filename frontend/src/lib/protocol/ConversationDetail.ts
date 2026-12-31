@@ -55,7 +55,7 @@ most_recent_thread_id: string, messages: Array<MessageView>,
  */
 compactions?: Array<ConversationCompaction>,
 /**
- * Messages accepted while a turn was running, waiting in arrival order
+ * Messages accepted while a turn was running, waiting in delivery order
  * to be the next turn's input. Empty when nothing waits.
  */
 queued?: Array<QueuedMessageView>,

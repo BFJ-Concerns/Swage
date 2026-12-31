@@ -633,6 +633,14 @@ pub trait TurnQueueStore: Send + Sync {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
     }
 
+    /// Corrections taken by the queue, keyed by their recorded message ids.
+    async fn queued_steering_targets(
+        &self,
+        _messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        Ok(Default::default())
+    }
+
     /// The first requests that took queued messages, in replay order.
     async fn steering_receipts(
         &self,
