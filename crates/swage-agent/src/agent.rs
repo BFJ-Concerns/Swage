@@ -3094,6 +3094,7 @@ impl Agent {
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
             round,
+            at: chrono::Utc::now(),
             request: request_snapshot,
         });
 
@@ -3261,6 +3262,7 @@ impl Agent {
                         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                             turn_id: execution.turn_id,
                             round,
+                            at: chrono::Utc::now(),
                             outcome: ProviderRoundOutcome::Interrupted,
                         });
                         return Err(stopped);
@@ -3328,6 +3330,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Responded { tool_calls: started_before_failure as u32 },
                                 });
                                 let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
@@ -3526,7 +3529,7 @@ impl Agent {
                                     && swage_provider::is_context_length_refusal(&message)
                                 {
                                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                        turn_id: execution.turn_id, round,
+                                        turn_id: execution.turn_id, round, at: chrono::Utc::now(),
                                         outcome: ProviderRoundOutcome::Failed { message },
                                     });
                                     return Err(AgentError::ContextTooLong);
@@ -3550,6 +3553,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Failed {
                                         message: message.clone(),
                                     },
@@ -3598,6 +3602,7 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                     turn_id: execution.turn_id,
                                     round,
+                                    at: chrono::Utc::now(),
                                     outcome: ProviderRoundOutcome::Failed {
                                         message: format!("provider response anomaly: {message}"),
                                     },
@@ -3669,6 +3674,7 @@ impl Agent {
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
                     round,
+                    at: chrono::Utc::now(),
                     outcome: ProviderRoundOutcome::Responded {
                         tool_calls: held_calls.len() as u32,
                     },
@@ -3781,6 +3787,7 @@ impl Agent {
                         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                             turn_id: execution.turn_id,
                             round,
+                            at: chrono::Utc::now(),
                             outcome: ProviderRoundOutcome::Interrupted,
                         });
                     }
@@ -3791,6 +3798,7 @@ impl Agent {
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
                     round,
+                    at: chrono::Utc::now(),
                     outcome: ProviderRoundOutcome::Responded {
                         tool_calls: tool_calls.len() as u32,
                     },

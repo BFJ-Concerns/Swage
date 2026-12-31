@@ -1,10 +1,14 @@
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_protocol::client::{
-    context::{AssemblyReport, CompactionRecord, ElementReport},
+    context::{AssemblyReport, CompactionRecord, ElementReport, ProviderAttemptRecord},
+    provider_account::{ProviderReasoningCapture, ProviderRequestCapture, ProviderResponseCapture},
     settings::RequireApprovalEntry,
     turn_graph::{StepFiller, SuccessionAccount},
 };
+
+use crate::report_update::ReportList;
 
 /// Mask a turn's context report before writing or sending it. Field names,
 /// enum discriminants and measured metadata belong to the report itself.
@@ -25,11 +29,6 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         }
     };
     let optional = |value: &mut Option<String>| value.iter_mut().for_each(&text);
-    let document = |value: &mut Value| {
-        if mask_json_strings(value, secrets) {
-            changed.set(true);
-        }
-    };
 
     // Every field is named, so that one added later is masked here or said to
     // hold no text.
@@ -143,16 +142,9 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         graph.branches.iter_mut().for_each(&text);
     }
     for attempt in provider_attempts {
-        text(&mut attempt.id);
-        text(&mut attempt.provider);
-        optional(&mut attempt.provider_id);
-        text(&mut attempt.model_id);
-        text(&mut attempt.route_id);
-        if let Some(destination) = &mut attempt.destination {
-            text(&mut destination.url);
+        if mask_attempt(attempt, secrets) {
+            changed.set(true);
         }
-        attempt.request.iter_mut().for_each(&document);
-        optional(&mut attempt.error);
     }
     if let Some(visible) = provider_visible {
         for model in &mut visible.runtime_serving_models {
@@ -182,25 +174,107 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
             text(&mut answer.why);
         }
         for request in &mut visible.requests {
-            optional(&mut request.attempt_id);
-            document(&mut request.request);
+            if mask_request(request, secrets) {
+                changed.set(true);
+            }
         }
         for response in &mut visible.responses {
-            let witness = &mut response.witness;
-            optional(&mut witness.request_id);
-            optional(&mut witness.model);
-            optional(&mut witness.terminal_event);
-            optional(&mut witness.stop_reason);
-            for block in &mut witness.content_blocks {
-                text(&mut block.block_type);
+            if mask_response(response, secrets) {
+                changed.set(true);
             }
         }
         for reasoning in &mut visible.reasoning {
-            text(&mut reasoning.content);
-            reasoning.details.iter_mut().for_each(&document);
+            if mask_reasoning(reasoning, secrets) {
+                changed.set(true);
+            }
         }
     }
     changed.get()
+}
+
+/// Mask each of `texts`, and say whether any changed.
+fn mask_texts<'a>(texts: impl IntoIterator<Item = &'a mut String>, secrets: &[String]) -> bool {
+    let mut changed = false;
+    for text in texts {
+        changed |= mask_record_text(text, secrets);
+    }
+    changed
+}
+
+fn mask_attempt(attempt: &mut ProviderAttemptRecord, secrets: &[String]) -> bool {
+    let request = attempt
+        .request
+        .as_mut()
+        .is_some_and(|request| mask_json_strings(request, secrets));
+    let texts = [
+        &mut attempt.id,
+        &mut attempt.provider,
+        &mut attempt.model_id,
+        &mut attempt.route_id,
+    ]
+    .into_iter()
+    .chain(&mut attempt.provider_id)
+    .chain(attempt.destination.as_mut().map(|to| &mut to.url))
+    .chain(&mut attempt.error);
+    mask_texts(texts, secrets) || request
+}
+
+fn mask_request(request: &mut ProviderRequestCapture, secrets: &[String]) -> bool {
+    let document = mask_json_strings(&mut request.request, secrets);
+    mask_texts(&mut request.attempt_id, secrets) || document
+}
+
+fn mask_response(response: &mut ProviderResponseCapture, secrets: &[String]) -> bool {
+    let witness = &mut response.witness;
+    let texts = witness
+        .request_id
+        .iter_mut()
+        .chain(&mut witness.model)
+        .chain(&mut witness.terminal_event)
+        .chain(&mut witness.stop_reason)
+        .chain(
+            witness
+                .content_blocks
+                .iter_mut()
+                .map(|block| &mut block.block_type),
+        );
+    mask_texts(texts, secrets)
+}
+
+fn mask_reasoning(reasoning: &mut ProviderReasoningCapture, secrets: &[String]) -> bool {
+    let details = reasoning
+        .details
+        .as_mut()
+        .is_some_and(|details| mask_json_strings(details, secrets));
+    mask_texts([&mut reasoning.content], secrets) || details
+}
+
+/// Mask one entry of a report's `list` as [`mask_context_report`] masks it in
+/// its report, returning whether it changed.
+pub(crate) fn mask_report_entry(list: ReportList, entry: &mut Value, secrets: &[String]) -> bool {
+    fn typed<T: DeserializeOwned + Serialize>(
+        entry: &mut Value,
+        mask: impl FnOnce(&mut T) -> bool,
+    ) -> Option<bool> {
+        let mut record = T::deserialize(&*entry).ok()?;
+        let changed = mask(&mut record);
+        if changed {
+            *entry = serde_json::to_value(record).ok()?;
+        }
+        Some(changed)
+    }
+    if secrets.is_empty() {
+        return false;
+    }
+    match list {
+        ReportList::Attempts => typed(entry, |it| mask_attempt(it, secrets)),
+        ReportList::Requests => typed(entry, |it| mask_request(it, secrets)),
+        ReportList::Responses => typed(entry, |it| mask_response(it, secrets)),
+        ReportList::Reasoning => typed(entry, |it| mask_reasoning(it, secrets)),
+        ReportList::Compactions => Some(mask_pass_value(entry, Some(secrets))),
+    }
+    // What has another shape keeps none of its names exempt.
+    .unwrap_or_else(|| mask_json_strings(entry, secrets))
 }
 
 /// Mask a succession pass both when it is captured and when it is read

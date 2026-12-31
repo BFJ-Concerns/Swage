@@ -101,6 +101,7 @@ fn check_stream(state: &AppState, generation: &str) {
         AgentEvent::ProviderRoundSettled {
             turn_id,
             round: 1,
+            at: chrono::Utc::now(),
             outcome: ProviderRoundOutcome::Responded { tool_calls: 0 },
         },
     );

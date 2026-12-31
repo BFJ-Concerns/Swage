@@ -3458,9 +3458,17 @@ Each assistant message with a `turn_id` has a **Turn context** button, and so
 has the last message of an ended turn that has no reply. It opens
 `TurnContextInspector.svelte`, which reads `GET /api/turns/{id}/context`.
 
-The endpoint reads a JSON snapshot from the `context_snapshots` table
-(`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
-`report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
+The endpoint reads the turn's report through
+`ContextSnapshotStore::get_snapshot`, which puts it together from two tables:
+`context_snapshots` holds the report as it was assembled, and
+`context_report_entries` holds one row for each entry its lists have gained or
+changed since (`provider_attempts`, `compaction_applied`, and
+`provider_visible`'s `requests`, `responses` and `reasoning`). A running turn
+writes only the entries that changed (`TurnReport` in the gateway,
+`ContextSnapshotStore::update_snapshot`), so recording a request costs what
+that request does however long the turn has been. Read a report through the
+store, never from `report_json` alone: a large text is held as shared parts in
+`record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or
 where a call's cost is unknown, `known_cost_microcents` is the least the turn

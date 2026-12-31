@@ -12,6 +12,7 @@
 //!   `<post id>` boundaries so quoted headings or marks inside another post's
 //!   body cannot forge delivery of an unrelated post.
 use super::WORKER_CALL;
+use crate::sqlite::context_snapshot::Requests;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
@@ -97,8 +98,7 @@ impl Post<'_> {
 pub(in crate::sqlite) fn record_deliveries(
     conn: &Connection,
     turn_id: uuid::Uuid,
-    report: Option<&str>,
-    answered: Option<i64>,
+    requests: Requests<'_>,
 ) -> rusqlite::Result<()> {
     let id = turn_id.to_string();
     let turn = id.as_str();
@@ -126,21 +126,11 @@ pub(in crate::sqlite) fn record_deliveries(
     if pending.is_empty() {
         return Ok(());
     }
-    let stored;
-    let text = match report {
-        Some(report) => report,
-        None => {
-            let Some(snapshot) = crate::sqlite::context_snapshot::read_snapshot(conn, turn)? else {
-                return Ok(());
-            };
-            stored = snapshot;
-            &stored
-        }
+    let Some(report) = requests.report(conn, turn)? else {
+        return Ok(());
     };
-    let snapshot: Value = serde_json::from_str(text).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    let mut requests = crate::request_input::answered_requests(turn_id, &snapshot, answered);
+    let mut requests =
+        crate::request_input::answered_requests(turn_id, &report, requests.answered());
     // A request that broke off counts only when the turn kept something it
     // produced (a reply or a tool call). A model that streamed only reasoning
     // before it failed must not take the post from the one tried next.
