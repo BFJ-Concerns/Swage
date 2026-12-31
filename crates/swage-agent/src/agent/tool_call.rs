@@ -7,7 +7,10 @@
 //! before it runs, meets the hooks and the dispatcher's gates, asks the
 //! person where one asks, and settles with its result masked.
 
-use crate::repeated_failures::{CallProgress, FailureRun};
+use std::collections::BTreeMap;
+
+use crate::repeated_failures::{CallProgress, FailureRun, attempt};
+use swage_protocol::client::conversation::ToolOutcome;
 
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, Arc, ChatMessage, NewToolCall, PreToolUseOutcome,
@@ -37,28 +40,50 @@ pub(super) struct SettledCall {
 
 /// Repeated refusals count in every turn. When a person is watching,
 /// leave it to them to stop a command that ran and failed.
+///
+/// Calls may finish in any order, and one still running holds back no other:
+/// each counts when it finishes, at its place among the calls the turn made.
+/// A success gives a fresh attempt to the calls made after it, whenever it
+/// finishes.
 #[derive(Default)]
-pub(super) struct IdenticalFailures(FailureRun);
+pub(super) struct IdenticalFailures {
+    run: FailureRun,
+    /// The failures in `run`, by the place of the call.
+    failed: BTreeMap<i32, (ToolCall, ToolOutcome)>,
+    /// The place of the latest call to succeed.
+    succeeded: Option<i32>,
+}
 
 impl IdenticalFailures {
     pub(super) fn note(
         &mut self,
+        position: i32,
         call: &ToolCall,
-        outcome: swage_protocol::client::conversation::ToolOutcome,
+        outcome: ToolOutcome,
         content: &str,
         config: &AgentConfig,
     ) -> Result<(), AgentError> {
-        use swage_protocol::client::conversation::ToolOutcome;
         if config.approval_prompts_enabled
             && matches!(outcome, ToolOutcome::Failed | ToolOutcome::Rejected)
         {
             return Ok(());
         }
-        let CallProgress::Failure { count, all_refused } =
-            self.0.observe(&call.name, &call.arguments, outcome)
-        else {
+        if self.succeeded.is_some_and(|fresh| position < fresh) {
             return Ok(());
+        }
+        let (count, all_refused) = match self.run.observe(&call.name, &call.arguments, outcome) {
+            CallProgress::Failure { count, all_refused } => (count, all_refused),
+            CallProgress::Success => {
+                self.succeeded = Some(position);
+                self.failed = self.failed.split_off(&position);
+                for (call, outcome) in self.failed.values() {
+                    self.run.observe(&call.name, &call.arguments, *outcome);
+                }
+                return Ok(());
+            }
+            CallProgress::Ignored => return Ok(()),
         };
+        self.failed.insert(position, (call.clone(), outcome));
         if count < config.max_identical_tool_failures.clamp(1, 100) as usize {
             return Ok(());
         }
@@ -444,7 +469,6 @@ impl Agent {
         // A tool may ask after it has started and return an ordinary
         // error when the person says no. Keep the tool's account of what
         // ran, and the decision that stopped it, together on the record.
-        use swage_protocol::client::conversation::ToolOutcome;
         let mut dispatch_result = dispatch_result;
         if dispatch_result.status == "error" {
             match dispatch_result.execution.outcome {
@@ -606,9 +630,7 @@ impl Agent {
             content: safe_result,
             is_error,
             images: result_images,
-            // The status records a person's no. ToolOutcome::Rejected
-            // means the tool itself rejected its result and still counts.
-            outcome: (status != "rejected").then_some(dispatch_result.execution.outcome),
+            outcome: attempt(&status, Some(dispatch_result.execution)),
         })
     }
 }

@@ -17,7 +17,9 @@
 //!   as a folder outside the session's, is settled in [`HostedTurn::settling`].
 //! - **What the program does itself**, asked about or not, is recorded and
 //!   shown as the session's calls are, through [`HostedTurn::began_itself`]
-//!   and [`HostedTurn::did_itself`].
+//!   and [`HostedTurn::did_itself`]. [`HostedTurn::answered`] notes what the
+//!   program was told of an action, since some report one they were refused
+//!   as one that failed.
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
@@ -29,9 +31,10 @@
 //!
 //! Observations can run together. Changes and reviews wait for earlier
 //! calls, and only one question at a time owns the turn's waiting state.
-//! The program can meanwhile be doing something itself.
+//! The program can meanwhile be doing something itself, and an open question
+//! holds back neither the record of it nor the limit on repeated failures.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -51,6 +54,7 @@ use super::{
     extract_tool_result_metadata, tool_result_reference,
 };
 use crate::approval::ApprovalGateOutcome;
+use crate::repeated_failures::attempt;
 
 /// What a call or an action comes to once nobody waits for it.
 pub const NO_LONGER_WANTED: &str = "the program no longer wanted it";
@@ -147,7 +151,15 @@ pub struct HostedTurn {
     /// Cancelled when Stop is accepted (before `cancel_token` fires), so no
     /// queued call or new question starts while Stop is being recorded.
     withdrawal: CancellationToken,
-    progress: Mutex<Progress>,
+    /// What the turn's calls share: what they may do unasked, and whether the
+    /// turn is over.
+    scope: TurnApprovalScope,
+    /// The same, for an action the program asks leave for. A question about
+    /// one holds this for as long as the person takes, so nothing the
+    /// program goes on to report may need it.
+    asking: Mutex<TurnApprovalScope>,
+    /// Never held over anything that waits.
+    progress: std::sync::Mutex<Progress>,
     order: tokio::sync::RwLock<()>,
     /// How many calls the turn has made, the program's own included.
     calls: AtomicU32,
@@ -166,15 +178,21 @@ struct Begun {
     since: Instant,
 }
 
+/// Who refused an action the program asked leave for. The program reports a
+/// policy refusal and the person's no in the same words, and may report
+/// either as an action that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedBy {
+    Person,
+    Swage,
+}
+
+#[derive(Default)]
 struct Progress {
-    approval_scope: TurnApprovalScope,
-    /// Program ids, before the record disambiguates them. The program
-    /// reports a policy refusal and the person's no in the same words.
-    declined_actions: HashSet<String>,
+    /// By the program's ids, before the record disambiguates them.
+    refused: HashMap<String, RefusedBy>,
     /// Includes work the program carried out itself.
     failures: IdenticalFailures,
-    next_to_count: i32,
-    completed: BTreeMap<i32, Option<CallResult>>,
     /// Calls the turn ended on, whose records its ending settles.
     ending_calls: Vec<swage_storage::model::ToolCallSettlement>,
     /// `ToolEnd` events for interrupted calls whose settlements wait for
@@ -188,43 +206,6 @@ struct CallResult {
     content: String,
 }
 
-impl Progress {
-    fn keep_decision(&mut self, id: &str) {
-        if std::mem::take(&mut self.approval_scope.declined_by_person) {
-            self.declined_actions.insert(id.to_owned());
-        }
-    }
-
-    /// Finish in any order. Apply successes and failures in the order in
-    /// which the program raised the calls, as the stored history does.
-    fn complete(
-        &mut self,
-        position: i32,
-        result: Option<CallResult>,
-        turn: &HostedTurn,
-    ) -> Result<(), AgentError> {
-        // A program can still report results while it is stopping.
-        // The record keeps them, but the turn already has its ending.
-        if turn.is_closing() || self.approval_scope.is_closed() {
-            return Ok(());
-        }
-        self.completed.insert(position, result);
-        while let Some(result) = self.completed.remove(&self.next_to_count) {
-            self.next_to_count += 1;
-            if let Some(result) = result
-                && let Err(error) =
-                    self.failures
-                        .note(&result.call, result.outcome, &result.content, turn.config())
-            {
-                let _ = self.approval_scope.call_interruption.set(error.to_string());
-                self.approval_scope.close();
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-}
-
 impl HostedTurn {
     pub fn new(
         agent: Agent,
@@ -233,15 +214,7 @@ impl HostedTurn {
         event_tx: mpsc::UnboundedSender<AgentEvent>,
         cancel_token: CancellationToken,
     ) -> Self {
-        let progress = Mutex::new(Progress {
-            approval_scope: agent.starting_approval_scope(),
-            declined_actions: HashSet::new(),
-            failures: IdenticalFailures::default(),
-            next_to_count: 0,
-            completed: BTreeMap::new(),
-            ending_calls: Vec::new(),
-            deferred_ends: Vec::new(),
-        });
+        let asking = agent.starting_approval_scope();
         let cancel_token = cancel_token.child_token();
         let withdrawal = cancel_token.child_token();
         Self {
@@ -253,7 +226,9 @@ impl HostedTurn {
             // stopping whatever else the caller's token reaches.
             cancel_token,
             withdrawal,
-            progress,
+            scope: asking.for_call(),
+            asking: Mutex::new(asking),
+            progress: Default::default(),
             order: Default::default(),
             calls: AtomicU32::new(0),
             open_ids: Default::default(),
@@ -264,10 +239,8 @@ impl HostedTurn {
     /// Attach the turn's Stop-acceptance withdrawal token so queued calls
     /// and new questions close as soon as Stop is accepted.
     pub fn with_withdrawal(mut self, withdrawal: CancellationToken) -> Self {
-        self.progress
-            .get_mut()
-            .approval_scope
-            .set_round_closed(&withdrawal);
+        self.scope.set_round_closed(&withdrawal);
+        self.asking.get_mut().set_round_closed(&withdrawal);
         self.withdrawal = withdrawal;
         self
     }
@@ -342,6 +315,38 @@ impl HostedTurn {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count how the call at `position` ended. A call still going, the
+    /// program's own included, holds back no other's result.
+    fn count(&self, position: i32, result: CallResult) -> Result<(), AgentError> {
+        // A program can still report results while it is stopping.
+        // The record keeps them, but the turn already has its ending.
+        if self.is_closing() || self.scope.is_closed() {
+            return Ok(());
+        }
+        let counted = self.progress().failures.note(
+            position,
+            &result.call,
+            result.outcome,
+            &result.content,
+            self.config(),
+        );
+        counted.inspect_err(|error| self.end_on(error))
+    }
+
+    /// Close the turn to further calls and questions, for `error`.
+    fn end_on(&self, error: &AgentError) {
+        if !matches!(error, AgentError::Cancelled) {
+            let _ = self.scope.call_interruption.set(error.to_string());
+        }
+        self.scope.close();
+    }
+
     /// Run a call the program's model made of one of the session's tools.
     ///
     /// Once `withdrawn` resolves nobody waits for the result any more: the
@@ -377,12 +382,7 @@ impl HostedTurn {
         self.open_ids().claim(&mut call.call_id);
         let call = &call;
         let position = self.next_position();
-        let mut scope = self
-            .progress
-            .lock()
-            .await
-            .approval_scope
-            .for_call_under(&self.withdrawal);
+        let mut scope = self.scope.for_call_under(&self.withdrawal);
         let mut ending = CallEnding::default();
         let wanted = self.cancel_token.child_token();
         let ran = {
@@ -418,7 +418,6 @@ impl HostedTurn {
                 )
                 .await?;
                 self.open_ids().release(&call.call_id);
-                self.progress.lock().await.complete(position, None, self)?;
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     images: Vec::new(),
@@ -427,14 +426,8 @@ impl HostedTurn {
                 });
             }
             Err(error) => {
-                let mut progress = self.progress.lock().await;
-                if !matches!(error, AgentError::Cancelled) {
-                    let _ = progress
-                        .approval_scope
-                        .call_interruption
-                        .set(error.to_string());
-                }
-                progress.approval_scope.close();
+                self.end_on(&error);
+                let mut progress = self.progress();
                 progress.ending_calls.extend(ending.settlements);
                 progress.deferred_ends.extend(ending.events);
                 return Err(error);
@@ -442,15 +435,14 @@ impl HostedTurn {
             Ok(settled) => settled,
         };
         self.open_ids().release(&call.call_id);
-        self.progress.lock().await.complete(
-            position,
-            settled.outcome.map(|outcome| CallResult {
+        if let Some(outcome) = settled.outcome {
+            let result = CallResult {
                 call: call.clone(),
                 outcome,
                 content: settled.content.clone(),
-            }),
-            self,
-        )?;
+            };
+            self.count(position, result)?;
+        }
         let (mut content, mut images) = (settled.content, settled.images);
         self.agent.load_carried_images(&mut content, &mut images);
         Ok(HostedToolResult {
@@ -583,7 +575,6 @@ impl HostedTurn {
             Ok(record) => record,
             Err(error) => {
                 self.open_ids().release(&call.id);
-                self.progress.lock().await.completed.insert(position, None);
                 return Err(error);
             }
         };
@@ -623,9 +614,30 @@ impl HostedTurn {
                 execution: ToolExecution::cancelled(true),
                 duration_ms: None,
             };
-            settled = settled.and(self.settle_own(begun, end, false).await.map(|_| ()));
+            settled = settled.and(self.settle_own(begun, end, None).await.map(|_| ()));
         }
         settled
+    }
+
+    /// Note what the program was told of the action it calls `id`: whether it
+    /// may go ahead. One that may not has not run, however the program then
+    /// reports it.
+    pub fn answered(&self, id: &str, allowed: bool) {
+        let refused = &mut self.progress().refused;
+        if allowed {
+            refused.remove(id);
+        } else {
+            refused.entry(id.to_owned()).or_insert(RefusedBy::Swage);
+        }
+    }
+
+    /// Keep that the person was the one to say no, where they were.
+    fn keep_decision(&self, id: &str, scope: &mut TurnApprovalScope) {
+        if std::mem::take(&mut scope.declined_by_person) {
+            self.progress()
+                .refused
+                .insert(id.to_owned(), RefusedBy::Person);
+        }
     }
 
     /// Record and show how `call`, which the program made itself, ended.
@@ -642,15 +654,10 @@ impl HostedTurn {
             return Ok(());
         };
         let position = begun.position;
-        let declined = self.progress.lock().await.declined_actions.remove(&call.id);
-        let result = self.settle_own(begun, end, declined).await;
-        let mut progress = self.progress.lock().await;
-        match result {
-            Ok(result) => progress.complete(position, result, self),
-            Err(error) => {
-                progress.completed.insert(position, None);
-                Err(error.into())
-            }
+        let refused = self.progress().refused.remove(&call.id);
+        match self.settle_own(begun, end, refused).await? {
+            Some(result) => self.count(position, result),
+            None => Ok(()),
         }
     }
 
@@ -658,7 +665,7 @@ impl HostedTurn {
         &self,
         begun: Begun,
         mut end: OwnCallEnd,
-        declined: bool,
+        refused: Option<RefusedBy>,
     ) -> Result<Option<CallResult>, StorageError> {
         let Begun {
             call,
@@ -671,11 +678,15 @@ impl HostedTurn {
             .unwrap_or_else(|| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (is_error, status) = match end.execution.outcome {
             ToolOutcome::Succeeded => (false, "success"),
-            // Some programs report a failed action even when the person
-            // declined it before it could run.
-            ToolOutcome::Failed | ToolOutcome::Refused if declined => {
+            // Some programs report an action refused before it could run as
+            // one that failed.
+            ToolOutcome::Failed | ToolOutcome::Refused if let Some(by) = refused => {
                 end.execution = ToolExecution::refused();
-                (true, "rejected")
+                let status = match by {
+                    RefusedBy::Person => "rejected",
+                    RefusedBy::Swage => "error",
+                };
+                (true, status)
             }
             ToolOutcome::Rejected | ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
             ToolOutcome::Cancelled => (true, CANCELLED_TOOL_STATUS),
@@ -717,15 +728,17 @@ impl HostedTurn {
         });
         self.open_ids().release(&call.id);
         settled?;
-        Ok((status != "rejected").then_some(CallResult {
-            call: ToolCall {
-                call_id: call.id,
-                name: call.tool,
-                arguments: call.arguments,
-            },
-            outcome: end.execution.outcome,
-            content: model_result,
-        }))
+        Ok(
+            attempt(status, Some(end.execution)).map(|outcome| CallResult {
+                call: ToolCall {
+                    call_id: call.id,
+                    name: call.tool,
+                    arguments: call.arguments,
+                },
+                outcome,
+                content: model_result,
+            }),
+        )
     }
 
     /// Decide an action the program asks leave to carry out itself, asking
@@ -765,7 +778,7 @@ impl HostedTurn {
         };
         match reviewed {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(&mut self.progress.lock().await.approval_scope)
+                self.take_question_back(&mut *self.asking.lock().await)
                     .await?;
                 Ok(ActionReview::declined(NO_LONGER_WANTED))
             }
@@ -778,7 +791,7 @@ impl HostedTurn {
         parts: Vec<ProposedAction>,
         wanted: &CancellationToken,
     ) -> Result<ActionReview, AgentError> {
-        let progress = &mut *self.progress.lock().await;
+        let scope = &mut *self.asking.lock().await;
         if wanted.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -813,10 +826,7 @@ impl HostedTurn {
         for (part, question) in weighed {
             let tool = part.tool.clone();
             let review = match question {
-                Some(question) => {
-                    self.ask(progress, dispatcher, part, question, wanted)
-                        .await?
-                }
+                Some(question) => self.ask(scope, dispatcher, part, question, wanted).await?,
                 None => ActionReview::Allowed("granted to the session without a question".into()),
             };
             match review {
@@ -859,10 +869,9 @@ impl HostedTurn {
         if self.is_closing() {
             return Err(AgentError::Cancelled);
         }
-        let progress = &mut *self.progress.lock().await;
+        let scope = &mut *self.asking.lock().await;
         let wanted = self.cancel_token.child_token();
         let settled = {
-            let scope = &mut progress.approval_scope;
             let (questions, mut asked) = crate::tool_questions::channel();
             let mut ctx = self.action_context(call_id);
             ctx.questions = Some(questions);
@@ -899,11 +908,10 @@ impl HostedTurn {
                 }
             }
         };
-        progress.keep_decision(call_id);
+        self.keep_decision(call_id, scope);
         match settled {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(&mut progress.approval_scope)
-                    .await?;
+                self.take_question_back(scope).await?;
                 Ok(None)
             }
             settled => settled.map(Some),
@@ -976,7 +984,7 @@ impl HostedTurn {
     /// gave already covers it.
     async fn ask(
         &self,
-        progress: &mut Progress,
+        scope: &mut TurnApprovalScope,
         dispatcher: &ToolDispatcher,
         action: ProposedAction,
         question: OpenQuestion,
@@ -1000,15 +1008,10 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        progress
-            .approval_scope
-            .follow_what_was_taken_back(Some(dispatcher))
-            .await;
+        scope.follow_what_was_taken_back(Some(dispatcher)).await;
         // The review the dispatcher pauses a call for and one a hook asks for
         // are passed alike, and neither for a call asked about every time.
-        if progress.approval_scope.allows(&subject)
-            && !dispatcher.asks_each_time(&subject, &tool, &arguments)
-        {
+        if scope.allows(&subject) && !dispatcher.asks_each_time(&subject, &tool, &arguments) {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();
@@ -1051,10 +1054,10 @@ impl HostedTurn {
                 timer,
                 &self.event_tx,
                 wanted,
-                &mut progress.approval_scope,
+                scope,
             )
             .await;
-        progress.keep_decision(&id);
+        self.keep_decision(&id, scope);
         match outcome? {
             ApprovalGateOutcome::Approved { login_marks, .. } => {
                 admission.allow(login_marks);
@@ -1097,7 +1100,7 @@ impl HostedTurn {
         } = self.execution;
         let _slot = self.order.write().await;
         let (calls, deferred_ends) = {
-            let mut progress = self.progress.lock().await;
+            let mut progress = self.progress();
             (
                 std::mem::take(&mut progress.ending_calls),
                 std::mem::take(&mut progress.deferred_ends),
@@ -1684,12 +1687,13 @@ mod tests {
             arguments: json!({}),
             summary: None,
         };
-        for i in 0..5 {
-            if i == 2 {
+        for i in 0..4 {
+            if i == 1 {
                 hosted.turn.began_itself(&repair, 1).await.unwrap();
             }
-            // The next refusal finishes first but belongs after the repair.
-            if i == 3 {
+            // The refusal after it finishes first but belongs after the
+            // repair, so it still counts once the repair succeeds.
+            if i == 2 {
                 hosted
                     .turn
                     .did_itself(
@@ -1716,12 +1720,188 @@ mod tests {
                     std::future::pending(),
                 )
                 .await;
-            if i == 4 {
+            if i == 3 {
                 assert!(matches!(result, Err(AgentError::RepeatedToolFailure(_))));
             } else {
                 assert!(result.unwrap().is_error);
             }
         }
+    }
+
+    fn own_command(id: &str, line: &str) -> OwnCall {
+        OwnCall {
+            id: id.into(),
+            tool: "shell".into(),
+            arguments: json!({"command": line}),
+            summary: None,
+        }
+    }
+
+    fn own_end(execution: ToolExecution) -> OwnCallEnd {
+        OwnCallEnd {
+            result: json!("its output"),
+            execution,
+            duration_ms: None,
+        }
+    }
+
+    /// The program may work on beside a question about one of its actions:
+    /// what it reports is recorded, and it can take the question back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_question_holds_back_nothing_else_the_program_reports() {
+        let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
+        // Nobody answers.
+        hosted.turn.agent.approval_registrar = Some(Arc::new(|_, sender| {
+            tokio::spawn(async move {
+                let _held = sender;
+                std::future::pending::<()>().await;
+            });
+            crate::approval::ApprovalChannelRegistration::default()
+        }));
+        let Hosted {
+            turn,
+            storage,
+            mut events,
+            ..
+        } = hosted;
+        let build = own_command("build", "make");
+        turn.began_itself(&build, 1).await.unwrap();
+        let gone = CancellationToken::new();
+        let (review, ()) = tokio::join!(
+            turn.review(vec![proposal("leaky")], gone.cancelled()),
+            async {
+                while !matches!(
+                    events.recv().await,
+                    Some(AgentEvent::ApprovalRequired { .. })
+                ) {}
+                let test = own_command("test", "make test");
+                let reported = async {
+                    turn.did_itself(&build, 1, own_end(ToolExecution::succeeded()))
+                        .await?;
+                    turn.did_itself(&test, 1, own_end(ToolExecution::failed()))
+                        .await
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), reported)
+                    .await
+                    .expect("an open question holds back nothing else")
+                    .unwrap();
+                gone.cancel();
+            }
+        );
+        assert!(
+            matches!(review, Ok(ActionReview::Declined(_))),
+            "{review:?}"
+        );
+        assert!(!turn.is_closing(), "the turn goes on");
+        let calls = storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let ended: Vec<_> = calls
+            .iter()
+            .map(|call| (call.call_id.as_str(), call.status.as_deref()))
+            .collect();
+        assert_eq!(ended, [("build", Some("success")), ("test", Some("error"))]);
+    }
+
+    /// A server left running beside the same failure again and again holds
+    /// off no limit, and its record still says it was cut short.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfinished_command_does_not_hold_off_the_limit() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        let turn = &hosted.turn;
+        turn.began_itself(&own_command("server", "make serve"), 1)
+            .await
+            .unwrap();
+        for n in 1..=3 {
+            let ended = turn
+                .did_itself(
+                    &own_command(&n.to_string(), "make test"),
+                    1,
+                    own_end(ToolExecution::failed()),
+                )
+                .await;
+            if n < 3 {
+                ended.unwrap();
+            } else {
+                assert!(
+                    matches!(ended, Err(AgentError::RepeatedToolFailure(_))),
+                    "{ended:?}"
+                );
+            }
+        }
+        turn.stop();
+        turn.end_short(None, TurnEnding::Interrupted("it kept failing".into()))
+            .await;
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert_eq!(calls[0].call_id, "server");
+        assert_eq!(calls[0].status.as_deref(), Some("interrupted"));
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call.status.as_deref() == Some("error")),
+            "{calls:?}"
+        );
+    }
+
+    /// Some programs report an action they were refused as one that failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_swage_refuses_counts_as_refused_however_it_is_reported() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        // Refused, then let go ahead when asked for again: it ran and failed.
+        turn.answered("allowed later", false);
+        turn.answered("allowed later", true);
+        turn.did_itself(
+            &own_command("allowed later", "make"),
+            1,
+            own_end(ToolExecution::failed()),
+        )
+        .await
+        .unwrap();
+        for n in 1..=3 {
+            let id = n.to_string();
+            turn.answered(&id, false);
+            let ended = turn
+                .did_itself(
+                    &own_command(&id, "deploy"),
+                    1,
+                    own_end(ToolExecution::failed()),
+                )
+                .await;
+            // The person is there, whom a command that ran and failed would
+            // leave to stop it.
+            if n < 3 {
+                ended.unwrap();
+            } else {
+                assert!(
+                    matches!(ended, Err(AgentError::RepeatedToolFailure(_))),
+                    "{ended:?}"
+                );
+            }
+        }
+        let executions: Vec<_> = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|call| call.execution.unwrap())
+            .collect();
+        assert_eq!(
+            executions,
+            [
+                ToolExecution::failed(),
+                ToolExecution::refused(),
+                ToolExecution::refused(),
+                ToolExecution::refused(),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2590,7 +2590,10 @@ context's size, a diagnosis of the older history written by models replaces
 it. With `context.diagnose_failures = false` only the usual compaction
 threshold applies. Otherwise Swage counts failures since the last
 successful tool call across the six most recent turns in
-`TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
+`TurnState::Completed`, `Refused`, `Incomplete`, `Failed`, `Interrupted` or
+`Cancelled` state. A call refused before it ran counts as failed unless the
+person refused it, and a call cut short does not count
+(`repeated_failures::attempt`):
 
 - 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.

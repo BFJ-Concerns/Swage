@@ -27,7 +27,7 @@
 
 use crate::state::AppState;
 use std::collections::BTreeMap;
-use swage_agent::repeated_failures::{CallProgress, FailureRun};
+use swage_agent::repeated_failures::{CallProgress, FailureRun, attempt};
 use swage_protocol::client::conversation::ToolOutcome;
 
 use swage_core::{CompletionRequest, Role, UnusableSummary};
@@ -684,8 +684,8 @@ pub(crate) struct Degradation {
     pub signal: WallSignal,
     /// Every failure since the last successful call in the window.
     pub walls: Vec<String>,
-    /// The diagnosis the thread's newest finished turn ran on, when it ran
-    /// on one.
+    /// The diagnosis the thread's newest finished turn with an assembly
+    /// report ran on, when it ran on one.
     pub previous: Option<PriorDiagnosis>,
 }
 
@@ -716,7 +716,9 @@ impl Degradation {
 
 /// The wall signal over `thread_id`'s recent finished turns, read from the
 /// store: turn states, provider-round outcomes, tool-call statuses — with
-/// the diagnosis the newest of them ran on, from its assembly report. Absent
+/// the diagnosis the newest of them ran on, from its assembly report. A turn
+/// the person stopped, or a model refused, is read too: its calls ran, and
+/// one that succeeded is a fresh start wherever its turn ended. Absent
 /// when the window shows no wall, including after a diagnosis, once the
 /// walls it answered have left the window. A read that fails leaves the
 /// signal absent.
@@ -735,9 +737,11 @@ where
             matches!(
                 turn.state,
                 TurnState::Completed
+                    | TurnState::Refused
                     | TurnState::Incomplete
                     | TurnState::Failed
                     | TurnState::Interrupted
+                    | TurnState::Cancelled
             )
         })
         .collect();
@@ -748,10 +752,7 @@ where
     }
     let walls = detect_walls(&walls);
     let signal = walls.signal()?;
-    let previous = match window.last() {
-        Some(turn) => prior_diagnosis(storage, turn.id).await,
-        None => None,
-    };
+    let previous = prior_diagnosis(storage, window.iter().rev().map(|turn| turn.id)).await;
     Some(Degradation {
         signal,
         walls: walls.ids,
@@ -759,17 +760,30 @@ where
     })
 }
 
-/// The diagnosis `turn_id`'s successor carried, when its assembly report
-/// records a degradation pass that ran.
-async fn prior_diagnosis<S>(storage: &S, turn_id: Uuid) -> Option<PriorDiagnosis>
+/// The diagnosis carried by the first of `turns`, newest first, that has an
+/// assembly report, when the report records a degradation pass that ran. A
+/// turn stopped before its context was assembled has no report, and says
+/// nothing of the diagnosis before it.
+async fn prior_diagnosis<S>(
+    storage: &S,
+    turns: impl Iterator<Item = Uuid>,
+) -> Option<PriorDiagnosis>
 where
     S: ContextSnapshotStore + ?Sized,
 {
-    let report = storage
-        .get_snapshot(turn_id)
-        .await
-        .inspect_err(|error| tracing::warn!(%error, "wall signal: report unreadable"))
-        .ok()??;
+    let mut newest = None;
+    for turn_id in turns {
+        let report = storage
+            .get_snapshot(turn_id)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "wall signal: report unreadable"))
+            .ok()?;
+        if let Some(report) = report {
+            newest = Some((turn_id, report));
+            break;
+        }
+    }
+    let (turn_id, report) = newest?;
     // A report that is not the shape the kernel wrote is no diagnosis: the
     // safe default is to diagnose afresh, said so here rather than passed
     // over in silence (a derivable read under the record durability
@@ -832,11 +846,7 @@ where
             if call.parent_call_id.is_some() {
                 return None;
             }
-            let outcome = match call.status.as_deref()? {
-                "success" => ToolOutcome::Succeeded,
-                "error" => ToolOutcome::Failed,
-                _ => return None,
-            };
+            let outcome = attempt(call.status.as_deref()?, call.execution)?;
             Some(RecordedCall {
                 id: call.id,
                 tool: call.tool,
@@ -1443,7 +1453,7 @@ mod tests {
             Some(json!({ "elements": [] }).to_string()),
         ] {
             assert!(
-                prior_diagnosis(&OneReport(report.clone()), turn_id)
+                prior_diagnosis(&OneReport(report.clone()), std::iter::once(turn_id))
                     .await
                     .is_none(),
                 "{report:?}"

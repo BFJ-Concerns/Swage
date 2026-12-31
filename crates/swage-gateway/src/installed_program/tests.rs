@@ -2488,6 +2488,122 @@ async fn declining_an_antigravity_command_is_kept_even_when_reported_as_failed()
     );
 }
 
+/// The program may do as much beside a question as it likes. What it ends
+/// meanwhile is recorded at once, and it can go on without the answer.
+#[tokio::test]
+async fn antigravity_works_on_and_takes_its_question_back_while_it_is_open() {
+    let session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+    let storage = Arc::clone(&session.storage);
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "id": "leave", "method": "session/request_permission",
+                        "params": {
+                            "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                            "toolCall": command("make"),
+                        },
+                    }))
+                    .await;
+                while storage.db.lock().await.approvals.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stage
+                    .say(ended_as("completed", "other", command("ls")))
+                    .await;
+                let recorded = async {
+                    while !storage
+                        .db
+                        .lock()
+                        .await
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.status.as_deref() == Some("success"))
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), recorded)
+                    .await
+                    .expect("the action is recorded while the question is open");
+                antigravity_ends(&mut stage, &prompt, "Went on without it.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Went on without it.");
+    assert_eq!(ran.questions(), ["shell"]);
+    let db = session.storage.db.lock().await;
+    let questions: Vec<_> = db.approvals.values().map(|asked| &asked.state).collect();
+    assert_eq!(questions, [&swage_storage::ApprovalState::Expired]);
+    let calls: Vec<_> = db
+        .tool_calls
+        .iter()
+        .map(|call| (call.call_id.as_str(), call.status.as_deref()))
+        .collect();
+    assert_eq!(calls, [("other", Some("success"))]);
+}
+
+/// The program says that `call`, by the name `id`, ended with `status`.
+fn ended_as(status: &str, id: &str, mut call: Value) -> Value {
+    call["toolCallId"] = id.into();
+    call["sessionUpdate"] = "tool_call_update".into();
+    call["status"] = status.into();
+    json!({
+        "jsonrpc": "2.0", "method": "session/update", "params": { "update": call },
+    })
+}
+
+/// Antigravity reports what Swage refused it as an action that failed. None
+/// of it ran, and asking for it over and over ends the turn even with the
+/// person there.
+#[tokio::test]
+async fn what_swage_refuses_antigravity_is_recorded_as_not_run_and_counts() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let session = Session::new(Program::Antigravity).await;
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                antigravity_opens(&mut stage).await;
+                for id in ["1", "2", "3"] {
+                    let browse = json!({
+                        "toolCallId": id, "name": "browse", "kind": "fetch",
+                        "rawInput": { "url": "https://example.test" },
+                    });
+                    assert!(!leave_for(&mut stage, browse.clone()).await);
+                    stage.say(ended_as("failed", id, browse)).await;
+                }
+                assert_eq!(stage.hear().await, None);
+            })],
+        )
+        .await;
+    assert!(ran.questions().is_empty());
+    assert!(
+        matches!(ran.result, Err(AgentError::RepeatedToolFailure(_))),
+        "{:?}",
+        ran.result
+    );
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.execution == Some(ToolExecution::refused())),
+        "{calls:?}"
+    );
+}
+
 /// A file the program read is in the record by its path, which the program
 /// says beside the call and not in it.
 #[tokio::test]

@@ -374,8 +374,13 @@ async fn judge(
             tracing::warn!(%error, "failed to record the answer to a maker's program");
         })
         .is_ok();
+    let allowed = outcome.is_ok() && recorded;
+    // One the program took back was answered neither way.
+    if !gone.is_cancelled() {
+        turn.answered(&id, allowed);
+    }
     Ok(Answer {
-        allowed: outcome.is_ok() && recorded,
+        allowed,
         refused: outcome.err(),
     })
 }

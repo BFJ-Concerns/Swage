@@ -658,8 +658,11 @@ impl RoundCallsRunner<'_> {
             if let Some((call, result)) = self.results.get_mut(key)
                 && let Some(outcome) = result.outcome.take()
             {
+                let position = self
+                    .base_position
+                    .saturating_add(i32::try_from(*key).unwrap_or(i32::MAX));
                 turn.failures
-                    .note(call, outcome, &result.content, &self.agent.config)?;
+                    .note(position, call, outcome, &result.content, &self.agent.config)?;
             }
         }
         Ok(())

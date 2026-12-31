@@ -1,7 +1,29 @@
 //! Evidence of a loop, shared by live turns and replay of recorded calls.
 
 use std::collections::HashMap;
-use swage_protocol::client::conversation::ToolOutcome;
+use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+use swage_storage::store::{CANCELLED_TOOL_STATUS, INTERRUPTED_TOOL_STATUS};
+
+/// What a settled call says of the agent's attempts, from the status and
+/// execution on its record, or `None` where it says nothing: the person said
+/// no to it, or it was cut short. The limit on a running turn and the later
+/// replay both read a call here, so that a count means the same in each.
+pub fn attempt(status: &str, execution: Option<ToolExecution>) -> Option<ToolOutcome> {
+    match status {
+        "rejected" | CANCELLED_TOOL_STATUS | INTERRUPTED_TOOL_STATUS => return None,
+        _ => {}
+    }
+    match execution {
+        Some(execution) if execution.outcome == ToolOutcome::Cancelled => None,
+        Some(execution) => Some(execution.outcome),
+        None => match status {
+            "success" => Some(ToolOutcome::Succeeded),
+            "error" => Some(ToolOutcome::Failed),
+            "blocked" | "refused" | "expired" | "waiting" => Some(ToolOutcome::Refused),
+            _ => None,
+        },
+    }
+}
 
 #[derive(Default)]
 pub struct FailureRun {
@@ -18,7 +40,7 @@ impl FailureRun {
     /// A successful call (including a successful edit) gives the agent a
     /// fresh attempt. A different failing call does not: two broken commands
     /// tried alternately still form a loop. Rejected is a tool rejecting
-    /// its result. A person's decision is filtered out by the caller.
+    /// its result. A person's decision never gets here ([`attempt`]).
     pub fn observe(
         &mut self,
         tool: &str,
