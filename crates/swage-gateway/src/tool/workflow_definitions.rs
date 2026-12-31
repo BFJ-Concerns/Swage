@@ -765,10 +765,9 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
 
 /// What became of a post for a member it went to, as a `status` among
 /// `recipients` says it. Both tools give the list, so it is written once.
-const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that worker, which \
-     gets it once, during its work where it is at work and otherwise as its next turn \
-     begins), `in_inbox` (in the person's inbox, which does not say they have read it), `sent` \
-     (the worker's model has been given it whole), `sent_in_part` (the model was given its \
+const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and no request to that worker's model has \
+     carried it yet), `in_inbox` (in the person's inbox, which does not say they have read it), \
+     `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
      beginning or only its size, with the id to read it by), `turn_failed` (the turn that \
      carried it failed or was stopped) or `missed` (it will not arrive, and `missed_because` \
      says why)";
@@ -1391,7 +1390,10 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          names, whether or not that member follows the discussion, and makes none of them \
          a follower. `ask` also asks each of them for an answer. Only these arguments name \
          anyone: an address or an `@` written in the words of a post sends it to \
-         nobody.\n\n\
+         nobody. Where a point is for one member in particular, name that member: the post \
+         then reaches them whether or not they follow, is marked for them as sent to them \
+         in particular, and is one the run's script can be told is waiting for them \
+         (`addressed_turns`, below).\n\n\
          `message_member` sends `body` to the one member `to` names, in private. Only its \
          sender and that member see it: nobody else on the board does, the person included \
          unless they are one of the two. `needs_answer` true makes it a question. \
@@ -1422,22 +1424,31 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         " Each member asked answers a question once, and a second answer is refused, so the \
          whole answer goes in the one post and anything further in an ordinary reply or \
          message. Only a member the question asks can answer it this way.\n\n\
-         A post reaches each worker it is sent to once. A worker at work is given it \
-         during that work, with the next request its model makes, so that a correction, a \
-         question or an answer can still change what it is doing. A worker with nothing \
-         under way is given it as its next turn begins. One sent to the person goes to their \
-         inbox. Whether a worker with nothing under way is given a turn for what waits is \
-         for the run's script to decide, so nothing promises a time for an answer. Nor is \
-         the answer itself promised: a worker that has no way to post is still asked and \
-         cannot answer, which the result of the send shows as `cannot_answer`.",
+         A post is given once to each worker it is sent to, and when depends on that \
+         worker. One with a turn under way that can take a post in as it works is given it \
+         with the next request its model makes, so that a correction, a question or an \
+         answer can still change what it is doing. Where that turn ends before its model \
+         makes another request, the post waits for the worker's next turn. A worker with no \
+         turn under way is given it as its next turn begins, and so is one run by a program \
+         that takes nothing in during a turn. Whether a worker is given a turn for what \
+         waits is for the run's script to decide. So nothing promises when a post is read \
+         or when an answer comes, and the result of a send says how far the post has got \
+         with each member. Nor is the answer itself promised: a worker that has no way to \
+         post is still asked and cannot answer, which the result shows as `cannot_answer`. \
+         A post sent to the person goes to their inbox.",
     );
     text.push_str(if own {
-        " What is sent to you arrives the same way: while you work it comes as a message \
-         of its own, after the results of whatever you were doing, and otherwise as a later \
-         turn of yours begins. So having asked, go on with the work that does not depend on \
-         the answer. The answer comes to you by itself, so there is nothing to look for on \
-         the board meanwhile, and one that has not come when your turn ends waits for your \
-         next turn.\n\n\
+        " What is sent to you arrives the same way: during a turn as a message of its own, \
+         after the results of whatever you were doing, where the program that runs you can \
+         pass it in, and otherwise ahead of the task as a later turn of yours begins. It is \
+         brought to you, so reading the board again to look for it gains nothing.\n\n\
+         Send another member what they need from you as soon as you know it. A correction \
+         sent early can change work they have under way, and one kept for your reply to the \
+         turn reaches no member, since that reply goes to the run's script. Having asked a \
+         question, go on with the work that does not depend on the answer, and do not wait \
+         for it. Where the rest of your work is done and the answer has not come, end the \
+         turn and say in your reply what you asked and what still depends on it: the answer \
+         waits for your next turn.\n\n\
          Replying to a discussion does not make you a follower, and neither does being \
          named in it. `discussion_follow` makes you a follower of the discussion \
          `discussion_id` names, so that everything posted to it from then on is sent to \
@@ -1497,7 +1508,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          went to nobody. `addressed_turns` says what this board does with a post sent by \
          name to a worker that has no turn under way: `when_idle`, where the run's script \
          is told, so that it can give the worker a turn, or `next_turn`, where the post \
-         waits for whatever turn the script gives that worker next. `discussion_follow` and \
+         waits for whatever turn the script gives that worker next. A post that reaches a \
+         worker only because it follows the discussion waits that way on either board, and \
+         the script is told nothing of it. `discussion_follow` and \
          `discussion_leave` give `run_id`, `discussion_id` and `following`.\n\n\
          A post cannot be changed or taken back. It gives nobody a permission, approves \
          nothing and answers no question a run waits on",
