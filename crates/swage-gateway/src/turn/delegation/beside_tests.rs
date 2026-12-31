@@ -662,20 +662,99 @@ async fn an_agent_can_tell_its_finished_helpers_apart() {
     assert!(stop("nobody").await.is_err());
 }
 
-/// A provider that a plugin serves tells nothing of what its model read. The
-/// result counts as sent once it goes to it, or it would be given for ever.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_plugins_provider_is_sent_a_result_once() {
-    use swage_agent::request_input::RequestInputs;
+#[derive(Clone, Copy, Debug)]
+enum Adapter {
+    Missing,
+    CannotPrepare,
+    CannotReadReply,
+    Serving,
+}
 
-    let conversation = Beside::new().await;
-    conversation
-        .state
-        .turn_shutdown_started
-        .store(true, std::sync::atomic::Ordering::Release);
-    conversation.model.helper_may_finish.notify_one();
-    conversation.keeps_a_result().await;
+#[async_trait::async_trait]
+impl swage_provider::EndpointTranslator for Adapter {
+    fn label(&self) -> &str {
+        "catalogue/acme"
+    }
 
+    fn completion_path_hint(&self) -> Option<String> {
+        Some("generate".into())
+    }
+
+    async fn bind(
+        self: Arc<Self>,
+    ) -> Result<Arc<dyn swage_provider::EndpointRound>, swage_core::ProviderError> {
+        if matches!(*self, Self::Missing) {
+            return Err(swage_core::ProviderError::InvalidConfig {
+                message: "adapter unavailable".into(),
+            });
+        }
+        Ok(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl swage_provider::EndpointRound for Adapter {
+    fn completion_path(&self) -> &str {
+        "generate"
+    }
+
+    async fn prepare(
+        &self,
+        _: &str,
+        request: &swage_core::CompletionRequest,
+    ) -> Result<serde_json::Value, swage_core::ProviderError> {
+        if matches!(self, Self::CannotPrepare) {
+            return Err(swage_core::ProviderError::InvalidConfig {
+                message: "unsupported request".into(),
+            });
+        }
+        let transcript: Vec<_> = request
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect();
+        Ok(serde_json::json!({"transcript": transcript}))
+    }
+
+    async fn read_reply(
+        &self,
+        answer: &serde_json::Value,
+    ) -> Result<swage_protocol::plugin::provider::ProviderReply, swage_core::ProviderError> {
+        if matches!(self, Self::CannotReadReply) {
+            return Err(swage_core::ProviderError::ProviderAnomaly(
+                "unreadable reply".into(),
+            ));
+        }
+        serde_json::from_value(answer.clone())
+            .map_err(|error| swage_core::ProviderError::ProviderAnomaly(error.to_string()))
+    }
+}
+
+async fn ask_plugin(
+    conversation: &Beside,
+    adapter: Adapter,
+    address: &str,
+    retry: bool,
+) -> (Uuid, Result<(), AgentError>) {
+    use swage_provider::{
+        ProviderConfig, TranslatedProvider,
+        retry::{RetryConfig, RetryProvider},
+    };
+    let translated = TranslatedProvider::new(
+        ProviderConfig::keyless("a", address.to_owned()),
+        Arc::new(adapter),
+    );
+    let provider: Arc<dyn swage_provider::LlmProvider> = if retry {
+        Arc::new(RetryProvider::new(
+            translated,
+            RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        ))
+    } else {
+        Arc::new(translated)
+    };
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "a".into();
     config.models.entries.insert(
@@ -699,7 +778,7 @@ async fn a_plugins_provider_is_sent_a_result_once() {
         .create_turn(swage_storage::NewTurn {
             thread_id: conversation.thread,
             agent_id: "gateway".into(),
-            state: TurnState::Processing,
+            state: TurnState::Pending,
             user_input: Some("And?".into()),
             parent_turn_id: None,
         })
@@ -719,32 +798,139 @@ async fn a_plugins_provider_is_sent_a_result_once() {
         Default::default(),
         None,
     );
-    let mut arrivals = results.pending(&execution, 1, &[]).await.unwrap();
-    assert_eq!(arrivals.len(), 1);
-    let offer = arrivals.remove(0).offer(&execution, 1, 0);
-    results.offered(vec![offer]).await.unwrap();
-
-    assert!(
-        results
-            .pending(&execution, 2, &[])
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(conversation.told().await.len(), 1);
-    let receipts = conversation
-        .storage
-        .steering_receipts(&[turn])
-        .await
+    let folder = tempfile::tempdir().unwrap();
+    let agent = swage_agent::AgentBuilder::new()
+        .config(swage_agent::AgentConfig::new("gateway").with_tool_root(
+            folder.path(),
+            Vec::new(),
+            crate::turn::ToolRootSource::ManagedScratch,
+        ))
+        .provider(provider)
+        .storage(conversation.storage.clone())
+        .request_inputs(results)
+        .build()
         .unwrap();
-    assert!(
-        matches!(
-            &receipts[0].request,
-            swage_agent::request_input::ReceivedBy::SentToProgram { program, .. }
-                if program == "Acme"
-        ),
-        "{receipts:?}"
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let result = agent
+        .process_turn_streaming(
+            swage_agent::TurnRequest {
+                execution,
+                user_message: "And?".into(),
+                assembled_context: vec![swage_core::ChatMessage::new(
+                    swage_core::Role::User,
+                    "And?",
+                )],
+                compaction_focus: None,
+                parent_turn_id: None,
+                existing_turn_id: Some(turn),
+                effort: None,
+                cancellation_token: CancellationToken::new(),
+                provider_withdrawal: None,
+            },
+            events,
+        )
+        .await;
+    (turn, result.map(|_| ()))
+}
+
+/// A translator cannot prove what the model read. Only a request that
+/// left for the endpoint takes the result out of the mailbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_provider_is_sent_a_result_once() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/generate",
+        post(move |Json(body): Json<Value>| async move {
+            sent.send(body).unwrap();
+            Json(json!({
+                "output": [{"kind":"text","content":"done"}],
+                "finish_reason": "stop",
+                "provider_stop_reason": null,
+                "usage": null
+            }))
+        }),
     );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (retry, final_adapter) in [
+        (false, Adapter::Serving),
+        (true, Adapter::Serving),
+        (true, Adapter::CannotReadReply),
+    ] {
+        let conversation = Beside::new().await;
+        conversation
+            .state
+            .turn_shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        conversation.model.helper_may_finish.notify_one();
+        conversation.keeps_a_result().await;
+
+        for (adapter, endpoint) in [
+            (Adapter::Missing, address.as_str()),
+            (Adapter::CannotPrepare, &address),
+            (Adapter::Serving, "invalid address"),
+            (Adapter::Serving, "http://127.0.0.1:0/"),
+        ] {
+            let (turn, result) = ask_plugin(&conversation, adapter, endpoint, retry).await;
+            assert!(result.is_err(), "{adapter:?} {endpoint}");
+            assert!(requests.try_recv().is_err());
+            assert!(
+                conversation
+                    .storage
+                    .steering_receipts(&[turn])
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{adapter:?} {endpoint}"
+            );
+            assert!(conversation.told().await.is_empty());
+            assert_eq!(
+                conversation
+                    .storage
+                    .list_waiting_helper_results()
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        let (turn, result) = ask_plugin(&conversation, final_adapter, &address, retry).await;
+        match final_adapter {
+            Adapter::CannotReadReply => assert!(result.is_err()),
+            _ => result.unwrap(),
+        }
+        let body = requests.try_recv().unwrap().to_string();
+        assert_eq!(body.matches(SendsAHelper::FOUND).count(), 1, "{body}");
+        assert!(requests.try_recv().is_err());
+        assert_eq!(conversation.told().await.len(), 1);
+        assert!(
+            conversation
+                .storage
+                .list_waiting_helper_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let receipts = conversation
+            .storage
+            .steering_receipts(&[turn])
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(
+            matches!(&receipts[0].request,
+                swage_agent::request_input::ReceivedBy::SentToProgram { program, .. } if program == "Acme"
+            ),
+            "{receipts:?}"
+        );
+    }
+    server.abort();
+    let _ = server.await;
 }
 
 /// Tightening what a conversation may do stops the helpers it sent under the

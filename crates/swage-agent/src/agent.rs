@@ -3018,6 +3018,7 @@ impl Agent {
         let mut refused = false;
         loop {
             let round = *round_number;
+            let mut hand_offs = Vec::new();
             let prepare = async {
                 if !refused {
                     conversation
@@ -3068,10 +3069,16 @@ impl Agent {
                             if matches!(
                                 offer.origin,
                                 crate::request_input::InputOrigin::Delegation { .. }
-                            ) {
-                                // A provider with no receipts may already
-                                // have settled it when it was offered.
-                                self.storage.begin_sending_result(offer).await?;
+                            ) && self.storage.begin_sending_result(offer).await?
+                                && let Some(program) = inputs.unconfirmed_by()
+                            {
+                                hand_offs.push(crate::request_input::InputReceipt {
+                                    offer: offer.clone(),
+                                    request: crate::request_input::ReceivedBy::SentToProgram {
+                                        program: program.to_owned(),
+                                        after_call_position: None,
+                                    },
+                                });
                             }
                         }
                     }
@@ -3108,6 +3115,7 @@ impl Agent {
                     cached_input,
                     turn_calls.as_deref_mut(),
                     round,
+                    hand_offs,
                 )
                 .await;
             if !matches!(outcome, Err(AgentError::ContextTooLong)) {
@@ -3141,6 +3149,7 @@ impl Agent {
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         turn_calls: Option<&mut round_calls::TurnCalls>,
         round: usize,
+        mut hand_offs: Vec<crate::request_input::InputReceipt>,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
         let event_tx = reply_events.sender;
@@ -3152,10 +3161,31 @@ impl Agent {
             request: request_snapshot,
         });
 
+        // A translator can fail before dispatch. Once the transport has
+        // reported a send, record it before acting on the reply, even if
+        // the reply itself failed or the turn was stopped.
+        let sent = (!hand_offs.is_empty()).then(swage_core::RequestDeparture::default);
+        let mut record_send = async || -> Result<(), AgentError> {
+            if !hand_offs.is_empty()
+                && sent
+                    .as_ref()
+                    .is_some_and(swage_core::RequestDeparture::may_have_left)
+            {
+                for receipt in hand_offs.drain(..) {
+                    self.storage.confirm_program_steering(receipt).await?;
+                }
+                let _ = event_tx.send(AgentEvent::RequestInputsSettled);
+            }
+            Ok(())
+        };
         // A Stop withdraws the round's calls before it cancels the turn, so
         // no request a wrapper is still deciding on leaves after it.
         let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
-            self.provider.stream(request.clone())
+            let open = || self.provider.stream(request.clone());
+            match &sent {
+                Some(sent) => swage_provider::departure::watch_translation(sent, open),
+                None => open(),
+            }
         });
         // Once the round's calls are withdrawn, nothing more is read from
         // them: the turn's cancellation follows, and settles the round.
@@ -3329,6 +3359,7 @@ impl Agent {
                         calls.close_queue();
                     }
                     chunk = stream.next(), if !withdrawn => {
+                        record_send().await?;
                         // A failed, refused or anomalous reply starts nothing
                         // more; already-started calls finish and stay kept.
                         let started_before_failure = if matches!(&chunk, Some(
@@ -3871,6 +3902,8 @@ impl Agent {
             })
         };
         let ((), outcome) = tokio::join!(runner.run(), round_body);
+        // Stop may have won the select before the next stream read.
+        record_send().await?;
         outcome
     }
 }

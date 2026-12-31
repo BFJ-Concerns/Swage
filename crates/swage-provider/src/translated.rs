@@ -448,6 +448,7 @@ impl LlmProvider for TranslatedProvider {
         let translator = Arc::clone(&self.translator);
         let model = self.model_for(&request);
         let label = translator.label().to_owned();
+        let sent = crate::departure::translation_observer();
         spawn_stream_forwarder(move |tx| async move {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let fail = |error: ProviderError| {
@@ -483,6 +484,9 @@ impl LlmProvider for TranslatedProvider {
                     let departure = departure.clone();
                     move |rewritten: Option<bytes::Bytes>| {
                         departure.left();
+                        if let Some(sent) = sent {
+                            sent.mark();
+                        }
                         let _ = tx.send(StreamChunk::ProviderRequestSent {
                             request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
                             destination: crate::http::destination_at(&url, &address),

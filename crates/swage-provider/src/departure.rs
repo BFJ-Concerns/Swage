@@ -17,6 +17,7 @@ type Given = Arc<Mutex<Option<RequestDeparture>>>;
 
 tokio::task_local! {
     static GIVEN: Given;
+    static TRANSLATED: Option<RequestDeparture>;
 }
 
 /// Have the first request sent for the stream `make` opens settle
@@ -27,15 +28,31 @@ pub fn departing_through<R>(departure: &RequestDeparture, make: impl FnOnce() ->
 
 /// What the reader of the stream being opened gave, to carry onto the task
 /// that sends its request.
-pub(crate) struct Departing(Given);
+pub(crate) struct Departing {
+    given: Given,
+    translated: Option<RequestDeparture>,
+}
+
+/// Observe a translated request leaving on any attempt of this stream.
+/// Each attempt still has its own departure, which may end without sending.
+pub fn watch_translation<R>(sent: &RequestDeparture, make: impl FnOnce() -> R) -> R {
+    TRANSLATED.sync_scope(Some(sent.clone()), make)
+}
+
+pub(crate) fn translation_observer() -> Option<RequestDeparture> {
+    TRANSLATED.try_with(Clone::clone).unwrap_or_default()
+}
 
 impl Departing {
     pub(crate) fn current() -> Self {
-        Self(GIVEN.try_with(Arc::clone).unwrap_or_default())
+        Self {
+            given: GIVEN.try_with(Arc::clone).unwrap_or_default(),
+            translated: translation_observer(),
+        }
     }
 
     pub(crate) fn carry<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
-        GIVEN.scope(self.0, future)
+        GIVEN.scope(self.given, TRANSLATED.scope(self.translated, future))
     }
 }
 

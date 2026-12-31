@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use swage_agent::context::TurnExecutionContext;
 use swage_agent::delegation::PendingHelpers;
-use swage_agent::request_input::{
-    Arrival, InputOffer, InputOrigin, InputReceipt, ReceivedBy, RequestInputs,
-};
+use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
 use swage_config::{Protocol, ResolvedConfig};
 use swage_core::ContentPart;
 use swage_storage::MessageOrigin;
@@ -439,27 +437,16 @@ impl RequestInputs for HelperResults {
         if delegation_offers.is_empty() {
             return Ok(());
         }
-        let offers: Vec<_> = delegation_offers
-            .iter()
-            .map(|offered| offered.offer.clone())
-            .collect();
-        let storage = &self.state.storage;
-        storage.offer_delegation_results(delegation_offers).await?;
-        if let Some(program) = &self.unconfirmed_by {
-            for offer in offers {
-                storage
-                    .confirm_program_steering(InputReceipt {
-                        offer,
-                        request: ReceivedBy::SentToProgram {
-                            program: program.clone(),
-                            after_call_position: None,
-                        },
-                    })
-                    .await?;
-            }
-        }
+        self.state
+            .storage
+            .offer_delegation_results(delegation_offers)
+            .await?;
         self.offered.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn unconfirmed_by(&self) -> Option<&str> {
+        self.unconfirmed_by.as_deref()
     }
 }
 
