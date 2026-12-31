@@ -28,20 +28,25 @@ pub(crate) use swage_context::orientation::QUESTION_TOOL as TOOL;
 
 /// The description sent with every request of a conversation that has the
 /// tool. It gives what a caller has to know before the call: what the tool
-/// is for, what waiting and not waiting each bring about, that a question
-/// asked in work nobody attends is still worth asking, what becomes of a
-/// question left open, and that an answer opens nothing Swage holds for the
-/// person's yes.
+/// is for, what waiting and not waiting each bring about, that a wait can
+/// end with no answer, that a question asked in work nobody attends is still
+/// worth asking, what becomes of a question left open, and that an answer
+/// opens nothing Swage holds for the person's yes. It speaks of a time limit
+/// the person may have set, because it is sent whether or not they have set
+/// one and is not told which.
 pub(crate) const DESCRIPTION: &str = "\
 Ask the person questions, with answers to pick from where you can offer \
 some, and get their answers without ending your turn. It is for what only \
 they can settle and the work turns on.\n\n\
-Each question says whether it waits. Where it waits, the call returns when \
-the person answers. Where it does not, the call returns at once, the \
+Each question says whether it waits. Where it waits, the call stays for the \
+person's answer. It returns without one only if they send a message instead, \
+or if they have set a time limit on an agent's wait and it runs out, and the \
+result says which. Where it does not wait, the call returns at once, the \
 question stays in front of them while you work, and the answer reaches you \
 later as a message that names it. Where nobody attends the work, as in a \
 schedule's run, a waiting question does not hold the call: it stays with the \
-conversation, your turn can end, and the answer starts you again.\n\n\
+conversation, your turn can end, and the answer, or the end of such a time \
+limit, starts you again.\n\n\
 While a question is open you can change or withdraw it by the id the result \
 gives it. If any that do not wait are still open when you finish, you are \
 shown them once and can make them wait; those you leave are removed.\n\n\
@@ -216,13 +221,22 @@ Where the person answered a question as it read before your change, judge \
 whether their answer still settles it as you last put it, and ask again if \
 it does not.";
 
+/// What a call is told when it stayed for an answer until the person's time
+/// limit ran out. The turn is still running, so the question is still in
+/// front of the person, and an answer they send before the turn ends joins
+/// it. At the turn's end the question is removed, unless they have begun an
+/// answer by then: that one stays until they send or drop it, and sending it
+/// starts the agent again. The reply is therefore the one place sure to show
+/// the person what still needs them, which is why the text asks for that.
 const TIME_RAN_OUT: &str = "\
-The person has set how long an agent waits for them, and that time passed \
-with no answer. It is no answer, and no agreement to anything the question \
-proposed. Work round it: go on by your own judgement, leave undone what only \
-they can decide, and say in your reply what you went by. The question stays \
-open while this turn runs, so an answer may still reach you as a message. It \
-cannot be made to wait again, and it is removed when the turn ends.";
+The person has set a time limit on how long an agent waits for them, and it \
+passed with no answer. That is no answer, and no agreement to anything the \
+question proposed. Work round it: go on by your own judgement, leave undone \
+what only they can decide, and say in your reply what you went by and what \
+still needs them. A question past the time limit cannot be made to wait \
+again. It stays in front of the person while this turn runs, and after it \
+only if they have begun an answer by then. An answer they send reaches you \
+as a message, in this turn or as the start of your next.";
 
 /// What a call is told when the person wrote a message in place of an
 /// answer. Most such messages join the running turn and follow this result.
@@ -244,11 +258,18 @@ matter once you have the message. In either case, withdraw a question the \
 message settles.";
 
 /// What a question that waits with the conversation does, said in both of
-/// the texts below.
+/// the texts below. The person's time limit, where they have set one, counts
+/// from when the question began to wait, so it can run out while the turn
+/// that asked is still at work as well as after it. The text is not told
+/// whether a limit is set, and holds with one and without: it promises no
+/// wait of any length, and says only what ends the wait and how the agent
+/// hears of each.
 const WAITS_WITH_CONVERSATION: &str = "\
-A question that waits with the conversation stays open however long the \
-person takes, and their answer, or the end of a time limit they have set, \
-starts you again.";
+A question that waits with the conversation waits whether or not your turn \
+is running, until the person answers it or a time limit they may have set on \
+an agent's wait runs out. Their answer reaches you as a message, which \
+starts you again where it cannot join a running turn. If the time limit runs \
+out first, you are started again without an answer and told so.";
 
 const UNATTENDED: &str = "\
 Nobody is attending this work, so no call is held for an answer.";
@@ -458,7 +479,7 @@ pub(crate) fn refusal(why: &Refusal<'_>) -> String {
         ),
         Refusal::CannotWaitAgain(id) => (
             format!(
-                "{id} has already run past the person's time limit once, so it cannot be made to wait again. It stays open without waiting until this turn ends, and can still be reworded or withdrawn."
+                "{id} has already run past the person's time limit once, so it cannot be made to wait again. It is still open without waiting: it can be reworded or withdrawn, and an answer the person sends reaches you as a message."
             ),
             RESEND_WITHOUT,
         ),
@@ -548,20 +569,27 @@ pub(crate) fn answer_message(
 /// The message that starts the agent again when a question it left waiting
 /// with the conversation ran past the person's time limit. It is from the
 /// platform and arrives on the person's side of the conversation, so it says
-/// first who it is from. The turn that asked has ended by the time this is
-/// read, and a question past its limit goes with its turn, so the message
-/// says the question is gone and why the limit is there: an agent told
-/// neither asks the same thing again and waits the limit out a second time.
+/// first who it is from. It is written as the limit runs out and read at the
+/// start of a later turn. Where the turn that asked had ended, the question
+/// went with the limit. Where that turn was still at work, the question
+/// stayed in front of the person until it ended, and stays on if they began
+/// an answer in that time, which may arrive beside this message or after it.
+/// The writer cannot know which of these the reader will find, so the text
+/// holds for all of them. It says why the limit is there, because an agent
+/// that is not told asks the same thing again and waits the limit out a
+/// second time.
 pub(crate) fn time_limit_message(id: &str, wording: &QuestionWording) -> String {
     format!(
         "This is from Swage, not the person. A question you left waiting for them has had no \
          answer within the time they allow an agent to wait:\n\n\
          <question_unanswered>\n{}\n</question_unanswered>\n\n\
          That is no answer, and no agreement to anything the question proposed. The question \
-         has been taken down, so expect no answer to it. The person set the limit so that work \
-         goes on without them: take up the work that waited and work round the gap instead of \
-         asking again. Go on by your own judgement, leave undone what only they can decide, \
-         and say in your reply what you went by and what still needs them.",
+         waits no longer. Unless the person had already begun to write an answer, it has been \
+         taken down and none will come; if one does come, it reaches you as a message of its \
+         own. Either way, do not hold the work for it or ask it again: the person set the time \
+         limit so that work goes on without them. Take up the work that waited and work round \
+         the gap: go on by your own judgement, leave undone what only they can decide, and say \
+         in your reply what you went by and what still needs them.",
         shown(id, wording)
     )
 }
@@ -604,11 +632,12 @@ pub(crate) fn open_questions(listed: &[Listed<'_>]) -> String {
          Decide what becomes of each. Where the work still needs an answer, or the answer could \
          change what you did, make the question wait: give it `wait: true` in the `change` \
          list of `{TOOL}`, and reword it there if what you have learned since changes what to \
-         ask. It then stays open however long the person takes, and their answer starts you \
-         again. A question you leave as it is, is removed \
-         when you stop, and one you withdraw is removed at once. One the person has begun to \
-         answer stays until they send the answer or drop it, and an answer they send starts \
-         you again.\n\n\
+         ask. It then waits on after you stop, until the person answers or a time limit they \
+         may have set on an agent's wait runs out, and either starts you again: with their \
+         answer, or with word that none came. A question you leave as it is, is removed when \
+         you stop, and one you withdraw is removed at once. One the person has begun to answer \
+         stays until they send the answer or drop it, and an answer they send starts you \
+         again.\n\n\
          Your reply stands as they read it. Nothing you write now is shown to them unless you \
          take the work up again with your other tools, so write nothing: call `{TOOL}`, or \
          stop."
