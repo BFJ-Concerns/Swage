@@ -6693,6 +6693,9 @@ mod conversation_compaction {
                 });
             }
             let mut notes = vec!["Details: Checked".to_owned()];
+            if source.contains("A passing note.") {
+                notes.push("An unnecessarily elaborate replacement for the note.".into());
+            }
             if source.contains("previous deliveries") {
                 notes.push("previous deliveries".into());
             }
@@ -6732,18 +6735,32 @@ mod conversation_compaction {
     async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
         // Enforce the actual limit on every send, including the one retry.
         // A provider may also have less room than its advertised window.
-        for (window, earlier, stored, limit, through_step) in [
-            (Some(8192), 0, false, 8192, false),
-            (Some(8192), 100, false, 8192, true),
-            (None, 0, false, 8192, false),
-            (None, 100, false, 8192, true),
-            (None, 1, false, 8192, false),
-            (None, 100, true, 8192, true),
-            (None, 1, true, 8192, false),
-            (Some(32768), 100, true, 8192, true),
-            (None, 0, false, 4096, true),
-            (Some(32768), 100, true, 4096, false),
+        enum History {
+            Empty,
+            Stored(usize),
+            Temporary(usize),
+        }
+        use History::{Empty, Stored, Temporary};
+        for (window, limit, history, through_step, note) in [
+            (Some(8192), 8192, Empty, false, false),
+            (Some(8192), 8192, Temporary(100), true, false),
+            (None, 8192, Empty, false, false),
+            (None, 8192, Temporary(100), true, false),
+            (None, 8192, Temporary(1), false, false),
+            (None, 8192, Stored(100), true, false),
+            (None, 8192, Stored(1), false, false),
+            (Some(32768), 8192, Stored(100), true, false),
+            (None, 4096, Empty, true, false),
+            (Some(32768), 4096, Stored(100), false, false),
+            (Some(8192), 8192, Empty, false, true),
+            (None, 8192, Empty, true, true),
+            (Some(32768), 4096, Stored(100), false, true),
         ] {
+            let stored = matches!(history, Stored(_));
+            let earlier = match history {
+                Empty => 0,
+                Stored(n) | Temporary(n) => n,
+            };
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let mut batch = (1..=18)
                 .map(|number| StreamChunk::ToolUse {
@@ -6773,6 +6790,15 @@ mod conversation_compaction {
                 .tool_dispatcher(ToolDispatcher::allow_all([
                     Arc::new(InvoiceReader) as Arc<dyn Tool>
                 ]));
+            let builder = if note {
+                builder.model_call_steps(Arc::new(SuppliesNote {
+                    before_request: None,
+                    after_results: &[1],
+                    short: true,
+                }))
+            } else {
+                builder
+            };
             let agent = if through_step {
                 builder.compaction_summariser(provider.clone())
             } else {
@@ -6810,7 +6836,16 @@ mod conversation_compaction {
                 18
             );
             let history = storage.conversation_stretches(thread.id).await.unwrap();
-            assert_eq!(history.len(), 1);
+            // A note between the previous deliveries and this batch
+            // separates two stored stretches. Otherwise one suffices.
+            assert_eq!(history.len(), 1 + usize::from(stored && note));
+            for stretch in &history {
+                for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
+                    assert!(
+                        !text.contains("passing note") && !text.contains("elaborate replacement")
+                    );
+                }
+            }
             let sent = provider.conversation.requests();
             assert_eq!(sent.len(), if window == Some(8192) { 2 } else { 3 });
             let last = &sent.last().unwrap().messages;
@@ -6819,7 +6854,14 @@ mod conversation_compaction {
                 .iter()
                 .find(|m| m.text_content().starts_with(task))
                 .unwrap();
-            assert!(current.text_content()[task.len()..].contains(&history[0].summary));
+            assert!(
+                current.text_content()[task.len()..].contains(&history.last().unwrap().summary)
+            );
+            assert_eq!(
+                transcript.matches("A passing note.").count(),
+                usize::from(note)
+            );
+            assert!(!transcript.contains("elaborate replacement"));
 
             {
                 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
@@ -7597,6 +7639,16 @@ mod conversation_compaction {
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
             let body = request.messages.last().expect("the request").text_content();
+            if (body.contains("A passing note.") || body.contains("A later note."))
+                && !body.contains("It says a little more.")
+            {
+                return Ok(SummaryAnswer {
+                    summary: Ok(
+                        "Details: An unnecessarily elaborate replacement for the note.".into(),
+                    ),
+                    calls: vec![],
+                });
+            }
             let mut seen = [
                 "passing note",
                 "later note",
@@ -7619,6 +7671,7 @@ mod conversation_compaction {
     }
 
     struct SuppliesNote {
+        short: bool,
         before_request: Option<usize>,
         after_results: &'static [usize],
     }
@@ -7627,10 +7680,11 @@ mod conversation_compaction {
     impl swage_agent::ModelCallSteps for SuppliesNote {
         async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             let note = |name| {
-                ChatMessage::new(
-                    Role::Assistant,
-                    format!("A {name} note. {}", "It says a little more. ".repeat(20)),
-                )
+                let mut text = format!("A {name} note.");
+                if !self.short {
+                    text.push_str(&" It says a little more.".repeat(20));
+                }
+                ChatMessage::new(Role::Assistant, text)
             };
             if self.before_request == Some(round) {
                 let at = messages
@@ -7664,12 +7718,18 @@ mod conversation_compaction {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_was_supplied_for_one_turn_is_never_saved_and_stays_in_its_place() {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
-        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+        for (wording, short) in [
+            (&SUMMARY_AND_ACCOUNT, true),
+            (&SINGLE_SUMMARY, true),
+            (&SUMMARY_AND_ACCOUNT, false),
+            (&SINGLE_SUMMARY, false),
+        ] {
             // A note before any work, between two results, after the latest
             // result held whole, or between results taken in the same cut.
             for (before_request, after_results, threshold) in [
                 (Some(1), &[][..], 5),
                 (Some(3), &[], 5),
+                (None, &[1], 5),
                 (None, &[2], 5),
                 (None, &[2], 3),
                 (None, &[2], 7),
@@ -7694,6 +7754,7 @@ mod conversation_compaction {
                         .compaction_summariser(Arc::new(Covers(wording)));
                     if steps {
                         builder.model_call_steps(Arc::new(SuppliesNote {
+                            short,
                             before_request,
                             after_results,
                         }))
@@ -7732,7 +7793,11 @@ mod conversation_compaction {
                     };
                     for (round, request) in (1..).zip(&sent).skip(from - 1) {
                         let text = swage_core::transcript_for_model_context(&request.messages);
+                        assert!(!text.contains("elaborate replacement"), "{text}");
                         assert_eq!(text.matches(name).count(), 1, "{text}");
+                        if short {
+                            assert!(text.contains(&format!("A {name}.")), "{text}");
+                        }
                         let (earlier, later) = text.split_once(name).unwrap();
                         for count in 1..round {
                             let fact = format!("count-{count}");

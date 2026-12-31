@@ -93,8 +93,9 @@ pub struct SummaryAnswer {
     pub calls: Vec<SuccessionCall>,
 }
 
-/// A summary of what has no record in the thread, such as a note a plugin
-/// supplied. It holds for this turn alone and is never saved.
+/// Material with no record in the thread, such as a note a plugin
+/// supplied. Keep its summary or, where that would be longer, the note
+/// itself. It holds for this turn alone and is never saved.
 struct Passing {
     text: String,
     /// How many of the saved stretches it comes after.
@@ -566,6 +567,7 @@ impl Conversation {
             .messages
             .iter()
             .position(|m| Some(m.id()) == self.current);
+        let mut unshortened: Option<&Run> = None;
         for run in &parts {
             let part = &run.indices;
             let saved = run.stored();
@@ -598,6 +600,22 @@ impl Conversation {
                     if current.is_some_and(|at| at < last) {
                         self.steps = Some(stretch.sequence);
                     }
+                    // Only move a note that could not be shortened when a
+                    // following stretch would otherwise pass it. The writer
+                    // of the saved stretch never sees this temporary text.
+                    if let Some(note) = unshortened.take() {
+                        let messages = note
+                            .indices
+                            .iter()
+                            .map(|&at| request.messages[at].clone())
+                            .collect::<Vec<_>>();
+                        self.passing.push(Passing {
+                            text: agent.scan_output(&succession::transcript(&messages)),
+                            after: self.stretches.len(),
+                        });
+                        self.passing_account = None;
+                        gone.extend_from_slice(&note.indices);
+                    }
                     self.stretches.push(stretch);
                     gone.extend_from_slice(part);
                 }
@@ -611,9 +629,11 @@ impl Conversation {
                 }
                 Err(AgentError::CompactionFailed(reason)) => {
                     failure = Some(reason);
-                    // Short temporary history can stay verbatim before the
-                    // request while the batch after it still needs a cut.
-                    if !saved && current.is_some_and(|at| last < at) {
+                    // A text note can stand in full beside the work on
+                    // either side. Keep other messages intact if a transcript
+                    // would lose images or separate a call from its result.
+                    if !saved && run.is_text(&request.messages) {
+                        unshortened = Some(run);
                         continue;
                     }
                     break;
@@ -803,6 +823,17 @@ struct Run {
 }
 
 impl Run {
+    fn is_text(&self, messages: &[ChatMessage]) -> bool {
+        self.indices.iter().all(|&at| {
+            let message = &messages[at];
+            message.tool_replay().is_none()
+                && message
+                    .content()
+                    .iter()
+                    .all(|part| matches!(part, swage_core::ContentPart::Text { .. }))
+        })
+    }
+
     fn stored(&self) -> bool {
         !self.covered.is_empty()
     }
