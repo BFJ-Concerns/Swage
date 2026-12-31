@@ -40,16 +40,16 @@
  
 --- a/vendor/ripgrep/crates/core/flags/config.rs
 +++ b/vendor/ripgrep/crates/core/flags/config.rs
-@@ -14,6 +14,9 @@ use bstr::{ByteSlice, io::BufReadExt};
- 
- /// Return a sequence of arguments derived from ripgrep rc configuration files.
- pub fn args() -> Vec<OsString> {
-+    if crate::held::is_active() {
+@@ -29,6 +29,9 @@ pub fn args() -> Vec<OsString> {
+             PathBuf::from(config_path)
+         }
+     };
++    if !crate::held::may_read_config(&config_path) {
 +        return vec![];
 +    }
-     let config_path = match std::env::var_os("RIPGREP_CONFIG_PATH") {
-         None => {
-             log::debug!(
+     let (args, errs) = match parse(&config_path) {
+         Ok((args, errs)) => (args, errs),
+         Err(err) => {
 --- a/vendor/ripgrep/crates/core/flags/hiargs.rs
 +++ b/vendor/ripgrep/crates/core/flags/hiargs.rs
 @@ -898,7 +898,8 @@ impl HiArgs {
@@ -195,7 +195,7 @@
          }
 --- /dev/null
 +++ b/vendor/ripgrep/crates/core/held.rs
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,591 @@
 +/*!
 +What a search is held to where whoever runs it says what it may open.
 +*/
@@ -230,6 +230,12 @@
 +
 +pub(crate) fn is_active() -> bool {
 +    HELD.get().is_some()
++}
++
++/// A configuration file is an implicit input. Skip a closed one before
++/// parsing or logging it. Its arguments face the usual checks in `allow`.
++pub(crate) fn may_read_config(path: &Path) -> bool {
++    HELD.get().is_none_or(|held| (held.reads)(path))
 +}
 +
 +impl Held {

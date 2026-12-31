@@ -14,9 +14,6 @@ use bstr::{ByteSlice, io::BufReadExt};
 
 /// Return a sequence of arguments derived from ripgrep rc configuration files.
 pub fn args() -> Vec<OsString> {
-    if crate::held::is_active() {
-        return vec![];
-    }
     let config_path = match std::env::var_os("RIPGREP_CONFIG_PATH") {
         None => {
             log::debug!(
@@ -32,6 +29,9 @@ pub fn args() -> Vec<OsString> {
             PathBuf::from(config_path)
         }
     };
+    if !crate::held::may_read_config(&config_path) {
+        return vec![];
+    }
     let (args, errs) = match parse(&config_path) {
         Ok((args, errs)) => (args, errs),
         Err(err) => {

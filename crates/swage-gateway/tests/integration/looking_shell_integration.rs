@@ -1110,42 +1110,104 @@ async fn held_ripgrep_ignores_only_readable_rules_and_lists_closed_folders() {
     .await;
 }
 
+fn run_rg(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    held_places: Option<&[&Path]>,
+) -> (Vec<String>, String) {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_swage"));
+    cmd.arg0("rg").args(args).current_dir(cwd).env_clear();
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    if let Some(places) = held_places {
+        let look = swage_sandbox::LookOnly {
+            places: places.iter().map(|p| p.to_path_buf()).collect(),
+            listed: Vec::new(),
+            closed: Vec::new(),
+        };
+        cmd.env("SWAGE_HELD_TO_JSON", serde_json::to_string(&look).unwrap());
+    }
+    let out = cmd.output().unwrap();
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (lines, stderr)
+}
+
+#[test]
+fn held_ripgrep_uses_readable_settings_and_checks_their_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("public"), "needle\n").unwrap();
+    std::fs::write(project.join(".hidden"), "Needle\n").unwrap();
+    let config = project.join(".rgconfig");
+    std::fs::write(&config, "--hidden\n--ignore-case\n").unwrap();
+    let env = [("RIPGREP_CONFIG_PATH", ".rgconfig")];
+    let held = |args: &[&str]| run_rg(&project, args, &env, Some(&[&project]));
+    let search = ["-H", "needle", "."];
+    let ordinary = run_rg(&project, &search, &env, None);
+    assert_eq!(held(&search), ordinary);
+    assert_eq!(ordinary.0.len(), 2, "{ordinary:?}");
+    assert!(ordinary.0.iter().any(|line| line.contains(".hidden")));
+    assert!(ordinary.1.is_empty(), "{ordinary:?}");
+    for flag in ["--case-sensitive", "--no-config"] {
+        let args = [flag, "-H", "needle", "."];
+        let result = held(&args);
+        assert_eq!(result, run_rg(&project, &args, &env, None));
+        assert_eq!(result.0.len(), 1, "{result:?}");
+        assert!(result.0[0].contains("public"));
+    }
+
+    // The settings cannot start another program or read patterns from a
+    // closed file. An invalid pattern would quote its contents on stderr.
+    std::fs::write(root.join("patterns"), "[closed-pattern\n").unwrap();
+    for flag in ["--pre=cat", "--file=../patterns"] {
+        std::fs::write(&config, flag).unwrap();
+        let (lines, error) = held(&search);
+        assert!(lines.is_empty(), "{flag}: {lines:?}");
+        assert!(
+            !error.is_empty() && !error.contains("closed-pattern"),
+            "{error}"
+        );
+        let direct = run_rg(
+            &project,
+            &[flag, "-H", "needle", "."],
+            &[],
+            Some(&[&project]),
+        );
+        assert_eq!(error, direct.1);
+    }
+
+    // A link inside the project does not make a closed config readable.
+    // Neither its flags nor a diagnostic about the invalid one may appear.
+    std::fs::write(
+        root.join("settings"),
+        "--hidden\n--unknown-private-option\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("../settings", &config).unwrap();
+    let (lines, error) = held(&["-H", "-i", "needle", "."]);
+    assert!(error.is_empty(), "{error}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("public"));
+}
+
 /// Held ripgrep matches ordinary ripgrep on every readable ignore rule:
 /// precedence across `.rgignore`, `.ignore`, `.gitignore`, global Git ignore
 /// and `--ignore-file`, nested Git repository boundaries, and hidden-file
 /// whitelisting — while disregarding unreadable global Git config/ignore files.
 #[test]
 fn held_ripgrep_matches_ordinary_ripgrep_on_readable_ignore_rules() {
-    use std::os::unix::process::CommandExt;
-
-    let run_rg = |cwd: &Path,
-                  args: &[&str],
-                  envs: &[(&str, &str)],
-                  held_places: Option<&[&Path]>|
-     -> (Vec<String>, String) {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_swage"));
-        cmd.arg0("rg").args(args).current_dir(cwd).env_clear();
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        if let Some(places) = held_places {
-            let look = swage_sandbox::LookOnly {
-                places: places.iter().map(|p| p.to_path_buf()).collect(),
-                listed: Vec::new(),
-                closed: Vec::new(),
-            };
-            cmd.env("SWAGE_HELD_TO_JSON", serde_json::to_string(&look).unwrap());
-        }
-        let out = cmd.output().unwrap();
-        let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        lines.sort();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        (lines, stderr)
-    };
-
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let empty_home = root.join("empty-home");

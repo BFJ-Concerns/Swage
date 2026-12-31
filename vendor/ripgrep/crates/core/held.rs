@@ -34,6 +34,12 @@ pub(crate) fn is_active() -> bool {
     HELD.get().is_some()
 }
 
+/// A configuration file is an implicit input. Skip a closed one before
+/// parsing or logging it. Its arguments face the usual checks in `allow`.
+pub(crate) fn may_read_config(path: &Path) -> bool {
+    HELD.get().is_none_or(|held| (held.reads)(path))
+}
+
 impl Held {
     fn allows(&self, mode: Mode, path: &Path) -> bool {
         match mode {
