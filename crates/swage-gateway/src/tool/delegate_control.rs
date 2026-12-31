@@ -1,13 +1,11 @@
 //! Tools for waiting on or stopping detached helpers launched by the current
 //! conversation (`delegate_wait`, `delegate_stop`).
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::{MessageStatus, ToolError};
-use swage_protocol::client::conversation::ToolExecution;
 use swage_storage::AgentMessage;
 use swage_tool::call_stop::CutOff;
 use swage_tool::context::ToolContext;
@@ -19,7 +17,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 use crate::tool::Tool;
 use crate::turn::{
-    ActiveHelperSnapshot, ClaimedHelperResult, announce_active_helpers, claim_results_for_wait,
+    ActiveHelperSnapshot, announce_active_helpers, give_in_answer, results_waiting_for,
 };
 
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
@@ -85,11 +83,12 @@ fn helper_matches_id(helper: &ActiveHelperSnapshot, id: &str) -> bool {
         || helper.child_name.as_deref() == Some(id)
 }
 
-fn claimed_result_matches_id(claimed: &ClaimedHelperResult, id: &str) -> bool {
+fn result_matches_id(result: &AgentMessage, id: &str) -> bool {
     let parsed = Uuid::parse_str(id).ok();
-    parsed.is_some()
-        && (parsed == claimed.delegate_message_id || parsed == claimed.child_session_id)
-        || claimed.child_name.as_deref() == Some(id)
+    parsed.is_some_and(|parsed| {
+        result.correlation_id == Some(parsed)
+            || result.payload["child_session_id"] == parsed.to_string()
+    }) || result.payload["child_name"] == id
 }
 
 fn active_helper_json(helper: &ActiveHelperSnapshot) -> Value {
@@ -105,15 +104,15 @@ fn active_helper_json(helper: &ActiveHelperSnapshot) -> Value {
     entry
 }
 
-fn claimed_result_json(claimed: &ClaimedHelperResult) -> Value {
+/// The helper that `result` is from.
+fn helper_of_json(result: &AgentMessage) -> Value {
     let mut entry = json!({
-        "delegate_message_id": claimed.delegate_message_id,
-        "child_session_id": claimed.child_session_id,
-        "target_agent_id": claimed.sender_agent_id,
-        "answer": claimed.rendered,
+        "delegate_message_id": result.correlation_id,
+        "child_session_id": result.payload["child_session_id"],
+        "target_agent_id": result.sender_agent_id,
     });
-    if let Some(name) = &claimed.child_name {
-        entry["child_name"] = json!(name);
+    if let Some(name) = result.payload.get("child_name") {
+        entry["child_name"] = name.clone();
     }
     entry
 }
@@ -137,21 +136,14 @@ async fn finished_helper(
 }
 
 fn finished_helper_json(result: &AgentMessage) -> Value {
-    let mut entry = json!({
-        "delegate_message_id": result.correlation_id,
-        "child_session_id": result.payload["child_session_id"],
-        "target_agent_id": result.sender_agent_id,
-        "status": if result.payload["stopped"] == true {
-            "stopped"
-        } else if result.status == MessageStatus::Pending {
-            "finished"
-        } else {
-            "already_delivered"
-        },
+    let mut entry = helper_of_json(result);
+    entry["status"] = json!(if result.payload["stopped"] == true {
+        "stopped"
+    } else if result.status == MessageStatus::Pending {
+        "finished"
+    } else {
+        "already_delivered"
     });
-    if let Some(name) = result.payload.get("child_name") {
-        entry["child_name"] = name.clone();
-    }
     entry
 }
 
@@ -194,14 +186,6 @@ impl Tool for DelegateWaitTool {
             .get("results")
             .and_then(Value::as_array)
             .is_some_and(|results| !results.is_empty())
-    }
-
-    fn execution_outcome(&self, result: &Value) -> ToolExecution {
-        if result.get("stopped").and_then(Value::as_bool) == Some(true) {
-            ToolExecution::cancelled(true)
-        } else {
-            ToolExecution::succeeded()
-        }
     }
 
     fn parameters(&self) -> Value {
@@ -284,140 +268,105 @@ impl Tool for DelegateWaitTool {
 
         let _held = state.active_helpers.hold_for_wait(thread_id);
         let mut attended = super::attend_program(ctx, self.name())?;
-        let cancel = CancellationToken::new();
-
+        let failed = |error: swage_agent::AgentError| ToolError::ExecutionFailed {
+            name: self.name().to_owned(),
+            message: error.to_string(),
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut collected: Vec<ClaimedHelperResult> = Vec::new();
+        let never_cancelled = CancellationToken::new();
         let mut timed_out = false;
 
-        // First claim any matching results already waiting in the mailbox.
-        let initial_claimed =
-            claim_results_for_wait(&state, session_id, &agent_id, thread_id, &requested_ids)
+        // What finishes stays in the mailbox while the rest are waited for, so
+        // a wait that is cut short has taken nothing.
+        let (mut still_running, finished) = loop {
+            // Read before the mailbox: a helper is listed until its result is
+            // there, so one that ends between the two is found in either.
+            let mut active = state.active_helpers.list_for_session(session_id);
+            let mut finished = results_waiting_for(&state, &agent_id, session_id, thread_id)
                 .await
-                .map_err(|error| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: error.to_string(),
-                })?;
-        collected.extend(initial_claimed);
-
-        let should_keep_waiting =
-            |collected: &[ClaimedHelperResult], active: &[ActiveHelperSnapshot]| {
-                if active.is_empty() {
-                    return false;
-                }
-                if wait_any && !collected.is_empty() {
-                    return false;
-                }
-                true
-            };
-
-        loop {
-            let active: Vec<ActiveHelperSnapshot> = state
-                .active_helpers
-                .list_for_session(session_id)
-                .into_iter()
-                .filter(|helper| {
-                    requested_ids.is_empty()
-                        || requested_ids.iter().any(|id| helper_matches_id(helper, id))
-                })
-                .collect();
-
-            if !should_keep_waiting(&collected, &active) {
-                break;
+                .map_err(failed)?;
+            if !requested_ids.is_empty() {
+                active
+                    .retain(|helper| requested_ids.iter().any(|id| helper_matches_id(helper, id)));
+                finished
+                    .retain(|result| requested_ids.iter().any(|id| result_matches_id(result, id)));
             }
-
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if active.is_empty() || (wait_any && !finished.is_empty()) {
+                break (active, finished);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
                 timed_out = true;
-                break;
+                break (active, finished);
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let watched_ids: HashSet<Uuid> = active
+            let watched: Vec<Uuid> = active
                 .iter()
                 .map(|helper| helper.delegate_message_id)
                 .collect();
-
-            let wait_result = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = super::program_stop(&mut attended) => Err(()),
-                res = state.active_helpers.wait_until(&cancel, Some(remaining), |helpers| {
-                    if wait_any {
-                        watched_ids.iter().any(|id| !helpers.contains_key(id))
-                    } else {
-                        watched_ids.iter().all(|id| !helpers.contains_key(id))
-                    }
-                }) => res.map_err(|_| ()),
-            };
-
-            match wait_result {
-                Ok(satisfied) => {
-                    let newly_claimed = claim_results_for_wait(
-                        &state,
-                        session_id,
-                        &agent_id,
-                        thread_id,
-                        &requested_ids,
-                    )
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed {
-                        name: self.name().to_owned(),
-                        message: error.to_string(),
-                    })?;
-                    collected.extend(newly_claimed);
-                    if !satisfied {
-                        timed_out = true;
-                        break;
-                    }
-                }
-                Err(()) => {
+                _ = super::program_stop(&mut attended) => {
                     if let Some(stop) = attended.take() {
                         return Err(stop.cut_off(CutOff::Started, self.name()));
                     }
-                    return Ok(json!({
-                        "stopped": true,
-                        "results": collected.iter().map(claimed_result_json).collect::<Vec<_>>(),
-                    }));
+                }
+                ended = state.active_helpers.wait_until(&never_cancelled, Some(remaining), |helpers| {
+                    let mut ended = watched.iter().map(|id| !helpers.contains_key(id));
+                    if wait_any { ended.any(|ended| ended) } else { ended.all(|ended| ended) }
+                }) => {
+                    ended.map_err(failed)?;
                 }
             }
-        }
+        };
 
         if let Some(stop) = attended.take() {
             stop.answered();
         }
 
-        let still_running: Vec<ActiveHelperSnapshot> = state
-            .active_helpers
-            .list_for_session(session_id)
-            .into_iter()
-            .filter(|helper| {
-                requested_ids.is_empty()
-                    || requested_ids.iter().any(|id| helper_matches_id(helper, id))
-            })
-            .collect();
+        let results = give_in_answer(&state, thread_id, ctx.tool_call_record_id(), finished)
+            .await
+            .map_err(failed)?;
+        still_running.retain(|helper| {
+            !results
+                .iter()
+                .any(|(result, _)| result.correlation_id == Some(helper.delegate_message_id))
+        });
 
         let mut already_delivered = Vec::new();
         let mut not_found = Vec::new();
         for id in &requested_ids {
-            let matched = collected
+            let matched = results
                 .iter()
-                .any(|claimed| claimed_result_matches_id(claimed, id))
+                .any(|(result, _)| result_matches_id(result, id))
                 || still_running
                     .iter()
                     .any(|helper| helper_matches_id(helper, id));
             if !matched {
                 match finished_helper(&state, session_id, id, self.name()).await? {
-                    // One that waits still is for another thread of this
-                    // conversation, and has reached nobody.
-                    Some(result) if result.status != MessageStatus::Pending => {
+                    // One that waits still, for this conversation, is given by
+                    // another call beside this one. One for another thread
+                    // has reached nobody.
+                    Some(result)
+                        if result.status != MessageStatus::Pending
+                            || result.payload["parent_thread_id"] == thread_id.to_string() =>
+                    {
                         already_delivered.push(finished_helper_json(&result));
                     }
                     _ => not_found.push(id.clone()),
                 }
             }
         }
+        let results: Vec<Value> = results
+            .iter()
+            .map(|(result, answer)| {
+                let mut entry = helper_of_json(result);
+                entry["answer"] = json!(answer);
+                entry
+            })
+            .collect();
 
         let mut response = json!({
-            "results": collected.iter().map(claimed_result_json).collect::<Vec<_>>(),
+            "results": results,
             "still_running": still_running.iter().map(active_helper_json).collect::<Vec<_>>(),
             "timed_out": timed_out,
         });

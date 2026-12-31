@@ -118,6 +118,63 @@ impl Beside {
             .collect()
     }
 
+    /// Sends off another helper beside those the agent sent in its first reply.
+    async fn sends(
+        &self,
+        name: Option<&str>,
+    ) -> Result<swage_agent::DetachedDelegation, AgentError> {
+        let sent = GatewayDelegationHandler::unlimited_for_tests(self.state.clone())
+            .handle_delegation(
+                "agent-b",
+                "Measure the sample",
+                None,
+                None,
+                None,
+                None,
+                None,
+                name,
+                DispatchContextComposition::default(),
+                name.unwrap_or("unnamed"),
+                "gateway",
+                self.turns().await[0].id,
+                self.storage.general_scope().await.unwrap().id,
+                CancellationToken::new(),
+                DelegateCompletionMode::Detach,
+                false,
+            )
+            .await?;
+        let DelegationOutcome::Detached(helper) = sent else {
+            panic!("the helper works beside the agent");
+        };
+        Ok(helper)
+    }
+
+    /// Lets every helper at work finish.
+    async fn work_ends(&self) {
+        observe_until(async || {
+            // Each of those at work takes one.
+            self.model.helper_may_finish.notify_one();
+            self.at_work().is_empty().then_some(())
+        })
+        .await
+        .expect("the helpers end");
+        // One asked for as the last of them ended would let the next one go.
+        let _ = futures::FutureExt::now_or_never(self.model.helper_may_finish.notified());
+    }
+
+    /// What the record says became of the helper that `sent_as` sent off.
+    async fn outcome(&self, sent_as: Uuid) -> serde_json::Value {
+        observe_until(async || {
+            self.storage
+                .last_helper_result(self.session, &sent_as.to_string())
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("the helper has an outcome")
+        .payload
+    }
+
     fn at_work(&self) -> Vec<Uuid> {
         self.state
             .active_helpers
@@ -161,6 +218,7 @@ impl Beside {
 async fn a_helper_cut_off_by_swage_closing_is_told_of_at_the_next_start() {
     for in_good_order in [false, true] {
         let conversation = Beside::new().await;
+        let helper = conversation.at_work()[0];
         if in_good_order {
             crate::shutdown::shutdown_active_turns(&conversation.state).await;
             conversation.keeps_a_result().await;
@@ -172,12 +230,9 @@ async fn a_helper_cut_off_by_swage_closing_is_told_of_at_the_next_start() {
         assert_eq!(turns[1].state, TurnState::Completed);
         let told = conversation.told().await;
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains(" failed: "), "{told:?}");
-        let why = if in_good_order {
-            "shut down"
-        } else {
-            "restart"
-        };
+        let outcome = conversation.outcome(helper).await;
+        assert_ne!(outcome["stopped"], true, "nobody chose to stop it");
+        let why = outcome["error"].as_str().expect("the work was not done");
         assert!(told[0].contains(why), "{told:?}");
 
         // The agent sent the work off again, and that one finishes.
@@ -187,6 +242,42 @@ async fn a_helper_cut_off_by_swage_closing_is_told_of_at_the_next_start() {
             turns[2].assistant_response.as_deref(),
             Some(SendsAHelper::ANSWER)
         );
+    }
+}
+
+/// A helper that was given a name keeps it when Swage closes on its work: the
+/// agent is told which one was cut off, and asking after it finds that task
+/// and not one it did before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_helper_cut_off_by_swage_closing_is_known_by_its_name() {
+    for did_a_task_before in [false, true] {
+        let conversation = Beside::new().await;
+        if did_a_task_before {
+            conversation.sends(Some("left")).await.unwrap();
+        }
+        conversation.work_ends().await;
+        let told_before = 1 + usize::from(did_a_task_before);
+        observe_until(async || (conversation.told().await.len() == told_before).then_some(()))
+            .await
+            .expect("the agent is told of what is done");
+
+        let cut_off = conversation.sends(Some("left")).await.unwrap();
+        let conversation = conversation.restarted().await;
+        let told = observe_until(async || {
+            let told = conversation.told().await;
+            (told.len() > told_before).then_some(told)
+        })
+        .await
+        .expect("the agent is told of the helper that was cut off");
+        assert!(told[told_before].contains("left"), "{told:?}");
+        let known = conversation
+            .storage
+            .last_helper_result(conversation.session, "left")
+            .await
+            .unwrap()
+            .expect("the helper is known by its name");
+        assert_eq!(known.correlation_id, Some(cut_off.delegate_message_id));
+        assert!(known.payload["error"].is_string(), "{known:?}");
     }
 }
 
@@ -238,6 +329,7 @@ async fn a_result_that_comes_as_swage_closes_is_given_once_at_the_next_start() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_helper_starts_nothing_after_the_persons_next_message() {
     let conversation = Beside::new().await;
+    let helper = conversation.at_work()[0];
     crate::turn::cancel_turn(&conversation.state, conversation.session)
         .await
         .unwrap();
@@ -248,7 +340,8 @@ async fn a_stopped_helper_starts_nothing_after_the_persons_next_message() {
     })
     .await
     .expect("the conversation says that the helper was stopped");
-    assert!(told[0].contains("was stopped"), "{told:?}");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(conversation.outcome(helper).await["stopped"], true);
     let turns = conversation.ended(2).await;
     assert_eq!(
         turns[1].user_input.as_deref(),
@@ -295,6 +388,11 @@ async fn an_interrupted_reply_takes_only_its_own_helpers_with_it() {
     .await
     .expect("the second helper is at work beside the agent");
     let interrupted = conversation.turns().await[1].id;
+    let second = *conversation
+        .at_work()
+        .iter()
+        .find(|helper| !earlier.contains(helper))
+        .expect("the second helper is at work");
 
     conversation
         .model
@@ -318,7 +416,7 @@ async fn an_interrupted_reply_takes_only_its_own_helpers_with_it() {
     .await
     .expect("the conversation says what became of the second helper");
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("was stopped"), "{told:?}");
+    assert_eq!(conversation.outcome(second).await["stopped"], true);
     assert!(
         conversation.at_work().contains(&earlier[0]),
         "the helper of the first reply works on"
@@ -334,7 +432,9 @@ async fn an_interrupted_reply_takes_only_its_own_helpers_with_it() {
     let told = conversation.told().await;
     assert!(finished.is_some(), "{told:?} {:?}", conversation.at_work());
     assert!(
-        told[1..].iter().all(|told| told.contains("completed")),
+        told[1..]
+            .iter()
+            .all(|told| told.contains(SendsAHelper::FOUND)),
         "{told:?}"
     );
     let heard = |told: &&String| told.contains(&earlier[0].to_string());
@@ -449,37 +549,11 @@ async fn a_schedules_run_ends_with_what_its_helper_found() {
 #[tokio::test(flavor = "multi_thread")]
 async fn helpers_sent_off_together_keep_their_names() {
     let conversation = Beside::new().await;
-    let sent_by = conversation.turns().await[0].id;
-    let topic = conversation.storage.general_scope().await.unwrap().id;
     let names = ["left", "right", "centre", "spare"];
-    let send = |name: &'static str| {
-        let handler = GatewayDelegationHandler::unlimited_for_tests(conversation.state.clone());
-        async move {
-            handler
-                .handle_delegation(
-                    "agent-b",
-                    "Measure the sample",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(name),
-                    DispatchContextComposition::default(),
-                    name,
-                    "gateway",
-                    sent_by,
-                    topic,
-                    CancellationToken::new(),
-                    DelegateCompletionMode::Detach,
-                    false,
-                )
-                .await
-                .map(|_| ())
-        }
-    };
-    let sent = futures::future::join_all(names.map(send)).await;
-    assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+    futures::future::try_join_all(names.map(|name| conversation.sends(Some(name))))
+        .await
+        .map(|_| ())
+        .unwrap();
     let known = observe_until(async || {
         let mut known = Vec::new();
         for name in names {
@@ -503,39 +577,9 @@ async fn helpers_sent_off_together_keep_their_names() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_can_tell_its_finished_helpers_apart() {
     let conversation = Beside::new().await;
-    let sent_by = conversation.turns().await[0].id;
-    let topic = conversation.storage.general_scope().await.unwrap().id;
-    let handler = GatewayDelegationHandler::unlimited_for_tests(conversation.state.clone());
-    let send = async |name: Option<&str>| {
-        let sent = handler
-            .handle_delegation(
-                "agent-b",
-                "Measure the sample",
-                None,
-                None,
-                None,
-                None,
-                None,
-                name,
-                DispatchContextComposition::default(),
-                name.unwrap_or("unnamed"),
-                "gateway",
-                sent_by,
-                topic,
-                CancellationToken::new(),
-                DelegateCompletionMode::Detach,
-                false,
-            )
-            .await
-            .expect("the helper is sent off");
-        let DelegationOutcome::Detached(helper) = sent else {
-            panic!("the helper works beside the agent");
-        };
-        helper
-    };
-    let named = send(Some("left")).await;
-    let unnamed = send(None).await;
-    let unwanted = send(Some("right")).await;
+    let named = conversation.sends(Some("left")).await.unwrap();
+    let unnamed = conversation.sends(None).await.unwrap();
+    let unwanted = conversation.sends(Some("right")).await.unwrap();
 
     let base =
         swage_tool::context::MockToolContext::new("gateway", conversation.session.to_string());
@@ -562,31 +606,14 @@ async fn an_agent_can_tell_its_finished_helpers_apart() {
     };
 
     assert_eq!(stop("right").await.unwrap()["stopped"], true);
-    let work_ended = async || {
-        observe_until(async || {
-            // Each of those at work takes one.
-            conversation.model.helper_may_finish.notify_one();
-            conversation
-                .state
-                .active_helpers
-                .list_for_session(conversation.session)
-                .is_empty()
-                .then_some(())
-        })
-        .await
-        .expect("the helpers end")
-    };
-    work_ended().await;
+    conversation.work_ends().await;
     let told = observe_until(async || {
         let told = conversation.told().await;
         (told.len() == 3).then_some(told)
     })
     .await
     .expect("the agent is given what each helper found");
-    for which in [
-        "(child \"left\")".to_owned(),
-        format!("(task {})", unnamed.delegate_message_id),
-    ] {
+    for which in ["left".to_owned(), unnamed.delegate_message_id.to_string()] {
         assert_eq!(
             told.iter().filter(|told| told.contains(&which)).count(),
             1,
@@ -752,7 +779,9 @@ async fn narrower_permissions_stop_a_helper_that_works_on_after_the_reply() {
     })
     .await
     .expect("the conversation says that the helper was stopped");
-    assert!(told[0].contains("was stopped"), "{told:?}");
+    assert_eq!(told.len(), 1, "{told:?}");
+    let outcome = conversation.outcome(helper.delegate_message_id).await;
+    assert_eq!(outcome["stopped"], true);
     let turn = conversation
         .storage
         .get_turn(helper.child_turn_id)

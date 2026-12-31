@@ -61,8 +61,10 @@ mod context_selection;
 mod delegated_model;
 mod delegation;
 mod detached_delivery;
+#[cfg(test)]
+pub(crate) use detached_delivery::render_delegation_result;
 pub(crate) use detached_delivery::{
-    ClaimedHelperResult, claim_results_for_wait, deliver_workflow_arrivals, retry_workflow_notices,
+    deliver_workflow_arrivals, give_in_answer, results_waiting_for, retry_workflow_notices,
 };
 pub(crate) mod discovery;
 mod dispatcher;

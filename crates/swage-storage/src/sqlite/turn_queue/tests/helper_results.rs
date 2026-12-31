@@ -1,8 +1,11 @@
 use super::*;
 use crate::fixtures::append_message;
-use crate::model::{AppendMessage, HelperFailures, NewAgentMessage, NewTurn, QueuedTurnOptions};
+use crate::model::{
+    AppendMessage, HelperFailures, NewAgentMessage, NewToolCall, NewTurn, QueuedTurnOptions,
+    ResultInAnswer,
+};
 use crate::request_input::{DelegationOffer, InputOffer, InputOrigin, InputReceipt, ReceivedBy};
-use crate::store::AgentMessageStore;
+use crate::store::{AgentMessageStore, ToolCallStore};
 use serde_json::json;
 use swage_core::{MessageKind, MessageStatus};
 
@@ -247,4 +250,133 @@ async fn a_helper_is_known_by_its_last_result_in_its_own_conversation() {
     assert_eq!(known(here, &child.to_string()).await, Some(last));
     assert_eq!(known(elsewhere, "scout").await, Some(other));
     assert_eq!(known(here, "nobody").await, None);
+}
+
+async fn call(storage: &SqliteStorage, turn_id: Uuid, id: &str, parent: Option<&str>) -> Uuid {
+    storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id,
+            agent_id: "gateway".into(),
+            call_id: id.into(),
+            tool: "delegate_wait".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 0,
+            position: 0,
+            parent_call_id: parent.map(str::to_owned),
+            display_summary: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+async fn settle(storage: &SqliteStorage, call: Uuid, status: &str) {
+    storage
+        .update_tool_call_result(call, "{}", "{}", status, 1, false, None, None, None)
+        .await
+        .unwrap();
+}
+
+async fn waiting(storage: &SqliteStorage) -> Vec<Uuid> {
+    let waiting = storage.list_pending_for_agent("gateway").await.unwrap();
+    waiting
+        .into_iter()
+        .filter(|message| message.kind == MessageKind::Result)
+        .map(|result| result.id)
+        .collect()
+}
+
+fn as_they_are(results: &[Uuid]) -> Vec<ResultInAnswer> {
+    let given = |id: &Uuid| ResultInAnswer {
+        message_id: *id,
+        refused: None,
+    };
+    results.iter().map(given).collect()
+}
+
+/// A result that a call gives is nobody else's while the call runs, and has
+/// reached the agent only once the call's success is recorded. However else the
+/// call ends, the result waits as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_leaves_the_mailbox_with_the_answer_that_gives_it() {
+    let (storage, _, thread) = session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    let id = result(&storage, json!({"response": "found it"})).await;
+
+    for ending in ["error", "cancelled"] {
+        let cut_short = call(&storage, running, ending, None).await;
+        let beside = call(&storage, running, "beside", None).await;
+        let give = async |call| {
+            storage
+                .give_results_in_answer(call, as_they_are(&[id]))
+                .await
+                .unwrap()
+        };
+        assert_eq!(give(cut_short).await, [id]);
+        assert!(give(beside).await.is_empty());
+        assert!(waiting(&storage).await.is_empty());
+        assert_eq!(status(&storage, id).await, MessageStatus::Pending);
+        settle(&storage, cut_short, ending).await;
+        assert_eq!(waiting(&storage).await, [id]);
+        settle(&storage, beside, "success").await;
+        assert_eq!(waiting(&storage).await, [id]);
+        assert!(give(cut_short).await.is_empty(), "the call has ended");
+    }
+
+    // Swage closed during the call, and has ended its turn since.
+    let lost = call(&storage, running, "lost", None).await;
+    storage
+        .give_results_in_answer(lost, as_they_are(&[id]))
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(running, TurnState::Failed)
+        .await
+        .unwrap();
+    assert_eq!(waiting(&storage).await, [id]);
+
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    let refused = result(&storage, json!({"response": "secret"})).await;
+    let answers = call(&storage, running, "answers", None).await;
+    let mut given = as_they_are(&[id, refused]);
+    given[1].refused = Some("quarantined".into());
+    storage
+        .give_results_in_answer(answers, given)
+        .await
+        .unwrap();
+    settle(&storage, answers, "success").await;
+    assert_eq!(status(&storage, id).await, MessageStatus::Delivered);
+    let kept = storage.get_agent_message(refused).await.unwrap().unwrap();
+    assert_eq!(kept.status, MessageStatus::Failed);
+    assert_eq!(kept.failure_reason.as_deref(), Some("quarantined"));
+}
+
+/// What a program was given by a call of its own reaches the agent with the
+/// program's answer, and not where the program fails first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_given_to_a_program_goes_with_the_programs_answer() {
+    let (storage, _, thread) = session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    let id = result(&storage, json!({"response": "found it"})).await;
+    for (program, ending, left) in [("first", "error", vec![id]), ("second", "success", vec![])] {
+        let runs = call(&storage, running, program, None).await;
+        let own = call(&storage, running, "nested", Some(program)).await;
+        storage
+            .give_results_in_answer(own, as_they_are(&[id]))
+            .await
+            .unwrap();
+        settle(&storage, own, "success").await;
+        assert_eq!(status(&storage, id).await, MessageStatus::Pending);
+        assert!(waiting(&storage).await.is_empty());
+        settle(&storage, runs, ending).await;
+        assert_eq!(waiting(&storage).await, left);
+    }
+    assert_eq!(status(&storage, id).await, MessageStatus::Delivered);
 }

@@ -4009,6 +4009,10 @@ conversation says that it was sent. Once the agent has finished its reply, the
 result starts it again, with the permissions it had, and its reply goes to any
 chat the first one went to. A message of yours that is waiting goes first.
 
+An answer the agent is waiting for is its once that wait has ended. If Swage
+closes or the agent is stopped before then, the results that had come in are
+kept and given later.
+
 Each result says which helper it is from: the agent it runs as, with the name
 it was given or, where it has none, the id of its task.
 
@@ -4016,7 +4020,8 @@ A scheduled run or a workflow's worker gives one answer, so it waits for the
 helpers it sent before it ends.
 
 The conversation shows the helpers at work above the message box, each with a
-link to its own conversation and a **Stop** of its own. The conversation's own
+link to its own conversation and a **Stop** of its own. **Stop all** ends every
+helper there, and the agent's reply goes on. The conversation's own
 **Stop** ends its helpers too, even when only they are running, and the agent is
 not started again until you write. **Interrupt and send** ends the helpers that
 the interrupted turn sent; any sent earlier work on. Giving the conversation

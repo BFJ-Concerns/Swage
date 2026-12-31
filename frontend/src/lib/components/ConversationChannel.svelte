@@ -33,6 +33,7 @@
   import { momentWords } from "../schedule-words";
   import { conversationPath, modelCallsPath, type Route } from "../router";
   import { stopConversationTurn } from "../api/conversations";
+  import { ApiError } from "../api/error";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
   import { listSchedules } from "../api/operator";
@@ -232,33 +233,26 @@
     onNavigate(conversationPath(childSessionId));
   }
 
-  async function stopHelper(childSessionId: string): Promise<void> {
+  // Each helper is stopped as its own conversation would be, so the agent's
+  // reply and its other work go on.
+  async function stopHelpers(childSessionIds: string[]): Promise<void> {
     helperStopError = null;
-    stoppingHelpers = { ...stoppingHelpers, [childSessionId]: true };
-    try {
-      await stopConversationTurn(childSessionId);
-    } catch (error) {
-      helperStopError = error instanceof Error ? error.message : "Stop did not reach the helper.";
-    } finally {
-      const next = { ...stoppingHelpers };
-      delete next[childSessionId];
-      stoppingHelpers = next;
-    }
-  }
-
-  async function stopAllHelpers(): Promise<void> {
-    const id = activeConversation?.id;
-    if (!id) return;
-    helperStopError = null;
-    stoppingHelpers = { ...stoppingHelpers, [id]: true };
-    try {
-      await stopConversationTurn(id);
-    } catch (error) {
-      helperStopError = error instanceof Error ? error.message : "Stop did not reach the helpers.";
-    } finally {
-      const next = { ...stoppingHelpers };
-      delete next[id];
-      stoppingHelpers = next;
+    stoppingHelpers = { ...stoppingHelpers, ...Object.fromEntries(childSessionIds.map((id) => [id, true])) };
+    const outcomes = await Promise.allSettled(childSessionIds.map(async (id) => {
+      try {
+        await stopConversationTurn(id);
+      } catch (error) {
+        // One that has just finished has nothing left to stop.
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+      } finally {
+        const next = { ...stoppingHelpers };
+        delete next[id];
+        stoppingHelpers = next;
+      }
+    }));
+    const failed = outcomes.find((outcome) => outcome.status === "rejected");
+    if (failed) {
+      helperStopError = failed.reason instanceof Error ? failed.reason.message : "Stop did not reach every helper.";
     }
   }
 
@@ -651,14 +645,15 @@
             register="in-motion"
             label={activeHelpers.length === 1 ? "1 helper running" : `${activeHelpers.length} helpers running`}
           />
-          {#if activeHelpers.length > 1 && activeConversation}
+          {#if activeHelpers.length > 1}
+            {@const stoppingAll = activeHelpers.every((helper) => stoppingHelpers[helper.child_session_id])}
             <button
               type="button"
               class="btn small quiet"
-              disabled={Boolean(stoppingHelpers[activeConversation.id])}
-              onclick={stopAllHelpers}
+              disabled={stoppingAll}
+              onclick={() => stopHelpers(activeHelpers.map((helper) => helper.child_session_id))}
             >
-              <Icon name="stop" /><span>{stoppingHelpers[activeConversation.id] ? "Stopping…" : "Stop all"}</span>
+              <Icon name="stop" /><span>{stoppingAll ? "Stopping…" : "Stop all"}</span>
             </button>
           {/if}
         </div>
@@ -682,7 +677,7 @@
                 type="button"
                 class="btn small quiet"
                 disabled={Boolean(stoppingHelpers[helper.child_session_id])}
-                onclick={() => stopHelper(helper.child_session_id)}
+                onclick={() => stopHelpers([helper.child_session_id])}
                 aria-label={`Stop ${helperLabel}`}
               >
                 <Icon name="stop" /><span>{stoppingHelpers[helper.child_session_id] ? "Stopping…" : "Stop"}</span>

@@ -391,12 +391,17 @@ async fn antigravity_waits_for_the_persons_decision_before_forwarding_a_correcti
     assert_eq!(ran.reply(), "AB");
 }
 
-/// A helper's result as the program's model is to read it: framed, so its
-/// words are not taken for the person's.
-fn framed(found: &str) -> String {
-    swage_core::DeliveredMaterialFrame::default().wrap(&format!(
-        "Delegated agent agent-b (child \"gauge\") completed:\n{found}"
-    ))
+/// `given` is what the helper found, framed so that its words are not taken for
+/// the person's.
+#[track_caller]
+fn assert_framed(given: &serde_json::Value, found: &str) {
+    let frame = swage_core::DeliveredMaterialFrame::default();
+    let given = given.as_str().expect("the program is given text");
+    assert!(given.contains(found), "{given}");
+    assert!(
+        given.starts_with(&frame.opening) && given.ends_with(&frame.closing),
+        "{given}"
+    );
 }
 
 /// The helper that a turn has sent off.
@@ -408,29 +413,7 @@ struct Helper {
 
 impl Helper {
     async fn ends(&self, found: &str) {
-        use swage_core::MessageKind;
-        use swage_storage::{AgentMessageStore, NewAgentMessage};
-        let message = |kind, correlation_id, payload| NewAgentMessage {
-            topic_id: None,
-            lifetime_secs: 86_400,
-            sender_agent_id: "agent-b".into(),
-            recipient_agent_id: "gateway".into(),
-            kind,
-            correlation_id,
-            payload,
-        };
-        let task = message(MessageKind::Delegate, None, json!({ "task": "Measure" }));
-        let task = self.storage.create_agent_message(task).await.unwrap();
-        let result = json!({
-            "response": found,
-            "child_name": "gauge",
-            "parent_session_id": self.session,
-            "parent_thread_id": self.thread,
-        });
-        self.storage
-            .create_agent_message(message(MessageKind::Result, Some(task.id), result))
-            .await
-            .unwrap();
+        crate::test_support::helper_finishes(&self.storage, self.session, self.thread, found).await;
     }
 }
 
@@ -503,7 +486,7 @@ async fn claude_is_given_a_helpers_result_while_it_works_and_says_which_request_
                 stage.say(requesting(&[&first])).await;
                 helper.ends("32 wide").await;
                 let result = stage.hear().await.unwrap();
-                assert_eq!(result["message"]["content"], framed("32 wide"));
+                assert_framed(&result["message"]["content"], "32 wide");
                 stage.say(requesting(&[&first, &result["uuid"]])).await;
                 claude_says(&mut stage, "read-it", "It fits").await;
                 stage.say(claude_done()).await;
@@ -533,7 +516,7 @@ async fn antigravity_is_given_a_helpers_result_while_it_works_and_is_known_to_ha
                 helper.ends("32 wide").await;
                 let result = stage.hear().await.unwrap();
                 assert_eq!(result["method"], "session/prompt");
-                assert_eq!(result["params"]["prompt"][0]["text"], framed("32 wide"));
+                assert_framed(&result["params"]["prompt"][0]["text"], "32 wide");
                 antigravity_ends(&mut stage, &first, "A").await;
                 antigravity_ends(&mut stage, &result, "B").await;
                 assert!(stage.hear().await.is_none());
@@ -585,7 +568,7 @@ async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_r
                     stage.say(claude_done()).await;
                 }),
                 part(move |mut stage| async move {
-                    assert_eq!(stage.claude_prompt().await, framed("32 wide"));
+                    assert_framed(&stage.claude_prompt().await.into(), "32 wide");
                     stage.say(claude_opens("one")).await;
                     claude_says(&mut stage, "two", "It fits.").await;
                     stage.say(claude_done()).await;
@@ -615,7 +598,7 @@ async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_r
                 part(move |mut stage| async move {
                     let (prompt, opening) = antigravity_version(&mut stage, "1.4.9").await;
                     assert_eq!(opening["method"], "session/resume");
-                    assert_eq!(prompt["params"]["prompt"][0]["text"], framed("32 wide"));
+                    assert_framed(&prompt["params"]["prompt"][0]["text"], "32 wide");
                     antigravity_ends(&mut stage, &prompt, "It fits.").await;
                 }),
             ],

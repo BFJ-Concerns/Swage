@@ -276,22 +276,13 @@ impl HelperResults {
         &self,
         execution: &TurnExecutionContext,
     ) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
-        let (session, thread) = (
-            execution.session_id.to_string(),
-            execution.thread_id.to_string(),
-        );
-        let mut waiting =
-            swage_agent::mailbox::pending_results(&self.state.storage, &self.agent_id).await?;
-        waiting.retain(|result| {
-            result.payload["parent_session_id"] == session.as_str()
-                && result.payload["parent_thread_id"] == thread.as_str()
-                && !result.correlation_id.is_some_and(|delegate_id| {
-                    self.state
-                        .active_helpers
-                        .is_stopped_by_parent_agent(delegate_id)
-                })
-        });
-        Ok(waiting)
+        super::detached_delivery::results_waiting_for(
+            &self.state,
+            &self.agent_id,
+            execution.session_id,
+            execution.thread_id,
+        )
+        .await
     }
 
     /// `result` as the turn is given it, the same each time it is asked for.

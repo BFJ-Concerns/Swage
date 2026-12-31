@@ -9,6 +9,7 @@ import { fromStore, get, writable } from "svelte/store";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
 import { listRememberedAnswers } from "../protocol/client";
+import { ApiError } from "../api/error";
 import type { PermissionPreset } from "../protocol/PermissionPreset";
 import { conversationPath, modelCallsPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
@@ -1064,9 +1065,7 @@ describe("ConversationChannel active helpers", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows running helpers with links to inspect them and controls to stop one or all", async () => {
-    const onNavigate = vi.fn();
-    const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
+  function storeWithHelpers() {
     const store = makeConversationStore([], null);
     store.activeConversation!.active_helpers = [
       {
@@ -1092,6 +1091,13 @@ describe("ConversationChannel active helpers", () => {
         started_at: "2026-12-30T17:00:05Z",
       },
     ];
+    return store;
+  }
+
+  it("shows running helpers with links to inspect them and a control to stop each", async () => {
+    const onNavigate = vi.fn();
+    const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
+    const store = storeWithHelpers();
     component = mountChannel(store, undefined, { onNavigate });
 
     const strip = document.querySelector('[aria-label="Running helpers"]');
@@ -1108,11 +1114,32 @@ describe("ConversationChannel active helpers", () => {
     const stopOne = strip?.querySelector<HTMLButtonElement>('button[aria-label="Stop scout (Researcher)"]');
     expect(stopOne).not.toBeNull();
     flushSync(() => stopOne!.click());
-    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledWith("child-session-1"));
+    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledExactlyOnceWith("child-session-1"));
+  });
 
-    const stopAll = buttonWithText("Stop all");
-    expect(stopAll).not.toBeNull();
-    flushSync(() => stopAll!.click());
-    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledWith("conv-1"));
+  it("stops every helper and leaves the agent's own reply going", async () => {
+    const stopSpy = vi.spyOn(conversations, "stopConversationTurn").mockResolvedValue();
+    component = mountChannel(storeWithHelpers());
+
+    flushSync(() => buttonWithText("Stop all")!.click());
+    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(2));
+    expect(stopSpy.mock.calls.map(([id]) => id).sort()).toEqual(["child-session-1", "child-session-2"]);
+  });
+
+  it("says that a stop failed, but not for a helper that finished first", async () => {
+    vi.spyOn(conversations, "stopConversationTurn").mockImplementation(async (id) => {
+      if (id === "child-session-1") throw new ApiError(409, "conflict", "Nothing is running.");
+      throw new Error("Swage could not be reached.");
+    });
+    component = mountChannel(storeWithHelpers());
+
+    flushSync(() => buttonWithText("Stop all")!.click());
+    const alert = await vi.waitFor(() => {
+      const found = document.querySelector('[aria-label="Running helpers"] [role="alert"]');
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(alert.textContent).toBe("Swage could not be reached.");
+    expect(buttonWithText("Stop all")!.disabled).toBe(false);
   });
 });

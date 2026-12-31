@@ -12,7 +12,8 @@ use crate::sqlite::SqliteStorage;
 use crate::store::ToolCallStore;
 
 /// Write one started call's result, stamped now, with `mask` taking
-/// registered secret values out of what it keeps.
+/// registered secret values out of what it keeps, and take the helper results
+/// it gives out of the mailbox. The caller makes this one write.
 pub(super) fn write_call_settlement(
     conn: &rusqlite::Connection,
     settlement: &crate::model::ToolCallSettlement,
@@ -58,7 +59,7 @@ pub(super) fn write_call_settlement(
     if updated != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    Ok(())
+    super::agent_message::settle_answer(conn, settlement.id, settlement.status == "success")
 }
 
 /// Settle every started call of `turn_id` that has no recorded result with
@@ -351,7 +352,9 @@ impl ToolCallStore for SqliteStorage {
             admitted_as,
         };
         self.with_conn(move |conn| {
-            write_call_settlement(conn, &settlement, &|text| self.mask(text))
+            let tx = conn.unchecked_transaction()?;
+            write_call_settlement(&tx, &settlement, &|text| self.mask(text))?;
+            tx.commit()
         })
         .await
     }

@@ -35,6 +35,54 @@ use crate::message::TurnRequest;
 use crate::router::MessageRouter;
 use crate::schema_contract::resolve_delegation_schema;
 
+/// The child that answers a delegation, and the conversation that waits for it.
+pub struct ResultRoute {
+    pub child_session_id: Option<Uuid>,
+    pub child_thread_id: Uuid,
+    pub child_turn_id: Uuid,
+    pub parent_session_id: Option<Uuid>,
+    pub parent_thread_id: Option<Uuid>,
+    pub parent_turn_id: Option<Uuid>,
+}
+
+impl ResultRoute {
+    /// The Result that answers `delegate` with `payload`, which says what came
+    /// of the task. Every Result is made here, whether the child sends it or
+    /// the next start of Swage does in its place, so both find their
+    /// conversation and are known by the name the child was given.
+    pub fn answer(
+        &self,
+        delegate: &AgentMessage,
+        lifetime_secs: u64,
+        mut payload: serde_json::Value,
+    ) -> NewAgentMessage {
+        payload["child_session_id"] = serde_json::json!(self.child_session_id);
+        payload["child_thread_id"] = serde_json::json!(self.child_thread_id);
+        payload["child_turn_id"] = serde_json::json!(self.child_turn_id);
+        if let Some(parent_session_id) = self.parent_session_id {
+            payload["parent_session_id"] = serde_json::json!(parent_session_id);
+            if let Some(thread_id) = self.parent_thread_id {
+                payload["parent_thread_id"] = serde_json::json!(thread_id);
+            }
+            if let Some(turn_id) = self.parent_turn_id {
+                payload["parent_turn_id"] = serde_json::json!(turn_id);
+            }
+        }
+        if let Some(child_name) = delegate.payload.get("child_name") {
+            payload["child_name"] = child_name.clone();
+        }
+        NewAgentMessage {
+            topic_id: delegate.topic_id,
+            lifetime_secs,
+            sender_agent_id: delegate.recipient_agent_id.clone(),
+            recipient_agent_id: delegate.sender_agent_id.clone(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload,
+        }
+    }
+}
+
 /// In-flight delegation metadata — keyed by delegate message ID.
 /// Shared between `DelegationExecutor` (registers/deregisters) and
 /// `handle_cancel` / `handle_shutdown` (looks up tokens to cancel precisely).
@@ -840,28 +888,19 @@ impl DelegationExecutor {
         //    Both name the child that produced them, so the delegating side
         //    can come back to this child later and the record says which
         //    child answered.
-        let send_result = |mut payload: serde_json::Value| NewAgentMessage {
-            topic_id: delegate_msg.topic_id,
-            lifetime_secs: message_lifetime_secs,
-            sender_agent_id: delegate_msg.recipient_agent_id.clone(),
-            recipient_agent_id: delegate_msg.sender_agent_id.clone(),
-            kind: MessageKind::Result,
-            correlation_id: Some(delegate_msg.id),
-            payload: {
-                payload["child_session_id"] = serde_json::json!(session.id);
-                payload["child_thread_id"] = serde_json::json!(thread.id);
-                payload["child_turn_id"] = serde_json::json!(turn_id);
-                if let Some(parent_session_id) = sender_session_id {
-                    payload["parent_session_id"] = serde_json::json!(parent_session_id);
-                    if let Some(thread_id) = delegate_msg.payload.get("parent_thread_id") {
-                        payload["parent_thread_id"] = thread_id.clone();
-                    }
-                }
-                if let Some(child_name) = delegate_msg.payload.get("child_name") {
-                    payload["child_name"] = child_name.clone();
-                }
-                payload
-            },
+        let send_result = |payload: serde_json::Value| {
+            ResultRoute {
+                child_session_id: Some(session.id),
+                child_thread_id: thread.id,
+                child_turn_id: turn_id,
+                parent_session_id: sender_session_id,
+                parent_thread_id: delegate_msg
+                    .payload
+                    .get("parent_thread_id")
+                    .and_then(|id| serde_json::from_value(id.clone()).ok()),
+                parent_turn_id: sender_turn_id,
+            }
+            .answer(delegate_msg, message_lifetime_secs, payload)
         };
 
         // The Result is written, and its observer told, before the child's

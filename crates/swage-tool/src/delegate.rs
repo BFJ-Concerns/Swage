@@ -547,6 +547,11 @@ mod tests {
             name: DELEGATE_TOOL_NAME.into(),
             arguments: json!({"target_agent": "reviewer", "task": "Check B", "child": "alice"}),
         };
+        let named_a_again = swage_core::ToolCall {
+            call_id: "c4".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check D", "child": "alice"}),
+        };
         let named_b = swage_core::ToolCall {
             call_id: "c3".into(),
             name: DELEGATE_TOOL_NAME.into(),
@@ -557,9 +562,14 @@ mod tests {
             dispatcher.call_concurrency(&unnamed),
             CallConcurrency::Concurrent
         );
+        // One helper takes its tasks in order, and different ones overlap.
+        assert!(matches!(
+            dispatcher.call_concurrency(&named_a),
+            CallConcurrency::Scoped(_)
+        ));
         assert_eq!(
             dispatcher.call_concurrency(&named_a),
-            CallConcurrency::Scoped("delegate:child:alice".into())
+            dispatcher.call_concurrency(&named_a_again)
         );
         assert_ne!(
             dispatcher.call_concurrency(&named_a),

@@ -2824,6 +2824,17 @@ pub trait AgentMessageStore: Send + Sync {
         helper: &str,
     ) -> Result<Option<AgentMessage>, StorageError>;
 
+    /// Keep pending `results` for the answer of the call `tool_call_id`, which
+    /// is still running, and say which it took: not one another running call
+    /// gives already. No turn is given them meanwhile. The write that records
+    /// the call's success takes them out of the mailbox; where the call ends
+    /// any other way, or never does, they wait as before.
+    async fn give_results_in_answer(
+        &self,
+        tool_call_id: Uuid,
+        results: Vec<crate::model::ResultInAnswer>,
+    ) -> Result<Vec<Uuid>, StorageError>;
+
     /// The delegations sent off to work beside their conversation whose child
     /// began and that have no result, oldest first.
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError>;
@@ -5903,6 +5914,14 @@ mod tests {
             _: Uuid,
             _: &str,
         ) -> Result<Option<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn give_results_in_answer(
+            &self,
+            _: Uuid,
+            _: Vec<crate::model::ResultInAnswer>,
+        ) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
 

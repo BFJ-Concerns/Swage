@@ -2014,6 +2014,18 @@ CREATE TABLE delegation_offers (
 );
 CREATE INDEX idx_delegation_offers_turn ON delegation_offers(turn_id, round, position);
 
+-- Helper results that a running call gives in its answer. Each stays pending
+-- in agent_messages until the write that records the answer takes it out, so
+-- one whose call never answers is given later. A row means nothing once its
+-- call has ended. `refused` is why a hook kept the result from the agent,
+-- which is then told that instead.
+CREATE TABLE delegation_answers (
+    agent_message_id TEXT NOT NULL PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
+    tool_call_id TEXT NOT NULL REFERENCES tool_calls(id) ON DELETE CASCADE,
+    refused TEXT
+);
+CREATE INDEX idx_delegation_answers_call ON delegation_answers(tool_call_id);
+
 -- The reasoning each provider round returned, in the provider's own form, so
 -- that later requests can send it back to the model that produced it. Kept
 -- apart from provider_rounds: the agent writes it as part of the

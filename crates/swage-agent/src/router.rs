@@ -105,53 +105,51 @@ impl MessageRouter {
     /// into a thread append-before-claim), so a crash between the check
     /// and the claim re-delivers rather than loses it.
     pub async fn check_delivery(&self, msg: &AgentMessage) -> Result<(), AgentError> {
-        self.dispatch_blocking_hook(
-            msg,
-            HookEvent::MessageDeliver {
-                message_id: msg.id.to_string(),
-                sender_agent_id: msg.sender_agent_id.clone(),
-                recipient_agent_id: msg.recipient_agent_id.clone(),
-                kind: msg.kind.to_string(),
-                payload: msg.payload.clone(),
-            },
-            "MessageDeliver",
-        )
-        .await?;
-
-        self.dispatch_blocking_hook(
-            msg,
-            HookEvent::MessageReceive {
-                message_id: msg.id.to_string(),
-                sender_agent_id: msg.sender_agent_id.clone(),
-                recipient_agent_id: msg.recipient_agent_id.clone(),
-                kind: msg.kind.to_string(),
-                payload: msg.payload.clone(),
-            },
-            "MessageReceive",
-        )
-        .await
+        match self.delivery_refusal(msg).await {
+            Some((hook, reason)) => {
+                self.fail_message(msg.id, &reason).await?;
+                Err(AgentError::HookBlocked {
+                    hook: hook.into(),
+                    reason,
+                })
+            }
+            None => Ok(()),
+        }
     }
 
-    /// Dispatch a hook that may block message delivery.
-    ///
-    /// If the hook registry blocks the event, the message is failed in storage
-    /// and a HookBlocked error is returned. No-ops if no hook registry is configured.
-    async fn dispatch_blocking_hook(
-        &self,
-        msg: &AgentMessage,
-        event: HookEvent,
-        hook_name: &str,
-    ) -> Result<(), AgentError> {
-        if let Some(ref registry) = self.hook_registry
-            && let HookOutcome::Block(reason) = registry.dispatch(event).await
-        {
-            self.fail_message(msg.id, &reason).await?;
-            return Err(AgentError::HookBlocked {
-                hook: hook_name.into(),
-                reason,
-            });
+    /// Run the hooks that may block the delivery of `msg`, and give the name
+    /// and the reason of the one that does. The message keeps its status, for
+    /// a path that records the refusal together with where it is told.
+    pub async fn delivery_refusal(&self, msg: &AgentMessage) -> Option<(&'static str, String)> {
+        let registry = self.hook_registry.as_ref()?;
+        let events = [
+            (
+                "MessageDeliver",
+                HookEvent::MessageDeliver {
+                    message_id: msg.id.to_string(),
+                    sender_agent_id: msg.sender_agent_id.clone(),
+                    recipient_agent_id: msg.recipient_agent_id.clone(),
+                    kind: msg.kind.to_string(),
+                    payload: msg.payload.clone(),
+                },
+            ),
+            (
+                "MessageReceive",
+                HookEvent::MessageReceive {
+                    message_id: msg.id.to_string(),
+                    sender_agent_id: msg.sender_agent_id.clone(),
+                    recipient_agent_id: msg.recipient_agent_id.clone(),
+                    kind: msg.kind.to_string(),
+                    payload: msg.payload.clone(),
+                },
+            ),
+        ];
+        for (hook, event) in events {
+            if let HookOutcome::Block(reason) = registry.dispatch(event).await {
+                return Some((hook, reason));
+            }
         }
-        Ok(())
+        None
     }
 
     /// Transition a message to Failed with the given reason.

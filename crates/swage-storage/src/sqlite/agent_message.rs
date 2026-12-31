@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use swage_core::{MessageStatus, StorageError};
 
-use crate::model::{AgentMessage, NewAgentMessage};
+use crate::model::{AgentMessage, NewAgentMessage, ResultInAnswer};
 use crate::sqlite::SqliteStorage;
 use crate::store::AgentMessageStore;
 
@@ -123,6 +123,56 @@ fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessag
 // Trait implementation
 // ---------------------------------------------------------------------------
 
+/// The results that a call still running is to give in its answer.
+fn results_being_answered() -> String {
+    format!(
+        "SELECT g.agent_message_id FROM delegation_answers g
+         JOIN tool_calls c ON c.id = g.tool_call_id AND c.status IS NULL
+         JOIN turns t ON t.id = c.turn_id AND t.state IN {}",
+        super::turn::LIVE_TURN_STATES
+    )
+}
+
+/// Take the results that a call gives in its answer out of the mailbox, in the
+/// write that records the answer. One a program's own call was given is the
+/// program's to give, and goes with the answer of the call that runs it. An
+/// ending without an answer leaves them all waiting.
+pub(super) fn settle_answer(
+    conn: &rusqlite::Connection,
+    tool_call_id: Uuid,
+    answered: bool,
+) -> rusqlite::Result<()> {
+    let id = tool_call_id.to_string();
+    if answered {
+        let passed_on = conn.execute(
+            "UPDATE delegation_answers SET tool_call_id = parent.id
+             FROM tool_calls own JOIN tool_calls parent
+               ON parent.turn_id = own.turn_id AND parent.call_id = own.parent_call_id
+             WHERE delegation_answers.tool_call_id = ?1 AND own.id = ?1
+               AND parent.status IS NULL",
+            [&id],
+        )?;
+        if passed_on > 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE agent_messages
+             SET status = CASE WHEN given.refused IS NULL THEN 'delivered' ELSE 'failed' END,
+                 failure_reason = given.refused,
+                 delivered_at = CASE WHEN given.refused IS NULL THEN ?2 END
+             FROM delegation_answers given
+             WHERE given.agent_message_id = agent_messages.id AND given.tool_call_id = ?1
+               AND agent_messages.status = 'pending'",
+            params![&id, Utc::now().to_rfc3339()],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM delegation_answers WHERE tool_call_id = ?1",
+        [&id],
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl AgentMessageStore for SqliteStorage {
     async fn create_agent_message(
@@ -203,13 +253,15 @@ impl AgentMessageStore for SqliteStorage {
     ) -> Result<Vec<AgentMessage>, StorageError> {
         let agent_id = agent_id.to_string();
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
                             payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                      FROM agent_messages
                      WHERE recipient_agent_id = ?1 AND status = 'pending'
+                       AND id NOT IN ({})
                      ORDER BY created_at ASC",
-            )?;
+                results_being_answered()
+            ))?;
 
             let rows = stmt.query_map(params![&agent_id], row_to_agent_message)?;
 
@@ -373,6 +425,50 @@ impl AgentMessageStore for SqliteStorage {
                 row_to_agent_message,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn give_results_in_answer(
+        &self,
+        tool_call_id: Uuid,
+        results: Vec<ResultInAnswer>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let being_answered = results_being_answered();
+            let mut taken = Vec::new();
+            for ResultInAnswer {
+                message_id,
+                mut refused,
+            } in results
+            {
+                self.mask_option(&mut refused);
+                let id = message_id.to_string();
+                let added = tx.execute(
+                    &format!(
+                        "INSERT INTO delegation_answers (agent_message_id, tool_call_id, refused)
+                         SELECT a.id, c.id, ?3
+                         FROM agent_messages a
+                         JOIN tool_calls c ON c.id = ?2 AND c.status IS NULL
+                         WHERE a.id = ?1 AND a.kind = 'result' AND a.status = 'pending'
+                           AND a.id NOT IN ({being_answered})
+                         ON CONFLICT (agent_message_id) DO UPDATE
+                             SET tool_call_id = excluded.tool_call_id, refused = excluded.refused"
+                    ),
+                    params![&id, tool_call_id.to_string(), &refused],
+                )?;
+                if added > 0 {
+                    // A running turn is no longer being offered it.
+                    tx.execute(
+                        "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
+                        [&id],
+                    )?;
+                    taken.push(message_id);
+                }
+            }
+            tx.commit()?;
+            Ok(taken)
         })
         .await
     }

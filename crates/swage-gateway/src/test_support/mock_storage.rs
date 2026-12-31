@@ -7504,6 +7504,14 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             .cloned())
     }
 
+    async fn give_results_in_answer(
+        &self,
+        _: Uuid,
+        _: Vec<swage_storage::model::ResultInAnswer>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        unimplemented!()
+    }
+
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
         let db = self.db.lock().await;
         let mut unanswered: Vec<_> = db

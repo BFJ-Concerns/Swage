@@ -3507,6 +3507,14 @@ pub struct StoredRememberedAnswer {
 // Agent messages — inter-agent communication
 // ---------------------------------------------------------------------------
 
+/// A helper's result that a call gives in its answer.
+#[derive(Debug, Clone)]
+pub struct ResultInAnswer {
+    pub message_id: Uuid,
+    /// Why a hook kept the result from the agent, which is told this instead.
+    pub refused: Option<String>,
+}
+
 /// A persisted inter-agent message — one row in the `agent_messages` table.
 ///
 /// Created by the sending agent and held in the storage layer until the

@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
+    ChatMessage, CompletionRequest, CompletionResponse, MessageKind, ProviderError, Role,
+    StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 use swage_provider::LlmProvider;
+use swage_storage::{AgentMessageStore, NewAgentMessage};
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 /// Runs the agent and its helper, `agent-b`. The agent says how things stand
 /// while the helper works, and answers for good once it has its result.
@@ -32,9 +34,17 @@ pub(crate) struct SendsAHelper {
 
 impl SendsAHelper {
     const TASK: &str = "Measure the sample";
-    const FOUND: &str = "32 millimetres";
+    pub(crate) const FOUND: &str = "32 millimetres";
     pub(crate) const MEANWHILE: &str = "A helper is measuring it.";
     pub(crate) const ANSWER: &str = "It fits, at 32 millimetres.";
+}
+
+/// Whether `request` is that of a helper given `task`.
+pub(crate) fn was_given(request: &CompletionRequest, task: &str) -> bool {
+    request
+        .messages
+        .iter()
+        .any(|message| message.role() == Role::User && message.text_content().contains(task))
 }
 
 fn says(content: &str) -> Vec<StreamChunk> {
@@ -75,7 +85,7 @@ impl LlmProvider for SendsAHelper {
             .map(ChatMessage::text_content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        if text.contains(&format!("Delegated Task\n\n{}", Self::TASK)) {
+        if was_given(&request, Self::TASK) {
             self.helper_started.notify_one();
             let finish = self.helper_may_finish.clone();
             return Box::pin(
@@ -115,4 +125,39 @@ impl LlmProvider for SendsAHelper {
             },
         ]))
     }
+}
+
+/// Records that a helper named "gauge", sent off by the conversation `thread`
+/// of `session`, has finished and `found` something.
+pub(crate) async fn helper_finishes(
+    storage: &swage_storage::SqliteStorage,
+    session: Uuid,
+    thread: Uuid,
+    found: &str,
+) -> swage_storage::AgentMessage {
+    let message = |kind, correlation_id, payload| NewAgentMessage {
+        topic_id: None,
+        lifetime_secs: 86_400,
+        sender_agent_id: "agent-b".into(),
+        recipient_agent_id: "gateway".into(),
+        kind,
+        correlation_id,
+        payload,
+    };
+    let task = message(
+        MessageKind::Delegate,
+        None,
+        serde_json::json!({ "task": "Measure" }),
+    );
+    let task = storage.create_agent_message(task).await.unwrap();
+    let result = serde_json::json!({
+        "response": found,
+        "child_name": "gauge",
+        "parent_session_id": session,
+        "parent_thread_id": thread,
+    });
+    storage
+        .create_agent_message(message(MessageKind::Result, Some(task.id), result))
+        .await
+        .unwrap()
 }

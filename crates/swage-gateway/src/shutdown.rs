@@ -15,8 +15,7 @@ use swage_agent::{AgentError, MessageRouter};
 use swage_core::{ApprovalTimeoutPolicy, MessageKind, StorageError};
 use swage_storage::MessageOrigin;
 use swage_storage::model::{
-    ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnEnding,
-    TurnState,
+    ApprovalState, NewQueuedTurnInput, Session, ThreadState, Turn, TurnEnding, TurnState,
 };
 use swage_storage::store::{Storage, TopicStore};
 
@@ -674,17 +673,17 @@ async fn send_child_outcome(
     if let Some(structured) = child.structured_output {
         payload["structured_output"] = structured;
     }
-    payload["child_session_id"] = serde_json::json!(
-        storage
+    let route = swage_agent::ResultRoute {
+        child_session_id: storage
             .get(child.thread_id)
             .await?
-            .map(|thread| thread.session_id)
-    );
-    payload["child_thread_id"] = serde_json::json!(child.thread_id);
-    payload["child_turn_id"] = serde_json::json!(child.id);
-    payload["parent_session_id"] = serde_json::json!(parent_session);
-    payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
-    payload["parent_turn_id"] = serde_json::json!(parent.id);
+            .map(|thread| thread.session_id),
+        child_thread_id: child.thread_id,
+        child_turn_id: child.id,
+        parent_session_id: Some(parent_session),
+        parent_thread_id: Some(parent.thread_id),
+        parent_turn_id: Some(parent.id),
+    };
     let scope = match delegate.topic_id {
         Some(id) => topic_store
             .get(id)
@@ -696,15 +695,7 @@ async fn send_child_outcome(
         None => swage_core::ScopeLocation::General,
     };
     router
-        .send_message(NewAgentMessage {
-            topic_id: delegate.topic_id,
-            lifetime_secs: lifetime(&scope, &child.agent_id),
-            sender_agent_id: child.agent_id,
-            recipient_agent_id: parent.agent_id.clone(),
-            kind: MessageKind::Result,
-            correlation_id: Some(delegate.id),
-            payload,
-        })
+        .send_message(route.answer(delegate, lifetime(&scope, &child.agent_id), payload))
         .await
         .map_err(|error| match error {
             AgentError::StorageFailed(error) => error,
@@ -2186,7 +2177,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .create_agent_message(NewAgentMessage {
+            .create_agent_message(swage_storage::NewAgentMessage {
                 topic_id: None,
                 lifetime_secs: 86_400,
                 sender_agent_id: "gateway".into(),

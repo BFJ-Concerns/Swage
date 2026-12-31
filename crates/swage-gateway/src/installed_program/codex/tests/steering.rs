@@ -291,29 +291,14 @@ impl RequestInputs for HelperEnds {
         round: usize,
         messages: &[ChatMessage],
     ) -> Result<Vec<Arrival>, AgentError> {
-        use swage_core::MessageKind;
-        use swage_storage::{AgentMessageStore, NewAgentMessage};
         if !self.ended.swap(true, Ordering::Relaxed) {
-            let message = |kind, correlation_id, payload| NewAgentMessage {
-                topic_id: None,
-                lifetime_secs: 86_400,
-                sender_agent_id: "agent-b".into(),
-                recipient_agent_id: "gateway".into(),
-                kind,
-                correlation_id,
-                payload,
-            };
-            let task = message(MessageKind::Delegate, None, json!({ "task": "Measure" }));
-            let task = self.storage.create_agent_message(task).await?;
-            let result = json!({
-                "response": "32 wide",
-                "child_name": "gauge",
-                "parent_session_id": execution.session_id,
-                "parent_thread_id": execution.thread_id,
-            });
-            self.storage
-                .create_agent_message(message(MessageKind::Result, Some(task.id), result))
-                .await?;
+            crate::test_support::helper_finishes(
+                &self.storage,
+                execution.session_id,
+                execution.thread_id,
+                "32 wide",
+            )
+            .await;
         }
         self.results.pending(execution, round, messages).await
     }
@@ -343,8 +328,13 @@ async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
         ),
         ended: AtomicBool::new(false),
     });
+    // The script matches whole requests, so it is given the product's own
+    // account of the same result.
+    let elsewhere = SqliteStorage::in_memory().unwrap();
+    let result =
+        crate::test_support::helper_finishes(&elsewhere, Uuid::nil(), Uuid::nil(), "32 wide").await;
     let framed = swage_core::DeliveredMaterialFrame::default()
-        .wrap("Delegated agent agent-b (child \"gauge\") completed:\n32 wide");
+        .wrap(&crate::turn::render_delegation_result(&result));
     let read = json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
         "id":"result", "type":"userMessage","clientId":"$client_user_message_id",
         "content":[{"type":"text","text":framed,"text_elements":[]}]

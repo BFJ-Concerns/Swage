@@ -3373,6 +3373,8 @@ mod child_run_tests;
 #[cfg(test)]
 mod child_selection_tests;
 #[cfg(test)]
+mod control_tests;
+#[cfg(test)]
 mod depth_bound_tests;
 #[cfg(test)]
 mod detached_tests;

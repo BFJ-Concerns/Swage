@@ -7178,7 +7178,11 @@ A result has no deadline, and leaves the mailbox in the write that uses it:
   settles a person's correction settles it (`delegation_offers`,
   `settle_delegation`). A provider served by a plugin reports nothing to settle
   it by, so there it counts as sent once offered.
-- **A `delegate_wait` is waiting.** It takes the results as its answer.
+- **A `delegate_wait` is waiting.** It gives the results as its answer. They
+  stay in the mailbox while it waits, so a wait that is stopped, or that Swage
+  closes on, has taken none. As it ends, `delegation_answers` keeps them for
+  its call, and `write_call_settlement` takes them out in the write that
+  records the call's success. Any other ending leaves them waiting.
 - **The thread is idle.** `enqueue_helper_result` queues it as the input of a
   turn that goes on from the one that sent the helper
   (`resumption::with_helper_result`): its limits, attendance and destinations.

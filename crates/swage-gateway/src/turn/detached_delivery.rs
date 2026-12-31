@@ -1,6 +1,7 @@
 //! Delivery of completed detached delegations into the parent's thread.
 
 use swage_agent::AgentError;
+use swage_core::MessageStatus;
 use swage_storage::MessageOrigin;
 
 use std::sync::Arc;
@@ -564,98 +565,102 @@ async fn child_ended_at(
     })
 }
 
-/// A completed helper Result claimed directly by `delegate_wait`.
-pub(crate) struct ClaimedHelperResult {
-    pub(crate) delegate_message_id: Option<Uuid>,
-    pub(crate) child_session_id: Option<Uuid>,
-    pub(crate) sender_agent_id: String,
-    pub(crate) child_name: Option<String>,
-    pub(crate) rendered: String,
+/// The results waiting for the conversation `thread_id` of `session_id`, in the
+/// order the helpers ended. One the agent stopped itself is dealt with already.
+pub(crate) async fn results_waiting_for(
+    state: &AppState,
+    agent_id: &str,
+    session_id: Uuid,
+    thread_id: Uuid,
+) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
+    let (session, thread) = (session_id.to_string(), thread_id.to_string());
+    let mut waiting = swage_agent::mailbox::pending_results(&state.storage, agent_id).await?;
+    waiting.retain(|result| {
+        result.payload["parent_session_id"] == session.as_str()
+            && result.payload["parent_thread_id"] == thread.as_str()
+            && !result.correlation_id.is_some_and(|delegate_id| {
+                state.active_helpers.is_stopped_by_parent_agent(delegate_id)
+            })
+    });
+    Ok(waiting)
 }
 
-/// Claim pending helper Results addressed to `(session_id, thread_id)` for
-/// `delegate_wait`, under the same per-thread delivery gate that guards
-/// `deliver_waiting` so each Result is delivered once and never duplicated.
-pub(crate) async fn claim_results_for_wait(
+/// Give `results`, which wait for `thread_id`, in the answer of the call
+/// `call_id`, each with the text the agent is given. Those taken elsewhere
+/// since are left out. They stay in the mailbox until the call's answer is
+/// recorded, so none is lost where Swage closes or the call is stopped first.
+pub(crate) async fn give_in_answer(
     state: &AppState,
-    session_id: Uuid,
-    agent_id: &str,
     thread_id: Uuid,
-    requested_ids: &[String],
-) -> Result<Vec<ClaimedHelperResult>, GatewayError> {
+    call_id: Option<Uuid>,
+    results: Vec<swage_storage::AgentMessage>,
+) -> Result<Vec<(swage_storage::AgentMessage, String)>, AgentError> {
     let gate = state.thread_deliveries.gate(thread_id);
-    let claimed = {
+    let given = {
         let _one_at_a_time = gate.lock().await;
-        let pending_results = swage_agent::mailbox::pending_results(&state.storage, agent_id)
-            .await
-            .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
-        let here_session = session_id.to_string();
-        let here_thread = thread_id.to_string();
         let router = state.message_router();
-        let mut results = Vec::new();
-        for result in pending_results {
-            let parent_session = result
-                .payload
-                .get("parent_session_id")
-                .and_then(|v| v.as_str());
-            let parent_thread = result
-                .payload
-                .get("parent_thread_id")
-                .and_then(|v| v.as_str());
-            if parent_session != Some(here_session.as_str())
-                || parent_thread != Some(here_thread.as_str())
-            {
-                continue;
-            }
-            if result.correlation_id.is_some_and(|delegate_id| {
-                state.active_helpers.is_stopped_by_parent_agent(delegate_id)
-            }) {
-                let _ = swage_agent::mailbox::claim_result(&state.storage, result.id).await;
-                continue;
-            }
-            let child_session_id = result
-                .payload
-                .get("child_session_id")
-                .and_then(|v| v.as_str())
-                .and_then(|v| Uuid::parse_str(v).ok());
-            let child_name = result
-                .payload
-                .get("child_name")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            if !requested_ids.is_empty() {
-                let matches = requested_ids.iter().any(|id| {
-                    let parsed = Uuid::parse_str(id).ok();
-                    parsed.is_some()
-                        && (parsed == result.correlation_id || parsed == child_session_id)
-                        || child_name.as_deref() == Some(id.as_str())
-                });
-                if !matches {
-                    continue;
-                }
-            }
-            let rendered = match router.check_delivery(&result).await {
-                Ok(()) => render_delegation_result(&result),
-                Err(AgentError::HookBlocked { reason, .. }) => {
-                    blocked_result_notice(&result, &reason)
-                }
-                Err(error) => return Err(GatewayError::WebSocketError(error.to_string())),
-            };
-            swage_agent::mailbox::claim_result(&state.storage, result.id)
+        let mut offered = Vec::with_capacity(results.len());
+        for result in results {
+            let refused = router
+                .delivery_refusal(&result)
                 .await
-                .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
-            results.push(ClaimedHelperResult {
-                delegate_message_id: result.correlation_id,
-                child_session_id,
-                sender_agent_id: result.sender_agent_id,
-                child_name,
-                rendered,
-            });
+                .map(|(_, reason)| reason);
+            let text = match &refused {
+                Some(reason) => blocked_result_notice(&result, reason),
+                None => render_delegation_result(&result),
+            };
+            offered.push((result, text, refused));
         }
-        Ok(results)
+        take_for_answer(state, call_id, &offered)
+            .await
+            .map(|taken| {
+                offered
+                    .into_iter()
+                    .filter(|(result, ..)| taken.contains(&result.id))
+                    .map(|(result, text, _)| (result, text))
+                    .collect()
+            })
     };
     state.thread_deliveries.release(thread_id, gate);
-    claimed
+    given
+}
+
+async fn take_for_answer(
+    state: &AppState,
+    call_id: Option<Uuid>,
+    offered: &[(swage_storage::AgentMessage, String, Option<String>)],
+) -> Result<Vec<Uuid>, AgentError> {
+    if let Some(call_id) = call_id {
+        let results = offered
+            .iter()
+            .map(
+                |(result, _, refused)| swage_storage::model::ResultInAnswer {
+                    message_id: result.id,
+                    refused: refused.clone(),
+                },
+            )
+            .collect();
+        return Ok(state
+            .storage
+            .give_results_in_answer(call_id, results)
+            .await?);
+    }
+    // A call that keeps no record has no later write to take them out.
+    let mut taken = Vec::new();
+    for (result, _, refused) in offered {
+        let status = match refused {
+            Some(_) => MessageStatus::Failed,
+            None => MessageStatus::Delivered,
+        };
+        if state
+            .storage
+            .update_agent_message_status(result.id, status, refused.as_deref())
+            .await?
+        {
+            taken.push(result.id);
+        }
+    }
+    Ok(taken)
 }
 
 /// Render a completed delegation's Result message as thread content.
@@ -665,7 +670,7 @@ pub(crate) async fn claim_results_for_wait(
 /// `stopped` where it did not fail of itself — and falls back to
 /// the raw JSON for any other shape, so an unrecognised payload is still
 /// delivered rather than dropped.
-pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
+pub(crate) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
     let sender = which_helper(result);
     let text_of = |key: &str| result.payload.get(key).and_then(|v| v.as_str());
     // A fate is read from the payload's error first: a refusal or a

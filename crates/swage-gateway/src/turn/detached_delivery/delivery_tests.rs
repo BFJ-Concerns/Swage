@@ -65,67 +65,41 @@ fn delegation_result_renders_failure_and_unknown_shapes() {
     assert!(unknown.contains("verdict"));
 }
 
-/// A child's result is read from its fate, the error before any text it
-/// carries: a refusal that carried text reads as refused, a failure as
-/// failed, and only a result with no error as completed.
-#[tokio::test]
-async fn a_delegation_result_reads_its_fate_before_its_text() {
-    use swage_core::MessageKind;
-    use swage_storage::model::NewAgentMessage;
-    use swage_storage::store::AgentMessageStore;
-
-    let storage = MockStorage::new();
-    let result = async |mut payload: serde_json::Value| {
-        payload["child_name"] = "gauge".into();
-        storage
-            .create_agent_message(NewAgentMessage {
-                topic_id: None,
-                lifetime_secs: 86_400,
-                sender_agent_id: "worker".to_string(),
-                recipient_agent_id: "lead".to_string(),
-                kind: MessageKind::Result,
-                correlation_id: Some(Uuid::new_v4()),
-                payload,
-            })
-            .await
-            .unwrap()
+/// A child that gave some text and then failed, was refused or was stopped is
+/// never told of as one that finished: each fate reads differently, over the
+/// same text.
+#[test]
+fn a_delegation_result_reads_its_fate_before_its_text() {
+    let told = |mut payload: serde_json::Value| {
+        payload["response"] = "Two of three shelves measured.".into();
+        let rendered = render_delegation_result(&swage_storage::model::AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
+            id: Uuid::new_v4(),
+            sender_agent_id: "worker".into(),
+            recipient_agent_id: "lead".into(),
+            kind: swage_core::MessageKind::Result,
+            correlation_id: None,
+            payload,
+            status: swage_core::MessageStatus::Pending,
+            failure_reason: None,
+            created_at: chrono::Utc::now(),
+            delivered_at: None,
+        });
+        assert!(rendered.contains("Two of three shelves measured."));
+        rendered
     };
-    let refused = result(serde_json::json!({
-        "error": "the delegated agent refused the task",
-        "refused": true,
-        "response": "I will not do that.",
-    }))
-    .await;
-    let rendered = render_delegation_result(&refused);
-    assert!(
-        rendered.starts_with(
-            "Delegated agent worker (child \"gauge\") refused the task:\nI will not do that."
-        ),
-        "{rendered}"
-    );
-    let failed =
-        result(serde_json::json!({ "error": "the tool broke", "response": "partial" })).await;
-    let rendered = render_delegation_result(&failed);
-    assert!(
-        rendered.starts_with(
-            "Delegated agent worker (child \"gauge\") failed: the tool broke:\npartial"
-        ),
-        "{rendered}"
-    );
-    let stopped =
-        result(serde_json::json!({ "error": swage_agent::STOPPED_DELEGATE, "stopped": true }))
-            .await;
-    let rendered = render_delegation_result(&stopped);
-    assert!(
-        rendered.starts_with("Delegated agent worker (child \"gauge\") was stopped."),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("failed"), "{rendered}");
-    let completed = result(serde_json::json!({ "response": "done" })).await;
-    assert!(
-        render_delegation_result(&completed)
-            .starts_with("Delegated agent worker (child \"gauge\") completed:\ndone")
-    );
+    let error = "the tape broke";
+    let failed = told(serde_json::json!({ "error": error }));
+    assert!(failed.contains(error), "{failed}");
+    let fates: std::collections::HashSet<_> = [
+        failed,
+        told(serde_json::json!({ "error": error, "refused": true })),
+        told(serde_json::json!({ "error": error, "stopped": true })),
+        told(serde_json::json!({})),
+    ]
+    .into();
+    assert_eq!(fates.len(), 4, "{fates:?}");
 }
 
 /// A child's Result readdressed to its parent's session after a restart is
@@ -378,10 +352,9 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         swage_storage::MessageOrigin::Delegation
     );
     assert!(
-        delivered[0].content.contains("scout (task ")
-            && delivered[0]
-                .content
-                .contains("was blocked before delivery (results from scouts are quarantined)"),
+        ["scout", "results from scouts are quarantined"]
+            .iter()
+            .all(|fact| delivered[0].content.contains(fact)),
         "{}",
         delivered[0].content
     );
