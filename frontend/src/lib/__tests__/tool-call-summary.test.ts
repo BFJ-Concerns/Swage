@@ -362,6 +362,16 @@ describe("toolCallOutcome", () => {
     expect(toolCallOutcome(makeCall({ status }))).toEqual({ didNotRun: true, cutShort: false, problem, stopped: null });
   });
 
+  it.each([
+    { outcome: "failed", stage: "unknown", completion: "unknown" },
+    { outcome: "failed", stage: "finished", completion: "confirmed" },
+  ] as const)("says the person's no ended a call that had begun ($completion)", (execution) => {
+    const { didNotRun, problem } = toolCallOutcome(makeCall({ status: "rejected", execution }));
+    expect(didNotRun).toBe(false);
+    expect(problem).toMatch(/^Approval denied\./);
+    expect(problem).not.toContain("did not run");
+  });
+
   it("reports a dispatcher refusal even when the status only indicates an error", () => {
     const call = makeCall({
       status: "error",

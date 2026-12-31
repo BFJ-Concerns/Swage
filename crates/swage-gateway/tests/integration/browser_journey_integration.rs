@@ -1828,7 +1828,10 @@ async fn browser_site_question_leaves_another_conversation_free_to_browse() {
     );
     assert_eq!(navigation["status"], "success", "{navigation}");
     assert_eq!(navigation["result"]["url"], second_url);
-    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(
+        refused["status"], "rejected",
+        "the person's no is told apart from a failure: {refused}"
+    );
     assert_eq!(fixture.landed(), 0);
 }
 
