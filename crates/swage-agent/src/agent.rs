@@ -1951,6 +1951,9 @@ pub(crate) struct TurnApprovalScope {
     /// Only the provider closes pending approvals before cancellation.
     /// Stop leaves them for the turn owner to settle with its own reason.
     reply_closed: tokio_util::sync::CancellationToken,
+    /// An actual no, distinct from a policy refusal or an unavailable
+    /// approval channel. A hosted action can ask more than one question.
+    declined_by_person: bool,
     /// A sibling's failure, published before it wakes other calls.
     call_interruption: Arc<std::sync::OnceLock<String>>,
     /// The answers given for one time that the call being judged has taken
@@ -6128,9 +6131,12 @@ impl Agent {
                     QuestionError::Waiting => ApprovalGateOutcome::Waiting {
                         feedback: crate::approval::still_waiting_feedback(),
                     },
-                    QuestionError::Rejected => ApprovalGateOutcome::Rejected {
-                        feedback: crate::approval::user_denied_feedback(),
-                    },
+                    QuestionError::Rejected => {
+                        approval_scope.declined_by_person = true;
+                        ApprovalGateOutcome::Rejected {
+                            feedback: crate::approval::user_denied_feedback(),
+                        }
+                    }
                     QuestionError::Expired
                     | QuestionError::Gone
                     | QuestionError::Unavailable
@@ -6441,6 +6447,7 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
+                approval_scope.declined_by_person = true;
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
                     approval_id: approval.id,
                     decision: crate::approval::ApprovalDecisionValue::Rejected,

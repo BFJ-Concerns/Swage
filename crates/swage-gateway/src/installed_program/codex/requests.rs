@@ -45,6 +45,7 @@ pub(super) fn ask(
     task: &Task<'_>,
     client: &AppServerClient,
     limits: &Limits,
+    ours: &str,
     request: ServerRequest,
     item: Option<&Value>,
 ) -> BoxFuture<'static, ()> {
@@ -89,7 +90,11 @@ pub(super) fn ask(
     let _ = task.asks.send(Asked::Action {
         action: OwnAction {
             parts,
-            id: params["itemId"].as_str().unwrap_or_default().to_owned(),
+            id: super::items::action_id(
+                params["itemId"].as_str().unwrap_or_default().to_owned(),
+                &params["threadId"],
+                ours,
+            ),
             request: json!({ "kind": request.method, "params": request.params }),
         },
         answer,

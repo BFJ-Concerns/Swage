@@ -31,10 +31,17 @@ pub(super) fn heard(told: &Told, ours: &str) -> Option<Heard> {
 /// `ours` goes by its thread's id too.
 fn call_of(piece: &Piece, ours: &str) -> Option<OwnCall> {
     let mut call = own_call(&piece.item)?;
-    if let Some(thread) = piece.thread_id.as_str().filter(|thread| *thread != ours) {
-        call.id = format!("{thread}/{}", call.id);
-    }
+    call.id = action_id(call.id, &piece.thread_id, ours);
     Some(call)
+}
+
+/// An approval and the item reporting its outcome must name the same
+/// action, even if another Codex thread reuses the item id.
+pub(super) fn action_id(id: String, thread: &Value, ours: &str) -> String {
+    match thread.as_str() {
+        Some(thread) if thread != ours => format!("{thread}/{id}"),
+        _ => id,
+    }
 }
 
 /// `piece` of Codex's work, which is over.

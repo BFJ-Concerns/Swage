@@ -2448,6 +2448,46 @@ async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
     )));
 }
 
+#[tokio::test]
+async fn declining_an_antigravity_command_is_kept_even_when_reported_as_failed() {
+    let mut session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+    session.answers = vec![ApprovalDecisionValue::Rejected];
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                let mut done = command("make");
+                assert!(!leave_for(&mut stage, done.clone()).await);
+                done["sessionUpdate"] = "tool_call_update".into();
+                done["status"] = "failed".into();
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "update": done },
+                    }))
+                    .await;
+                antigravity_ends(&mut stage, &prompt, "Done.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["shell"]);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("rejected"));
+    assert_eq!(
+        calls[0].execution.unwrap().completion,
+        swage_protocol::client::conversation::ToolCompletion::NotRun
+    );
+}
+
 /// A file the program read is in the record by its path, which the program
 /// says beside the call and not in it.
 #[tokio::test]

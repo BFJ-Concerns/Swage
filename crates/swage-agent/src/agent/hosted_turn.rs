@@ -31,7 +31,7 @@
 //! calls, and only one question at a time owns the turn's waiting state.
 //! The program can meanwhile be doing something itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -168,6 +168,9 @@ struct Begun {
 
 struct Progress {
     approval_scope: TurnApprovalScope,
+    /// Program ids, before the record disambiguates them. The program
+    /// reports a policy refusal and the person's no in the same words.
+    declined_actions: HashSet<String>,
     /// Includes work the program carried out itself.
     failures: IdenticalFailures,
     next_to_count: i32,
@@ -186,6 +189,12 @@ struct CallResult {
 }
 
 impl Progress {
+    fn keep_decision(&mut self, id: &str) {
+        if std::mem::take(&mut self.approval_scope.declined_by_person) {
+            self.declined_actions.insert(id.to_owned());
+        }
+    }
+
     /// Finish in any order. Apply successes and failures in the order in
     /// which the program raised the calls, as the stored history does.
     fn complete(
@@ -226,6 +235,7 @@ impl HostedTurn {
     ) -> Self {
         let progress = Mutex::new(Progress {
             approval_scope: agent.starting_approval_scope(),
+            declined_actions: HashSet::new(),
             failures: IdenticalFailures::default(),
             next_to_count: 0,
             completed: BTreeMap::new(),
@@ -612,7 +622,7 @@ impl HostedTurn {
                 execution: ToolExecution::cancelled(true),
                 duration_ms: None,
             };
-            settled = settled.and(self.settle_own(begun, end).await.map(|_| ()));
+            settled = settled.and(self.settle_own(begun, end, false).await.map(|_| ()));
         }
         settled
     }
@@ -631,10 +641,11 @@ impl HostedTurn {
             return Ok(());
         };
         let position = begun.position;
-        let result = self.settle_own(begun, end).await;
+        let declined = self.progress.lock().await.declined_actions.remove(&call.id);
+        let result = self.settle_own(begun, end, declined).await;
         let mut progress = self.progress.lock().await;
         match result {
-            Ok(result) => progress.complete(position, Some(result), self),
+            Ok(result) => progress.complete(position, result, self),
             Err(error) => {
                 progress.completed.insert(position, None);
                 Err(error.into())
@@ -642,7 +653,12 @@ impl HostedTurn {
         }
     }
 
-    async fn settle_own(&self, begun: Begun, end: OwnCallEnd) -> Result<CallResult, StorageError> {
+    async fn settle_own(
+        &self,
+        begun: Begun,
+        mut end: OwnCallEnd,
+        declined: bool,
+    ) -> Result<Option<CallResult>, StorageError> {
         let Begun {
             call,
             record,
@@ -654,6 +670,12 @@ impl HostedTurn {
             .unwrap_or_else(|| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (is_error, status) = match end.execution.outcome {
             ToolOutcome::Succeeded => (false, "success"),
+            // Some programs report a failed action even when the person
+            // declined it before it could run.
+            ToolOutcome::Failed | ToolOutcome::Refused if declined => {
+                end.execution = ToolExecution::refused();
+                (true, "rejected")
+            }
             ToolOutcome::Rejected | ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
             ToolOutcome::Cancelled => (true, CANCELLED_TOOL_STATUS),
         };
@@ -693,7 +715,7 @@ impl HostedTurn {
         });
         self.open_ids().release(&call.id);
         settled?;
-        Ok(CallResult {
+        Ok((status != "rejected").then_some(CallResult {
             call: ToolCall {
                 call_id: call.id,
                 name: call.tool,
@@ -701,7 +723,7 @@ impl HostedTurn {
             },
             outcome: end.execution.outcome,
             content: model_result,
-        })
+        }))
     }
 
     /// Decide an action the program asks leave to carry out itself, asking
@@ -875,6 +897,7 @@ impl HostedTurn {
                 }
             }
         };
+        progress.keep_decision(call_id);
         match settled {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
                 self.take_question_back(&mut progress.approval_scope)
@@ -1028,8 +1051,9 @@ impl HostedTurn {
                 wanted,
                 &mut progress.approval_scope,
             )
-            .await?;
-        match outcome {
+            .await;
+        progress.keep_decision(&id);
+        match outcome? {
             ApprovalGateOutcome::Approved { login_marks, .. } => {
                 admission.allow(login_marks);
                 Ok(ActionReview::Allowed("allowed by the person".into()))
@@ -1769,6 +1793,63 @@ mod tests {
             calls
                 .iter()
                 .all(|call| call.status.as_deref() == Some("error"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_programs_declined_actions_are_distinct_from_automatic_refusals() {
+        let hosted = hosted(true, ApprovalDecisionValue::Rejected).await;
+        // The program uses the same arguments either way. An automatic
+        // refusal still counts, and a person's no neither counts nor resets.
+        for n in 0..6 {
+            let mut action = proposal("leaky");
+            action.id = n.to_string();
+            let call = OwnCall {
+                id: action.id.clone(),
+                tool: action.tool.clone(),
+                arguments: action.arguments.clone(),
+                summary: None,
+            };
+            if n % 2 == 0 {
+                let answer = hosted
+                    .turn
+                    .review(vec![action], std::future::pending())
+                    .await
+                    .unwrap();
+                assert!(matches!(answer, ActionReview::Declined(_)));
+            }
+            let result = hosted
+                .turn
+                .did_itself(
+                    &call,
+                    1,
+                    OwnCallEnd {
+                        result: json!({"status":"declined"}),
+                        execution: ToolExecution::refused(),
+                        duration_ms: None,
+                    },
+                )
+                .await;
+            if n == 5 {
+                assert!(matches!(result, Err(AgentError::RepeatedToolFailure(_))));
+            } else {
+                result.unwrap();
+            }
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        let statuses: Vec<_> = calls
+            .iter()
+            .map(|call| call.status.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "rejected", "error", "rejected", "error", "rejected", "error"
+            ]
         );
     }
 

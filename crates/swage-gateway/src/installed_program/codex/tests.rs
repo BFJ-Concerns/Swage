@@ -2589,6 +2589,66 @@ async fn codex_s_command_and_patch_go_on_by_the_person_s_answers() {
     }
 }
 
+/// Codex confirms a person's no by reporting the item as declined. The
+/// next request is still the person's to decide, even on the third no.
+#[tokio::test]
+async fn declining_the_same_codex_command_and_patch_does_not_end_the_turn() {
+    let changes =
+        json!([{"path":"/work/notes.md","kind":{"type":"update","move_path":null},"diff":"@@"}]);
+    let mut steps = vec![opening(), turn_sending(asks_to_run("1", "make"))];
+    for n in 1..=3 {
+        let command = json!({"id":format!("item-{n}"),"type":"commandExecution","command":"make","cwd":"/work","status":"declined"});
+        let patch_id = format!("patch-{n}");
+        let mut patch =
+            json!({"id":patch_id,"type":"fileChange","changes":changes,"status":"inProgress"});
+        steps.push(answered(&n.to_string(), "decline", vec![
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":command}}),
+            json!({"jsonrpc":"2.0","method":"item/started","params":{"item":patch}}),
+            json!({"jsonrpc":"2.0","id":patch_id,"method":"item/fileChange/requestApproval","params":{"itemId":patch_id}}),
+        ]));
+        patch["status"] = "declined".into();
+        let mut then =
+            vec![json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":patch}})];
+        then.extend(if n == 3 {
+            successful_turn_notifications()
+        } else {
+            asks_to_run(&(n + 1).to_string(), "make")
+        });
+        steps.push(answered(&patch_id, "decline", then));
+    }
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        answers: vec![(ApprovalDecisionValue::Rejected, AnswerScope::Once); 6],
+        ..Scripted::new(json!({"keepOpen":true,"steps":steps}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.result.as_ref().unwrap().response, "done");
+    assert_eq!(ran.questions().len(), 6);
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.status.as_deref() == Some("rejected")
+                && call
+                    .execution
+                    .is_some_and(|e| e.completion == ToolCompletion::NotRun)),
+        "{calls:?}"
+    );
+    assert_eq!(
+        ran.events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolEnd { status, .. } if status == "rejected"))
+            .count(),
+        6
+    );
+}
+
 /// An answer the person asked to be remembered covers the next command,
 /// and is about the shell: a patch is still asked about.
 #[tokio::test]
