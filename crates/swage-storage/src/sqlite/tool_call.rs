@@ -434,21 +434,25 @@ impl ToolCallStore for SqliteStorage {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ToolCallRecord>, StorageError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, turn_id, agent_id, call_id, tool, arguments,
-                        result, model_result, status, duration_ms, truncated, total_bytes,
-                        provider_round, position, created_at,
-                        parent_call_id, display_summary, execution, admitted_tool, admitted_arguments
-                 FROM tool_calls
-                 WHERE turn_id = ?1
-                 ORDER BY provider_round ASC, position ASC",
-            )?;
-            let rows = stmt.query_map(params![turn_id.to_string()], row_to_tool_call)?;
-            rows.collect()
-        })
-        .await
+        self.with_conn(|conn| calls_for_turn(conn, turn_id)).await
     }
+}
+
+pub(super) fn calls_for_turn(
+    conn: &rusqlite::Connection,
+    turn_id: Uuid,
+) -> rusqlite::Result<Vec<ToolCallRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, turn_id, agent_id, call_id, tool, arguments,
+                result, model_result, status, duration_ms, truncated, total_bytes,
+                provider_round, position, created_at,
+                parent_call_id, display_summary, execution, admitted_tool, admitted_arguments
+         FROM tool_calls
+         WHERE turn_id = ?1
+         ORDER BY provider_round ASC, position ASC",
+    )?;
+    let rows = stmt.query_map(params![turn_id.to_string()], row_to_tool_call)?;
+    rows.collect()
 }
 
 // ---------------------------------------------------------------------------

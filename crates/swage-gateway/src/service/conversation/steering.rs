@@ -8,27 +8,7 @@ use swage_core::{GatewayError, Role};
 use swage_storage::{Message, MessageOrigin, Storage, request_input::ReceivedBy};
 use uuid::Uuid;
 
-/// The order the requests carried the inputs in. A program can make several
-/// requests in a single round, even without making a call between them.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Place {
-    round: usize,
-    sequence: usize,
-    position: usize,
-    after_call: Option<i32>,
-}
-
-impl Place {
-    /// Does this input follow the given work? A round's opening reasoning
-    /// precedes its first call. Nested calls take their outer call's place.
-    pub(crate) fn follows(self, round: i32, call: Option<i32>) -> bool {
-        let Ok(round) = usize::try_from(round) else {
-            return true;
-        };
-        self.round > round
-            || (self.round == round && self.after_call.is_some() && self.after_call >= call)
-    }
-}
+pub(crate) use swage_storage::request_input::InputPlace as Place;
 
 /// Join only to rows in this read. A request can settle between the thread
 /// snapshot and the receipt read, and a branch may end part way through it.
@@ -57,30 +37,12 @@ pub(crate) async fn places(
         if candidates.get(&id) != Some(&turn) {
             continue;
         }
-        let (sequence, after_call, sent_to) = match receipt.request {
-            ReceivedBy::SentToProgram {
-                program,
-                after_call_position,
-            } => (0, after_call_position, Some(program)),
-            ReceivedBy::Program {
-                sequence,
-                after_call_position,
-                ..
-            } => (sequence, after_call_position, None),
-            ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None, None),
+        let place = receipt.place();
+        let sent_to = match receipt.request {
+            ReceivedBy::SentToProgram { program, .. } => Some(program),
+            _ => None,
         };
-        places.insert(
-            id,
-            (
-                Place {
-                    round: receipt.offer.round,
-                    sequence,
-                    position: receipt.offer.position,
-                    after_call,
-                },
-                sent_to,
-            ),
-        );
+        places.insert(id, (place, sent_to));
     }
     Ok(places)
 }

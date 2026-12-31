@@ -155,28 +155,60 @@ fn retained_input(
     Ok((input, audit))
 }
 
-/// A correction can be typed while a call is still running. Its receipt
-/// follows that call's result even though its submission time does not.
+/// A person can type while a call is running. Their receipt places the
+/// correction among the calls even when the clock would put it elsewhere.
+/// Whole earlier rounds replay, but the round that took the correction
+/// can include work on both sides of it. Its final text is not yet known.
+struct SteeringCut {
+    round: i64,
+    call_ids: String,
+    latest: Option<DateTime<Utc>>,
+}
+
 fn activity_before_steer(
     conn: &rusqlite::Connection,
+    turn_id: Option<&str>,
     message_id: Uuid,
-) -> rusqlite::Result<Option<DateTime<Utc>>> {
+) -> rusqlite::Result<Option<SteeringCut>> {
+    let Some(turn_id) = turn_id.map(parse_uuid).transpose()? else {
+        return Ok(None);
+    };
+    let Some(receipt) = super::turn_queue::steering::receipts(conn, &[turn_id])?
+        .into_iter()
+        .find(|receipt| receipt.offer.origin.message_id() == message_id)
+    else {
+        return Ok(None);
+    };
+    let place = receipt.place();
+    let calls = super::tool_call::calls_for_turn(conn, turn_id)?;
+    let kept: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| {
+            let root = &calls[crate::model::outermost_call(&calls, index)];
+            place
+                .follows(root.provider_round, Some(root.position))
+                .then_some(call.id)
+        })
+        .collect();
+    let call_ids = serde_json::to_string(&kept).expect("turn call ids serialise");
+    let round = receipt.offer.round as i64;
     let latest = conn.query_row(
-        "WITH receipt AS (SELECT turn_id, round,
-                   json_extract(request, '$.Program.after_call_position') AS after_call
-             FROM steering_receipts WHERE message_id = ?1)
-         SELECT max(stamp) FROM (
-             SELECT t.recorded_at AS stamp FROM receipt r
-             JOIN provider_round_text t ON t.turn_id = r.turn_id AND t.round < r.round
+        "SELECT max(stamp) FROM (
+             SELECT recorded_at AS stamp FROM provider_round_text
+             WHERE turn_id = ?1 AND round < ?2
              UNION ALL
-             SELECT c.settled_at FROM receipt r JOIN tool_calls c ON c.turn_id = r.turn_id
-             WHERE c.provider_round < r.round OR (c.provider_round = r.round
-                   AND c.parent_call_id IS NULL AND c.position <= r.after_call)
+             SELECT coalesce(settled_at, created_at) FROM tool_calls
+             WHERE id IN (SELECT value FROM json_each(?3))
          )",
-        [message_id.to_string()],
+        params![turn_id.to_string(), round, call_ids],
         |row| row.get::<_, Option<String>>(0),
     )?;
-    latest.as_deref().map(parse_dt).transpose()
+    Ok(Some(SteeringCut {
+        round,
+        call_ids,
+        latest: latest.as_deref().map(parse_dt).transpose()?,
+    }))
 }
 
 /// Copy the replay records whose round had returned by the cut. A missing
@@ -186,20 +218,24 @@ fn copy_round_reasoning_for_branch(
     source_turn_id: &str,
     child_turn_id: &str,
     through: Option<&str>,
+    steer: Option<&SteeringCut>,
 ) -> rusqlite::Result<()> {
+    let before_round = steer.map(|cut| cut.round);
     conn.execute(
         "INSERT INTO provider_round_reasoning (turn_id, round, seq, reasoning_json)
          SELECT ?2, r.round, r.seq, r.reasoning_json
          FROM provider_round_reasoning r
          JOIN provider_round_text t ON t.turn_id = r.turn_id AND t.round = r.round
-         WHERE r.turn_id = ?1 AND (?3 IS NULL OR t.recorded_at <= ?3)",
-        params![source_turn_id, child_turn_id, through],
+         WHERE r.turn_id = ?1 AND (?3 IS NULL OR t.recorded_at <= ?3)
+           AND (?4 IS NULL OR r.round < ?4)",
+        params![source_turn_id, child_turn_id, through, before_round],
     )?;
     conn.execute(
         "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text, reasoning_passages)
          SELECT ?2, round, text, recorded_at, emitted_text, reasoning_passages FROM provider_round_text
-         WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
-        params![source_turn_id, child_turn_id, through],
+         WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)
+           AND (?4 IS NULL OR round < ?4)",
+        params![source_turn_id, child_turn_id, through, before_round],
     )?;
     Ok(())
 }
@@ -209,6 +245,7 @@ fn copy_tool_calls_for_branch(
     source_turn_id: &str,
     child_turn_id: &str,
     through: Option<&str>,
+    steer: Option<&SteeringCut>,
     record_ids: &mut HashMap<Uuid, Uuid>,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
@@ -216,6 +253,7 @@ fn copy_tool_calls_for_branch(
              SELECT *, ?2 IS NULL OR settled_at <= ?2 AS keeps_result
              FROM tool_calls
              WHERE turn_id = ?1 AND (?2 IS NULL OR created_at <= ?2)
+               AND (?3 IS NULL OR id IN (SELECT value FROM json_each(?3)))
          )
          SELECT agent_id, call_id, tool, arguments,
                 CASE WHEN keeps_result THEN result END,
@@ -232,7 +270,8 @@ fn copy_tool_calls_for_branch(
          FROM calls_at_cut
          ORDER BY provider_round ASC, position ASC",
     )?;
-    let rows = stmt.query_map(params![source_turn_id, through], |row| {
+    let call_ids = steer.map(|cut| cut.call_ids.as_str());
+    let rows = stmt.query_map(params![source_turn_id, through, call_ids], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -597,8 +636,9 @@ impl ThreadStore for SqliteStorage {
             } else {
                 anchor_time
             };
-            let preceding_work = activity_before_steer(&tx, branched_from_message_id)?;
-            let through = preceding_work.map_or(through, |latest| latest.max(through));
+            let steering_cut = activity_before_steer(&tx, source_turn_id.as_deref(), branched_from_message_id)?;
+            let through = steering_cut.as_ref().and_then(|cut| cut.latest)
+                .map_or(through, |latest| latest.max(through));
             let through_text = through.to_rfc3339();
             let last_position = source_position - i32::from(before);
             let child_thread_id = Uuid::new_v4();
@@ -672,10 +712,17 @@ impl ThreadStore for SqliteStorage {
             let mut turn_id_map = HashMap::new();
             let mut record_ids = HashMap::new();
             let mut ending_notice_turn = None;
-            for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
-                let Some(retained) = retained_messages.remove(original_turn_id) else {
-                    continue;
-                };
+            // Follow the same written order as history replay. A stopped
+            // retry can leave rounds and summaries without a message.
+            let turns = tx.prepare(
+                "SELECT id FROM turns WHERE thread_id = ?1
+                   AND coalesce((SELECT min(position) FROM messages WHERE turn_id = turns.id), ?2) <= ?2
+                 ORDER BY rowid",
+            )?.query_map(params![parent_thread_id.to_string(), last_position], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for original_turn_id in turns.iter().map(String::as_str) {
+                let retained = retained_messages.remove(original_turn_id).unwrap_or_default();
+                let steer = steering_cut.as_ref().filter(|_| source_turn_id.as_deref() == Some(original_turn_id));
                 let retained_reply = retained.iter().rev().find(|message| message.role == "assistant");
 
                 let reaches_settlement = settled_at_cut == Some(original_turn_id);
@@ -699,7 +746,10 @@ impl ThreadStore for SqliteStorage {
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
                                 step_failure_notices, branch_source_turn_id, provider_failure_json,
-                                (SELECT min(written_at) FROM conversation_stretches WHERE turn_id = turns.id)
+                                (SELECT min(written_at) FROM conversation_stretches WHERE turn_id = turns.id),
+                                EXISTS(SELECT 1 FROM tool_calls WHERE turn_id = turns.id AND created_at <= ?3)
+                                OR EXISTS(SELECT 1 FROM provider_round_text
+                                          WHERE turn_id = turns.id AND recorded_at <= ?3)
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, last_position, through_text, reaches_settlement],
                         |row| {
@@ -723,6 +773,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<String>>(16)?,
                                 row.get::<_, Option<String>>(17)?,
                                 row.get::<_, Option<String>>(18)?,
+                                row.get::<_, bool>(19)?,
                             ))
                         },
                     )
@@ -748,6 +799,7 @@ impl ThreadStore for SqliteStorage {
                     branch_source_turn_id,
                     provider_failure,
                     first_summary,
+                    recorded_work,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -757,13 +809,15 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // Editing the first correction excludes the correction
-                    // itself, but keeps the work its receipt places before it.
-                    let has_activity = retained_reply.is_some()
+                    // Work is evidence in its own right. Neither a reply
+                    // nor the correction that first bounded it need remain.
+                    // For a correction, the receipt can exclude a later
+                    // call even if it was already on disk at submission.
+                    let work_before_cut = steer.map_or(recorded_work, |cut| cut.latest.is_some());
+                    let has_activity = work_before_cut || retained_reply.is_some()
                         || retained.iter().any(|m| m.steered)
-                        || first_summary.as_deref().map(parse_dt).transpose()?.is_some_and(|time| time <= through)
-                        || (preceding_work.is_some() && source_turn_id.as_deref() == Some(original_turn_id));
-                    if !recorded_state.is_terminal() && !has_activity {
+                        || first_summary.as_deref().map(parse_dt).transpose()?.is_some_and(|time| time <= through);
+                    if !has_activity && (retained.is_empty() || !recorded_state.is_terminal()) {
                         continue;
                     }
                     let ended_at = completed_at.as_deref().map(parse_dt).transpose()?;
@@ -776,6 +830,7 @@ impl ThreadStore for SqliteStorage {
                     // calls already started. Other later work makes this a
                     // prefix.
                     let keeps_turn_outcome = recorded_state.is_terminal()
+                        && steer.is_none()
                         && recorded_state != TurnState::BranchPrefix
                         && unsettled_turn.as_deref() != Some(original_turn_id)
                         && all_messages_retained
@@ -874,8 +929,8 @@ impl ThreadStore for SqliteStorage {
                     )?;
 
                     if keeps_activity {
-                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut, &mut record_ids)?;
-                        copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
+                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut, steer, &mut record_ids)?;
+                        copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut, steer)?;
                     }
                     if keeps_turn_outcome {
                         // A copy keeps its turn's ending, so a call the

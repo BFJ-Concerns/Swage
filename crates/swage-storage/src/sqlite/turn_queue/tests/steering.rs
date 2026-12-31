@@ -631,3 +631,54 @@ async fn a_correction_is_taken_by_the_request_that_carried_it_when_requests_are_
         assert!(!untaken().await);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_correction_keeps_its_target_beside_an_identical_queued_message_on_a_branch() {
+    use crate::model::QueuedInputAdmission;
+
+    let (storage, session, thread) = session_and_thread().await;
+    let turn = running(&storage, thread).await;
+    for input in [
+        queued(session, thread, "again"),
+        correction(session, thread, turn, "again"),
+    ] {
+        storage.enqueue_turn_input(input).await.unwrap();
+    }
+    storage
+        .update_turn_state(turn, TurnState::Completed)
+        .await
+        .unwrap();
+    let batch = storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = batch
+        .messages
+        .iter()
+        .map(|m| (m.id, m.content.clone()))
+        .collect();
+    storage
+        .settle_queued_input(batch.turn.id, QueuedInputAdmission::Admitted(rows))
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(batch.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    let mut parent = thread;
+    let mut anchor = batch.messages[1].id;
+    for _ in 0..2 {
+        let branch = storage.create_branch(parent, anchor, false).await.unwrap();
+        parent = branch.child_thread_id;
+        let copy = storage.list_messages_by_thread(parent).await.unwrap();
+        let targets = storage
+            .queued_steering_targets(&[copy[0].id, copy[1].id])
+            .await
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[&copy[1].id], turn);
+        anchor = copy[1].id;
+    }
+}

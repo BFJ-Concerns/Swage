@@ -87,6 +87,51 @@ pub enum ReceivedBy {
     },
 }
 
+/// The order the requests carried the inputs in. A program can make several
+/// requests in a single round, even without making a call between them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputPlace {
+    round: usize,
+    sequence: usize,
+    position: usize,
+    after_call: Option<i32>,
+}
+
+impl InputPlace {
+    /// Does this input follow the given work? A round's opening reasoning
+    /// precedes its first call. Nested calls take their outer call's place.
+    pub fn follows(self, round: i32, call: Option<i32>) -> bool {
+        let Ok(round) = usize::try_from(round) else {
+            return true;
+        };
+        self.round > round
+            || (self.round == round && self.after_call.is_some() && self.after_call >= call)
+    }
+}
+
+impl InputReceipt {
+    pub fn place(&self) -> InputPlace {
+        let (sequence, after_call) = match &self.request {
+            ReceivedBy::SentToProgram {
+                after_call_position,
+                ..
+            } => (0, *after_call_position),
+            ReceivedBy::Program {
+                sequence,
+                after_call_position,
+                ..
+            } => (*sequence, *after_call_position),
+            ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None),
+        };
+        InputPlace {
+            round: self.offer.round,
+            sequence,
+            position: self.offer.position,
+            after_call,
+        }
+    }
+}
+
 /// A request that produced a response. Its contents still have to prove
 /// which inputs travelled. A wrapper can change even the final preview.
 pub struct AnsweredRequest<'a> {

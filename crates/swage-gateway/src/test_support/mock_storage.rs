@@ -878,8 +878,18 @@ impl InMemoryDb {
                 .find(|entry| entry.stretch.turn_id == turn_id)
         });
         let has_activity = retained_reply.is_some()
-            || first_summary.is_some_and(|entry| entry.written_at <= through);
-        if !parent.state.is_terminal() && !has_activity {
+            || first_summary.is_some_and(|entry| entry.written_at <= through)
+            || self
+                .tool_calls
+                .iter()
+                .any(|call| call.turn_id == turn_id && call.created_at <= through)
+            || self
+                .provider_round_text_recorded_at
+                .iter()
+                .any(|((turn, _), recorded)| *turn == turn_id && *recorded <= through);
+        if (retained.is_empty() && !written.is_empty())
+            || (!has_activity && (retained.is_empty() || !parent.state.is_terminal()))
+        {
             return None;
         }
         let reaches_settlement = is_inclusive_anchor_turn
@@ -3315,13 +3325,17 @@ impl ThreadStore for MockStorage {
         let mut turn_id_map = HashMap::new();
         let mut record_ids = HashMap::new();
         let mut ending_turn = None;
-        for message in &messages_to_copy {
-            let Some(turn_id) = message.turn_id else {
-                continue;
-            };
-            if turn_id_map.contains_key(&turn_id) {
-                continue;
-            }
+        let source_turns: Vec<_> = db
+            .turns_written
+            .iter()
+            .copied()
+            .filter(|id| {
+                db.turns
+                    .get(id)
+                    .is_some_and(|turn| turn.thread_id == parent_thread_id)
+            })
+            .collect();
+        for turn_id in source_turns {
             if let Some(child_turn) = db.branch_turn(
                 turn_id,
                 branch.child_thread_id,

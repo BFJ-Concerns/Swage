@@ -287,3 +287,78 @@ async fn branches_keep_the_summary_and_account_as_of_their_separate_writes() {
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_without_a_message_keeps_its_summary_and_the_chain_after_it() {
+    let (store, thread, first) = conversation().await;
+    let request = message(&store, thread, first, 0).await;
+    let retry = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .save_stretch(stretch(thread, retry.id, 1, vec![request]))
+        .await
+        .unwrap();
+    store
+        .update_turn_state(retry.id, TurnState::Cancelled)
+        .await
+        .unwrap();
+    let next = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: "gateway".into(),
+            state: TurnState::Completed,
+            user_input: Some("continue".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let second = message(&store, thread, next.id, 1).await;
+    store
+        .save_stretch(stretch(thread, next.id, 2, vec![second]))
+        .await
+        .unwrap();
+    store
+        .save_stretch_account(thread, 2, "both".into())
+        .await
+        .unwrap();
+    let mut anchor = message(&store, thread, next.id, 2).await;
+    store
+        .save_stretch(stretch(thread, next.id, 3, vec![anchor]))
+        .await
+        .unwrap();
+
+    let mut parent = thread;
+    for _ in 0..2 {
+        let child = store
+            .create_branch(parent, anchor, false)
+            .await
+            .unwrap()
+            .child_thread_id;
+        let rows = store.list_messages_by_thread(child).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        let turns = store.list_turn_ids_in_written_order(child).await.unwrap();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(rows[0].turn_id, Some(turns[0]));
+        assert_eq!(rows[1].turn_id, Some(turns[2]));
+        assert_eq!(
+            store.conversation_stretches(child).await.unwrap(),
+            [
+                stretch(child, turns[1], 1, vec![rows[0].id]),
+                ConversationStretch {
+                    account: Some("both".into()),
+                    ..stretch(child, turns[2], 2, vec![rows[1].id])
+                }
+            ]
+        );
+        parent = child;
+        anchor = rows[2].id;
+    }
+}

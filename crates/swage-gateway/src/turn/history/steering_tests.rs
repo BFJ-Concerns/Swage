@@ -4,8 +4,8 @@ use serde_json::json;
 use swage_core::{ChatMessage, ContentPart, Role, ToolReplayPart};
 use swage_storage::{
     ContextSnapshotStore, MessageOrigin, MessageStore, NewQueuedTurnInput, NewToolCall, NewTurn,
-    ProviderRoundStore, QueuedTurnInput, QueuedTurnOptions, SqliteStorage, ToolCallStore,
-    TurnQueueStore, TurnState, TurnStore,
+    ProviderRoundStore, QueuedTurnInput, QueuedTurnOptions, SqliteStorage, ThreadStore,
+    ToolCallStore, TurnQueueStore, TurnState, TurnStore,
     fixtures::append_message,
     model::{AppendMessage, ReasoningPassage},
     request_input::{InputOffer, InputOrigin, InputReceipt, ReceivedBy},
@@ -362,6 +362,19 @@ async fn a_stopped_program_keeps_each_input_between_the_complete_calls_it_saw() 
         assert_eq!(last.content, "Last");
         assert!(calls(last).is_empty());
     }
+
+    // The later call was already on disk when the inputs were recorded.
+    // A cut at the first receipt must still leave that call behind.
+    let first = c.transcripts().await[0][1].id;
+    let branch = c.store.create_branch(c.thread, first, false).await.unwrap();
+    let views = c
+        .service
+        .get_thread_detail(branch.child_thread_id)
+        .await
+        .unwrap();
+    assert_eq!(views.messages.len(), 2);
+    assert_eq!(calls(&views.messages[0]), ["outer", "nested"]);
+    assert!(calls(&views.messages[1]).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,5 +451,84 @@ async fn a_prompt_without_a_read_receipt_stays_identifiable_when_reopened() {
         assert!(views[0].steering_sent_to.is_none());
         assert_eq!(views[1].id, queued.id);
         assert_eq!(views[1].steering_sent_to.as_deref(), Some("Antigravity"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_program_input_then_branching_again_keeps_the_results_on_both_reads() {
+    for request in [
+        ReceivedBy::SentToProgram {
+            program: "Antigravity".into(),
+            after_call_position: Some(0),
+        },
+        ReceivedBy::Program {
+            request_id: "second".into(),
+            sequence: 2,
+            after_call_position: Some(0),
+        },
+    ] {
+        let c = Conversation::start().await;
+        let (correction, offer) = c.offer("Ignore the first plan", None, 1, 0).await;
+        // Typed before the result arrived, taken after it.
+        c.call("compare", 1, 0, None).await;
+        c.call("read", 0, 0, Some("compare")).await;
+        c.store
+            .confirm_program_steering(InputReceipt { offer, request })
+            .await
+            .unwrap();
+        c.call("discard", 1, 1, None).await;
+        c.store
+            .update_turn_state(c.turn, TurnState::Cancelled)
+            .await
+            .unwrap();
+
+        let edit = c
+            .store
+            .create_branch(c.thread, correction.id, true)
+            .await
+            .unwrap()
+            .child_thread_id;
+        let later = c
+            .store
+            .append_message(append_message(edit, Role::User, "Compare both"))
+            .await
+            .unwrap();
+        let nested = c
+            .store
+            .create_branch(edit, later.id, false)
+            .await
+            .unwrap()
+            .child_thread_id;
+        for thread in [edit, nested] {
+            let view = c.service.get_thread_detail(thread).await.unwrap();
+            assert_eq!(view.messages.len(), 2);
+            assert_eq!(calls(&view.messages[0]), ["compare", "read"]);
+            assert_eq!(view.messages[1].content, "Compare both");
+            let history = rebuild_thread_history_messages(c.store.as_ref(), thread)
+                .await
+                .unwrap();
+            let [_, work, results, revised] = history.as_slice() else {
+                panic!("unexpected history {history:?}");
+            };
+            assert_eq!(
+                work.raised_call_ids().collect::<Vec<_>>(),
+                ["compare", "read"]
+            );
+            assert_eq!(
+                results.answered_call_ids().collect::<Vec<_>>(),
+                ["compare", "read"]
+            );
+            assert!(revised.text_content().starts_with("Compare both"));
+        }
+
+        // Recutting at the opening request itself still excludes the work.
+        let opening = c.service.get_thread_detail(nested).await.unwrap().messages[0].id;
+        let earlier = c.store.create_branch(nested, opening, false).await.unwrap();
+        let view = c
+            .service
+            .get_thread_detail(earlier.child_thread_id)
+            .await
+            .unwrap();
+        assert!(calls(&view.messages[0]).is_empty());
     }
 }

@@ -436,14 +436,28 @@ impl TurnQueueStore for SqliteStorage {
     ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT message_id, json_extract(source, '$.queue.turn_options.steer_turn_id') AS target
-                 FROM turn_input_accounts
-                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND target IS NOT NULL",
+                // Copies keep the opening inputs' positions within the thread,
+                // even in a batch. Only the original owns the queue account.
+                "SELECT m.id, json_extract(a.source, '$.queue.turn_options.steer_turn_id') AS target
+                 FROM messages m
+                 LEFT JOIN turns t ON t.id = m.turn_id
+                 LEFT JOIN messages original ON original.turn_id = t.branch_source_turn_id
+                     AND original.position = m.position AND original.created_at = m.created_at
+                 JOIN turn_input_accounts a ON a.message_id = coalesce(original.id, m.id)
+                 WHERE m.id IN (SELECT value FROM json_each(?1)) AND target IS NOT NULL",
             )?;
-            stmt.query_map([serde_json::to_string(messages).map_err(json_write_error)?], |row| {
-                Ok((parse_uuid(&row.get::<_, String>(0)?)?, parse_uuid(&row.get::<_, String>(1)?)?))
-            })?.collect()
-        }).await
+            stmt.query_map(
+                [serde_json::to_string(messages).map_err(json_write_error)?],
+                |row| {
+                    Ok((
+                        parse_uuid(&row.get::<_, String>(0)?)?,
+                        parse_uuid(&row.get::<_, String>(1)?)?,
+                    ))
+                },
+            )?
+            .collect()
+        })
+        .await
     }
 
     async fn steering_receipts(

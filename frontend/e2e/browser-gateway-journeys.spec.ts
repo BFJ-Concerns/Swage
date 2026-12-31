@@ -1584,6 +1584,42 @@ test("steers the running turn and queues another assignment with either saved de
     await expect(inputs.nth(0).getByRole("button", { name: /^Tool calls\./ })).toBeVisible();
     await expect(inputs.nth(1)).toContainText(correction);
     await expect(inputs.nth(2)).toContainText(other);
+
+    if (choice !== "Steer") continue;
+    // Edit the correction away, then branch again after the revised reply.
+    // The first turn now has neither a correction nor a reply to carry its work.
+    const revised = `Compare the file sizes ${id}`;
+    await inputs.nth(1).getByRole("button", { name: "Edit message", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "Edit message", exact: true });
+    await editor.fill(revised);
+    await editor.press("Enter");
+    const threads = page.getByRole("combobox", { name: "Active thread" });
+    await expect(threads).not.toHaveValue("");
+    const edit = await threads.inputValue();
+    await expect(inputs).toHaveCount(2);
+    await expect(inputs.nth(1)).toContainText(revised);
+    const reply = page.getByLabel("Assistant message");
+    await expect(reply).toContainText("Inspection complete.");
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+    await reply.getByRole("button", { name: "Branch from this message" }).click();
+    await expect(threads).not.toHaveValue(edit);
+    await expect(threads).not.toHaveValue("");
+    await page.reload();
+    await expect(inputs).toHaveCount(2);
+    await expect(inputs.first()).toContainText(opening);
+    await expect(inputs.first().getByRole("button", { name: /^Tool calls\./ })).toBeVisible();
+    await expect(inputs.last()).toContainText(revised);
+
+    const followup = `What did you find ${id}?`;
+    await sendNewConversation(page, followup);
+    const next = (await providerRequests()).find(r => JSON.stringify(r.messages).includes(followup));
+    expect(next).toBeDefined();
+    const history = JSON.stringify(next!.messages);
+    expect(history).toContain("inspect-files");
+    expect(history).toContain("tool_result");
+    expect(history).toContain(revised);
+    expect(history).not.toContain(correction);
+    expect(history).not.toContain(other);
   }
 });
 
@@ -1617,7 +1653,13 @@ test("steers the running turn too late and gets one reply from the queue", async
   await page.reload();
   await expect(message).toHaveCount(1);
   await expect(message).toContainText("Sent from the queue");
-  await expect(page.getByLabel("Assistant message")).toHaveCount(2);
+  const replies = page.getByLabel("Assistant message");
+  await expect(replies).toHaveCount(2);
+  await replies.last().getByRole("button", { name: "Branch from this message" }).click();
+  await expect(page.getByRole("combobox", { name: "Active thread" })).not.toHaveValue("");
+  await page.reload();
+  await expect(message).toContainText("Sent from the queue");
+  await expect(replies).toHaveCount(2);
 });
 
 test("queues a message on a sibling thread and lets Stop reach the running turn", async ({ page }) => {

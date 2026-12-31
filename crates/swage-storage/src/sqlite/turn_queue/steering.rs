@@ -49,7 +49,7 @@ fn json_error(error: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }
 
-pub(super) fn receipts(
+pub(in crate::sqlite) fn receipts(
     conn: &Connection,
     turn_ids: &[Uuid],
 ) -> rusqlite::Result<Vec<InputReceipt>> {
