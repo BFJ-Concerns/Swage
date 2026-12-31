@@ -576,6 +576,14 @@ export function createConversationStore(
     return threadId === current;
   }
 
+  /** Where a correction was addressed, and the program that took it unconfirmed. */
+  function steeringOf(message: Pick<MessageView, "steer_turn_id" | "steering_sent_to">) {
+    return {
+      ...(message.steer_turn_id == null ? {} : { steer_turn_id: message.steer_turn_id }),
+      ...(message.steering_sent_to == null ? {} : { steering_sent_to: message.steering_sent_to }),
+    };
+  }
+
   function appendMessage(
     message: {
       attachments?: MessageView["attachments"];
@@ -587,6 +595,8 @@ export function createConversationStore(
       workflow_run_id?: MessageView["workflow_run_id"];
       content: string;
       submitted_content?: MessageView["submitted_content"];
+      steer_turn_id?: MessageView["steer_turn_id"];
+      steering_sent_to?: MessageView["steering_sent_to"];
       timestamp: string;
       turn_state: MessageView["turn_state"];
       thread_id?: string;
@@ -621,6 +631,7 @@ export function createConversationStore(
       role: message.role,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       ...(message.id === undefined ? {} : { id: message.id }),
@@ -689,6 +700,7 @@ export function createConversationStore(
       workflow_run_id: message.workflow_run_id,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       thread_id: message.thread_id,
@@ -998,6 +1010,7 @@ export function createConversationStore(
         position: message.position,
         content: message.content,
         submitted_content: message.submitted_content,
+        ...steeringOf(message),
         thread_id: message.thread_id,
         origin: message.origin,
         timestamp: message.timestamp,

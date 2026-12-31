@@ -173,7 +173,7 @@ describe("queued input display", () => {
     expect(document.querySelectorAll(group)).toHaveLength(1);
   });
 
-  it.each(["steered", "drained first", "recorded first"])("reports where a correction arrived once, including replay (%s)", async (order) => {
+  it.each(["steered", "sent unconfirmed", "drained first", "recorded first"])("reports where a correction arrived once, including replay (%s)", async (order) => {
     const { streaming } = await openConversation();
     const turn = { turn_id: "working", thread_id: "root-1" };
     const queued = {
@@ -186,12 +186,14 @@ describe("queued input display", () => {
       streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued });
     });
     expect(messageRows("Queued message")[0].textContent).toContain("waiting to steer");
-    const steered = order === "steered";
+    const unconfirmed = order === "sent unconfirmed";
+    const steered = unconfirmed || order === "steered";
     const row: MessageView = {
       id: steered ? queued.id : "later-message", thread_id: turn.thread_id,
       turn_id: steered ? turn.turn_id : "next", position: 1, role: "user", origin: "user",
       content: queued.content, timestamp: queued.queued_at, turn_state: "processing",
       parts: [{ type: "text", text: queued.content }],
+      steer_turn_id: turn.turn_id, ...(unconfirmed ? { steering_sent_to: "Antigravity" } : {}),
     };
     const drain = () => streaming.handleServerEvent({
       type: "queue_drained", session_id: "conv-1", turn_id: "next", thread_id: turn.thread_id, queued_ids: [queued.id],
@@ -211,7 +213,8 @@ describe("queued input display", () => {
     expect(messageRows("Your message")).toHaveLength(1);
     const shown = messageRows("Your message")[0].textContent;
     expect(shown).toContain(queued.content);
-    expect(shown).toContain(steered ? "Steered this turn" : "Sent from the queue");
+    expect(shown).toContain(unconfirmed ? "Sent to Antigravity" : steered ? "Steered this turn" : "Sent from the queue");
+    if (unconfirmed) expect(shown).not.toContain("Steered this turn");
     expect(streaming.streamFor("conv-1").turnId).toBe(row.turn_id);
     if (steered) expect(streaming.streamedContent).toBe("Looking now");
   });
