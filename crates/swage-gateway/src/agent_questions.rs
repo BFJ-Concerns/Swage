@@ -105,10 +105,16 @@ pub(crate) async fn ask(
         return Ok(Err(Refused::Closed));
     }
     let attended = turn.attribution.attended;
+    let route = if edits.iter().any(|edit| matches!(edit, Edit::Ask { .. })) {
+        chats::route(state, thread.session_id, turn_id).await?
+    } else {
+        Default::default()
+    };
     let change = Change::Edit {
         turn: turn_id,
         hold: attended && !finishing(storage, turn_id).await?,
         edits,
+        route,
         minutes: state.active_config().runtime.hitl.question_minutes,
     };
     let mut signals = state.broadcast.subscribe();
@@ -121,7 +127,7 @@ pub(crate) async fn ask(
     for row in rows {
         publish(state, &row).await?;
         if row.open() {
-            chats::tell_of(state, &row.view);
+            chats::tell_of(state, &row);
         }
         if row.holds_call() {
             held.push(settled.len());
@@ -324,21 +330,35 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
                 asked_at.push(copy.chat.clone());
             }
         }
+        let schedules: Vec<_> = row
+            .route
+            .schedules
+            .iter()
+            .map(|run| run.schedule_id)
+            .collect();
         let answer = resumption::Answered {
             kind: "agent_question",
             id: notice.id,
             asked_in: Some(view.turn_id),
-            schedules: &[],
-            schedule_routing: None,
+            schedules: &schedules,
+            schedule_routing: Some(&row.route.schedules),
             asked_at,
             word: &word,
             shown: Some(as_the_person_reads_it(seen, notice.answer.as_ref())),
         };
-        if notice.answer.is_some() {
-            resumption::queue_answer(state, view.session_id, answer, MessageOrigin::User).await?;
+        let origin = if notice.answer.is_some() {
+            MessageOrigin::User
         } else {
-            resumption::take_up(state, view.session_id, answer).await?;
-        }
+            MessageOrigin::Platform
+        };
+        resumption::queue_answer(
+            state,
+            view.session_id,
+            answer,
+            origin,
+            Some(&row.route.links),
+        )
+        .await?;
         let queued = Change::Queued {
             id: view.id,
             notice: notice.id,
@@ -483,4 +503,4 @@ impl ContinueTurn for Review {
 #[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

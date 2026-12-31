@@ -26,11 +26,55 @@ use crate::{
 
 const TELEGRAM_MESSAGE_LIMIT_UTF16: usize = 4096;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ChatQuestion<'a> {
+    Permission {
+        id: Uuid,
+        label: &'a str,
+    },
+    Agent {
+        id: Uuid,
+        copy: usize,
+        heading: &'a str,
+    },
+}
+
 struct QuestionDelivery<'a> {
-    storage: &'a dyn Storage,
+    state: &'a AppState,
     chat: PendingChannelOrigin,
-    id: Uuid,
-    label: &'a str,
+    question: ChatQuestion<'a>,
+}
+
+impl QuestionDelivery<'_> {
+    async fn expect(&self, digest: [u8; 48], last: bool) -> Result<(), GatewayError> {
+        match self.question {
+            ChatQuestion::Permission { id, .. } => {
+                self.state
+                    .storage
+                    .expect_question_part(id, &self.chat, digest, last)
+                    .await?;
+                Ok(())
+            }
+            ChatQuestion::Agent { id, copy, .. } => {
+                crate::agent_questions::chats::sending(self.state, id, copy, digest, last).await
+            }
+        }
+    }
+
+    async fn confirm(&self, digest: [u8; 48], message: i64) -> Result<(), GatewayError> {
+        match self.question {
+            ChatQuestion::Permission { .. } => {
+                self.state
+                    .storage
+                    .confirm_question_part(&self.chat, digest, message)
+                    .await?;
+                Ok(())
+            }
+            ChatQuestion::Agent { id, copy, .. } => {
+                crate::agent_questions::chats::received(self.state, id, copy, digest, message).await
+            }
+        }
+    }
 }
 
 pub struct TelegramClient {
@@ -359,18 +403,16 @@ impl TelegramClient {
 
     pub(crate) async fn send_question(
         &self,
-        storage: &dyn Storage,
+        state: &AppState,
         account: &str,
         chat_id: &str,
         content: &str,
-        id: Uuid,
-        label: &str,
+        question: ChatQuestion<'_>,
     ) -> Result<Vec<i64>, TelegramError> {
         let delivery = QuestionDelivery {
-            storage,
+            state,
             chat: telegram_chat(account, chat_id),
-            id,
-            label,
+            question,
         };
         self.send_for_bot(account, chat_id, content, Some(delivery))
             .await
@@ -452,7 +494,10 @@ impl TelegramClient {
         let mut message_ids = Vec::new();
         // Number continuations so even repeated text has a distinct receipt.
         let heading = |part: usize| match &question {
-            Some(q) if part > 1 => format!("Part {part} · #{}\n", q.label),
+            Some(q) if part > 1 => match q.question {
+                ChatQuestion::Permission { label, .. } => format!("Part {part} · #{label}\n"),
+                ChatQuestion::Agent { heading, .. } => format!("Part {part} · {heading}\n"),
+            },
             _ => String::new(),
         };
         let parts = split_parts(content, |part| heading(part).encode_utf16().count());
@@ -463,7 +508,7 @@ impl TelegramClient {
                 text: &text,
                 entities: Vec::new(),
             };
-            if let Some(q) = &question {
+            if question.is_some() {
                 // Only questions start with bold text. Ordinary
                 // agent text can repeat the exact words of a question.
                 request.entities.push(MessageEntity {
@@ -476,19 +521,6 @@ impl TelegramClient {
                         .encode_utf16()
                         .count(),
                 });
-                q.storage
-                    .expect_question_part(
-                        q.id,
-                        &q.chat,
-                        part_digest(&text),
-                        confirmed_parts + 1 == parts.len(),
-                    )
-                    .await
-                    .map_err(|error| TelegramError {
-                        words: format!("Could not record the outgoing question: {error}"),
-                        unanswered: false,
-                        confirmed_parts,
-                    })?;
             }
             let sent = match self.token.check(token).await {
                 Err(error) => Err(error.into()),
@@ -502,7 +534,18 @@ impl TelegramClient {
                         confirmed_parts,
                     });
                 }
-                Ok(()) => self.answered(token, "sendMessage", Some(&request)).await,
+                Ok(()) => {
+                    if let Some(q) = &question {
+                        q.expect(part_digest(&text), confirmed_parts + 1 == parts.len())
+                            .await
+                            .map_err(|error| TelegramError {
+                                words: format!("Could not send the question: {error}"),
+                                unanswered: false,
+                                confirmed_parts,
+                            })?;
+                    }
+                    self.answered(token, "sendMessage", Some(&request)).await
+                }
             };
             match sent {
                 Ok(response) => {
@@ -558,8 +601,7 @@ impl TelegramClient {
                     };
                     message_ids.push(message_id);
                     if let Some(q) = &question {
-                        q.storage
-                            .confirm_question_part(&q.chat, part_digest(&text), message_id)
+                        q.confirm(part_digest(&text), message_id)
                             .await
                             .map_err(|error| TelegramError {
                                 words: format!("Could not record Telegram’s receipt: {error}"),
@@ -1028,13 +1070,13 @@ async fn ingest_updates(
                     .any(|entity| entity.kind == "bold" && entity.offset == 0)
             })
         {
+            let chat = telegram_chat(bot_id, &message.chat.id.to_string());
+            let digest = part_digest(body);
             state
                 .storage
-                .confirm_question_part(
-                    &telegram_chat(bot_id, &message.chat.id.to_string()),
-                    part_digest(body),
-                    original.message_id,
-                )
+                .confirm_question_part(&chat, digest, original.message_id)
+                .await?;
+            crate::agent_questions::chats::recover(state, &chat, digest, original.message_id)
                 .await?;
         }
         messages.push(NewChannelInboundMessage {
@@ -2771,6 +2813,216 @@ mod tests {
             assert!(queued[0].content.contains("Is Bath close enough?"));
             assert!(queued[0].content.contains("Bath will do"));
             assert_eq!(queued[0].delivery_targets.len(), 1);
+        }
+    }
+
+    async fn ask_in_telegram(state: &AppState, turn: Uuid, text: String) {
+        use swage_storage::agent_questions::Edit;
+        let ask = Edit::Ask {
+            wording: swage_protocol::client::agent_question::QuestionWording {
+                question: text,
+                suggestions: vec![],
+                multiple: false,
+            },
+            wait: true,
+        };
+        crate::agent_questions::ask(state, turn, None, vec![ask])
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_native_reply_can_supply_a_lost_receipt_only_for_the_part_it_names() {
+        use swage_storage::agent_questions::Scope;
+        for complete in [true, false] {
+            let (gateway, client, telegram) = linked_questions().await;
+            let state = &gateway.state;
+            telegram.lose_answer.store(true, Ordering::SeqCst);
+            let words = if complete {
+                "Where next?".into()
+            } else {
+                "Long question ".repeat(600)
+            };
+            let turn = crate::question::fixture::running(&gateway, false)
+                .await
+                .turn_id;
+            ask_in_telegram(state, turn, words).await;
+            assert!(
+                gateway
+                    .comes_to(|| async {
+                        !state
+                            .storage
+                            .list_delivery_records()
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    })
+                    .await
+            );
+            telegram.lose_answer.store(false, Ordering::SeqCst);
+            assert_eq!(telegram.sent.lock().unwrap().len(), 1);
+            let first = telegram.sent.lock().unwrap()[0].clone();
+            state
+                .storage
+                .update_turn_state(turn, TurnState::Interrupted)
+                .await
+                .unwrap();
+            crate::agent_questions::restore(state).await.unwrap();
+            state
+                .occupy_session(gateway.session_id, Default::default())
+                .await;
+            let reply = |id: i64, text: &str| {
+                serde_json::from_value(json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id, "chat": {"id": 777, "type": "private"},
+                    "reply_to_message": {"message_id": 2, "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 12345}, "text": first.text, "entities": first.entities},
+                    "text": text
+                }
+            })).unwrap()
+            };
+            // The same update twice, then another message to the same copy.
+            for update in [
+                reply(11, "Bristol"),
+                reply(11, "Bristol"),
+                reply(12, "London"),
+            ] {
+                Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                    .await
+                    .unwrap();
+            }
+            let queued = state
+                .storage
+                .list_queued_turn_inputs(gateway.session_id)
+                .await
+                .unwrap();
+            let row = state
+                .storage
+                .agent_questions(Scope::Turn(turn))
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(row.open(), !complete);
+            if complete {
+                assert_eq!(queued.len(), 1);
+                assert!(queued[0].content.contains("Where next?"));
+                assert!(queued[0].content.contains("Bristol"));
+            } else {
+                assert!(queued.is_empty());
+            }
+            assert!(
+                state
+                    .storage
+                    .list_pending_channel_messages()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let ordinary = serde_json::from_value(json!({
+                "update_id": 13, "message": { "message_id": 13,
+                    "chat": {"id": 777, "type": "private"},
+                    "text": "#quarter-end prepare the report" }
+            }))
+            .unwrap();
+            Box::pin(ingest_updates(state, &client, "12345", vec![ordinary]))
+                .await
+                .unwrap();
+            let after = state
+                .storage
+                .list_queued_turn_inputs(gateway.session_id)
+                .await
+                .unwrap();
+            assert_eq!(after.len(), queued.len() + 1);
+            assert_eq!(
+                after.last().unwrap().content,
+                "#quarter-end prepare the report"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_stops_between_parts_and_before_another_chat() {
+        use crate::agent_questions::tests::{change_destinations, scheduled_run};
+        use swage_storage::agent_questions::{Change, Edit};
+        for reason in ["unlink", "schedule", "withdraw", "stop"] {
+            let (mut gateway, _, telegram) = linked_questions().await;
+            let targets = ["777", "888"].map(|chat| DeliveryTarget::Channel {
+                integration: ExternalChannelIntegration::Telegram,
+                account: "12345".into(),
+                conversation: chat.into(),
+            });
+            let policy = swage_storage::SessionPolicy::Continuation {
+                session_id: gateway.session_id,
+            };
+            let (schedule, run) = scheduled_run(&mut gateway, policy, &targets).await;
+            let turn = run.turn_id;
+            let state = &gateway.state;
+            state
+                .storage
+                .upsert_channel_link(swage_storage::NewChannelLink {
+                    integration: "telegram".into(),
+                    account: "12345".into(),
+                    conversation: "888".into(),
+                    topic_id: state.topic_store.general_scope().await.unwrap().id,
+                    agent_id: gateway.agent_id.clone(),
+                    session_id: Some(gateway.session_id),
+                    home_target: None,
+                })
+                .await
+                .unwrap();
+            telegram.hold_receipt.store(true, Ordering::SeqCst);
+            ask_in_telegram(state, turn, "Where next? ".repeat(900)).await;
+            tokio::time::timeout(Duration::from_secs(5), telegram.polling.notified())
+                .await
+                .unwrap();
+            match reason {
+                "schedule" => {
+                    change_destinations(&gateway, schedule, &[DeliveryTarget::LocalStorage]).await
+                }
+                "unlink" => {
+                    for chat in ["777", "888"] {
+                        assert!(
+                            state
+                                .storage
+                                .delete_channel_link("telegram", "12345", chat)
+                                .await
+                                .unwrap()
+                        );
+                    }
+                }
+                "withdraw" => {
+                    state
+                        .storage
+                        .change_agent_questions(Change::Edit {
+                            turn,
+                            hold: false,
+                            minutes: None,
+                            route: Default::default(),
+                            edits: vec![Edit::Withdraw { number: 1 }],
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                _ => {
+                    state
+                        .storage
+                        .update_turn_state(turn, TurnState::Cancelled)
+                        .await
+                        .unwrap();
+                }
+            }
+            telegram.resume.notify_one();
+            state.drain_sends().await;
+            let sent = telegram.sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "{reason}");
+            assert_eq!(sent[0].chat_id, "777");
+            assert_eq!(
+                state.storage.list_delivery_records().await.unwrap()[0].status,
+                "uncertain"
+            );
         }
     }
 

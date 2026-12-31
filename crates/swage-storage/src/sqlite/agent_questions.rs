@@ -35,11 +35,16 @@ fn recorded(conn: &Connection, call: Uuid) -> rusqlite::Result<bool> {
 }
 
 fn read(conn: &Connection, scope: Scope, now: DateTime<Utc>) -> rusqlite::Result<Vec<Record>> {
-    let (condition, id) = match scope {
+    let (condition, id) = match &scope {
+        Scope::Chat(chat) => (
+            "EXISTS (SELECT 1 FROM json_each(q.record, '$.chats') c
+                     WHERE json_extract(c.value, '$.chat') = ?1)",
+            Some(serde_json::to_string(chat).map_err(invalid)?),
+        ),
         Scope::Open => ("q.open", None),
-        Scope::Thread(id) => ("t.thread_id = ?1", Some(id)),
-        Scope::Turn(id) => ("q.turn_id = ?1", Some(id)),
-        Scope::One(id) => ("q.id = ?1", Some(id)),
+        Scope::Thread(id) => ("t.thread_id = ?1", Some(id.to_string())),
+        Scope::Turn(id) => ("q.turn_id = ?1", Some(id.to_string())),
+        Scope::One(id) => ("q.id = ?1", Some(id.to_string())),
         Scope::PendingDelivery => ("q.due", None),
     };
     let mut statement = conn.prepare_cached(&format!(
@@ -47,19 +52,16 @@ fn read(conn: &Connection, scope: Scope, now: DateTime<Utc>) -> rusqlite::Result
          WHERE {condition} ORDER BY q.rowid"
     ))?;
     let mut rows = statement
-        .query_map(
-            rusqlite::params_from_iter(id.map(|v| v.to_string())),
-            |row| {
-                let mut record: Record =
-                    serde_json::from_str(&row.get::<_, String>(0)?).map_err(invalid)?;
-                let state: crate::TurnState = row.get::<_, String>(1)?.parse().map_err(invalid)?;
-                let mut changed = record.refresh(&state, now);
-                if matches!(scope, Scope::PendingDelivery) && state.is_terminal() {
-                    changed |= record.account_for_taken(|call| recorded(conn, call))?;
-                }
-                Ok((changed, record))
-            },
-        )?
+        .query_map(rusqlite::params_from_iter(id), |row| {
+            let mut record: Record =
+                serde_json::from_str(&row.get::<_, String>(0)?).map_err(invalid)?;
+            let state: crate::TurnState = row.get::<_, String>(1)?.parse().map_err(invalid)?;
+            let mut changed = record.refresh(&state, now);
+            if matches!(scope, Scope::PendingDelivery) && state.is_terminal() {
+                changed |= record.account_for_taken(|call| recorded(conn, call))?;
+            }
+            Ok((changed, record))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (changed, row) in &rows {
         if *changed {
@@ -122,8 +124,15 @@ impl AgentQuestionStore for SqliteStorage {
             let now = Utc::now();
             let rows = read(&tx, Scope::Thread(owner.thread_id), now)?;
             change.mask(|s| self.mask(s));
+            let source = match &change {
+                Change::Respond { source, .. } => source.clone(),
+                _ => None,
+            };
             let result = owner.apply(&rows, change, now);
             if let Ok(changed) = &result {
+                if let Some(source) = source {
+                    super::channel_queue::consume_answer(&tx, &source.chat, source.inbox_id)?;
+                }
                 for row in changed {
                     save(&tx, row)?;
                 }

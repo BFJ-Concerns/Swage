@@ -33,7 +33,35 @@ pub struct Record {
     /// Unsent notifications. Their ids are also the idempotency keys when
     /// queueing work. A timeout and a later answer are separate arrivals.
     pub arrivals: Vec<Notice>,
+    pub route: QuestionRoute,
     pub chats: Vec<ChatCopy>,
+}
+
+/// A run may be pruned while its question is still waiting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRoute {
+    pub schedules: Vec<crate::ResumedScheduleRouting>,
+    pub links: Vec<QuestionLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionLink {
+    pub chat: crate::model::PendingChannelOrigin,
+    pub session_id: Option<Uuid>,
+    pub linked_at: DateTime<Utc>,
+    pub topic_id: Uuid,
+    pub agent_id: String,
+}
+
+impl QuestionLink {
+    pub fn matches(&self, link: &crate::model::ChannelLink) -> bool {
+        self.linked_at == link.linked_at
+            && match self.session_id {
+                Some(id) => link.session_id == Some(id),
+                // A link can open its conversation on the first inbound message.
+                None => self.topic_id == link.topic_id && self.agent_id == link.agent_id,
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +70,15 @@ pub struct ChatCopy {
     pub revision: u32,
     pub delivered_at: Option<DateTime<Utc>>,
     pub message_ids: Vec<i64>,
+    /// A send may have reached Telegram before the gateway stopped.
+    pub pending: Option<PendingPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPart {
+    pub digest: Vec<u8>,
+    pub last: bool,
+    pub started_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,15 +118,28 @@ pub enum Change {
         /// Whether the call stays for the answers it waits for.
         hold: bool,
         edits: Vec<Edit>,
+        route: QuestionRoute,
         minutes: Option<u32>,
     },
     Respond {
         id: Uuid,
         response: RespondToQuestion,
+        source: Option<crate::model::ChatAnswerSource>,
     },
     Chat {
         id: Uuid,
         copy: ChatCopy,
+    },
+    Sending {
+        id: Uuid,
+        copy: usize,
+        part: PendingPart,
+    },
+    Received {
+        id: Uuid,
+        copy: usize,
+        /// A native reply can supply a lost receipt for the pending part.
+        receipt: Option<(Vec<u8>, i64)>,
     },
     /// Reserve the optional questions to be returned at the end of work.
     Review {
@@ -125,13 +175,14 @@ pub enum ChangedIn {
     TurnOf(Uuid),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Scope {
     Open,
     Thread(Uuid),
     Turn(Uuid),
     One(Uuid),
     PendingDelivery,
+    Chat(crate::model::PendingChannelOrigin),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +440,7 @@ impl AskingTurn {
             Change::Edit {
                 hold,
                 edits,
+                route,
                 minutes,
                 ..
             } => {
@@ -400,16 +452,17 @@ impl AskingTurn {
                 }
                 let mut next_number = self.next_number;
                 for (at, edit) in edits.into_iter().enumerate() {
-                    let row = self
+                    let mut row = self
                         .edited(rows, &changed, edit, next_number, hold, minutes, now)
                         .map_err(|fault| Refused::Edit { at, fault })?;
                     if row.number == next_number {
+                        row.route.clone_from(&route);
                         next_number += 1;
                     }
                     changed.push(row);
                 }
             }
-            Change::Respond { id, response } => {
+            Change::Respond { id, response, .. } => {
                 let mut row = open(id)?;
                 row.respond(response, now)?;
                 row.refresh(&self.state, now);
@@ -452,17 +505,45 @@ impl AskingTurn {
             }
             Change::Chat { id, copy } => {
                 let mut row = open(id)?;
-                if copy.delivered_at.is_none() && row.view.revision != copy.revision {
+                if row.view.revision != copy.revision {
                     return Err(Refused::UnknownVersion);
                 }
-                // A change that keeps the wording sends it again, and a reply
-                // to the earlier message still names this question.
-                row.chats.retain(|prior| {
-                    prior.delivered_at.is_some()
-                        || prior.chat != copy.chat
-                        || prior.revision != copy.revision
-                });
+                // Never reuse a place, even for two sends of the same wording.
                 row.chats.push(copy);
+                changed.push(row);
+            }
+            Change::Sending { id, copy, part } => {
+                let mut row = open(id)?;
+                let chat = row.chats.get_mut(copy).ok_or(Refused::Invalid)?;
+                if chat.revision != row.view.revision
+                    || chat.pending.is_some()
+                    || chat.delivered_at.is_some()
+                {
+                    return Err(Refused::Invalid);
+                }
+                chat.pending = Some(part);
+                changed.push(row);
+            }
+            Change::Received { id, copy, receipt } => {
+                // Even after closure, a late reply must be recognised.
+                let mut row = find(id).cloned().ok_or(Refused::Closed)?;
+                let chat = row.chats.get_mut(copy).ok_or(Refused::Invalid)?;
+                if let Some((digest, message)) = receipt {
+                    if chat.message_ids.contains(&message) {
+                        return Ok(Vec::new());
+                    }
+                    let part = chat
+                        .pending
+                        .take()
+                        .filter(|p| p.digest == digest)
+                        .ok_or(Refused::Invalid)?;
+                    chat.message_ids.push(message);
+                    if part.last {
+                        chat.delivered_at = Some(part.started_at);
+                    }
+                } else {
+                    chat.delivered_at = Some(now);
+                }
                 changed.push(row);
             }
             Change::Queued { id, notice } => {
@@ -527,6 +608,7 @@ impl AskingTurn {
                     },
                     number: next_number,
                     earlier: Vec::new(),
+                    route: QuestionRoute::default(),
                     chats: Vec::new(),
                     paused_ms: None,
                     held: false,
@@ -591,6 +673,8 @@ impl Change {
             | Self::Release { turn } => ChangedIn::Turn(*turn),
             Self::Respond { id, .. }
             | Self::Chat { id, .. }
+            | Self::Sending { id, .. }
+            | Self::Received { id, .. }
             | Self::Queued { id, .. }
             | Self::Taken { id, .. } => ChangedIn::TurnOf(*id),
         }

@@ -27,7 +27,9 @@ use swage_storage::{
 };
 
 use crate::state::AppState;
+use crate::telegram::ChatQuestion;
 use crate::thread_selection::resolve_thread_for_session;
+use swage_storage::agent_questions::QuestionLink;
 
 mod pending;
 pub(crate) mod reply;
@@ -619,7 +621,9 @@ async fn answer_question(
     Ok(Some(taken))
 }
 
-fn channel_origin(pending: &PendingChannelOrigin) -> Result<ChannelOrigin, GatewayError> {
+pub(crate) fn channel_origin(
+    pending: &PendingChannelOrigin,
+) -> Result<ChannelOrigin, GatewayError> {
     let integration = pending
         .integration
         .parse::<ExternalChannelIntegration>()
@@ -777,11 +781,42 @@ async fn linked_session_of(
         .and_then(|link| link.session_id))
 }
 
+pub(crate) async fn still_linked(
+    state: &AppState,
+    link: &QuestionLink,
+) -> Result<bool, GatewayError> {
+    let chat = &link.chat;
+    let Some(live) = state
+        .storage
+        .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if !link.matches(&live) {
+        return Ok(false);
+    }
+    // An unused link can acquire its own conversation on first contact.
+    // A different conversation in the same topic is still a new audience.
+    if link.session_id.is_none()
+        && let Some(session) = live.session_id
+    {
+        return Ok(state
+            .storage
+            .find_session_by_channel_origin(&chat.integration, &chat.account, &chat.conversation)
+            .await?
+            .is_some_and(|opened| opened.id == session));
+    }
+    Ok(true)
+}
+
 /// Where the reply to a queued input goes.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyTargets {
     /// What is sent whatever came of the turn.
     pub(crate) replied: Vec<DeliveryTarget>,
+    /// Keep these checks with prepared deliveries through shutdown.
+    pub(crate) required_links: Vec<(DeliveryTarget, QuestionLink)>,
     /// Where the schedules behind the input send their output, which only a
     /// written reply is. Paired with the schedule id so mid-send or
     /// across-restart withdrawals are checked before sending.
@@ -798,7 +833,11 @@ pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSour
     matches!(
         input.origin,
         swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
-    )
+    ) || input
+        .queue
+        .as_ref()
+        .and_then(|queue| queue.turn_options.as_ref())
+        .is_some_and(|options| options.continues_work())
 }
 
 /// Where the reply to `input`, answered by a turn of `conversation`, goes now.
@@ -812,10 +851,16 @@ pub(crate) async fn reply_targets(
     input: swage_storage::turn_input_account::QueuedInputSource,
 ) -> Result<ReplyTargets, GatewayError> {
     let goes_on = goes_on(&input);
-    let (schedules, schedule_routing) = input
+    let (schedules, schedule_routing, question_links) = input
         .queue
         .and_then(|queue| queue.turn_options)
-        .map(|options| (options.resume_schedules, options.resume_schedule_routing))
+        .map(|options| {
+            (
+                options.resume_schedules,
+                options.resume_schedule_routing,
+                options.question_links,
+            )
+        })
         .unwrap_or_default();
     let mut targets = resolve_chats(
         state,
@@ -880,6 +925,24 @@ pub(crate) async fn reply_targets(
                 targets.withheld_output.push(note);
             }
         }
+    }
+    if let Some(links) = question_links {
+        for link in links {
+            if still_linked(state, &link).await? {
+                targets
+                    .required_links
+                    .push((channel_origin(&link.chat)?.home_target(), link));
+            }
+        }
+        let entitled = |target: &DeliveryTarget| {
+            !matches!(target, DeliveryTarget::Channel { .. })
+                || targets
+                    .required_links
+                    .iter()
+                    .any(|(chat, _)| chat == target)
+        };
+        targets.replied.retain(entitled);
+        targets.output.retain(|(_, target)| entitled(target));
     }
     Ok(targets)
 }
@@ -970,6 +1033,7 @@ async fn resolve_chats(
     }
     Ok(ReplyTargets {
         replied: targets,
+        required_links: Vec::new(),
         output: Vec::new(),
         withheld_output: Vec::new(),
         unresolved,
@@ -1187,7 +1251,7 @@ pub(crate) async fn deliver_question_to_chat(
     attribution: DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-    question: Option<(Uuid, &str)>,
+    question: Option<ChatQuestion<'_>>,
 ) -> QuestionChatDelivery {
     let deliveries = send_to_targets(
         state,
@@ -1231,7 +1295,7 @@ async fn send_to_targets(
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
-    question: Option<(Uuid, &str)>,
+    question: Option<ChatQuestion<'_>>,
 ) -> Deliveries {
     send_attempts(
         state,
@@ -1256,7 +1320,7 @@ struct Attempt<'a> {
     attribution: DeliveryAttribution,
     target: &'a DeliveryTarget,
     content: &'a str,
-    question: Option<(Uuid, &'a str)>,
+    question: Option<ChatQuestion<'a>>,
     pending: Option<&'a ChatDelivery>,
     allow_during_shutdown: bool,
 }
@@ -1273,6 +1337,21 @@ async fn schedule_target_still_configured(
         Ok(live) => live.contains(target),
         Err(_) => false,
     }
+}
+
+async fn still_entitled(state: &AppState, item: &ChatDelivery, target: &DeliveryTarget) -> bool {
+    if let Some(id) = item.schedule_id
+        && !schedule_target_still_configured(state, id, target).await
+    {
+        return false;
+    }
+    if let Some(link) = &item.required_link {
+        return still_linked(state, link).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not check the link for a question's reply");
+            false
+        });
+    }
+    true
 }
 
 async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveries {
@@ -1313,8 +1392,11 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         let resumed_schedule_id = pending
             .filter(|item| !item.sending)
             .and_then(|item| item.schedule_id);
-        let withdrawn = if let Some(schedule_id) = resumed_schedule_id {
-            !schedule_target_still_configured(state, schedule_id, target).await
+        let checked = pending.filter(|item| {
+            !item.sending && (item.schedule_id.is_some() || item.required_link.is_some())
+        });
+        let withdrawn = if let Some(item) = checked {
+            !still_entitled(state, item, target).await
         } else {
             false
         };
@@ -1344,22 +1426,14 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             })
         } else if withdrawn {
             Ok(DeliveryOutcome::Withdrawn)
-        } else if let Some(schedule_id) = resumed_schedule_id
+        } else if let Some(item) = checked
             && let DeliveryTarget::Channel {
                 integration: ExternalChannelIntegration::Telegram,
                 account,
                 conversation,
             } = target
         {
-            send_resumed_schedule_telegram(
-                state,
-                schedule_id,
-                target,
-                account,
-                conversation,
-                content,
-            )
-            .await
+            send_resumed_telegram(state, item, target, account, conversation, content).await
         } else {
             send_to_target(
                 state,
@@ -1400,8 +1474,12 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 ("not_sent", Some(why.to_owned()))
             }
             Ok(DeliveryOutcome::Withdrawn) => {
-                let error =
-                    GatewayError::DeliveryFailed(WITHDRAWN_SCHEDULE_DESTINATION_REASON.into());
+                let reason = if pending.is_some_and(|item| item.required_link.is_some()) {
+                    "This chat is no longer linked or no longer receives this report."
+                } else {
+                    WITHDRAWN_SCHEDULE_DESTINATION_REASON
+                };
+                let error = GatewayError::DeliveryFailed(reason.into());
                 deliveries.failed.push(target.clone());
                 let error_text = reason_words(&error);
                 deliveries.error.get_or_insert(error);
@@ -1639,7 +1717,7 @@ async fn send_to_target(
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-    question: Option<(Uuid, &str)>,
+    question: Option<ChatQuestion<'_>>,
     verify_schedule: Option<Uuid>,
     continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
@@ -1718,16 +1796,9 @@ async fn send_to_target(
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
-            let sent = if let Some((id, label)) = question {
+            let sent = if let Some(question) = question {
                 telegram
-                    .send_question(
-                        state.storage.as_ref(),
-                        account,
-                        conversation,
-                        &text,
-                        id,
-                        label,
-                    )
+                    .send_question(state, account, conversation, &text, question)
                     .await
                     .map(Some)
             } else {
@@ -1848,12 +1919,11 @@ async fn send_to_target(
     }
 }
 
-/// Send a resumed scheduled report to a Telegram chat one part at a time,
-/// re-checking shutdown, newly registered secrets, and live schedule
-/// membership before every part.
-async fn send_resumed_schedule_telegram(
+/// Re-check the link, schedule, shutdown and newly registered secrets
+/// before each part of a resumed reply.
+async fn send_resumed_telegram(
     state: &AppState,
-    schedule_id: Uuid,
+    item: &ChatDelivery,
     target: &DeliveryTarget,
     account: &str,
     conversation: &str,
@@ -1886,21 +1956,6 @@ async fn send_resumed_schedule_telegram(
                 unanswered: false,
                 confirmed_parts,
             });
-        }
-        if confirmed_parts > 0 {
-            let still_configured = match crate::schedule::output_targets(state, schedule_id).await {
-                Ok(live) => live.contains(target),
-                Err(_) => false,
-            };
-            if !still_configured {
-                return Err(DeliveryFailure {
-                    error: GatewayError::DeliveryFailed(format!(
-                        "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
-                    )),
-                    unanswered: false,
-                    confirmed_parts,
-                });
-            }
         }
         let secrets = state.storage.registered_secret_values().current();
         if checked_secrets
@@ -1958,13 +2013,13 @@ async fn send_resumed_schedule_telegram(
                 });
             }
         };
-        if !schedule_target_still_configured(state, schedule_id, target).await {
+        if !still_entitled(state, item, target).await {
             if confirmed_parts == 0 {
                 return Ok(DeliveryOutcome::Withdrawn);
             }
             return Err(DeliveryFailure {
                 error: GatewayError::DeliveryFailed(format!(
-                    "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
+                    "Telegram confirmed the reply up to part {confirmed_parts}. This chat was unlinked or removed from the schedule before the rest was sent."
                 )),
                 unanswered: false,
                 confirmed_parts,

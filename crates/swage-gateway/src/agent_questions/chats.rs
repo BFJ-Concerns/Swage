@@ -3,21 +3,22 @@
 
 use crate::{
     channel_gateway::{
-        ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, deliver_question_to_chat,
-        origin_of_link,
+        ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, channel_origin,
+        deliver_question_to_chat, origin_of_link,
     },
     question::in_words,
     resumption::schedule_routing_of_turn,
     schedule,
     state::AppState,
+    telegram::ChatQuestion,
 };
 use chrono::Utc;
 use swage_core::GatewayError;
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, RespondToQuestion};
 use swage_storage::{
     PendingChannelOrigin,
-    agent_questions::{Change, ChatCopy, Scope},
-    model::ChannelInboundMessage,
+    agent_questions::{Change, ChatCopy, QuestionLink, QuestionRoute, Record, Scope},
+    model::{ChannelInboundMessage, ChatAnswerSource},
 };
 use uuid::Uuid;
 
@@ -55,54 +56,83 @@ fn message(view: &AgentQuestion) -> String {
     lines.join("\n")
 }
 
-pub(super) fn tell_of(state: &AppState, view: &AgentQuestion) {
-    let state = state.clone();
-    let view = view.clone();
-    tokio::spawn(async move {
-        if let Err(error) = tell(&state, &view).await {
-            tracing::warn!(%error, question = %view.id, "could not send question to linked chats");
+pub(super) fn tell_of(state: &AppState, row: &Record) {
+    let gateway = state.clone();
+    let row = row.clone();
+    state.sends.spawn(async move {
+        if let Err(error) = tell(&gateway, &row).await {
+            tracing::warn!(%error, question = %row.view.id, "could not send question to linked chats");
         }
     });
 }
 
-/// A scheduled turn can ask outside its own conversation, but only in a
-/// linked chat the run began for and the schedule still names. A withdrawn
-/// destination must not turn into permission to use the conversation's chats.
-async fn chats_for(
+/// Capture both sides of a reporting link. The conversation a chat talks to
+/// need not be the one the schedule runs in.
+pub(super) async fn route(
     state: &AppState,
-    view: &AgentQuestion,
-) -> Result<Vec<ChannelOrigin>, GatewayError> {
-    let links = state.storage.list_channel_links().await?;
-    if links.is_empty() {
-        return Ok(Vec::new());
-    }
-    let runs = schedule_routing_of_turn(state, view.turn_id).await?;
-    if runs.is_empty() {
-        return links
-            .into_iter()
-            .filter(|link| link.session_id == Some(view.session_id))
-            .map(|link| origin_of_link(&link))
-            .collect();
-    }
-    let mut targets = Vec::new();
-    for run in runs {
-        if let Some(routing) = run.delivery_routing {
-            let live = schedule::output_targets(state, run.schedule_id).await?;
-            targets.extend(
-                schedule::routing_targets(&routing)?
-                    .into_iter()
-                    .filter(|target| live.contains(target)),
-            );
-        }
-    }
-    let mut chats = Vec::new();
-    for link in links {
+    session: Uuid,
+    turn: Uuid,
+) -> Result<QuestionRoute, GatewayError> {
+    let schedules = schedule_routing_of_turn(state, turn).await?;
+    let mut links = Vec::new();
+    for link in state.storage.list_channel_links().await? {
         let chat = origin_of_link(&link)?;
-        if targets.contains(&chat.home_target()) {
-            chats.push(chat);
+        if schedules.is_empty() {
+            if link.session_id != Some(session) {
+                continue;
+            }
+        } else if !reports_to(state, &schedules, &chat).await? {
+            continue;
+        }
+        links.push(QuestionLink {
+            chat: address(&chat),
+            session_id: link.session_id,
+            linked_at: link.linked_at,
+            topic_id: link.topic_id,
+            agent_id: link.agent_id,
+        });
+    }
+    Ok(QuestionRoute { schedules, links })
+}
+
+async fn reports_to(
+    state: &AppState,
+    schedules: &[swage_storage::ResumedScheduleRouting],
+    chat: &ChannelOrigin,
+) -> Result<bool, GatewayError> {
+    let target = chat.home_target();
+    for run in schedules {
+        if let Some(routing) = &run.delivery_routing
+            && schedule::routing_targets(routing)?.contains(&target)
+            && schedule::output_targets(state, run.schedule_id)
+                .await?
+                .contains(&target)
+        {
+            return Ok(true);
         }
     }
-    Ok(chats)
+    Ok(false)
+}
+
+async fn entitled(
+    state: &AppState,
+    row: &Record,
+    chat: &PendingChannelOrigin,
+) -> Result<bool, GatewayError> {
+    let Some(link) = row.route.links.iter().find(|link| &link.chat == chat) else {
+        return Ok(false);
+    };
+    if !row.route.schedules.is_empty()
+        && !reports_to(state, &row.route.schedules, &channel_origin(chat)?).await?
+    {
+        return Ok(false);
+    }
+    Ok(crate::channel_gateway::still_linked(state, link).await?
+        && !state
+            .turn_ownership
+            .session(row.view.session_id)
+            .is_stopping(row.view.turn_id)
+            .await)
 }
 
 fn address(origin: &ChannelOrigin) -> PendingChannelOrigin {
@@ -113,27 +143,43 @@ fn address(origin: &ChannelOrigin) -> PendingChannelOrigin {
     }
 }
 
-async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError> {
-    for chat in chats_for(state, view).await? {
+async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
+    let view = &row.view;
+    for link in &row.route.links {
+        if !entitled(state, row, &link.chat).await? {
+            continue;
+        }
+        let chat = channel_origin(&link.chat)?;
         let target = chat.home_target();
-        let mut copy = ChatCopy {
+        let copy = ChatCopy {
+            pending: None,
             chat: address(&chat),
             revision: view.revision,
             delivered_at: None,
             message_ids: Vec::new(),
         };
         // A bare yes during the send is already ambiguous.
-        if state
+        let Ok(rows) = state
             .storage
-            .change_agent_questions(Change::Chat {
-                id: view.id,
-                copy: copy.clone(),
-            })
+            .change_agent_questions(Change::Chat { id: view.id, copy })
             .await?
-            .is_err()
-        {
+        else {
             return Ok(());
-        }
+        };
+        let copy = rows[0].chats.len() - 1;
+        let label = reference(view.id, view.revision);
+        let prior = rows[0].chats[..copy]
+            .iter()
+            .filter(|c| c.chat == link.chat && c.revision == view.revision)
+            .count();
+        // Distinguish repeated sends of identical wording, even the first
+        // part of a long question, if a native reply supplies the receipt.
+        let heading = if prior == 0 {
+            label.clone()
+        } else {
+            format!("{label} · Copy {}", prior + 1)
+        };
+        let content = format!("{heading}\n{}", message(view));
         let attribution = DeliveryAttribution {
             turn_id: Some(view.turn_id),
             ..Default::default()
@@ -143,20 +189,29 @@ async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError
             view.session_id,
             attribution,
             &target,
-            &message(view),
-            None,
+            &content,
+            Some(ChatQuestion::Agent {
+                id: view.id,
+                copy,
+                heading: &heading,
+            }),
         )
         .await
         {
             QuestionChatDelivery::Delivered {
                 external_message_ids,
             } => {
-                copy.delivered_at = Some(Utc::now());
-                copy.message_ids = external_message_ids;
-                let _still_open = state
-                    .storage
-                    .change_agent_questions(Change::Chat { id: view.id, copy })
-                    .await?;
+                if external_message_ids.is_empty() {
+                    // Telegram confirms each part as it goes.
+                    let _ = state
+                        .storage
+                        .change_agent_questions(Change::Received {
+                            id: view.id,
+                            copy,
+                            receipt: None,
+                        })
+                        .await?;
+                }
             }
             QuestionChatDelivery::Failed(error) => {
                 tracing::warn!(%error, question = %view.id, "question delivery failed")
@@ -165,6 +220,90 @@ async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError
                 tracing::warn!(question = %view.id, "question delivery uncertain")
             }
         }
+    }
+    Ok(())
+}
+
+fn withdrawn() -> GatewayError {
+    GatewayError::DeliveryFailed("The question closed or this chat no longer receives it.".into())
+}
+
+/// The token lookup or the preceding part may have taken time.
+pub(crate) async fn sending(
+    state: &AppState,
+    id: Uuid,
+    copy: usize,
+    digest: [u8; 48],
+    last: bool,
+) -> Result<(), GatewayError> {
+    let part = swage_storage::agent_questions::PendingPart {
+        digest: digest.to_vec(),
+        last,
+        started_at: Utc::now(),
+    };
+    let rows = state
+        .storage
+        .change_agent_questions(Change::Sending { id, copy, part })
+        .await?
+        .map_err(|_| withdrawn())?;
+    let row = &rows[0];
+    if state.shutdown_signal.is_cancelled() || !entitled(state, row, &row.chats[copy].chat).await? {
+        return Err(withdrawn());
+    }
+    Ok(())
+}
+
+pub(crate) async fn received(
+    state: &AppState,
+    id: Uuid,
+    copy: usize,
+    digest: [u8; 48],
+    message: i64,
+) -> Result<(), GatewayError> {
+    state
+        .storage
+        .change_agent_questions(Change::Received {
+            id,
+            copy,
+            receipt: Some((digest.to_vec(), message)),
+        })
+        .await?
+        .map_err(|_| withdrawn())?;
+    Ok(())
+}
+
+/// Only the bot's marked original text, in the same chat, can supply a
+/// missing receipt. A reply to an earlier part never confirms a later one.
+pub(crate) async fn recover(
+    state: &AppState,
+    chat: &PendingChannelOrigin,
+    digest: [u8; 48],
+    message: i64,
+) -> Result<(), GatewayError> {
+    let rows = state
+        .storage
+        .agent_questions(Scope::Chat(chat.clone()))
+        .await?;
+    let mut pending = None;
+    for row in rows {
+        for (copy, sent) in row
+            .chats
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| &c.chat == chat)
+        {
+            if sent.message_ids.contains(&message) {
+                return Ok(());
+            }
+            if sent.pending.as_ref().is_some_and(|p| p.digest == digest)
+                && pending.replace((row.view.id, copy)).is_some()
+            {
+                return Ok(());
+            }
+        }
+    }
+    if let Some((id, copy)) = pending {
+        received(state, id, copy, digest, message).await?;
     }
     Ok(())
 }
@@ -199,14 +338,28 @@ pub(crate) async fn answer(
     let text = text.trim();
     let native = kept.and_then(|m| m.reply_to_message_id);
     let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let named = first.to_ascii_lowercase().starts_with("#q") && first.contains('-');
+    let named = first
+        .to_ascii_lowercase()
+        .strip_prefix("#q")
+        .and_then(|code| code.split_once('-'))
+        .is_some_and(|(id, revision)| {
+            id.len() == 8
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && revision.bytes().all(|b| b.is_ascii_digit())
+                && revision.parse::<u32>().is_ok_and(|v| v > 0)
+        });
     let bare = in_words::read(text).is_some_and(|said| said.is_bare());
     if !named && native.is_none() && !bare {
         return Ok(None);
     }
     let chat = address(origin);
     let mut candidates = Vec::new();
-    let rows = state.storage.agent_questions(Scope::Open).await?;
+    let scope = if named || native.is_some() {
+        Scope::Chat(chat.clone())
+    } else {
+        Scope::Open
+    };
+    let rows = state.storage.agent_questions(scope).await?;
     for row in &rows {
         for copy in row.chats.iter().filter(|copy| copy.chat == chat) {
             if native.is_some_and(|id| !copy.message_ids.contains(&id)) {
@@ -235,7 +388,12 @@ pub(crate) async fn answer(
             "I couldn’t match that to one open question in this chat. Nothing has changed.".into(),
         ));
     };
-    if !chats_for(state, &row.view).await?.contains(origin) {
+    if !row.open() {
+        return Ok(Some(
+            "That question is closed. You can still send a message.".into(),
+        ));
+    }
+    if !entitled(state, row, &chat).await? {
         return Ok(Some(
             "This question is no longer for this chat. Nothing has changed.".into(),
         ));
@@ -270,6 +428,10 @@ pub(crate) async fn answer(
         .change_agent_questions(Change::Respond {
             id: row.view.id,
             response,
+            source: Some(ChatAnswerSource {
+                chat,
+                inbox_id: kept.map(|m| m.id),
+            }),
         })
         .await?
     {

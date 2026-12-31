@@ -705,6 +705,7 @@ pub(crate) async fn settle_inputs(
             None => &mut to_tell.push_mut((ended_on.clone(), Default::default())).1,
         };
         told.unresolved |= targets.unresolved;
+        told.required_links.extend(targets.required_links);
         for target in targets.replied {
             crate::channel_gateway::push_unique_target(&mut told.replied, target);
         }

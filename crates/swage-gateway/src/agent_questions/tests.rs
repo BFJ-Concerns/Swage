@@ -257,7 +257,7 @@ fn reports_to(targets: &[DeliveryTarget]) -> serde_json::Value {
     serde_json::json!({ "deliver_to_origin": false, "explicit_targets": targets })
 }
 
-async fn scheduled_run(
+pub(crate) async fn scheduled_run(
     gateway: &mut Fixture,
     policy: SessionPolicy,
     targets: &[DeliveryTarget],
@@ -407,7 +407,11 @@ async fn link(gateway: &Fixture, chat: &str, session_id: Uuid) -> DeliveryTarget
         .home_target()
 }
 
-async fn change_destinations(gateway: &Fixture, schedule: Uuid, targets: &[DeliveryTarget]) {
+pub(crate) async fn change_destinations(
+    gateway: &Fixture,
+    schedule: Uuid,
+    targets: &[DeliveryTarget],
+) {
     gateway
         .state
         .storage
@@ -420,6 +424,100 @@ async fn change_destinations(gateway: &Fixture, schedule: Uuid, targets: &[Deliv
         )
         .await
         .unwrap();
+}
+
+async fn prune_run(gateway: &Fixture, turn: Uuid) {
+    // The run can drop out of history while the question still waits.
+    let fired = gateway
+        .state
+        .storage
+        .schedule_runs_of_turn(turn)
+        .await
+        .unwrap()
+        .remove(0);
+    gateway
+        .state
+        .storage
+        .update_schedule_run(
+            fired.id,
+            ScheduleRunUpdate {
+                state: Some(swage_storage::ScheduleRunState::CompletedEmpty),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .prune_schedule_runs(
+                chrono::Utc::now() + chrono::Duration::days(1),
+                std::time::Duration::ZERO,
+                0
+            )
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_found_at_startup_still_uses_the_pruned_runs_reporting_link() {
+    use crate::channel_gateway::reply_targets;
+    use swage_storage::TopicStore;
+    let mut gateway = started().await;
+    let reporting_session = gateway.session_id;
+    let reports = link(&gateway, "reports", reporting_session).await;
+    let policy = SessionPolicy::Fresh {
+        topic_id: Some(gateway.storage.general_scope().await.unwrap().id),
+        agent_id: gateway.agent_id.clone(),
+    };
+    let (schedule, run) = scheduled_run(&mut gateway, policy, std::slice::from_ref(&reports)).await;
+    let state = &gateway.state;
+    ask(&gateway, &run, vec![question(true)]).await;
+    state.drain_sends().await;
+    state
+        .storage
+        .update_turn_state(run.turn_id, TurnState::Completed)
+        .await
+        .unwrap();
+    prune_run(&gateway, run.turn_id).await;
+    state
+        .occupy_session(run.session_id, Default::default())
+        .await;
+    // Move the saved deadline into the past, as if the gateway were down
+    // when the minute elapsed.
+    gateway
+        .storage
+        .with_conn(|db| {
+            db.execute(
+                "UPDATE agent_questions SET record=json_set(record, '$.view.deadline', ?1)",
+                [(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339()],
+            )
+        })
+        .await
+        .unwrap();
+    super::restore(state).await.unwrap();
+    let queue = || state.storage.list_queued_turn_inputs(run.session_id);
+    assert!(
+        gateway
+            .comes_to(|| async { !queue().await.unwrap().is_empty() })
+            .await
+    );
+    let queued = queue().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].origin, MessageOrigin::Platform);
+    let resolve = async || {
+        reply_targets(state, run.session_id, (&queued[0]).into())
+            .await
+            .unwrap()
+    };
+    let destinations = resolve().await;
+    assert_eq!(destinations.output, vec![(schedule, reports)]);
+    assert!(destinations.replied.is_empty());
+    link(&gateway, "reports", run.session_id).await;
+    assert!(resolve().await.output.is_empty());
 }
 
 async fn scheduled_question(fresh: bool) {
@@ -494,6 +592,8 @@ async fn scheduled_question(fresh: bool) {
         )
     };
     send("conversation").await.unwrap();
+    prune_run(&gateway, run.turn_id).await;
+    super::restore(&gateway.state).await.unwrap();
     // A delivered copy alone cannot answer once its chat has been removed.
     change_destinations(&gateway, schedule, &[conversation]).await;
     send("reports").await.unwrap();
@@ -530,6 +630,19 @@ async fn scheduled_question(fresh: bool) {
             .await
             .unwrap();
     assert_eq!(replies.output, vec![(schedule, reports)]);
+    assert!(
+        replies
+            .replied
+            .iter()
+            .all(|target| !matches!(target, DeliveryTarget::Channel { .. }))
+    );
+    link(&gateway, "reports", run.session_id).await;
+    let after_move =
+        crate::channel_gateway::reply_targets(&gateway.state, run.session_id, (&queued[0]).into())
+            .await
+            .unwrap();
+    assert!(after_move.output.is_empty());
+    assert!(after_move.replied.is_empty());
     gateway.state.shutdown_signal.cancel();
 }
 
@@ -839,4 +952,104 @@ async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before_restart() {
+    use crate::channel_gateway::{OutstandingReplies, answer_batch, reply_targets};
+    use std::sync::atomic::Ordering;
+
+    let gateway = started().await;
+    let state = &gateway.state;
+    let run = running(&gateway, false).await;
+    let chat = link(&gateway, "home", run.session_id).await;
+    let asked = ask(&gateway, &run, vec![question(true)]).await;
+    state.drain_sends().await;
+    gateway
+        .storage
+        .update_turn_state(run.turn_id, TurnState::Completed)
+        .await
+        .unwrap();
+    state
+        .occupy_session(run.session_id, Default::default())
+        .await;
+    let _answered = respond(
+        State(state.clone()),
+        RouteCaller::PERSON,
+        Path(asked[0].view.id),
+        Json(answer()),
+    )
+    .await
+    .unwrap();
+    let queued = state
+        .storage
+        .list_queued_turn_inputs(run.session_id)
+        .await
+        .unwrap();
+    let resolve = async || {
+        reply_targets(state, run.session_id, (&queued[0]).into())
+            .await
+            .unwrap()
+    };
+    let targets = resolve().await;
+    assert!(targets.replied.contains(&chat));
+    let mut turn = state
+        .storage
+        .create_attributed_turn(
+            swage_storage::NewTurn {
+                thread_id: run.thread_id,
+                agent_id: gateway.agent_id.clone(),
+                state: TurnState::Completed,
+                user_input: Some(queued[0].content.clone()),
+                parent_turn_id: None,
+            },
+            swage_storage::model::TurnAttribution {
+                delivery_targets: queued[0].delivery_targets.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    turn.assistant_response = Some("Here is the itinerary".into());
+    state.turn_shutdown_started.store(true, Ordering::Release);
+    answer_batch(state, run.session_id, turn.id, vec![(turn, targets)])
+        .await
+        .unwrap();
+    assert!(
+        state
+            .storage
+            .pending_chat_deliveries()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.target.as_ref() == Some(&chat))
+    );
+    assert!(
+        state
+            .storage
+            .delete_channel_link("dev_dm", "local", "home")
+            .await
+            .unwrap()
+    );
+    assert!(!resolve().await.replied.contains(&chat));
+    state.turn_shutdown_started.store(false, Ordering::Release);
+    OutstandingReplies::read(state)
+        .await
+        .unwrap()
+        .deliver(state)
+        .await;
+    let log = state.storage.list_delivery_records().await.unwrap();
+    let reply = log
+        .iter()
+        .find(|r| r.content == "Here is the itinerary" && r.target == serde_json::json!(chat))
+        .unwrap();
+    assert_eq!(reply.status, "failed");
+    assert!(
+        state
+            .storage
+            .pending_chat_deliveries()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

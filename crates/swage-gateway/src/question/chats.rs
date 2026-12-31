@@ -156,7 +156,10 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             attribution,
             &chat.home_target(),
             &text,
-            Some((question.id, &label)),
+            Some(crate::telegram::ChatQuestion::Permission {
+                id: question.id,
+                label: &label,
+            }),
         )
         .await;
         match outcome {

@@ -242,7 +242,7 @@ pub(crate) async fn take_up(
     conversation: Uuid,
     answered: Answered<'_>,
 ) -> Result<(), GatewayError> {
-    queue_answer(state, conversation, answered, MessageOrigin::Platform).await
+    queue_answer(state, conversation, answered, MessageOrigin::Platform, None).await
 }
 
 /// The same durable queue entry can join a live turn or start its
@@ -252,6 +252,7 @@ pub(crate) async fn queue_answer(
     conversation: Uuid,
     answered: Answered<'_>,
     origin: MessageOrigin,
+    question_links: Option<&[swage_storage::agent_questions::QuestionLink]>,
 ) -> Result<(), GatewayError> {
     let Answered {
         kind,
@@ -272,6 +273,13 @@ pub(crate) async fn queue_answer(
         return Ok(());
     };
     options.person_text = shown;
+    options.question_links = question_links.map(<[_]>::to_vec);
+    // An edit can give a question to another turn. That turn's work and
+    // limits apply, but it cannot add its own schedules to this exchange.
+    if question_links.is_some() {
+        options.resume_schedules.clear();
+        options.resume_schedule_routing.clear();
+    }
     options.resume_schedules.extend_from_slice(schedules);
     if let Some(entries) = schedule_routing {
         for entry in entries {
@@ -283,12 +291,14 @@ pub(crate) async fn queue_answer(
     let limits = limits_of(state, turn.as_ref(), schedules).await?;
     let (attended, mut delivery_targets) = match turn {
         Some(turn) => {
-            options
-                .resume_schedules
-                .extend(schedules_of_turn(state, turn.id).await?);
-            for entry in schedule_routing_of_turn(state, turn.id).await? {
-                if !options.resume_schedule_routing.contains(&entry) {
-                    options.resume_schedule_routing.push(entry);
+            if question_links.is_none() {
+                options
+                    .resume_schedules
+                    .extend(schedules_of_turn(state, turn.id).await?);
+                for entry in schedule_routing_of_turn(state, turn.id).await? {
+                    if !options.resume_schedule_routing.contains(&entry) {
+                        options.resume_schedule_routing.push(entry);
+                    }
                 }
             }
             asked_from(state, &turn).await?
@@ -305,6 +315,11 @@ pub(crate) async fn queue_answer(
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
+    if question_links.is_some() && !options.resume_schedules.is_empty() {
+        // A scheduled question only resumes delivery through the schedule,
+        // even when the run shared its turn with a chat message.
+        delivery_targets.clear();
+    }
     if options.resume_schedules.is_empty() {
         let chats: Vec<_> = asked_at.into_iter().map(ReplyDestination::linked).collect();
         for target in crate::channel_gateway::stored_destinations(&chats)? {

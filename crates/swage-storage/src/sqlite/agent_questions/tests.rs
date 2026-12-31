@@ -52,6 +52,7 @@ fn wording(label: &str) -> QuestionWording {
 
 async fn ask(db: &SqliteStorage, turn: Uuid, wait: bool) -> Record {
     db.change_agent_questions(Change::Edit {
+        route: Default::default(),
         turn,
         hold: true,
         edits: vec![Edit::Ask {
@@ -67,7 +68,11 @@ async fn ask(db: &SqliteStorage, turn: Uuid, wait: bool) -> Record {
 }
 
 fn response(id: Uuid, response: RespondToQuestion) -> Change {
-    Change::Respond { id, response }
+    Change::Respond {
+        id,
+        response,
+        source: None,
+    }
 }
 
 fn send(id: Uuid) -> Change {
@@ -108,6 +113,7 @@ async fn a_draft_keeps_the_question_and_an_answer_names_the_version_seen_once_ac
     );
     let changed = db
         .change_agent_questions(Change::Edit {
+            route: Default::default(),
             turn,
             hold: true,
             edits: vec![Edit::Revise {
@@ -256,6 +262,7 @@ async fn invalid_edits_and_replies_cannot_change_other_questions_or_other_turns(
     let id = q.view.id;
     let refused = |at, fault| Err(Refused::Edit { at, fault });
     let from_elsewhere = Change::Edit {
+        route: Default::default(),
         turn: other,
         hold: true,
         edits: vec![Edit::Withdraw { number: q.number }],
@@ -266,6 +273,7 @@ async fn invalid_edits_and_replies_cannot_change_other_questions_or_other_turns(
         refused(0, EditFault::Unknown)
     );
     let bad = Change::Edit {
+        route: Default::default(),
         turn,
         hold: true,
         edits: vec![
@@ -282,6 +290,7 @@ async fn invalid_edits_and_replies_cannot_change_other_questions_or_other_turns(
         refused(1, EditFault::Incomplete(0))
     );
     let twice = Change::Edit {
+        route: Default::default(),
         turn,
         hold: true,
         edits: vec![
@@ -329,6 +338,7 @@ async fn registered_values_in_the_question_and_the_answer_are_private() {
         .replace(vec!["sensitive words".into()]);
     let q = db
         .change_agent_questions(Change::Edit {
+            route: Default::default(),
             turn,
             hold: true,
             edits: vec![Edit::Ask {
@@ -425,6 +435,7 @@ async fn a_later_turn_can_reword_or_take_back_what_an_earlier_one_left_waiting()
         .unwrap();
     let later = turn_in(&db, kept.view.thread_id).await;
     let edit = |edits| Change::Edit {
+        route: Default::default(),
         turn: later,
         hold: true,
         edits,
@@ -490,6 +501,7 @@ async fn a_question_left_waiting_waits_as_the_turn_that_changes_it_can() {
         let earlier = run(&db).await;
         let kept = ask(&db, earlier, true).await;
         let edit = |turn, hold, number, wait| Change::Edit {
+            route: Default::default(),
             turn,
             hold,
             edits: vec![Edit::Revise {
@@ -590,4 +602,67 @@ async fn an_answer_a_call_took_is_owed_again_only_where_its_result_was_never_rec
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_answer_and_its_inbox_entry_commit_together_across_restart() {
+    use crate::{
+        ChannelQueueStore, NewChannelInboundMessage, PendingChannelOrigin, model::ChatAnswerSource,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ask.db");
+    let db = SqliteStorage::open(&path).unwrap();
+    let turn = run(&db).await;
+    let q = ask(&db, turn, false).await;
+    let message = NewChannelInboundMessage {
+        integration: "telegram".into(),
+        account: "bot".into(),
+        conversation: "777".into(),
+        sender: "777".into(),
+        external_id: "23".into(),
+        content: "1".into(),
+        ..Default::default()
+    };
+    db.ingest_channel_inbound(vec![message.clone()], "telegram", "bot", "23")
+        .await
+        .unwrap();
+    let inbox = db.list_pending_channel_messages().await.unwrap().remove(0);
+    let answer = |chat: &str| Change::Respond {
+        id: q.view.id,
+        response: RespondToQuestion::Send {
+            revision: 1,
+            answer: PersonAnswer::Choices { indices: vec![0] },
+        },
+        source: Some(ChatAnswerSource {
+            inbox_id: Some(inbox.id),
+            chat: PendingChannelOrigin {
+                integration: "telegram".into(),
+                account: "bot".into(),
+                conversation: chat.into(),
+            },
+        }),
+    };
+    assert!(db.change_agent_questions(answer("888")).await.is_err());
+    assert_eq!(db.list_pending_channel_messages().await.unwrap().len(), 1);
+    assert!(db.agent_questions(Scope::One(q.view.id)).await.unwrap()[0].open());
+    db.change_agent_questions(answer("777"))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(db);
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        db.ingest_channel_inbound(vec![message], "telegram", "bot", "23")
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(db.list_pending_channel_messages().await.unwrap().is_empty());
+    let due = db.agent_questions(Scope::PendingDelivery).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].arrivals.len(), 1);
+    assert_eq!(
+        due[0].arrivals[0].answer,
+        Some(PersonAnswer::Choices { indices: vec![0] })
+    );
 }

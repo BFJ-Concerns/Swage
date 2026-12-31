@@ -279,13 +279,15 @@ impl DeliveryStore for SqliteStorage {
             }
             for delivery in deliveries {
                 tx.execute(
-                    "INSERT INTO pending_chat_deliveries (id, session_id, turn_id, schedule_id, target_json, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO pending_chat_deliveries (id, session_id, turn_id, schedule_id, target_json, content, required_link)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![delivery.id.to_string(), delivery.session_id.map(|id| id.to_string()),
                         delivery.turn_id.map(|id| id.to_string()),
                         delivery.schedule_id.map(|id| id.to_string()),
                         serde_json::to_string(&delivery.target).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                        delivery.content],
+                        delivery.content,
+                        delivery.required_link.as_ref().map(serde_json::to_string).transpose()
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?],
                 )?;
             }
             tx.commit()?;
@@ -296,7 +298,7 @@ impl DeliveryStore for SqliteStorage {
     async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError> {
         self.with_conn(|conn| {
             conn.prepare(
-                "SELECT id, session_id, turn_id, schedule_id, target_json, content, sending
+                "SELECT id, session_id, turn_id, schedule_id, target_json, content, sending, required_link
                           FROM pending_chat_deliveries ORDER BY rowid",
             )?
             .query_map([], |row| {
@@ -320,6 +322,7 @@ impl DeliveryStore for SqliteStorage {
                     target: serde_json::from_str(&row.get::<_, String>(4)?).ok(),
                     content: row.get(5)?,
                     sending: row.get(6)?,
+                    required_link: if matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null) { None } else { Some(read_json(row, 7)?) },
                 })
             })?
             .collect()
@@ -834,6 +837,7 @@ mod tests {
                     session_id: Some(session.id),
                     turn_id: Some(turn.id),
                     schedule_id: None,
+                    required_link: None,
                     target: Some(DeliveryTarget::Webhook {
                         url: "https://chat-1.invalid/hook".into(),
                     }),
@@ -845,6 +849,7 @@ mod tests {
                     session_id: Some(session.id),
                     turn_id: Some(turn.id),
                     schedule_id: None,
+                    required_link: None,
                     target: Some(DeliveryTarget::Webhook {
                         url: "https://chat-2.invalid/hook".into(),
                     }),

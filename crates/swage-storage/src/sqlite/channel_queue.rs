@@ -114,6 +114,28 @@ fn row_to_pending_link_command(
 const CHANNEL_MESSAGE_COLUMNS: &str = "id, integration, account, conversation, external_id, sender, content, \
      state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id, reply_to_message_id";
 
+/// Consume the inbox row in the transaction that accepts its answer.
+pub(super) fn consume_answer(
+    conn: &rusqlite::Connection,
+    chat: &crate::model::PendingChannelOrigin,
+    inbox_id: Option<Uuid>,
+) -> rusqlite::Result<()> {
+    if let Some(message_id) = inbox_id {
+        let consumed = conn.execute(
+            "UPDATE channel_inbound_messages
+             SET state = 'discarded', discard_reason = 'answered_question'
+             WHERE id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4
+               AND state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)",
+            params![message_id.to_string(), chat.integration, chat.account, chat.conversation],
+        )?;
+        if consumed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ChannelQueueStore for SqliteStorage {
     async fn ingest_channel_inbound(

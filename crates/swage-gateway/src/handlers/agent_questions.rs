@@ -52,7 +52,11 @@ pub async fn respond(
     }
     let row = state
         .storage
-        .change_agent_questions(Change::Respond { id, response })
+        .change_agent_questions(Change::Respond {
+            id,
+            response,
+            source: None,
+        })
         .await
         .map_err(GatewayError::from)?
         .map_err(|why| match why {

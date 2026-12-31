@@ -23,11 +23,12 @@ impl AgentQuestionStore for MockStorage {
         Ok(db
             .agent_questions
             .iter()
-            .filter(|row| match scope {
+            .filter(|row| match &scope {
+                Scope::Chat(chat) => row.chats.iter().any(|copy| &copy.chat == chat),
                 Scope::Open => row.open(),
-                Scope::Thread(id) => row.view.thread_id == id,
-                Scope::Turn(id) => row.view.turn_id == id,
-                Scope::One(id) => row.view.id == id,
+                Scope::Thread(id) => row.view.thread_id == *id,
+                Scope::Turn(id) => row.view.turn_id == *id,
+                Scope::One(id) => row.view.id == *id,
                 Scope::PendingDelivery => !row.arrivals.is_empty(),
             })
             .cloned()

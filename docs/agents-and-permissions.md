@@ -1714,6 +1714,8 @@ often with answers to pick from, the one the agent advises first. Pick one,
 write your own answer, or choose **Let the agent decide**. **Activity** lists
 the open questions of every conversation, and a linked chat gets them too:
 reply to the message, or start your reply with the `#q` code it shows.
+Wait for the whole question to arrive. If it has closed, send a new message
+without the code or reply link to start work.
 
 A question either waits for you or is optional:
 
@@ -1740,6 +1742,9 @@ A schedule's run can ask too. It ends without holding anything up, and your
 answer takes the work up again. To get its questions in a linked chat, choose
 that chat as a destination for the schedule before the run starts. Removing
 the chat from the schedule stops it receiving or answering the run’s questions.
+Clearing the run history leaves the question with the same destinations.
+Unlinking a chat or linking it to another conversation stops further parts
+of a question and the reply to your answer going there.
 Helpers and workflow workers cannot ask you.
 
 Every agent in a conversation can ask, whatever tools it was given. To switch

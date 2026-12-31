@@ -3991,7 +3991,7 @@ pub struct NewMessage {
 /// Authorised delivery routing captured for one schedule when its work began,
 /// carried with resumed work across waits, schedule edits, restarts, and
 /// run-history pruning.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumedScheduleRouting {
     pub schedule_id: Uuid,
     /// `None` only when the underlying run predates routing snapshots; such
@@ -4028,6 +4028,9 @@ pub struct QueuedTurnOptions {
     /// began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_schedule_routing: Vec<ResumedScheduleRouting>,
+    /// The links of the question this answer or expiry continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_links: Option<Vec<crate::agent_questions::QuestionLink>>,
 }
 
 impl QueuedTurnOptions {
