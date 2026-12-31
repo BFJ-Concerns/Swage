@@ -666,12 +666,13 @@ pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> Str
 ///
 /// The copy differs from the picture in up to three ways, and a model is
 /// told of each only where it holds: fewer pixels, which lose fine detail
-/// and move every position; a quarter turn, where the file says the picture
+/// and move every position; being `turned`, where the file says the picture
 /// is seen another way up than it is stored; and a single frame, where the
 /// format can hold an animation.
 pub fn picture_shown_smaller(
     original: &swage_core::ImageKind,
     copy: &swage_core::ImageKind,
+    turned: bool,
 ) -> String {
     let longer = |(width, height): (u32, u32)| width.max(height);
     let shorter = |(width, height): (u32, u32)| width.min(height);
@@ -685,17 +686,13 @@ pub fn picture_shown_smaller(
     } else {
         ""
     };
-    let turned = match sizes {
-        Some(((width, height), to)) if (width > height) != (to.0 > to.1) && to.0 != to.1 => {
-            format!(
-                " The copy is turned the way up the file says the picture is to be seen, a \
-                 quarter turn from the {width} × {height} its pixels are stored as. A program \
-                 that does not apply the file's orientation sees the original on its side, \
-                 and a position taken from the copy holds in the original only once that \
-                 orientation is applied."
-            )
-        }
-        _ => String::new(),
+    let turned = if turned {
+        " The copy is turned the way up the file says the picture is to be seen, which is \
+         not how its pixels are stored. A program that does not apply the file's orientation \
+         sees the original another way up, and a position taken from the copy holds in the \
+         original only once that orientation is applied."
+    } else {
+        ""
     };
     if same_pixels {
         return format!(

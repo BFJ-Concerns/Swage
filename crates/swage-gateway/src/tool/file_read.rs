@@ -363,13 +363,16 @@ fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Val
         Some(bytes)
     } else {
         let copy = whole.then(|| picture::smaller_copy(&bytes)).flatten();
-        told += &match copy.as_deref().and_then(sniff_image) {
-            Some(copy) => wording::picture_shown_smaller(&kind, &copy),
+        let copied = copy
+            .as_ref()
+            .and_then(|copy| Some((sniff_image(&copy.bytes)?, copy.turned)));
+        told += &match copied {
+            Some((copy, turned)) => wording::picture_shown_smaller(&kind, &copy, turned),
             None => wording::picture_not_shown(
                 (size > picture::MOST_PICTURE_BYTES).then_some(picture::MOST_PICTURE_BYTES),
             ),
         };
-        copy
+        copy.map(|copy| copy.bytes)
     };
     let mut result = json!({"output": told});
     if let Some(image) = shown.as_deref().and_then(image_entry) {
@@ -587,7 +590,9 @@ fn pages_drawn(
         })?;
         // A page that is one photograph hardly compresses as it is drawn.
         if sniff_image(&picture).is_none_or(|kind| !picture::can_be_sent(&picture, &kind)) {
-            picture = picture::smaller_copy(&picture).ok_or_else(unreadable)?;
+            picture = picture::smaller_copy(&picture)
+                .ok_or_else(unreadable)?
+                .bytes;
         }
         bytes += picture.len() as u64;
         // One result has to pass between two machines in one message.

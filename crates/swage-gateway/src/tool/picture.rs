@@ -4,6 +4,7 @@ use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use swage_core::ImageKind;
 
@@ -33,39 +34,67 @@ pub(super) fn can_be_sent(bytes: &[u8], kind: &ImageKind) -> bool {
             .is_none_or(|(width, height)| width.max(height) <= MOST_EDGE_SENT)
 }
 
+/// A copy of a picture that can be sent in its place.
+pub(super) struct SmallerCopy {
+    pub bytes: Vec<u8>,
+    /// Whether the file says its picture is seen another way up than its
+    /// pixels are stored, or mirrored. The copy's pixels are as it is seen.
+    pub turned: bool,
+}
+
 /// The same picture, no larger than a model is shown one, turned the way up
 /// its file says. An animation gives its first frame. `None` for a file that
 /// cannot be decoded, or not within the memory a picture may take.
-pub(super) fn smaller_copy(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn smaller_copy(bytes: &[u8]) -> Option<SmallerCopy> {
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_decoder()
         .ok()?;
-    let turned = decoder.orientation().ok()?;
+    let orientation = decoder.orientation().ok()?;
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
     let (width, height) = (picture.width() as f32, picture.height() as f32);
     let scale = (LONGEST_EDGE / width.max(height)).min((MOST_PIXELS / (width * height)).sqrt());
     if scale < 1.0 {
-        let scaled = |edge: f32| ((edge * scale) as u32).max(1);
-        picture = picture.resize_exact(scaled(width), scaled(height), FilterType::Triangle);
+        picture = scaled(&picture, scale);
     }
-    picture.apply_orientation(turned);
+    picture.apply_orientation(orientation);
 
+    let mut bytes = encoded(&picture)?;
+    // One that is see-through and full of detail hardly compresses.
+    while bytes.len() > MOST_BYTES_SENT {
+        picture = scaled(&picture, 0.75);
+        bytes = encoded(&picture)?;
+    }
+    Some(SmallerCopy {
+        bytes,
+        turned: orientation != Orientation::NoTransforms,
+    })
+}
+
+fn scaled(picture: &DynamicImage, scale: f32) -> DynamicImage {
+    let edge = |pixels: u32| ((pixels as f32 * scale) as u32).max(1);
+    picture.resize_exact(
+        edge(picture.width()),
+        edge(picture.height()),
+        FilterType::Triangle,
+    )
+}
+
+fn encoded(picture: &DynamicImage) -> Option<Vec<u8>> {
     let mut copy = Cursor::new(Vec::new());
-    if is_see_through(&picture) {
+    if is_see_through(picture) {
         // JPEG has no way to say so, and what is drawn in white on nothing
         // would be lost.
-        let picture = DynamicImage::from(picture.into_rgba8());
+        let picture = DynamicImage::from(picture.to_rgba8());
         picture.write_to(&mut copy, ImageFormat::Png).ok()?;
     } else {
         picture
-            .into_rgb8()
+            .to_rgb8()
             .write_with_encoder(JpegEncoder::new_with_quality(&mut copy, JPEG_QUALITY))
             .ok()?;
     }
-    let copy = copy.into_inner();
-    (copy.len() <= MOST_BYTES_SENT).then_some(copy)
+    Some(copy.into_inner())
 }
 
 fn is_see_through(picture: &DynamicImage) -> bool {
@@ -94,8 +123,9 @@ mod tests {
         assert!(!can_be_sent(&long, &sniff_image(&long).unwrap()));
 
         let copy = smaller_copy(&long).unwrap();
-        let kind = sniff_image(&copy).unwrap();
-        assert!(can_be_sent(&copy, &kind));
+        assert!(!copy.turned);
+        let kind = sniff_image(&copy.bytes).unwrap();
+        assert!(can_be_sent(&copy.bytes, &kind));
         let (width, height) = kind.dimensions.unwrap();
         assert!(width >= 1 && height <= 1568, "{width} {height}");
     }
@@ -118,9 +148,9 @@ mod tests {
         let exif = b"\xFF\xE1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
         jpeg.splice(2..2, exif.iter().copied());
 
-        let copy = image::load_from_memory(&smaller_copy(&jpeg).unwrap())
-            .unwrap()
-            .into_rgb8();
+        let copy = smaller_copy(&jpeg).unwrap();
+        assert!(copy.turned);
+        let copy = image::load_from_memory(&copy.bytes).unwrap().into_rgb8();
         assert_eq!(copy.dimensions(), (32, 64));
         assert!(copy.get_pixel(16, 8).0[0] > 200, "red is on top");
         assert!(copy.get_pixel(16, 56).0[2] > 200, "blue is beneath");
@@ -132,8 +162,21 @@ mod tests {
             Rgba([255, 255, 255, if x < 10 { 0 } else { 255 }])
         });
         let copy = smaller_copy(&png(&drawn.into())).unwrap();
-        let copy = image::load_from_memory(&copy).unwrap().into_rgba8();
+        let copy = image::load_from_memory(&copy.bytes).unwrap().into_rgba8();
         assert_eq!(copy.get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
+    fn a_see_through_picture_full_of_detail_still_has_a_copy_that_can_be_sent() {
+        let mut noise = 1u32;
+        let drawn = RgbaImage::from_fn(1500, 1100, |_, _| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Rgba((noise ^ (noise >> 15)).to_be_bytes())
+        });
+        let whole = png(&drawn.into());
+        assert!(!can_be_sent(&whole, &sniff_image(&whole).unwrap()));
+        let copy = smaller_copy(&whole).unwrap().bytes;
+        assert!(can_be_sent(&copy, &sniff_image(&copy).unwrap()));
     }
 
     #[test]
