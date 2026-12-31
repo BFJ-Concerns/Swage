@@ -205,6 +205,115 @@ async fn get_conversation_by_id_returns_200_with_messages() {
     assert!(body["messages"].is_array());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
+    use crate::config_change::AgentCaller;
+    use swage_core::Role;
+    use swage_storage::model::{ConversationStretch, NewMessage, NewThread, NewTurn, TurnState};
+
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let thread = state
+        .storage
+        .create(NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let mut messages = Vec::new();
+    for (position, (role, content)) in [
+        (Role::User, "Original request"),
+        (Role::Assistant, "First reply"),
+        (Role::User, "Continue"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = state
+            .storage
+            .create_message(NewMessage {
+                turn_id: Some(turn.id),
+                ..swage_storage::fixtures::new_message(thread.id, role, content, position as i32)
+            })
+            .await
+            .unwrap();
+        messages.push(row.id);
+    }
+    for sequence in 1..=2 {
+        state
+            .storage
+            .save_stretch(ConversationStretch {
+                thread_id: thread.id,
+                sequence,
+                turn_id: turn.id,
+                round: sequence + 1,
+                covered: vec![messages[sequence - 1]],
+                summary: format!("Summary {sequence} private-value"),
+                account: (sequence == 2).then(|| "Joint account private-value".into()),
+                reason: "Length limit private-value".into(),
+            })
+            .await
+            .unwrap();
+    }
+    // The secret was registered after both summaries were written.
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["private-value".into()]);
+    let router = crate::server::build_router(state);
+    let read = async |uri: String, agent: bool| {
+        let mut request = Request::builder().uri(uri);
+        if agent {
+            request = request.extension(AgentCaller {
+                tool: "conversation",
+                session_id,
+                agent_id: "gateway".into(),
+                turn_id: Some(turn.id),
+                access: None,
+                reply_control: None,
+            });
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
+    };
+    let path = format!("/api/threads/{}", thread.id);
+    for uri in [format!("/api/conversations/{session_id}"), path.clone()] {
+        let detail = read(uri.clone(), false).await;
+        assert_eq!(detail["messages"][0]["content"], "Original request");
+        assert!(!detail.to_string().contains("private-value"));
+        let records = detail["compactions"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["summary"], "Summary 1 [REDACTED_SECRET]");
+        assert!(records[0].get("account").is_none());
+        assert_eq!(records[1]["turn_id"], turn.id.to_string());
+        assert_eq!(records[1]["round"], 3);
+        assert_eq!(records[1]["reason"], "Length limit [REDACTED_SECRET]");
+        assert_eq!(records[1]["account"], "Joint account [REDACTED_SECRET]");
+        assert!(records[1].get("covered").is_none());
+        let agent = read(uri, true).await;
+        assert_eq!(agent["messages"], detail["messages"]);
+        assert!(agent.get("compactions").is_none());
+    }
+    let focus = read(format!("{path}?around_message_id={}", messages[0]), false).await;
+    assert!(focus.get("compactions").is_none());
+}
+
 #[tokio::test]
 async fn get_non_existent_conversation_returns_404() {
     let (router, _) = make_router();

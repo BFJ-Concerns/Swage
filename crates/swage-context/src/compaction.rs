@@ -22,6 +22,36 @@ use crate::report::CompactionRecord;
 use crate::tokeniser::Tokeniser;
 use swage_core::{ChatMessage, Role};
 
+/// A call and all its results have one identity for cutting and replay.
+/// Replayed results can be on either the user or tool role.
+pub fn rounds(messages: &[ChatMessage]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == messages.len() {
+            return None;
+        }
+        let first = start;
+        start += 1;
+        while start < messages.len() && messages[start].carries_tool_result() {
+            start += 1;
+        }
+        Some(first..start)
+    })
+}
+
+/// The request to keep when earlier work is replaced. Platform deliveries
+/// can open a conversation only when no person has spoken.
+pub fn request_position(messages: &[ChatMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(ChatMessage::is_from_person)
+        .or_else(|| {
+            messages
+                .iter()
+                .rposition(|m| m.role() == Role::User && !m.carries_tool_result())
+        })
+}
+
 /// Truncation compactor: removes the oldest droppable messages until the
 /// message list fits within the given token budget.
 ///
@@ -84,13 +114,8 @@ impl TruncationCompactor {
         // region, oldest first, as rounds. A tool's result joins the message
         // before it that raised the call, and the two are dropped together:
         // a result left without its call is a request providers refuse.
-        let mut rounds: Vec<Vec<usize>> = Vec::new();
-        for index in (0..protected_start).filter(|&i| messages[i].role() != Role::System) {
-            match rounds.last_mut() {
-                Some(round) if messages[index].carries_tool_result() => round.push(index),
-                _ => rounds.push(vec![index]),
-            }
-        }
+        let rounds = rounds(&messages[..protected_start])
+            .filter(|round| messages[round.start].role() != Role::System);
 
         // Iteratively drop the oldest round until within budget or exhausted.
         let mut removed: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -103,7 +128,7 @@ impl TruncationCompactor {
         let mut running_total = tokens_before;
 
         for round in rounds {
-            if running_total <= budget && messages[round[0]].is_from_person() {
+            if running_total <= budget && messages[round.start].is_from_person() {
                 break;
             }
             for index in round {
@@ -189,17 +214,11 @@ fn find_protected_start(messages: &[ChatMessage]) -> usize {
     // the search above may take for the exchange's start. The region then
     // reaches back to the message that raised the calls, so the call is kept
     // with its results.
-    while start > 0 && start < messages.len() && messages[start].carries_tool_result() {
-        start -= 1;
-    }
-    // The exchange began with the person's message its tool rounds answer,
-    // so the region reaches back to it and the kept conversation opens on it.
-    if start < messages.len()
-        && let Some(person) = messages[..=start]
-            .iter()
-            .rposition(ChatMessage::is_from_person)
-    {
-        start = person;
+    start = rounds(messages)
+        .find(|range| range.contains(&start))
+        .map_or(start, |range| range.start);
+    if start < messages.len() {
+        return request_position(&messages[..=start]).unwrap_or(start);
     }
     start
 }

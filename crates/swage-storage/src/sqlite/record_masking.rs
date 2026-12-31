@@ -110,6 +110,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         | ("workflow_board_subscriptions", "changed_at")
         | ("workflow_board_deliveries", "reason" | "state" | "inbox_at")
         | ("thread_branches", "created_at")
+        | ("conversation_stretches", "written_at" | "account_written_at")
         | ("login_requests", "state" | "material_kind" | "created_at" | "settled_at")
         | ("audit_events", "entity_kind" | "event_kind" | "created_at")
         | ("model_calls", "ended_at" | "purpose" | "outcome" | "cache_verdict") => None,

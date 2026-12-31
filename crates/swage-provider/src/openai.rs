@@ -867,15 +867,11 @@ impl ChatCompletionsRequest {
         };
         // Template authors choose their own diagnostics. A validation
         // failure warrants a trial even when it says nothing about roles.
-        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-        let error = parsed
-            .as_ref()
-            .map(|value| value.get("error").unwrap_or(value));
-        crate::retry::layout_candidate(error, body, validation)
+        crate::retry::layout_diagnostic(body, validation)
     }
 
     fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
-        self.has_late_system() && crate::retry::layout_candidate(Some(error), "", false)
+        self.has_late_system() && crate::retry::layout_candidate(error, false)
     }
 }
 
@@ -939,7 +935,7 @@ impl OpenAiProvider {
             .filter(|_| response.choices.is_empty())
         {
             let failure = ProviderError::InvalidResponse(crate::provider::without_key(
-                &stream_error_message(error),
+                &crate::context_length::with_reason(error, stream_error_message(error)),
                 self.config.api_key.as_deref(),
             ));
             return Err((failure, body.embedded_refusal(error)));
@@ -4144,6 +4140,74 @@ mod tests {
                     None,
                 )
                 .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_context_returns_to_the_caller_and_leaves_the_route_ready() {
+        use crate::builder::ProviderChainBuilder;
+        use crate::circuit_breaker::CircuitBreakerConfig;
+        use crate::retry::RetryConfig;
+
+        for (status, trial) in [
+            ("500 Internal Server Error", false),
+            ("200 OK", false),
+            ("400 Bad Request", true),
+        ] {
+            for stream in [false, true] {
+                let server = crate::test_support::serve_requests(
+                    if trial { 3 } else { 2 },
+                    move |body| {
+                        if trial && body["messages"][1]["role"] == "system" {
+                            return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+                        }
+                        if body["messages"].as_array().unwrap().len() == 1 {
+                            return ("200 OK", "application/json", HELLO_REPLY.into());
+                        }
+                        let refusal = r#"{"error":{"code":"context_length_exceeded","message":"Invalid system message"}}"#;
+                        if stream && status == "200 OK" {
+                            (status, "text/event-stream", format!("data: {refusal}\n\n"))
+                        } else {
+                            (status, "application/json", refusal.into())
+                        }
+                    },
+                );
+                let provider = OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "local",
+                    server.base_url(),
+                ));
+                let caller = ProviderChainBuilder::new()
+                    .provider(provider)
+                    .with_circuit_breaker(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..Default::default()
+                    })
+                    .with_retry(RetryConfig {
+                        initial_backoff: std::time::Duration::ZERO,
+                        max_retries: 1,
+                        ..Default::default()
+                    })
+                    .provider(crate::UnsupportedLlmProvider::new("unexpected failover"))
+                    .build();
+                let mut request = two_system_messages();
+                let message = if stream {
+                    let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+                    match chunks.last() {
+                        Some(StreamChunk::Error { message }) => message.clone(),
+                        Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
+                        _ => panic!("{chunks:?}"),
+                    }
+                } else {
+                    caller
+                        .complete(request.clone())
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                };
+                assert!(crate::is_context_length_refusal(&message), "{message}");
+                request.messages.drain(..2);
+                assert_eq!(caller.complete(request).await.unwrap().content, "Hello");
             }
         }
     }

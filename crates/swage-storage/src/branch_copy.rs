@@ -1,9 +1,56 @@
 //! What a branch keeps of a copied turn, for every store that branches.
 
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
 use swage_core::{CompactToolReplay, tool_result_reference};
 use uuid::Uuid;
 
-use crate::model::InboundAudit;
+use crate::model::{ConversationStretch, InboundAudit};
+
+/// Write times survive a branch so that a further cut through that
+/// branch sees the texts that existed at the original point in time.
+#[derive(Clone)]
+pub struct WrittenStretch {
+    pub stretch: ConversationStretch,
+    pub written_at: DateTime<Utc>,
+    pub account_written_at: Option<DateTime<Utc>>,
+}
+
+impl WrittenStretch {
+    pub fn new(stretch: ConversationStretch) -> Self {
+        let written_at = Utc::now();
+        Self {
+            written_at,
+            account_written_at: stretch.account.as_ref().map(|_| written_at),
+            stretch,
+        }
+    }
+
+    /// Stop at the first missing stretch. Every later account depends
+    /// on all of the preceding summaries.
+    pub fn into_branch(
+        mut self,
+        thread_id: Uuid,
+        through: DateTime<Utc>,
+        turns: &HashMap<Uuid, Uuid>,
+        records: &HashMap<Uuid, Uuid>,
+    ) -> Option<Self> {
+        if self.written_at > through {
+            return None;
+        }
+        self.stretch.thread_id = thread_id;
+        self.stretch.turn_id = *turns.get(&self.stretch.turn_id)?;
+        for id in &mut self.stretch.covered {
+            *id = *records.get(id)?;
+        }
+        if self.account_written_at.is_some_and(|time| time > through) {
+            self.stretch.account = None;
+            self.account_written_at = None;
+        }
+        Some(self)
+    }
+}
 
 /// The input a branch turn keeps when the cut falls inside a batched request.
 ///

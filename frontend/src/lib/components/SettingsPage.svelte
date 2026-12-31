@@ -15,6 +15,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { thresholdRefusal } from "./settings/CompactionSettings.svelte";
   import { BundleRules, bundleToolNames } from "../bundle-rules";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
@@ -317,6 +318,8 @@
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
     const found: Partial<Record<RefusedField, string>> = runtimeFieldRefusals(current);
+    const thresholdProblem = thresholdRefusal(current.context.compaction_threshold);
+    if (thresholdProblem) found["context.compaction_threshold"] = thresholdProblem;
     // A refused preset the gateway holds is sent as it holds it; one it does
     // not hold yet is left out of the save altogether.
     const held = (id: string) => Boolean(last.generation_presets[id]);
