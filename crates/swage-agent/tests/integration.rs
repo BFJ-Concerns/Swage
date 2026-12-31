@@ -6758,8 +6758,39 @@ mod conversation_compaction {
     #[derive(Clone, Copy)]
     enum ReceiptList {
         Inline(&'static str),
-        Bulleted(fn(&str) -> String),
+        Points {
+            single: fn(&str) -> String,
+            joined: fn(&str) -> String,
+        },
+        Swapped {
+            repeat_file: bool,
+        },
         Varied,
+    }
+
+    impl ReceiptList {
+        fn bulleted(joined: fn(&str) -> String) -> Self {
+            Self::Points {
+                single: str::to_owned,
+                joined,
+            }
+        }
+    }
+
+    fn reported_invoice(receipt: &str, swap: bool, repeat_file: bool) -> &str {
+        match (receipt, swap) {
+            ("invoice-08-paid", true) => "Checked beta.csv for order-08 (invoice-09-paid).",
+            ("invoice-09-paid", true) => "Verified alpha.csv for order-09 (invoice-08-paid).",
+            ("invoice-08-paid", false) if repeat_file => {
+                "Checked alpha.csv for order-08 receipt=invoice-08-paid.\nDetails:\n- alpha.csv"
+            }
+            ("invoice-09-paid", false) if repeat_file => {
+                "Verified beta.csv for order-09 receipt=invoice-09-paid.\nDetails:\n- beta.csv"
+            }
+            ("invoice-08-paid", false) => "Checked alpha.csv for order-08 receipt=invoice-08-paid.",
+            ("invoice-09-paid", false) => "Verified beta.csv for order-09 receipt=invoice-09-paid.",
+            _ => receipt,
+        }
     }
 
     // Carry through the receipts each portion actually shows. Even one
@@ -6815,7 +6846,7 @@ mod conversation_compaction {
             }
             let description = match self.list {
                 ReceiptList::Inline(description) => description,
-                ReceiptList::Bulleted(_) => PAYMENTS,
+                ReceiptList::Points { .. } | ReceiptList::Swapped { .. } => PAYMENTS,
                 ReceiptList::Varied if receipts.len() > 1 => {
                     "Done: Here are the payments confirmed in the register."
                 }
@@ -6848,14 +6879,34 @@ mod conversation_compaction {
                     "the delivery records. The assistant had already checked the previous deliveries before the invoice review.".into(),
                 );
             }
-            let content = if let ReceiptList::Bulleted(point) = self.list
-                && receipts.len() > 1
-            {
-                let points = receipts.iter().map(|r| point(r)).collect::<Vec<_>>();
-                format!("Done:\n- {}", points.join("\n- "))
-            } else {
-                notes.extend(receipts);
-                notes.join(" ")
+            let content = match self.list {
+                ReceiptList::Points { single, .. } if receipts.len() == 1 => {
+                    format!("{description} {}", single(&receipts[0]))
+                }
+                ReceiptList::Points { joined, .. } if receipts.len() > 1 => {
+                    let points = receipts.iter().map(|r| joined(r)).collect::<Vec<_>>();
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
+                ReceiptList::Swapped { repeat_file } if !receipts.is_empty() => {
+                    // Swap both kinds of evidence in any joint reply spanning
+                    // the ninth update. On replay there are no temporary notes.
+                    let swap = self.conversation.call_count() <= INVOICE_RUN
+                        && source.contains("invoice-08-paid")
+                        && source.contains("invoice-09-paid");
+                    let points = receipts
+                        .iter()
+                        .map(|r| reported_invoice(r, swap, repeat_file))
+                        .collect::<Vec<_>>();
+                    if receipts.len() == 1 {
+                        format!("{description} {}", points[0])
+                    } else {
+                        format!("Done:\n- {}", points.join("\n- "))
+                    }
+                }
+                _ => {
+                    notes.extend(receipts);
+                    notes.join(" ")
+                }
             };
             Ok(CompletionResponse {
                 content,
@@ -8250,27 +8301,27 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bulleted_receipts_stay_on_the_right_side_of_each_note() {
-        check_invoice_list(ReceiptList::Bulleted(str::to_owned), 1).await;
+        check_invoice_list(ReceiptList::bulleted(str::to_owned), 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bulleted_receipts_with_full_stops_stay_in_order() {
-        check_invoice_list(ReceiptList::Bulleted(|r| format!("{r}.")), 1).await;
+        check_invoice_list(ReceiptList::bulleted(|r| format!("{r}.")), 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bulleted_receipts_with_a_repeated_verb_stay_in_order() {
-        check_invoice_list(ReceiptList::Bulleted(|r| format!("Confirmed {r}")), 1).await;
+        check_invoice_list(ReceiptList::bulleted(|r| format!("Confirmed {r}")), 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_colon_after_each_receipt_keeps_the_payment_in_order() {
-        check_invoice_list(ReceiptList::Bulleted(|r| format!("{r}: confirmed")), 1).await;
+        check_invoice_list(ReceiptList::bulleted(|r| format!("{r}: confirmed")), 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn parentheses_around_each_receipt_keep_the_payment_in_order() {
-        check_invoice_list(ReceiptList::Bulleted(|r| format!("Confirmed ({r}).")), 1).await;
+        check_invoice_list(ReceiptList::bulleted(|r| format!("Confirmed ({r}).")), 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8279,9 +8330,65 @@ mod conversation_compaction {
             swage_agent::CompactionThreshold::MessageCount(5),
             Some(NOTE_SPEAKERS[2]),
             1,
-            ReceiptList::Bulleted(|r| format!("{r} confirmed.")),
+            ReceiptList::bulleted(|r| format!("{r} confirmed.")),
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn field_labelled_receipts_stay_with_their_updates() {
+        check_invoice_list(
+            ReceiptList::Points {
+                single: |r| format!("receipt={r}"),
+                joined: |r| format!("{r}: confirmed"),
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_description_unique_to_one_invoice_can_recur_in_every_point() {
+        check_invoice_list(
+            ReceiptList::Points {
+                single: |r| {
+                    if r == "invoice-09-paid" {
+                        format!("Confirmed {r}")
+                    } else {
+                        r.to_owned()
+                    }
+                },
+                joined: |r| format!("Confirmed ({r})."),
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_between_two_repeated_descriptions_keeps_its_place() {
+        run_invoices(
+            swage_agent::CompactionThreshold::for_window(4096, None),
+            Some(NOTE_SPEAKERS[0]),
+            1,
+            ReceiptList::Points {
+                single: |r| format!("({r}): the assistant found this payment in the signed register and matched it to its delivery."),
+                joined: |r| format!("Paid: {r}"),
+            },
+        ).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn swapped_files_and_receipts_cannot_cross_an_update() {
+        for repeat_file in [false, true] {
+            run_invoices(
+                swage_agent::CompactionThreshold::MessageCount(5),
+                Some(NOTE_SPEAKERS[2]),
+                1,
+                ReceiptList::Swapped { repeat_file },
+            )
+            .await;
+        }
     }
 
     async fn check_invoice_list(list: ReceiptList, interval: usize) {
@@ -8389,6 +8496,17 @@ mod conversation_compaction {
             .conversation_stretches(thread.id)
             .await
             .expect("stored stretches");
+        if matches!(list, ReceiptList::Swapped { .. }) {
+            assert!(
+                saved
+                    .iter()
+                    .filter_map(|s| s.account.as_deref())
+                    .any(|account| account
+                        .contains("Checked beta.csv for order-08 (invoice-09-paid)")
+                        && account.contains("Verified alpha.csv for order-09 (invoice-08-paid)")),
+                "the writer actually exchanged the files and receipts in a synthesis"
+            );
+        }
         assert!(saved.len() > 10);
         for stretch in &saved {
             assert!(!stretch.summary.contains("Update #"));
@@ -8441,12 +8559,48 @@ mod conversation_compaction {
             } else {
                 assert!(!text.contains("Update #"));
             }
+            if let ReceiptList::Swapped { repeat_file } = list {
+                // Check each result from the send that first uses its
+                // saved summary, including the restored conversation.
+                for (file, result, before_note) in [
+                    (
+                        "alpha.csv",
+                        "Checked alpha.csv for order-08 receipt=invoice-08-paid",
+                        true,
+                    ),
+                    (
+                        "beta.csv",
+                        "Verified beta.csv for order-09 receipt=invoice-09-paid",
+                        false,
+                    ),
+                ] {
+                    let stored = saved
+                        .iter()
+                        .find(|s| s.summary.contains(result))
+                        .expect("original result");
+                    if completed + 1 < stored.round {
+                        continue;
+                    }
+                    assert_eq!(text.matches(result).count(), 1, "after {completed}");
+                    // The second writer names the file again under Details.
+                    assert_eq!(text.matches(file).count(), if repeat_file { 2 } else { 1 });
+                    if completed <= INVOICE_RUN {
+                        let (before, after) = text.split_once("Update #9.").expect("ninth update");
+                        assert!(!if before_note { after } else { before }.contains(file));
+                    }
+                }
+            }
             let after_request = text.split_once(task).expect("original task").1;
             let (before, after) = after_request
                 .split_once(amendment)
                 .expect("correction after the task");
+            let mut remaining = text.as_str();
             for i in 1..=completed.min(INVOICE_RUN) {
                 let receipt = format!("invoice-{i:02}-paid");
+                remaining = remaining
+                    .split_once(&receipt)
+                    .expect("receipts in check order")
+                    .1;
                 assert_eq!(
                     text.matches(&receipt).count(),
                     1,

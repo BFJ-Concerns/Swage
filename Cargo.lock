@@ -4055,7 +4055,6 @@ dependencies = [
 name = "swage-agent"
 version = "0.5.0"
 dependencies = [
- "aho-corasick",
  "async-trait",
  "chrono",
  "futures",

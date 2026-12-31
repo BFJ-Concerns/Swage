@@ -115,6 +115,45 @@ impl Passing {
     }
 }
 
+/// Elide only verbatim runs of at least six whole words already shown
+/// in an earlier report. A phrase can recur anywhere around a result.
+/// Keep every distinct word with its punctuation and never replace an
+/// entire report with an ellipsis.
+fn excerpt<'a>(text: &'a str, seen: &mut HashSet<&'a str>) -> Option<String> {
+    const PHRASE: usize = 6;
+    let words = text
+        .split_whitespace()
+        .map(|word| text.substr_range(word).expect("word belongs to the report"))
+        .collect::<Vec<_>>();
+    let phrases = words
+        .windows(PHRASE)
+        .map(|w| &text[w[0].start..w[PHRASE - 1].end]);
+    let mut repeated = vec![false; words.len()];
+    for (at, phrase) in phrases.clone().enumerate() {
+        if seen.contains(phrase) {
+            repeated[at..at + PHRASE].fill(true);
+        }
+    }
+    if !repeated.contains(&true) || !repeated.contains(&false) {
+        seen.extend(phrases);
+        return None;
+    }
+
+    let mut short = String::new();
+    let mut from = 0;
+    for (at, word) in words.iter().enumerate() {
+        if repeated[at] {
+            if at == 0 || !repeated[at - 1] {
+                short.push_str(&text[from..word.start]);
+                short.push('…');
+            }
+            from = word.end;
+        }
+    }
+    short.push_str(&text[from..]);
+    Some(short)
+}
+
 /// The state belongs to a turn, including retries of its current request.
 #[derive(Default)]
 pub(crate) struct Conversation {
@@ -139,6 +178,8 @@ pub(crate) struct Conversation {
     /// Local joins after the account, keyed by first summary number.
     /// The full stretches still feed the next saved account.
     joins: HashMap<usize, (usize, String)>,
+    /// Elide repeated descriptions only once the separate reports no longer fit.
+    abbreviate: bool,
     /// Remove our own notes before writing from the messages again.
     reminder: Option<String>,
     followups: HashSet<Uuid>,
@@ -285,7 +326,7 @@ impl Conversation {
     /// The account covers a prefix. Beyond it each uninterrupted run
     /// can have its own shorter view, without moving any work across a
     /// visible input or a temporary note. Leave the latest steps intact.
-    fn joinable(&self, across_notes: bool) -> Vec<std::ops::RangeInclusive<usize>> {
+    fn joinable(&self) -> Vec<std::ops::RangeInclusive<usize>> {
         let mut first = self.saved_account().map_or(1, |(n, _)| n + 1);
         let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
         let mut ranges = Vec::new();
@@ -293,7 +334,7 @@ impl Conversation {
             let last = next - 1;
             if next == end
                 || self.steps.get(&last) != self.steps.get(&next)
-                || (!across_notes && self.passing.iter().any(|p| p.after == last))
+                || self.passing.iter().any(|p| p.after == last)
             {
                 if first < last {
                     ranges.push(first..=last);
@@ -304,33 +345,32 @@ impl Conversation {
         ranges
     }
 
-    /// A joint list of results can be shown in place of several longer
-    /// reports, provided we can still put each note between its neighbours.
-    /// Leave the separate views alone if even one boundary is unclear.
-    fn place_join(&mut self, first: usize, last: usize, text: &str) -> bool {
-        let mut ends = self
-            .passing
-            .iter()
-            .map(|p| p.after)
-            .filter(|n| (first..last).contains(n))
-            .collect::<Vec<_>>();
-        ends.dedup();
-        ends.push(last);
-        let mut from = first;
-        let runs = ends.iter().map(|&to| {
-            let run = &self.stretches[from - 1..to];
-            from = to + 1;
-            run.iter().map(|s| s.summary.as_str())
-        });
-        let Some(parts) = divide_list(runs, text) else {
-            return false;
-        };
-        let mut from = first;
-        for (to, part) in ends.into_iter().zip(parts) {
-            self.joins.insert(from, (to, part.to_owned()));
-            from = to + 1;
+    /// When notes separate many short reports, the same description
+    /// can take more room than the results. Keep its first occurrence
+    /// and show the distinct part of each later report in its own slot.
+    /// Only compare reports following the same visible input. Never
+    /// shorten the newest steps or use excerpts to write the account.
+    fn excerpts(&self, mut number: usize) -> HashMap<usize, String> {
+        let mut excerpts = HashMap::new();
+        if !self.abbreviate {
+            return excerpts;
         }
-        true
+        let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
+        let mut seen = HashSet::new();
+        while number < end {
+            if self.steps.get(&number) != self.steps.get(&(number - 1)) {
+                seen.clear();
+            }
+            let (last, text) = self.joins.get(&number).map_or(
+                (number, self.stretches[number - 1].summary.as_str()),
+                |(n, text)| (*n, text.as_str()),
+            );
+            if let Some(short) = excerpt(text, &mut seen) {
+                excerpts.insert(number, short);
+            }
+            number = last + 1;
+        }
+        excerpts
     }
 
     fn clear_reminders(&self, messages: &mut Vec<ChatMessage>) {
@@ -360,6 +400,9 @@ impl Conversation {
             _ => self.saved_account(),
         };
         let first = account.map_or(0, |(number, _)| number - 1);
+        // Always start from the full texts being shown now. An earlier
+        // cut may have used a different account or a shorter local join.
+        let excerpts = self.excerpts(account.map_or(1, |(n, _)| n + 1));
         let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
         let mut opening = Vec::new();
         let mut placed = Vec::new();
@@ -384,18 +427,19 @@ impl Conversation {
             }
             let shown = match (account, self.joins.get(&number)) {
                 (Some((through, text)), _) if through == number => Shown::Account { through, text },
-                (_, Some((last, text))) if *last == number => Shown::Summary { number, text },
                 (_, Some((last, text))) => {
                     joined_through = *last;
                     Shown::Joined {
                         first: number,
                         last: *last,
-                        text,
+                        text: excerpts.get(&number).unwrap_or(text),
                     }
                 }
                 _ => Shown::Summary {
                     number,
-                    text: local.filter(|_| number == 1).unwrap_or(&stretch.summary),
+                    text: local
+                        .filter(|_| number == 1)
+                        .unwrap_or_else(|| excerpts.get(&number).unwrap_or(&stretch.summary)),
                 },
             };
             show(self.steps.get(&number).copied(), shown);
@@ -534,7 +578,7 @@ impl Conversation {
         let mut rebuild = !refused
             && exceeds_window(first.tokens)
             && self.joins.is_empty()
-            && !self.joinable(false).is_empty();
+            && !self.joinable().is_empty();
         loop {
             let started = std::time::Instant::now();
             let original = request.messages.clone();
@@ -886,7 +930,7 @@ impl Conversation {
         }
         // Bound the material an overall account cannot replace here.
         // Reuse a local join until another summary's worth has built up.
-        for range in self.joinable(false) {
+        for range in self.joinable() {
             let (first, last) = range.into_inner();
             let covered = self.joins.get(&first).map_or(first - 1, |(n, _)| *n);
             if covered >= last {
@@ -907,6 +951,7 @@ impl Conversation {
                 Err(error) => return Err(error),
             }
         }
+        let mut local = None;
         if updated || synthesised {
             self.place_opening(&mut request.messages, None);
         } else if !pending
@@ -941,7 +986,8 @@ impl Conversation {
                         });
                         self.place_opening(&mut request.messages, None);
                     } else {
-                        self.place_opening(&mut request.messages, Some(&text));
+                        local = Some(text);
+                        self.place_opening(&mut request.messages, local.as_deref());
                     }
                     synthesised = true;
                 }
@@ -949,38 +995,19 @@ impl Conversation {
                 Err(error) => return Err(error),
             }
         }
-        // If the separate runs still leave no room, let the writer
-        // shorten them together, but only use a result we can divide
-        // at every intervening note. Never cross a request or correction.
+        // A joint reply has no reliable boundary for a note. Use only
+        // the reports already on each side, even after a length refusal.
         if work.must_shorten
+            && !self.abbreviate
             && !self.passing.is_empty()
+            && !self.stretches.is_empty()
             && (work.refused
                 || estimated_size(request)
                     > crate::config::input_capacity(config.planning_window(), request.max_tokens))
         {
-            for range in self.joinable(true) {
-                let (first, last) = range.into_inner();
-                if !self
-                    .passing
-                    .iter()
-                    .any(|p| (first..last).contains(&p.after))
-                {
-                    continue;
-                }
-                let texts = self.stretches[first - 1..last]
-                    .iter()
-                    .map(|s| s.summary.as_str());
-                match work.writer.joined(texts).await {
-                    Ok(text) => {
-                        if self.place_join(first, last, &text) {
-                            self.place_opening(&mut request.messages, None);
-                            synthesised = true;
-                        }
-                    }
-                    Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
-                    Err(error) => return Err(error),
-                }
-            }
+            self.abbreviate = true;
+            self.place_opening(&mut request.messages, local.as_deref());
+            synthesised = true;
         }
         if removed > 0
             && let Some(dispatcher) = &agent.tool_dispatcher
@@ -1051,140 +1078,6 @@ impl Conversation {
         }
         Ok(cut)
     }
-}
-
-/// A bullet is a point in its own right. Keep the whole line together,
-/// including the writer's description of the result. An inline list has
-/// no such boundaries, so it still needs adjacent, identifiable words.
-fn list_items(text: &str, by_point: bool) -> impl Iterator<Item = (usize, &str, bool)> {
-    let mut offset = 0;
-    text.split_inclusive('\n').flat_map(move |line| {
-        let mut at = offset;
-        offset += line.len();
-        let point = line
-            .trim_start()
-            .strip_prefix(['-', '*', '+', '•'])
-            .filter(|body| {
-                by_point && body.starts_with(char::is_whitespace) && !body.trim().is_empty()
-            });
-        point
-            .unwrap_or(line)
-            .split_inclusive(move |c: char| point.is_none() && c.is_whitespace())
-            .filter_map(move |item| {
-                let start = at;
-                at += item.len();
-                let item = item.trim().trim_end_matches([',', ';']);
-                (!item.is_empty()).then_some((start, item, point.is_some()))
-            })
-    })
-}
-
-/// Locate the breaks in an ordered list by details copied from the
-/// originals. Every run must be represented in order and both sides of
-/// each break must be unambiguous. Slice the untouched reply for display.
-fn divide_list<'a, 'b>(
-    runs: impl Iterator<Item = impl Iterator<Item = &'a str>>,
-    text: &'b str,
-) -> Option<Vec<&'b str>> {
-    // Strip the surroundings of a source word, keeping signs and
-    // internal punctuation. Never match a fragment of a longer name.
-    fn part_of_name(c: char) -> bool {
-        c.is_alphanumeric() || matches!(c, '_' | '-' | '+')
-    }
-
-    let mut owners = HashMap::new();
-    let mut count = 0;
-    for run in runs {
-        for word in run
-            .flat_map(|summary| list_items(summary, true))
-            .flat_map(|(_, item, _)| item.split_whitespace())
-            .map(|word| word.trim_matches(|c| !part_of_name(c)))
-            .filter(|word| !word.is_empty())
-        {
-            // A word repeated even within one run can be connecting
-            // prose. A numbered reference repeated in that same run
-            // must still prevent us placing it elsewhere.
-            owners
-                .entry(word)
-                .and_modify(|owner| {
-                    if *owner != Some(count) || !word.contains(char::is_numeric) {
-                        *owner = None;
-                    }
-                })
-                .or_insert(Some(count));
-        }
-        count += 1;
-    }
-    // Look for the actual source strings throughout the reply. Testing
-    // only whitespace-separated words can hide a reversed reference in
-    // punctuation while a verb still points to the expected source.
-    let (terms, runs): (Vec<_>, Vec<_>) = owners
-        .into_iter()
-        .filter_map(|(term, run)| Some((term, run?)))
-        .unzip();
-    // Where every run has a distinctive number or code, a copied
-    // verb alone cannot place it. Require a reference from each run.
-    let mut references = terms
-        .iter()
-        .zip(&runs)
-        .filter_map(|(term, &run)| term.contains(char::is_numeric).then_some(run))
-        .collect::<HashSet<_>>();
-    if references.len() != count {
-        references.clear();
-    }
-    // Prefer a complete reference to one that is a prefix of it.
-    let search = aho_corasick::AhoCorasick::builder()
-        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-        .build(&terms)
-        .ok()?;
-    let evidence = |item: &'b str| {
-        search.find_iter(item).filter_map(|found| {
-            let before = &item[..found.start()];
-            let after = &item[found.end()..];
-            (!before.ends_with(part_of_name) && !after.starts_with(part_of_name))
-                .then(|| found.pattern().as_usize())
-        })
-    };
-    // A description can finish with an inline list, even when the
-    // description itself is a bullet. Only use point boundaries when
-    // the results really are spread over several lines.
-    let by_point = text
-        .lines()
-        .filter(|line| evidence(line).next().is_some())
-        .nth(1)
-        .is_some();
-    let mut parts = Vec::new();
-    let mut seen = None;
-    let mut previous = None;
-    let mut start = 0;
-    for (at, item, bullet) in list_items(text, by_point) {
-        // Shared or new words say nothing about where this point belongs.
-        // All its distinctive details must agree on one run.
-        let mut matches = evidence(item).map(|index| {
-            let run = runs[index];
-            if terms[index].contains(char::is_numeric) {
-                references.remove(&run);
-            }
-            run
-        });
-        let owner = matches.next();
-        if (bullet && owner.is_none()) || matches.any(|other| Some(other) != owner) {
-            return None;
-        }
-        if owner.is_some() && owner != seen {
-            if owner != Some(seen.map_or(0, |n| n + 1)) || previous != seen {
-                return None;
-            }
-            if seen.is_some() {
-                parts.push(text[start..at].trim());
-                start = at;
-            }
-            seen = owner;
-        }
-        previous = owner;
-    }
-    parts.push(text[start..].trim());
-    (parts.len() == count && references.is_empty()).then_some(parts)
 }
 
 /// Consecutive material of one kind. A temporary note between two
@@ -1341,149 +1234,5 @@ impl Agent {
             .restore(self, thread_id, &mut messages)
             .await?;
         Ok(messages)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::divide_list;
-
-    #[test]
-    fn the_verbs_cannot_place_reordered_receipts() {
-        for sources in [
-            ["Checked invoice-01-paid.", "Verified invoice-02-paid."],
-            ["Checked (invoice-01-paid).", "Verified [invoice-02-paid]."],
-            [
-                "Checked invoice-01-paid (invoice-01-paid).",
-                "Verified invoice-02-paid (invoice-02-paid).",
-            ],
-            [
-                "Checked invoice-01-paid: settled",
-                "Verified invoice-02-paid: settled",
-            ],
-        ] {
-            for reply in [
-                "- Checked (invoice-02-paid).\n- Verified (invoice-01-paid).",
-                "- Checked invoice-02-paid: settled\n- Verified invoice-01-paid: settled",
-                "- Checked ‘[invoice-02-paid]’\n- Verified ‘[invoice-01-paid]’",
-                "- Checked(receipt=invoice-02-paid)\n- Verified(receipt=invoice-01-paid)",
-                "Checked (invoice-02-paid) Verified (invoice-01-paid)",
-                "- Checked invoice-01-paid-extra\n- Verified invoice-02-paid-extra",
-                "- Checked.\n- Verified.",
-            ] {
-                assert!(
-                    divide_list(sources.into_iter().map(std::iter::once), reply).is_none(),
-                    "{reply}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn copied_references_keep_internal_punctuation_and_the_whole_point() {
-        let runs = [
-            ["Paid: A:42"],
-            ["Paid: A:42.1"],
-            ["Paid: A:42.10"],
-            ["Paid: A:42-10"],
-        ];
-        let reply = "Paid:\n- A:42.\n- Confirmed ‘[A:42.1]’.\n- (A:42.10): confirmed\n- Confirmed(ref=A:42-10)";
-        assert_eq!(
-            divide_list(runs.into_iter().map(IntoIterator::into_iter), reply),
-            Some(vec![
-                "Paid:\n- A:42.",
-                "- Confirmed ‘[A:42.1]’.",
-                "- (A:42.10): confirmed",
-                "- Confirmed(ref=A:42-10)"
-            ])
-        );
-    }
-
-    #[test]
-    fn a_bullet_goes_with_its_point_but_a_sign_is_part_of_the_value() {
-        let divide = |reply: &'static str| {
-            let runs = [
-                ["Paid:\n- ref-42"],
-                ["Paid:\n- ref.42"],
-                ["Paid:\n- -42"],
-                ["Paid:\n- +42"],
-            ];
-            divide_list(runs.into_iter().map(IntoIterator::into_iter), reply)
-        };
-        assert_eq!(
-            divide("Paid:\r\n- ref-42;\r\n  *\tref.42,\r\n\r\n• -42\n+ +42"),
-            Some(vec!["Paid:\r\n- ref-42;", "*\tref.42,", "• -42", "+ +42"])
-        );
-        // A shared label cannot place a point by itself. A distinct
-        // reference on that same line places the whole point.
-        assert_eq!(
-            divide("- ref-42.\n- Paid: ref.42.\n- Paid: -42.\n- Paid: +42."),
-            Some(vec![
-                "- ref-42.",
-                "- Paid: ref.42.",
-                "- Paid: -42.",
-                "- Paid: +42."
-            ])
-        );
-        for reply in [
-            "- ref.42\n- ref-42\n- -42\n- +42",
-            "- ref-42\n- ref.42\n- 42\n- +42",
-            "- ref-42 - ref.42\n- -42\n- +42",
-            "- ref-42\n- Paid:\n- ref.42\n- -42\n- +42",
-            "- ref-42\n- ref.42\n- -42\n- +42\n- Paid:",
-            "- ref-42\n- Paid: ref.42 and -42.\n- +42",
-        ] {
-            assert!(divide(reply).is_none(), "{reply}");
-        }
-    }
-
-    #[test]
-    fn a_note_can_only_go_between_distinguishable_results_in_order() {
-        let divide = |reply: &'static str| {
-            let runs = [
-                vec!["Paid: hôtel", "The assistant confirmed payment for lunch"],
-                vec!["Checked the receipt for the taxi"],
-                vec!["Paid: fuel"],
-            ];
-            divide_list(runs.into_iter().map(Vec::into_iter), reply)
-        };
-        assert_eq!(
-            divide("Paid: hôtel lunch\n\n taxi  fuel"),
-            Some(vec!["Paid: hôtel lunch", "taxi", "fuel"])
-        );
-        assert_eq!(
-            divide("Paid: hôtel, lunch, taxi, fuel"),
-            Some(vec!["Paid: hôtel, lunch,", "taxi,", "fuel"])
-        );
-        assert_eq!(
-            divide("Paid: hôtel, lunch ; taxi ; fuel."),
-            Some(vec!["Paid: hôtel, lunch ;", "taxi ;", "fuel."])
-        );
-        assert_eq!(
-            divide("Paid:\n- Confirmed hôtel and lunch.\n- Confirmed taxi.\n- Fuel cost: fuel."),
-            Some(vec![
-                "Paid:\n- Confirmed hôtel and lunch.",
-                "- Confirmed taxi.",
-                "- Fuel cost: fuel."
-            ])
-        );
-        assert_eq!(
-            divide("Paid:\n- Confirmed the payments. hôtel lunch taxi fuel"),
-            Some(vec![
-                "Paid:\n- Confirmed the payments. hôtel lunch",
-                "taxi",
-                "fuel"
-            ])
-        );
-        for reply in [
-            "Paid: hôtel lunch fuel",
-            "Paid: taxi hôtel lunch fuel",
-            "Paid: hôtel taxi lunch fuel",
-            "Paid: hôtel lunch pending taxi fuel",
-            "Paid: hôtel lunch for taxi fuel",
-            "Paid: all four items",
-        ] {
-            assert!(divide(reply).is_none(), "{reply}");
-        }
     }
 }
