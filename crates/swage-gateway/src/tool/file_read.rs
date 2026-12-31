@@ -311,12 +311,15 @@ fn read_opened(
         .read_to_end(&mut opening)
         .map_err(read_failed)?;
     file.rewind().map_err(read_failed)?;
+    // Text can begin with the letters a GIF or a WebP does, but not with the
+    // first byte of a JPEG or a PNG.
+    let could_be_text = opening.first().is_some_and(u8::is_ascii) && !opening.contains(&0);
+    // Before a PDF, whose mark can stand in a picture's own comment.
+    if !could_be_text && sniff_image(&opening).is_some() {
+        return read_picture(file, total_bytes, path);
+    }
     if pdf::is_pdf(&opening) {
         return read_pdf(file, total_bytes, path, selection, max_bytes);
-    }
-    // Text can begin with the letters a GIF does.
-    if opening.contains(&0) && sniff_image(&opening).is_some() {
-        return read_picture(file, total_bytes, path);
     }
     if selection.as_pictures || selection.page.is_some_and(|page| page > 1) {
         let refusal = match read_text_sample(&mut file).map_err(read_failed)? {
@@ -992,6 +995,36 @@ mod tests {
             .unwrap();
         assert!(large.get("images").is_none());
         assert!(large["output"].as_str().unwrap().contains("480"));
+    }
+
+    /// A comment stored ahead of a picture's pixels, however long and whatever
+    /// it speaks of, leaves the file a picture.
+    #[tokio::test]
+    async fn a_picture_that_opens_with_a_comment_is_still_a_picture() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.jpg");
+        image::RgbImage::new(64, 48).save(&path).unwrap();
+        let plain = std::fs::read(&path).unwrap();
+        // Straight after the two bytes every JPEG starts with, or after the
+        // header of 18 that usually comes next.
+        for (at, comment) in [
+            (2, "A long caption. ".repeat(100)),
+            (20, "From %PDF-1.7".into()),
+        ] {
+            let mut segment = vec![0xFF, 0xFE];
+            segment.extend(u16::try_from(comment.len() + 2).unwrap().to_be_bytes());
+            segment.extend(comment.as_bytes());
+            let mut commented = plain.clone();
+            commented.splice(at..at, segment);
+            assert!(image::load_from_memory(&commented).is_ok());
+            std::fs::write(&path, &commented).unwrap();
+
+            let shown = tool(&dir)
+                .execute(json!({"path": "photo.jpg"}), &ctx(&dir))
+                .await
+                .unwrap();
+            assert_eq!(shown["images"][0]["data"], BASE64.encode(&commented));
+        }
     }
 
     /// A phone's or a camera's picture is often larger than a provider takes.
