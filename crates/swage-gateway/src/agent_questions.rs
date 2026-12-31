@@ -3,6 +3,7 @@
 //! through the same durable queue as a steer or a resumed permission request.
 
 pub(crate) mod chats;
+pub(crate) mod words;
 
 use std::sync::Arc;
 
