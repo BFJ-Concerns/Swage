@@ -71,13 +71,17 @@ impl Tool for FileReadTool {
          A PDF comes back as the text of its pages, each under a line that gives its \
          number, with the number of pages it has in `total_pages`. A long one is continued \
          with `follow_up` like any long text, and `page` and `page_count` go straight to \
-         the pages wanted. `as_pictures` returns pages as pictures instead, for what their \
-         text cannot show, at most three in a result with `follow_up` for the next. A \
-         picture takes far more room than a page of text, and only the most recent \
-         pictures stay in view as later results arrive, so take what you need from the \
-         pages you have before reading on. A page with no text that can be read, such as \
-         a scan, is listed in `pages_without_text` and can be read as a picture; where \
-         none of the pages asked for has any, they come as pictures unasked."
+         the pages wanted. The text is the words of a page without where they stood on \
+         it: a table's empty cells leave no gap, so a value can read as though it stood in \
+         another column, and a formula, a filled-in form or the numbers on a chart's axes \
+         come out in pieces. Where an answer rests on one of these, look at the page: \
+         `as_pictures` returns pages as pictures in place of their text, at most three in \
+         a result with `follow_up` for the next. A picture takes far more room than a page \
+         of text, and only the most recent pictures stay in view as later results arrive, \
+         so take what you need from the pages you have before reading on. A page with no \
+         text that can be read, such as a scan, is listed in `pages_without_text` and can \
+         be read as a picture; where none of the pages asked for has any, they come as \
+         pictures unasked."
     }
 
     fn parameters(&self) -> Value {
@@ -115,7 +119,7 @@ impl Tool for FileReadTool {
                 },
                 "as_pictures": {
                     "type": "boolean",
-                    "description": "In a PDF, true returns the pages as pictures in place of their text: for a layout, table, chart, figure, form or handwriting that the text does not carry. Omit for text."
+                    "description": "In a PDF, true returns the pages as pictures in place of their text: for a layout, table, formula, chart, figure, form or handwriting, which the text loses or carries out of place. Omit for text."
                 },
                 "justification": {
                     "type": "string",
