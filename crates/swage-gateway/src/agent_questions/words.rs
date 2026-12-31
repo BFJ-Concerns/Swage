@@ -33,9 +33,9 @@ pub(crate) use swage_context::orientation::QUESTION_TOOL as TOOL;
 /// question left open, and that an answer opens nothing Swage holds for the
 /// person's yes.
 pub(crate) const DESCRIPTION: &str = "\
-Ask the person questions, each with answers to pick from, and get their \
-answers without ending your turn. It is for what only they can settle and \
-the work turns on.\n\n\
+Ask the person questions, with answers to pick from where you can offer \
+some, and get their answers without ending your turn. It is for what only \
+they can settle and the work turns on.\n\n\
 Each question says whether it waits. Where it waits, the call returns when \
 the person answers. Where it does not, the call returns at once, the \
 question stays in front of them while you work, and the answer reaches you \
@@ -45,8 +45,8 @@ conversation, your turn can end, and the answer starts you again.\n\n\
 While a question is open you can change or withdraw it by the id the result \
 gives it. If any that do not wait are still open when you finish, you are \
 shown them once and can make them wait; those you leave are removed.\n\n\
-An answer says what the person wants. It is never a permission: a call that \
-needs their yes still asks them for it.";
+An answer tells you what the person wants or knows. It is never a \
+permission: a call that needs their yes still asks them for it.";
 
 /// The parameter schema. New questions, changes and withdrawals are three
 /// plain lists, so that a new question cannot carry an id and each kind of
@@ -78,11 +78,11 @@ pub(crate) fn parameters() -> Value {
                     "properties": {
                         "question": {
                             "type": "string",
-                            "description": "One decision, put so that it can be answered by someone who reads it alone: it is also shown away from the conversation."
+                            "description": "One thing to settle, put so that someone who reads it alone can answer it: it is also shown away from the conversation."
                         },
                         "wait": {
                             "type": "boolean",
-                            "description": "true where your next step depends on the answer. false where you can go on and take the answer when it comes."
+                            "description": "true where you cannot go on without the answer. false where you can go on and take the answer when it comes."
                         },
                         "options": options(
                             "Answers to pick from, the one you advise first. Leave out where the answer is theirs to write. The person can always write their own answer or leave the question to you, so offer neither as an option.",
@@ -420,7 +420,7 @@ pub(crate) fn refusal(why: &Refusal<'_>) -> String {
         ),
         Refusal::UnknownId(id) => (
             format!(
-                "No question of yours has the id {id}. An id is the one this tool returned for a question asked in this turn; a new question goes in `ask`, which takes no id."
+                "No question of yours has the id {id}. A question's id is the one this tool's result gave it when you asked; a new question goes in `ask`, which takes no id."
             ),
             CORRECT_AND_RESEND,
         ),
@@ -534,16 +534,20 @@ pub(crate) fn answer_message(
 /// The message that starts the agent again when a question it left waiting
 /// with the conversation ran past the person's time limit. It is from the
 /// platform and arrives on the person's side of the conversation, so it says
-/// first who it is from.
+/// first who it is from. The turn that asked has ended by the time this is
+/// read, and a question past its limit goes with its turn, so the message
+/// says the question is gone and why the limit is there: an agent told
+/// neither asks the same thing again and waits the limit out a second time.
 pub(crate) fn time_limit_message(id: &str, wording: &QuestionWording) -> String {
     format!(
         "This is from Swage, not the person. A question you left waiting for them has had no \
          answer within the time they allow an agent to wait:\n\n\
          <question_unanswered>\n{}\n</question_unanswered>\n\n\
-         That is no answer, and no agreement to anything the question proposed. Take up the \
-         work that waited for it and work round the gap: go on by your own judgement, leave \
-         undone what only they can decide, and say in your reply what you went by and what \
-         still needs them.",
+         That is no answer, and no agreement to anything the question proposed. The question \
+         has been taken down, so expect no answer to it. The person set the limit so that work \
+         goes on without them: take up the work that waited and work round the gap instead of \
+         asking again. Go on by your own judgement, leave undone what only they can decide, \
+         and say in your reply what you went by and what still needs them.",
         shown(id, wording)
     )
 }
@@ -583,7 +587,7 @@ pub(crate) fn open_questions(listed: &[Listed<'_>]) -> String {
         "This is from Swage, not the person. Your reply is finished and they have read it. Still \
          open, of the questions you asked without waiting:\n\n\
          <open_questions>\n{questions}\n</open_questions>\n\n\
-         Say what becomes of each. Where the work still needs an answer, or the answer could \
+         Decide what becomes of each. Where the work still needs an answer, or the answer could \
          change what you did, make the question wait: give it `wait: true` in the `change` \
          list of `{TOOL}`, and reword it there if what you have learned since changes what to \
          ask. It then stays open however long the person takes, and their answer starts you \
