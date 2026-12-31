@@ -658,9 +658,20 @@ impl ProviderFailure {
     }
 }
 
+/// How a helper's answer entered its parent's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperResultDelivery {
+    DuringTurn,
+    StartedTurn,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// Present only when a receipt or queued input establishes how the result arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_result: Option<HelperResultDelivery>,
     /// The turn the person tried to steer. A different turn took a late correction from the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,

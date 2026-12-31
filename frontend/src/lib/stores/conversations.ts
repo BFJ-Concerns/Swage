@@ -593,9 +593,10 @@ export function createConversationStore(
   }
 
   /** Where a correction was addressed, and the program that took it unconfirmed. */
-  function steeringOf(message: Pick<MessageView, "steer_turn_id" | "steering_sent_to">) {
+  function steeringOf(message: Pick<MessageView, "steer_turn_id" | "steering_sent_to" | "helper_result">) {
     return {
       ...(message.steer_turn_id == null ? {} : { steer_turn_id: message.steer_turn_id }),
+      ...(message.helper_result == null ? {} : { helper_result: message.helper_result }),
       ...(message.steering_sent_to == null ? {} : { steering_sent_to: message.steering_sent_to }),
     };
   }
@@ -613,6 +614,7 @@ export function createConversationStore(
       submitted_content?: MessageView["submitted_content"];
       steer_turn_id?: MessageView["steer_turn_id"];
       steering_sent_to?: MessageView["steering_sent_to"];
+      helper_result?: MessageView["helper_result"];
       timestamp: string;
       turn_state: MessageView["turn_state"];
       thread_id?: string;

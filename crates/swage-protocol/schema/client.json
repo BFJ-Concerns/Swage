@@ -6348,6 +6348,14 @@
         }
       ]
     },
+    "HelperResultDelivery": {
+      "description": "How a helper's answer entered its parent's conversation.",
+      "enum": [
+        "during_turn",
+        "started_turn"
+      ],
+      "type": "string"
+    },
     "HitlConfig": {
       "additionalProperties": false,
       "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -7983,6 +7991,17 @@
             "string",
             "null"
           ]
+        },
+        "helper_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HelperResultDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present only when a receipt or queued input establishes how the result arrived."
         },
         "id": {
           "description": "The message's own identity — what a branch is taken from.",

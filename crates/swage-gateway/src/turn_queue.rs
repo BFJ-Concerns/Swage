@@ -857,13 +857,18 @@ pub(crate) async fn announce_taken(
     batch: &swage_storage::DrainedTurnQueue,
 ) -> Result<(), GatewayError> {
     for (recorded, input) in batch.messages.iter().zip(&batch.inputs) {
+        let mut message = message_view(recorded.clone(), pending_turn_state(), Vec::new())?;
+        if recorded.origin == MessageOrigin::Delegation && recorded.delivered {
+            message.helper_result =
+                Some(swage_protocol::client::conversation::HelperResultDelivery::StartedTurn);
+        }
         state
             .send_to_session(
                 session_id,
                 &ServerEvent::QueuedMessageSent {
                     session_id,
                     queued_id: input.id,
-                    message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
+                    message,
                 },
             )
             .await;

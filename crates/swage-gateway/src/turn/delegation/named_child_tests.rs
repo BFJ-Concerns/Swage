@@ -694,6 +694,20 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         .await
         .expect("session query")
         .expect("parent session");
+    let rows =
+        swage_storage::MessageStore::list_messages_by_thread(storage.as_ref(), child_thread.id)
+            .await
+            .unwrap();
+    let mut inputs = 0;
+    for row in rows.into_iter().filter(|row| row.role == Role::User) {
+        let view = crate::service::recorded_message_view(storage.as_ref(), row)
+            .await
+            .unwrap();
+        assert_eq!(view.helper_result, None, "the child received instructions");
+        inputs += 1;
+    }
+    assert_eq!(inputs, 4, "three assignments and the inherited background");
+
     let registered = parent
         .metadata
         .as_ref()

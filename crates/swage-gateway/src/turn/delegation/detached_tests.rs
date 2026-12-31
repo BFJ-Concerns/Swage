@@ -367,6 +367,22 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     .await
     .expect("an idle parent should automatically wake a follow-up turn for the helper result");
     assert_eq!(wake_turn.state, TurnState::Completed);
+    let wake = storage
+        .list_messages_by_thread(root_thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| {
+            m.turn_id == Some(wake_turn.id) && m.origin == swage_storage::MessageOrigin::Delegation
+        })
+        .expect("the queued result started this turn");
+    let view = crate::service::recorded_message_view(storage.as_ref(), wake)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.helper_result,
+        Some(swage_protocol::client::conversation::HelperResultDelivery::StartedTurn)
+    );
 
     let child_turns = state
         .storage
@@ -1883,6 +1899,13 @@ async fn detached_result_arriving_mid_turn_reaches_next_model_request_once() {
         .collect();
     assert_eq!(notices.len(), 1, "helper result recorded once: {notices:?}");
     assert_eq!(notices[0].turn_id, Some(turns[0].id));
+    let view = crate::service::recorded_message_view(storage.as_ref(), notices[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        view.helper_result,
+        Some(swage_protocol::client::conversation::HelperResultDelivery::DuringTurn)
+    );
 }
 
 /// Pressing Stop on an idle conversation that still has a running helper

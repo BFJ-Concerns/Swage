@@ -960,9 +960,9 @@
             {/if}
           {/if}
         {:else}
-          {#if message.origin === "delegation" && message.role === "user" && row > 0 && message.turn_id}
+          {#if message.helper_result}
             <p class="waiting-note" role="status">
-              {beganItsTurn(message)
+              {message.helper_result === "started_turn"
                 ? "Started a new turn from this helper’s result."
                 : message.steering_sent_to
                   ? `Sent to ${message.steering_sent_to} while it worked. It doesn’t confirm whether the model read this result. Swage won’t send it again.`

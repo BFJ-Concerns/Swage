@@ -2423,6 +2423,29 @@ describe("authorship of platform-written messages", () => {
     expect(document.body.querySelectorAll(".message.platform")).toHaveLength(3);
   });
 
+  it("keeps a continued helper's tasks, inherited context and restart separate from results", () => {
+    const brief = (content: string, turn_id: string) => ({
+      ...makeUserRoleMessage("delegation", content), turn_id,
+    });
+    const store = makeConversationStore([
+      brief("Inherited background", "one"),
+      brief("Measure the sample", "one"),
+      { ...makeUserRoleMessage("assistant", "32 mm"), role: "assistant", turn_id: "one" },
+      brief("Check the clearance", "two"),
+      brief("More context", "two"),
+      brief("Continue after the restart", "three"),
+      { ...brief("Nested helper reported back", "three"), helper_result: "during_turn" },
+    ]);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    expect(document.body.textContent).toContain("Check the clearance");
+    const notes = document.body.querySelectorAll(".waiting-note");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].closest(".message")?.textContent).toContain("Nested helper reported back");
+  });
+
   it("shows when a helper result arrived mid-turn versus started a new turn by itself", () => {
     const store = makeConversationStore([
       {
@@ -2431,6 +2454,7 @@ describe("authorship of platform-written messages", () => {
       },
       {
         ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFirst result"),
+        helper_result: "during_turn",
         turn_id: "turn-1",
       },
       {
@@ -2444,6 +2468,7 @@ describe("authorship of platform-written messages", () => {
       },
       {
         ...makeUserRoleMessage("delegation", "Delegated agent reviewer completed:\nSecond result"),
+        helper_result: "started_turn",
         turn_id: "turn-2",
       },
       {
@@ -2476,6 +2501,7 @@ describe("authorship of platform-written messages", () => {
       { ...makeUserRoleMessage("user", "Run a helper"), turn_id: "turn-1" },
       {
         ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFound it"),
+        helper_result: "during_turn",
         turn_id: "turn-1",
         steering_sent_to: "Antigravity",
       },

@@ -373,6 +373,7 @@ mod tests {
             model_replay_truncated: Some(false),
         };
         let mut message = MessageView {
+            helper_result: None,
             steer_turn_id: None,
             workflow_run_id: None,
             id: Uuid::new_v4(),
