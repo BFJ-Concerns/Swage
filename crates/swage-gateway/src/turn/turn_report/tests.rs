@@ -251,15 +251,16 @@ async fn a_value_stored_as_a_secret_during_the_last_write_leaves_the_whole_repor
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_request_costs_what_an_early_one_did_though_a_secret_came_between() {
+    const VALUE: &str = "token-given-in-the-middle";
     let mut turn = running(json!({"assembly_name": "default"})).await;
     let mut written = Vec::new();
     for round in 1..=12 {
         if round == 6 {
             let values = turn.storage.registered_secret_values();
-            values.keep_given("token-given-in-the-middle");
+            values.keep_given(VALUE);
         }
         let before = rows_changed(&turn).await;
-        turn.round(round, "said", async |_| {}).await;
+        turn.round(round, VALUE, async |_| {}).await;
         written.push(rows_changed(&turn).await - before);
     }
     assert!(written[5] > written[4], "{written:?}");

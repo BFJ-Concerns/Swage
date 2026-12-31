@@ -1838,11 +1838,18 @@ pub trait ContextSnapshotStore: Send + Sync {
     /// Bring the report stored for `turn_id` up to date with what has changed
     /// of it, or begin it where the update has its base. The cost is that of
     /// the changes, however long the report has grown.
+    ///
+    /// A value registered as a secret since the report was last written is
+    /// taken out of all that is stored of it by the same write. An update of
+    /// nothing does that much alone.
     async fn update_snapshot(
         &self,
         turn_id: Uuid,
         update: crate::ReportUpdate,
     ) -> Result<(), StorageError> {
+        if update.is_empty() {
+            return Ok(());
+        }
         let mut report = match self.get_snapshot(turn_id).await? {
             Some(stored) => serde_json::from_str(&stored)
                 .map_err(|error| StorageError::QueryFailed(error.to_string()))?,

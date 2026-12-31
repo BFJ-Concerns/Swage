@@ -1035,10 +1035,9 @@ async fn persist_delegated_snapshot(
     report: &serde_json::Value,
 ) -> Result<super::TurnReport, AgentError> {
     let mut held = super::TurnReport::new(report.clone());
-    let masked_of = storage.registered_secret_values().current();
     let stored = storage.store_snapshot(turn_id, &report.to_string()).await;
     if stored.is_ok() {
-        held.stored_whole(masked_of);
+        held.stored_whole();
     }
     if let Err(reason) = record_snapshot_gap(storage, session_id, turn_id, stored).await {
         fail_unrecorded_turn(storage, turn_id, &reason).await;

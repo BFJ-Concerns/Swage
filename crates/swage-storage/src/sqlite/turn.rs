@@ -377,13 +377,13 @@ impl TurnStore for SqliteStorage {
         let mut reason = reason.to_owned();
         self.mask(&mut reason);
         self.with_conn(move |conn| {
-            conn.execute(
+            self.ending_turn(conn, id, |tx| tx.execute(
                 "UPDATE turns SET state = 'interrupted', completed_at = ?2,
                         failure_message = COALESCE(failure_message, ?3),
                         resume_delegation = state = 'delegating' AND parent_turn_id IS NULL AND NOT automation_owned
                  WHERE id = ?1 AND state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
                 params![id.to_string(), Utc::now().to_rfc3339(), reason],
-            )
+            ))
         })
         .await?;
         Ok(())
@@ -455,11 +455,11 @@ impl TurnStore for SqliteStorage {
             // write can't be overwritten by a late Completed transition.
             if is_terminal {
                 let now_str = Utc::now().to_rfc3339();
-                conn.execute(
+                self.ending_turn(conn, id, |tx| tx.execute(
                     "UPDATE turns SET state = ?1, completed_at = ?2
                      WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
                     params![&state_str, &now_str, id.to_string()],
-                )?;
+                ))?;
             } else {
                 conn.execute(
                     "UPDATE turns SET state = ?1
@@ -503,8 +503,7 @@ impl TurnStore for SqliteStorage {
             _ => None,
         };
         let ending = ending.state();
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.with_conn(move |conn| self.ending_turn(conn, turn_id, |tx| {
             let turn = turn_id.to_string();
             let recorded: String = tx.query_row(
                 "SELECT state FROM turns WHERE id = ?1",
@@ -520,7 +519,7 @@ impl TurnStore for SqliteStorage {
             })?;
             if let Some(reply) = reply {
                 let reply = super::message::append_message_row(
-                    &tx,
+                    tx,
                     reply,
                     crate::model::MessageHistory::Replay,
                 )?;
@@ -555,10 +554,10 @@ impl TurnStore for SqliteStorage {
                 ending
             };
             for call in &calls {
-                super::tool_call::write_call_settlement(&tx, call, &|text| self.mask(text))?;
+                super::tool_call::write_call_settlement(tx, call, &|text| self.mask(text))?;
             }
             let (result, status) = crate::store::started_call_settlement(&ending);
-            super::tool_call::settle_started_calls(&tx, turn_id, result, status, None, &|text| {
+            super::tool_call::settle_started_calls(tx, turn_id, result, status, None, &|text| {
                 self.mask(text)
             })?;
             tx.execute(
@@ -566,10 +565,9 @@ impl TurnStore for SqliteStorage {
                  WHERE id = ?1 AND state = 'processing'",
                 params![thread_id.to_string(), Utc::now().to_rfc3339()],
             )?;
-            super::workflow::record_deliveries(&tx, turn_id, super::context_snapshot::Requests::OfTurn)?;
-            tx.commit()?;
+            super::workflow::record_deliveries(tx, turn_id, super::context_snapshot::Requests::OfTurn)?;
             Ok(ending)
-        })
+        }))
         .await
     }
 
@@ -589,7 +587,7 @@ impl TurnStore for SqliteStorage {
         let mut reason = reason.to_owned();
         self.mask(&mut reason);
         self.with_conn(move |conn| {
-            conn.execute(
+            self.ending_turn(conn, id, |tx| tx.execute(
                 "UPDATE turns SET state = ?1, completed_at = ?2,
                                   failure_message = CASE WHEN ?1 IN ('failed', 'interrupted')
                                       THEN COALESCE(failure_message, ?3) ELSE failure_message END,
@@ -597,7 +595,7 @@ impl TurnStore for SqliteStorage {
                                       THEN ?3 ELSE provider_ending_reason END
                  WHERE id = ?4 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
                 params![state.to_string(), Utc::now().to_rfc3339(), reason, id.to_string()],
-            )?;
+            ))?;
             Ok(())
         })
         .await
@@ -624,12 +622,14 @@ impl TurnStore for SqliteStorage {
         self.mask(&mut reason);
         self.with_conn(move |conn| {
             let now_str = Utc::now().to_rfc3339();
-            conn.execute(
-                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1),
+            self.ending_turn(conn, id, |tx| {
+                tx.execute(
+                    "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1),
                                   failure_message = COALESCE(failure_message, ?3)
                  WHERE id = ?2",
-                params![&now_str, id.to_string(), reason],
-            )?;
+                    params![&now_str, id.to_string(), reason],
+                )
+            })?;
             Ok(())
         })
         .await

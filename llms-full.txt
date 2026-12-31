@@ -3468,8 +3468,11 @@ changed since (`provider_attempts`, `compaction_applied`, and
 writes only the entries that changed (`TurnReport` in the gateway,
 `ContextSnapshotStore::update_snapshot`), so recording a request costs what
 that request does however long the turn has been. A value registered as a
-secret before the turn has ended has all of the report written again, masked
-of it. Read a report through the store, never from `report_json` alone: a
+secret is taken out of all that is stored of a running turn's report by the
+next write, in its transaction, and at the latest by the write that ends the
+turn (`SqliteStorage::ending_turn`), start-up recovery's included. The report
+is stored once more after the runtime has returned. Read a report through the
+store, never from `report_json` alone: a
 large text is held as shared parts in `record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or

@@ -7,7 +7,6 @@
 //! here, which keeps what changed and writes only that.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use serde_json::Value;
 use swage_core::StorageError;
@@ -23,9 +22,6 @@ pub(crate) struct TurnReport {
     written: [usize; ReportList::ALL.len()],
     base_changed: bool,
     changed: BTreeSet<(ReportList, usize)>,
-    /// The values what is stored was masked of. A value registered since can
-    /// be in anything already written.
-    masked_of: Arc<Vec<String>>,
 }
 
 fn lengths(report: &Value) -> [usize; ReportList::ALL.len()] {
@@ -43,24 +39,22 @@ impl TurnReport {
             written: Default::default(),
             base_changed: true,
             changed: BTreeSet::new(),
-            masked_of: Arc::default(),
             report,
         }
     }
 
-    /// The report as it was read from the store, where what each part of it
-    /// was masked of is not known.
+    /// The report as it was read from the store, where which of its entries
+    /// are stored by themselves is not known.
     pub(crate) fn read_back(report: Value) -> Self {
         let mut read = Self::new(report);
         read.change_all();
         read
     }
 
-    /// The whole report has been written as one document, masked at least of
-    /// `values`.
-    pub(crate) fn stored_whole(&mut self, values: Arc<Vec<String>>) {
+    /// The whole report has been written as one document.
+    pub(crate) fn stored_whole(&mut self) {
         self.in_base = lengths(&self.report);
-        self.settle(values);
+        self.settle();
     }
 
     pub(crate) fn value(&self) -> &Value {
@@ -125,36 +119,24 @@ impl TurnReport {
         }
     }
 
-    fn settle(&mut self, masked_of: Arc<Vec<String>>) {
+    fn settle(&mut self) {
         self.written = lengths(&self.report);
         self.base_changed = false;
         self.changed.clear();
-        self.masked_of = masked_of;
     }
 
-    /// Write what has changed since the last write that succeeded, and all of
-    /// the report where a value has been registered as a secret since.
+    /// Write what has changed since the last write that succeeded.
     ///
-    /// A value can be registered while the write waits its turn. The write
-    /// masks what it was given of that value too, but it was given only what
-    /// had changed, so what is stored is looked at again after each write.
+    /// Asked for even where nothing has: the store then takes out of what it
+    /// holds a value registered as a secret since the last write.
     pub(crate) async fn store(
         &mut self,
         storage: &dyn Storage,
         turn_id: Uuid,
     ) -> Result<(), StorageError> {
-        loop {
-            let values = storage.registered_secret_values().current();
-            if values.iter().any(|value| !self.masked_of.contains(value)) {
-                self.change_all();
-            }
-            let update = self.update();
-            if update.is_empty() {
-                return Ok(());
-            }
-            storage.update_snapshot(turn_id, update).await?;
-            self.settle(values);
-        }
+        storage.update_snapshot(turn_id, self.update()).await?;
+        self.settle();
+        Ok(())
     }
 
     fn update(&self) -> ReportUpdate {

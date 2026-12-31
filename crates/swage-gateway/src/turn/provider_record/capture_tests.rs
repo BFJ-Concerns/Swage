@@ -15,6 +15,7 @@ use crate::test_support::{
     MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
     provider_witness_chunks, snapshot_turn,
 };
+use crate::turn::ServerEvent;
 use crate::turn::live_turn::unwatched;
 use crate::turn::{
     TurnInput, delegation_snapshot_recorder_for_state, process_turn,
@@ -952,16 +953,19 @@ async fn project_sent_events(
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
 ) {
     // A listener still owns a sender after the runtime has returned.
-    project_runtime(state, session_id, turn_id, event_rx, async {}).await;
+    let (views, _) = mpsc::unbounded_channel();
+    project_runtime(state, session_id, turn_id, event_rx, views, async {}).await;
     assert!(event_tx.is_closed());
 }
 
-/// Project a turn's events until `runtime` has returned.
+/// Project a turn's events, showing `ws_tx` what its views are sent, until
+/// `runtime` has returned.
 async fn project_runtime(
     state: &crate::state::AppState,
     session_id: Uuid,
     turn_id: Uuid,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
     runtime: impl Future<Output = ()> + Send + 'static,
 ) {
     let report_json = serde_json::json!({
@@ -977,7 +981,6 @@ async fn project_runtime(
     });
     let assembly_report: swage_protocol::client::context::AssemblyReport =
         serde_json::from_value(report_json.clone()).expect("assembly report");
-    let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
@@ -1007,15 +1010,157 @@ async fn project_runtime(
     joined.unwrap();
 }
 
+/// A turn on a real store, with the value its one request holds.
+struct Late {
+    storage: Arc<swage_storage::SqliteStorage>,
+    state: crate::state::AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+}
+
+impl Late {
+    const VALUE: &'static str = "token-given-with-the-answer";
+
+    async fn new() -> Arc<Self> {
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+            vec![],
+            Arc::clone(&storage),
+            None,
+        )
+        .await;
+        let turn_id = snapshot_turn(&state, session_id).await;
+        Arc::new(Self {
+            storage,
+            state,
+            session_id,
+            turn_id,
+        })
+    }
+
+    fn request(&self) -> [AgentEvent; 2] {
+        let turn_id = self.turn_id;
+        [
+            AgentEvent::TurnStarted { turn_id },
+            AgentEvent::ProviderRequestPrepared {
+                turn_id,
+                round: 1,
+                at: chrono::Utc::now(),
+                request: serde_json::json!({"messages": [Self::VALUE]}),
+            },
+        ]
+    }
+
+    async fn stored(&self) -> String {
+        let stored = self.storage.get_snapshot(self.turn_id).await.unwrap();
+        stored.unwrap_or_default()
+    }
+
+    /// The request is on disk, with the value in it, before the value is
+    /// known to be a secret.
+    async fn register_once_stored(&self) {
+        while !self.stored().await.contains(Self::VALUE) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        swage_storage::SecretStore::registered_secret_values(self.storage.as_ref())
+            .keep_given(Self::VALUE);
+    }
+
+    async fn assert_masked(&self) {
+        let stored = self.stored().await;
+        assert!(!stored.contains(Self::VALUE));
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            stored["provider_visible"]["requests"][0]["request"]["messages"][0],
+            "[REDACTED_SECRET]"
+        );
+    }
+
+    async fn project(
+        &self,
+        event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+        views: mpsc::UnboundedSender<ServerEvent>,
+        runtime: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let (session, turn) = (self.session_id, self.turn_id);
+        project_runtime(&self.state, session, turn, event_rx, views, runtime).await;
+    }
+}
+
+fn completed(turn_id: Uuid) -> AgentEvent {
+    AgentEvent::TurnCompleted {
+        incomplete_reason: None,
+        incomplete_account: None,
+        turn_id,
+        input_tokens: None,
+        output_tokens: None,
+        cached_input: Default::default(),
+        tool_calls_count: 0,
+        structured_output: None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_value_stored_as_a_secret_after_a_turns_last_request_leaves_its_report() {
-    const VALUE: &str = "token-given-with-the-answer";
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-    let (state, session_id) =
-        crate::test_support::make_state_with_storage_and_root(vec![], Arc::clone(&storage), None)
-            .await;
+async fn a_value_registered_until_the_runtime_returns_leaves_the_turns_report() {
+    // A runtime can close its channel some time before it returns.
+    for closes_early in [false, true] {
+        let turn = Late::new().await;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let runtime = {
+            let turn = Arc::clone(&turn);
+            async move {
+                for event in turn.request() {
+                    event_tx.send(event).unwrap();
+                }
+                let held = if closes_early {
+                    drop(event_tx);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    None
+                } else {
+                    Some(event_tx)
+                };
+                turn.register_once_stored().await;
+                drop(held);
+            }
+        };
+        let (views, _) = mpsc::unbounded_channel();
+        turn.project(event_rx, views, runtime).await;
+        turn.assert_masked().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_is_told_a_turn_completed_finds_its_report_masked() {
+    let turn = Late::new().await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (views, mut shown) = mpsc::unbounded_channel();
+    let runtime = {
+        let turn = Arc::clone(&turn);
+        async move {
+            for event in turn.request() {
+                event_tx.send(event).unwrap();
+            }
+            turn.register_once_stored().await;
+            event_tx.send(completed(turn.turn_id)).unwrap();
+            // The runtime has more to do, so nothing after it has been stored.
+            while !matches!(
+                shown.recv().await.unwrap(),
+                ServerEvent::TurnComplete { .. }
+            ) {}
+            turn.assert_masked().await;
+        }
+    };
+    turn.project(event_rx, views, runtime).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_request_whose_write_failed_is_stored_before_the_turn_is_said_to_be_complete() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let turn_id = snapshot_turn(&state, session_id).await;
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (views, mut shown) = mpsc::unbounded_channel();
+    storage.fail_snapshot_writes();
     let runtime = {
         let storage = Arc::clone(&storage);
         async move {
@@ -1025,31 +1170,89 @@ async fn a_value_stored_as_a_secret_after_a_turns_last_request_leaves_its_report
                 turn_id,
                 round: 1,
                 at: chrono::Utc::now(),
-                request: serde_json::json!({"messages": [VALUE]}),
+                request: serde_json::json!({"messages": ["the last"]}),
             });
-            // The request is on disk, with the value in it, before the value
-            // is known to be a secret.
-            while !storage
-                .get_snapshot(turn_id)
-                .await
-                .unwrap()
-                .is_some_and(|stored| stored.contains(VALUE))
-            {
+            while storage.snapshot_write_count() < 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            swage_storage::SecretStore::registered_secret_values(storage.as_ref())
-                .keep_given(VALUE);
+            storage.allow_snapshot_writes();
+            send(completed(turn_id));
+            while !matches!(
+                shown.recv().await.unwrap(),
+                ServerEvent::TurnComplete { .. }
+            ) {}
+            let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(
+                stored["provider_visible"]["requests"][0]["request"]["messages"][0],
+                "the last"
+            );
         }
     };
-    project_runtime(&state, session_id, turn_id, event_rx, runtime).await;
+    project_runtime(&state, session_id, turn_id, event_rx, views, runtime).await;
+}
 
-    let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
-    assert!(!stored.contains(VALUE));
-    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(
-        stored["provider_visible"]["requests"][0]["request"]["messages"][0],
-        "[REDACTED_SECRET]"
-    );
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_the_last_of_a_returned_turns_report() {
+    let turn = Late::new().await;
+    let turn_id = turn.turn_id;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    for event in turn.request() {
+        event_tx.send(event).unwrap();
+    }
+    event_tx
+        .send(AgentEvent::ProviderReasoningCaptured {
+            turn_id,
+            round: 1,
+            content: "the last of it".into(),
+            details: None,
+        })
+        .unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (holding, held) = tokio::sync::oneshot::channel();
+    let runtime = {
+        let turn = Arc::clone(&turn);
+        async move {
+            turn.register_once_stored().await;
+            // Another writer has the store as the runtime returns.
+            let storage = Arc::clone(&turn.storage);
+            tokio::spawn(async move {
+                storage
+                    .with_conn(move |_| {
+                        holding.send(()).unwrap();
+                        released.recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+            });
+        }
+    };
+    let projection = {
+        let turn = Arc::clone(&turn);
+        tokio::spawn(async move {
+            let (views, _) = mpsc::unbounded_channel();
+            turn.project(event_rx, views, runtime).await;
+        })
+    };
+    held.await.unwrap();
+    let writes = &turn.state.record_writes;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while writes.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shutdown is told of the write");
+    writes.close();
+    let brief = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(brief, writes.wait()).await.is_err());
+
+    release.send(()).unwrap();
+    writes.wait().await;
+    let stored = turn.stored().await;
+    assert!(stored.contains("the last of it"));
+    turn.assert_masked().await;
+    projection.await.unwrap();
 }
 
 #[tokio::test]
