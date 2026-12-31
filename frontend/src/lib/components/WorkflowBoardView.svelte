@@ -89,11 +89,13 @@
   let choosing = $state(false);
   // Where the @ stands of the name being typed, until its offers are put away.
   let started = $state(-1);
-  // None until the person steps into the offers.
-  let highlighted = $state(-1);
+  // The member the person has stepped to. The offers change while they are
+  // open, so a place among them could come to mean somebody else.
+  let highlighted = $state<string | null>(null);
   const typing = $derived(partner ? null : mentionAt(writing.body, caret));
   const mention = $derived(typing?.start === started ? typing : null);
   const offered = $derived(findMembers(view?.recipients ?? [], mention?.query ?? ""));
+  const chosen = $derived(mention ? offered.find(member => member.id === highlighted) : undefined);
   const picking = $derived(!partner && (choosing || (!!mention && offered.length > 0)));
   $effect(() => {
     void slot;
@@ -231,7 +233,7 @@
   function write(event: Event & { currentTarget: HTMLTextAreaElement }) {
     edit({ body: event.currentTarget.value });
     if (event instanceof InputEvent && event.data === "@") started = event.currentTarget.selectionStart - 1;
-    highlighted = -1;
+    highlighted = null;
     moved(event);
   }
 
@@ -240,11 +242,17 @@
     if (mentionAt(field.value, caret)?.start !== started) started = -1;
   }
 
+  function stepTo({ id }: BoardMember) {
+    highlighted = id;
+    // A long list scrolls, and Enter must not choose somebody out of sight.
+    document.getElementById(`board-member-${id}`)?.scrollIntoView({ block: "nearest" });
+  }
+
   function pick(event: KeyboardEvent) {
     if (!mention || !offered.length || event.isComposing) return;
-    const chosen = offered[highlighted];
-    if (event.key === "ArrowDown") highlighted = (highlighted + 1) % offered.length;
-    else if (event.key === "ArrowUp") highlighted = (highlighted > 0 ? highlighted : offered.length) - 1;
+    const place = chosen ? offered.indexOf(chosen) : -1;
+    if (event.key === "ArrowDown") stepTo(offered[(place + 1) % offered.length]);
+    else if (event.key === "ArrowUp") stepTo(offered[(place > 0 ? place : offered.length) - 1]);
     else if (chosen && (event.key === "Enter" || event.key === "Tab")) choose(chosen);
     else if (event.key === "Escape") { started = -1; choosing = false; }
     else return;
@@ -571,7 +579,7 @@
       <label>{opening ? "Opening post" : partner ? "Message" : "Reply"}
         <textarea bind:this={replyField} class="input" rows="3" required value={writing.body}
           aria-autocomplete={partner ? undefined : "list"} aria-controls={picking ? "board-members" : undefined}
-          aria-activedescendant={mention && offered[highlighted] ? `board-member-${offered[highlighted].id}` : undefined}
+          aria-activedescendant={chosen ? `board-member-${chosen.id}` : undefined}
           oninput={write} onkeydown={pick} onselect={moved} onclick={moved} onkeyup={moved}></textarea>
       </label>
       {#if partner}
@@ -584,7 +592,7 @@
       {:else if view && (view.recipients.length || addressed.length)}
         <div class="shortcuts">
           {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
-            onclick={() => { choosing = !picking; started = -1; highlighted = -1; }}>Address someone</button>{/if}
+            onclick={() => { choosing = !picking; started = -1; }}>Address someone</button>{/if}
           {#each addressed as item (item.member_id)}
             <span class="chosen">
               <strong>@{view.name(item.member_id)}</strong>
@@ -611,9 +619,9 @@
         {#if picking}
           {#if mention}<p class="meta">To address someone, press ↓ and then Enter, or click them.</p>{/if}
           <div id="board-members" class="members" role="listbox" aria-label="Members to address">
-            {#each offered as member, index (member.id)}
+            {#each offered as member (member.id)}
               <button type="button" role="option" id="board-member-{member.id}" class="entry"
-                aria-selected={!!mention && index === highlighted} onclick={() => choose(member)}>
+                aria-selected={member === chosen} onclick={() => choose(member)}>
                 <strong>@{member.address}</strong>
                 <span class="meta">{member.responsibility}</span>
               </button>

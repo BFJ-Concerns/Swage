@@ -318,18 +318,59 @@ it("addresses a member only named in the text once the person says so", async ()
   expect(requests[0].addressed).toEqual([{ kind: "mention", member_id: "copy" }]);
 });
 
+/** Read the board again, now that only these workers are still running. */
+function leaveRunning(...running: string[]) {
+  const members = team.directory.members.map(member =>
+    member.role.kind === "worker" ? { ...member, available: running.includes(member.id) } : member);
+  const stillOpen = fetch;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => init.method === "GET"
+    ? Response.json({ ...team, directory: { ...team.directory, members } }) : stillOpen(url, init));
+  signal();
+}
+
+it.each(["Enter", "Tab"])("chooses with %s only the member a person stepped to, whoever finishes meanwhile", async key => {
+  await visit("proof");
+  type("Hello @");
+  press("ArrowDown");
+  press("ArrowDown");
+  leaveRunning("copy");
+  await vi.waitFor(() => expect(offers()).toEqual(["@writer"]));
+  press(key);
+  expect(addressing()).toEqual(["writer"]);
+  page!.$destroy();
+  forgetBoardDrafts();
+
+  await visit("proof");
+  type("Hello @");
+  press("ArrowDown");
+  leaveRunning("copy");
+  await vi.waitFor(() => expect(offers()).toEqual(["@writer"]));
+  press(key);
+  expect(addressing()).toEqual([]);
+  // The next step starts again among those who are left.
+  press("ArrowDown");
+  press(key);
+  expect(addressing()).toEqual(["writer"]);
+});
+
+it("keeps to the member a person stepped to when moving the caret offers more of them", async () => {
+  await visit("proof");
+  type("Ask @w");
+  press("ArrowDown");
+  reply().setSelectionRange(5, 5);
+  flushSync(() => reply().dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowLeft", bubbles: true })));
+  expect(offers()).toEqual(["@printer", "@writer"]);
+  press("Enter");
+  expect(addressing()).toEqual(["writer"]);
+});
+
 it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes before they post (%s left)", async (left, choices) => {
   const requests = await visit("proof");
   type("@wri");
   press("ArrowDown");
   press("Enter");
   type("hello");
-  const members = team.directory.members.map(member =>
-    member.role.kind === "worker" ? { ...member, available: member.id === left } : member);
-  const stillOpen = fetch;
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => init.method === "GET"
-    ? Response.json({ ...team, directory: { ...team.directory, members } }) : stillOpen(url, init));
-  signal();
+  leaveRunning(left);
   await vi.waitFor(() => expect(document.querySelector("form")!.textContent).toContain("has finished"));
   expect(all("button").filter(item => item.textContent?.trim() === "Address someone")).toHaveLength(choices);
   expect(reply().value).toBe("@writer hello");
