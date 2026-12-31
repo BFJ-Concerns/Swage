@@ -455,8 +455,13 @@ impl AskingTurn {
                 if copy.delivered_at.is_none() && row.view.revision != copy.revision {
                     return Err(Refused::UnknownVersion);
                 }
-                row.chats
-                    .retain(|prior| prior.chat != copy.chat || prior.revision != copy.revision);
+                // A change that keeps the wording sends it again, and a reply
+                // to the earlier message still names this question.
+                row.chats.retain(|prior| {
+                    prior.delivered_at.is_some()
+                        || prior.chat != copy.chat
+                        || prior.revision != copy.revision
+                });
                 row.chats.push(copy);
                 changed.push(row);
             }

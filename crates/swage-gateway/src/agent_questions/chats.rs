@@ -189,25 +189,34 @@ pub(crate) async fn answer(
     if !named && native.is_none() {
         return Ok(Some("Reply to the agent’s question directly or put its #q code first. For permission use “allow” or “don’t allow”.".into()));
     }
-    let [(row, copy)] = candidates.as_slice() else {
+    // A wait-only edit sends the same wording again. Its code can name
+    // several messages, but must still identify a single question and wording.
+    let Some(&(row, first_copy)) = candidates.first().filter(|(question, version)| {
+        candidates.iter().all(|(other, copy)| {
+            other.view.id == question.view.id && copy.revision == version.revision
+        })
+    }) else {
         return Ok(Some(
             "I couldn’t match that to one open question in this chat. Nothing has changed.".into(),
         ));
     };
-    if copy.delivered_at.is_none_or(|at| {
-        kept.is_some_and(|m| {
-            m.received_at < at
-                || m.sent_at
-                    .is_some_and(|sent| sent.timestamp() < at.timestamp())
-                || m.external_message_id
-                    .is_some_and(|id| copy.message_ids.iter().any(|part| *part >= id))
+    let had_arrived = |copy: &ChatCopy| {
+        copy.delivered_at.is_some_and(|at| {
+            kept.is_none_or(|m| {
+                m.received_at >= at
+                    && m.sent_at
+                        .is_none_or(|sent| sent.timestamp() >= at.timestamp())
+                    && m.external_message_id
+                        .is_none_or(|id| copy.message_ids.iter().all(|part| *part < id))
+            })
         })
-    }) {
+    };
+    if !candidates.iter().any(|(_, copy)| had_arrived(copy)) {
         return Ok(Some(
             "The full question hadn’t arrived yet. Please answer it again.".into(),
         ));
     }
-    let revision = copy.revision;
+    let revision = first_copy.revision;
     let choices = row
         .wording_at(revision)
         .is_some_and(|w| !w.suggestions.is_empty());

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use swage_agent::context::TurnExecutionContext;
 use swage_storage::{ApprovalRequest, SessionStore, SqliteStorage, Storage, TopicStore};
 use uuid::Uuid;
 
@@ -67,6 +68,44 @@ pub(crate) async fn started() -> Fixture {
         session_id: session.id,
         agent_id: session.agent_id,
         _home: home,
+    }
+}
+
+pub(crate) async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionContext {
+    use swage_storage::{
+        TurnState, TurnStore,
+        model::{NewTurn, TurnAttribution},
+    };
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        gateway.state.storage.as_ref(),
+        gateway.session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_attributed_turn(
+            NewTurn {
+                thread_id: thread.id,
+                agent_id: gateway.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("Pick a place".into()),
+                parent_turn_id: None,
+            },
+            TurnAttribution {
+                attended,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    TurnExecutionContext {
+        session_id: gateway.session_id,
+        thread_id: thread.id,
+        turn_id: turn.id,
+        topic_id: None,
     }
 }
 

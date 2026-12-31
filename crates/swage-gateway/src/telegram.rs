@@ -2668,6 +2668,112 @@ mod tests {
         assert_eq!(remaining.id, other.id);
     }
 
+    /// An agent that decides to wait for a question sends the chat the same
+    /// wording again. The person may still reply to the first message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_to_either_telegram_message_of_a_question_answers_it() {
+        use swage_protocol::client::agent_question::{QuestionProgress, QuestionWording};
+        use swage_storage::agent_questions::{Edit, Scope};
+
+        // The stand-in numbers what it sends 2, 4 and so on. Both messages
+        // also carry the same code for a reply written without quoting one.
+        // Message 3 predates the resend. A code sent then can still answer
+        // message 2, but a native reply to message 4 cannot borrow its receipt.
+        for (replied_to, id, accepted) in [
+            (Some(2), 9, true),
+            (Some(4), 9, true),
+            (None, 3, true),
+            (Some(4), 3, false),
+        ] {
+            let (gateway, client, telegram) = linked_questions().await;
+            let state = &gateway.state;
+            let run = crate::question::fixture::running(&gateway, false).await;
+            let questions = async || {
+                state
+                    .storage
+                    .agent_questions(Scope::Turn(run.turn_id))
+                    .await
+                    .unwrap()
+            };
+            let ask = Edit::Ask {
+                wording: QuestionWording {
+                    question: "Is Bath close enough?".into(),
+                    suggestions: vec![],
+                    multiple: false,
+                },
+                wait: false,
+            };
+            let wait = Edit::Revise {
+                number: 1,
+                question: None,
+                suggestions: None,
+                multiple: None,
+                wait: Some(true),
+            };
+            for (edit, message) in [(ask, 2), (wait, 4)] {
+                let asked = crate::agent_questions::ask(state, run.turn_id, None, vec![edit])
+                    .await
+                    .unwrap();
+                assert!(asked.is_ok());
+                let arrived = gateway
+                    .comes_to(|| async {
+                        questions().await[0]
+                            .chats
+                            .iter()
+                            .any(|copy| copy.message_ids.contains(&message))
+                    })
+                    .await;
+                assert!(arrived);
+            }
+            // Hold the next turn so we can see exactly what reaches it.
+            state
+                .occupy_session(run.session_id, Default::default())
+                .await;
+            let mut message = json!({
+                "message_id": id,
+                "date": chrono::Utc::now().timestamp() + 60,
+                "chat": {"id": 777, "type": "private"},
+                "text": "Bath will do"
+            });
+            if let Some(target) = replied_to {
+                message["reply_to_message"] = json!({
+                    "message_id": target,
+                    "chat": {"id": 777, "type": "private"}
+                });
+            } else {
+                let sent = telegram.sent.lock().unwrap();
+                let code = sent[0]
+                    .text
+                    .split_whitespace()
+                    .find(|word| word.starts_with("#q"))
+                    .unwrap();
+                message["text"] = json!(format!("{code} Bath will do"));
+            }
+            let update =
+                serde_json::from_value(json!({"update_id": id, "message": message})).unwrap();
+            Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                .await
+                .unwrap();
+            let queued = state
+                .storage
+                .list_queued_turn_inputs(run.session_id)
+                .await
+                .unwrap();
+            state.vacate_session(run.session_id).await;
+            let progress = &questions().await[0].view.progress;
+            if !accepted {
+                assert_eq!(*progress, QuestionProgress::Open);
+                assert!(queued.is_empty());
+                continue;
+            }
+            assert!(matches!(progress, QuestionProgress::Answered { .. }));
+            assert_eq!(queued.len(), 1);
+            assert!(queued[0].content.contains("Is Bath close enough?"));
+            assert!(queued[0].content.contains("Bath will do"));
+            assert_eq!(queued[0].delivery_targets.len(), 1);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reply_telegram_took_without_confirming_is_uncertain() {
         let (base_url, telegram) = start_mock_telegram().await;

@@ -315,18 +315,22 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             }
             None => words::time_limit_message(&id_of(row), seen),
         };
+        let mut asked_at = Vec::new();
+        for copy in &row.chats {
+            if copy.revision == notice.revision
+                && copy.delivered_at.is_some()
+                && !asked_at.contains(&copy.chat)
+            {
+                asked_at.push(copy.chat.clone());
+            }
+        }
         let answer = resumption::Answered {
             kind: "agent_question",
             id: notice.id,
             asked_in: Some(view.turn_id),
             schedules: &[],
             schedule_routing: None,
-            asked_at: row
-                .chats
-                .iter()
-                .filter(|copy| copy.revision == notice.revision && copy.delivered_at.is_some())
-                .map(|copy| copy.chat.clone())
-                .collect(),
+            asked_at,
             word: &word,
             shown: Some(as_the_person_reads_it(seen, notice.answer.as_ref())),
         };

@@ -3,50 +3,15 @@ use crate::{
     config_change::RouteCaller,
     error::{Json, Path},
     handlers::agent_questions::respond,
-    question::fixture::{Fixture, started},
+    question::fixture::{Fixture, running, started},
 };
 use axum::extract::State;
 use swage_protocol::client::agent_question::{
     PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion,
 };
 use swage_storage::{
-    NewToolCall, ToolCallStore, TurnState, TurnStore,
-    agent_questions::AgentQuestionStore,
-    model::{NewTurn, TurnAttribution},
+    NewToolCall, ToolCallStore, TurnState, TurnStore, agent_questions::AgentQuestionStore,
 };
-
-async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionContext {
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        gateway.state.storage.as_ref(),
-        gateway.session_id,
-        None,
-    )
-    .await
-    .unwrap();
-    let turn = gateway
-        .storage
-        .create_attributed_turn(
-            NewTurn {
-                thread_id: thread.id,
-                agent_id: gateway.agent_id.clone(),
-                state: TurnState::Processing,
-                user_input: Some("Pick a place".into()),
-                parent_turn_id: None,
-            },
-            TurnAttribution {
-                attended,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    TurnExecutionContext {
-        session_id: gateway.session_id,
-        thread_id: thread.id,
-        turn_id: turn.id,
-        topic_id: None,
-    }
-}
 
 /// The questions as a call that is no tool's leaves them.
 async fn ask(gateway: &Fixture, run: &TurnExecutionContext, edits: Vec<Edit>) -> Vec<Record> {
