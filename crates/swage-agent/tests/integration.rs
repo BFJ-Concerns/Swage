@@ -4969,6 +4969,12 @@ mod concurrent_calls {
             let mut stop = ctx.call_stop().expect("stop handle").attend();
             let (release, released) = oneshot::channel();
             let number = params["page"].as_u64().expect("page number");
+            if params["missing"] == true {
+                return Err(ToolError::ExecutionFailed {
+                    name: self.name().into(),
+                    message: "No such page".into(),
+                });
+            }
             self.1
                 .send(Page { number, release })
                 .expect("fetch observer");
@@ -4978,6 +4984,142 @@ mod concurrent_calls {
             }
             Ok(json!({"page":number}))
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tool_rejecting_the_same_arguments_ends_an_unattended_turn() {
+        struct Reject;
+        #[async_trait]
+        impl Tool for Reject {
+            fn name(&self) -> &str {
+                "read_page"
+            }
+            fn description(&self) -> &str {
+                "Reads one page."
+            }
+            fn parameters(&self) -> serde_json::Value {
+                json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+                _: &dyn swage_tool::context::ToolContext,
+            ) -> Result<serde_json::Value, ToolError> {
+                Err(ToolError::InvalidParameters {
+                    name: self.name().into(),
+                    message: "Past the last page".into(),
+                }
+                .after_execution())
+            }
+        }
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut rounds: Vec<_> = (1..=3)
+            .map(|n| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: n.to_string(),
+                        name: "read_page".into(),
+                        arguments: json!({"page":80}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect();
+        rounds.push(vec![
+            StreamChunk::Delta {
+                content: "Gave up".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]);
+        let provider = Arc::new(StreamingProvider::new(rounds));
+        let mut config = resolved_config("agent-a");
+        config.approval_prompts_enabled = false;
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Reject) as Arc<dyn Tool>
+            ]))
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Read page 80", None);
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await;
+        assert!(
+            matches!(&result,Err(AgentError::RepeatedToolFailure(why)) if why.contains("Past the last page")),
+            "{result:?}"
+        );
+        assert_eq!(provider.call_count(), 3);
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.state, TurnState::Failed);
+        let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.status.as_deref() == Some("error"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_earlier_success_finishing_last_does_not_erase_later_failures() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let fail = |id: &str| StreamChunk::ToolUse {
+            call_id: id.into(),
+            name: "fetch".into(),
+            arguments: json!({"page":0,"missing":true}),
+        };
+        let done = StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![fetch(1), fail("a"), fail("b"), done.clone()],
+            vec![fail("c"), done],
+            vec![
+                StreamChunk::Delta {
+                    content: "Gave up".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let mut config = resolved_config("agent-a");
+        config.approval_prompts_enabled = false;
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Read both pages", None);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let page = next_page(&mut pages).await;
+        let mut failed = [ended(&mut events).await, ended(&mut events).await];
+        failed.sort();
+        assert_eq!(failed, ["a", "b"]);
+        page.release.send(()).unwrap();
+        let result = turn.await.unwrap();
+        assert!(
+            matches!(result, Err(AgentError::RepeatedToolFailure(_))),
+            "{result:?}"
+        );
+        assert_eq!(provider.call_count(), 2);
     }
 
     struct LabelResults;

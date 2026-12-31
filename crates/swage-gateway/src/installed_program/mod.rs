@@ -1392,8 +1392,12 @@ async fn record_work(
         }
         Heard::Did { call, end, item } => {
             note(state, request, &call.tool, item).await?;
-            let recorded = request.turn.did_itself(&call, round, end).await;
-            in_the_record(state, request, "tool_call", recorded).await
+            match request.turn.did_itself(&call, round, end).await {
+                Err(AgentError::StorageFailed(error)) => {
+                    in_the_record(state, request, "tool_call", Err(error)).await
+                }
+                result => result,
+            }
         }
         Heard::Noted { kind, item } => note(state, request, &kind, item).await,
         Heard::Untold { what, why } => lacks(state, request, what, &why).await.map_err(|_| {

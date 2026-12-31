@@ -31,7 +31,7 @@
 //! calls, and only one question at a time owns the turn's waiting state.
 //! The program can meanwhile be doing something itself.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -160,6 +160,7 @@ pub struct HostedTurn {
 /// Something the program has begun itself, the record open for it, and since
 /// when.
 struct Begun {
+    position: i32,
     call: OwnCall,
     record: Uuid,
     since: Instant,
@@ -167,13 +168,47 @@ struct Begun {
 
 struct Progress {
     approval_scope: TurnApprovalScope,
-    /// Calls of the session's tools that keep failing the same way.
+    /// Includes work the program carried out itself.
     failures: IdenticalFailures,
+    next_to_count: i32,
+    completed: BTreeMap<i32, Option<CallResult>>,
     /// Calls the turn ended on, whose records its ending settles.
     ending_calls: Vec<swage_storage::model::ToolCallSettlement>,
     /// `ToolEnd` events for interrupted calls whose settlements wait for
     /// `end_turn` to commit.
     deferred_ends: Vec<AgentEvent>,
+}
+
+struct CallResult {
+    call: ToolCall,
+    outcome: ToolOutcome,
+    content: String,
+}
+
+impl Progress {
+    /// Finish in any order. Apply successes and failures in the order in
+    /// which the program raised the calls, as the stored history does.
+    fn complete(
+        &mut self,
+        position: i32,
+        result: Option<CallResult>,
+        config: &AgentConfig,
+    ) -> Result<(), AgentError> {
+        self.completed.insert(position, result);
+        while let Some(result) = self.completed.remove(&self.next_to_count) {
+            self.next_to_count += 1;
+            if let Some(result) = result
+                && let Err(error) =
+                    self.failures
+                        .note(&result.call, result.outcome, &result.content, config)
+            {
+                let _ = self.approval_scope.call_interruption.set(error.to_string());
+                self.approval_scope.close();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl HostedTurn {
@@ -187,6 +222,8 @@ impl HostedTurn {
         let progress = Mutex::new(Progress {
             approval_scope: agent.starting_approval_scope(),
             failures: IdenticalFailures::default(),
+            next_to_count: 0,
+            completed: BTreeMap::new(),
             ending_calls: Vec::new(),
             deferred_ends: Vec::new(),
         });
@@ -366,6 +403,10 @@ impl HostedTurn {
                 )
                 .await?;
                 self.open_ids().release(&call.call_id);
+                self.progress
+                    .lock()
+                    .await
+                    .complete(position, None, &self.agent.config)?;
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     images: Vec::new(),
@@ -389,11 +430,15 @@ impl HostedTurn {
             Ok(settled) => settled,
         };
         self.open_ids().release(&call.call_id);
-        self.progress
-            .lock()
-            .await
-            .failures
-            .note(call, &settled, &self.agent.config)?;
+        self.progress.lock().await.complete(
+            position,
+            settled.outcome.map(|outcome| CallResult {
+                call: call.clone(),
+                outcome,
+                content: settled.content.clone(),
+            }),
+            &self.agent.config,
+        )?;
         let (mut content, mut images) = (settled.content, settled.images);
         self.agent.load_carried_images(&mut content, &mut images);
         Ok(HostedToolResult {
@@ -498,6 +543,7 @@ impl HostedTurn {
         let program_id = call.id.clone();
         let mut call = call.clone();
         self.open_ids().claim(&mut call.id);
+        let position = self.next_position();
         let record = self
             .agent
             .storage
@@ -515,14 +561,23 @@ impl HostedTurn {
                 truncated: false,
                 total_bytes: None,
                 provider_round: i32::try_from(round).unwrap_or(i32::MAX),
-                position: self.next_position(),
+                position,
                 parent_call_id: None,
                 display_summary: call.summary.clone(),
             })
-            .await?;
+            .await;
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                self.open_ids().release(&call.id);
+                self.progress.lock().await.completed.insert(position, None);
+                return Err(error);
+            }
+        };
         self.own_calls().insert(
             program_id,
             Begun {
+                position,
                 call: call.clone(),
                 record: record.id,
                 since: Instant::now(),
@@ -555,42 +610,50 @@ impl HostedTurn {
                 execution: ToolExecution::cancelled(true),
                 duration_ms: None,
             };
-            settled = settled.and(self.settle_own(begun, end).await);
+            settled = settled.and(self.settle_own(begun, end).await.map(|_| ()));
         }
         settled
     }
 
     /// Record and show how `call`, which the program made itself, ended.
-    /// One it was never said to have begun is recorded whole. An error says
-    /// the record lacks it.
+    /// One it was never said to have begun is recorded whole. The result
+    /// can end a run of identical failures, just like a session tool's.
     pub async fn did_itself(
         &self,
         call: &OwnCall,
         round: usize,
         end: OwnCallEnd,
-    ) -> Result<(), StorageError> {
+    ) -> Result<(), AgentError> {
         self.began_itself(call, round).await?;
-        let begun = self.own_calls().remove(&call.id);
-        match begun {
-            Some(begun) => self.settle_own(begun, end).await,
-            None => Ok(()),
+        let Some(begun) = self.own_calls().remove(&call.id) else {
+            return Ok(());
+        };
+        let position = begun.position;
+        let result = self.settle_own(begun, end).await;
+        let mut progress = self.progress.lock().await;
+        match result {
+            Ok(result) => progress.complete(position, Some(result), &self.agent.config),
+            Err(error) => {
+                progress.completed.insert(position, None);
+                Err(error.into())
+            }
         }
     }
 
-    async fn settle_own(&self, begun: Begun, end: OwnCallEnd) -> Result<(), StorageError> {
+    async fn settle_own(&self, begun: Begun, end: OwnCallEnd) -> Result<CallResult, StorageError> {
         let Begun {
             call,
             record,
             since,
+            ..
         } = begun;
         let duration_ms = end
             .duration_ms
             .unwrap_or_else(|| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (is_error, status) = match end.execution.outcome {
             ToolOutcome::Succeeded => (false, "success"),
-            ToolOutcome::Rejected => (true, "rejected"),
+            ToolOutcome::Rejected | ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
             ToolOutcome::Cancelled => (true, CANCELLED_TOOL_STATUS),
-            ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
         };
         let result = match &end.result {
             Value::String(text) => text.clone(),
@@ -627,7 +690,16 @@ impl HostedTurn {
             duration_ms: Some(duration_ms),
         });
         self.open_ids().release(&call.id);
-        settled
+        settled?;
+        Ok(CallResult {
+            call: ToolCall {
+                call_id: call.id,
+                name: call.tool,
+                arguments: call.arguments,
+            },
+            outcome: end.execution.outcome,
+            content: model_result,
+        })
     }
 
     /// Decide an action the program asks leave to carry out itself, asking
@@ -1573,6 +1645,119 @@ mod tests {
             .filter(|event| matches!(event, AgentEvent::ToolEnd { .. }))
             .count();
         assert_eq!(ended, ids.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_programs_own_success_starts_a_fresh_attempt() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let repair = OwnCall {
+            id: "repair".into(),
+            tool: "shell".into(),
+            arguments: json!({}),
+            summary: None,
+        };
+        for i in 0..5 {
+            if i == 2 {
+                hosted.turn.began_itself(&repair, 1).await.unwrap();
+            }
+            // The next refusal finishes first but belongs after the repair.
+            if i == 3 {
+                hosted
+                    .turn
+                    .did_itself(
+                        &repair,
+                        1,
+                        OwnCallEnd {
+                            result: json!("done"),
+                            execution: ToolExecution::succeeded(),
+                            duration_ms: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let result = hosted
+                .turn
+                .call_tool(
+                    &ToolCall {
+                        call_id: i.to_string(),
+                        name: "no_such_tool".into(),
+                        arguments: json!({}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await;
+            if i == 4 {
+                assert!(matches!(result, Err(AgentError::RepeatedToolFailure(_))));
+            } else {
+                assert!(result.unwrap().is_error);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declining_a_question_is_not_an_agent_failure() {
+        let hosted = hosted(true, ApprovalDecisionValue::Rejected).await;
+        for i in 0..4 {
+            let result = hosted
+                .turn
+                .call_tool(
+                    &ToolCall {
+                        call_id: i.to_string(),
+                        name: "leaky".into(),
+                        arguments: json!({"amount":1}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap();
+            assert!(result.is_error);
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.status.as_deref() == Some("rejected")),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_failures_by_the_program_itself_end_unattended_work() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        for i in 1..=3 {
+            let result = hosted
+                .turn
+                .did_itself(
+                    &OwnCall {
+                        id: i.to_string(),
+                        tool: "shell".into(),
+                        arguments: json!({"command":"make"}),
+                        summary: None,
+                    },
+                    1,
+                    OwnCallEnd {
+                        result: json!("no target"),
+                        execution: ToolExecution::failed(),
+                        duration_ms: None,
+                    },
+                )
+                .await;
+            if i == 3 {
+                assert!(
+                    matches!(result, Err(AgentError::RepeatedToolFailure(why)) if why.contains("no target"))
+                );
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

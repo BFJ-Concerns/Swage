@@ -30,8 +30,8 @@ pub(super) struct SettledCall {
     pub(super) content: String,
     pub(super) is_error: bool,
     pub(super) images: Vec<swage_core::ToolResultImage>,
-    /// How the call's execution went, or `None` for a call refused because
-    /// no record of it could be opened.
+    /// Evidence for the failure limit. No evidence where a person
+    /// declined or the call could not open its record.
     pub(super) outcome: Option<swage_protocol::client::conversation::ToolOutcome>,
 }
 
@@ -44,14 +44,14 @@ impl IdenticalFailures {
     pub(super) fn note(
         &mut self,
         call: &ToolCall,
-        settled: &SettledCall,
+        outcome: swage_protocol::client::conversation::ToolOutcome,
+        content: &str,
         config: &AgentConfig,
     ) -> Result<(), AgentError> {
         use swage_protocol::client::conversation::ToolOutcome;
-        let Some(outcome) = settled.outcome else {
-            return Ok(());
-        };
-        if config.approval_prompts_enabled && outcome == ToolOutcome::Failed {
+        if config.approval_prompts_enabled
+            && matches!(outcome, ToolOutcome::Failed | ToolOutcome::Rejected)
+        {
             return Ok(());
         }
         let CallProgress::Failure { count, all_refused } =
@@ -66,7 +66,7 @@ impl IdenticalFailures {
             &call.name,
             count,
             all_refused,
-            &settled.content,
+            content,
         )))
     }
 }
@@ -588,7 +588,9 @@ impl Agent {
             content: safe_result,
             is_error,
             images: result_images,
-            outcome: Some(dispatch_result.execution.outcome),
+            // A declined approval has status rejected and never executed.
+            // A tool rejecting its own result has execution outcome Rejected.
+            outcome: (status != "rejected").then_some(dispatch_result.execution.outcome),
         })
     }
 }

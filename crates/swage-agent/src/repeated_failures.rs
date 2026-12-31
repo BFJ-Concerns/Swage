@@ -17,8 +17,8 @@ pub enum CallProgress {
 impl FailureRun {
     /// A successful call (including a successful edit) gives the agent a
     /// fresh attempt. A different failing call does not: two broken commands
-    /// tried alternately still form a loop. A person's rejection or a
-    /// cancellation tells us nothing about the work.
+    /// tried alternately still form a loop. Rejected is a tool rejecting
+    /// its result. A person's decision is filtered out by the caller.
     pub fn observe(
         &mut self,
         tool: &str,
@@ -30,8 +30,8 @@ impl FailureRun {
                 self.counts.clear();
                 CallProgress::Success
             }
-            ToolOutcome::Rejected | ToolOutcome::Cancelled => CallProgress::Ignored,
-            ToolOutcome::Failed | ToolOutcome::Refused => {
+            ToolOutcome::Cancelled => CallProgress::Ignored,
+            ToolOutcome::Failed | ToolOutcome::Refused | ToolOutcome::Rejected => {
                 let key = (tool.to_owned(), swage_core::canonical_json_bytes(arguments));
                 let (count, all_refused) = self.counts.entry(key).or_insert((0, true));
                 *count += 1;

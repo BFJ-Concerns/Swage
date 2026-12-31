@@ -445,6 +445,11 @@ impl RoundCallsRunner<'_> {
             CallCommand::FinishRound { reply } => {
                 self.pending_wait = Some(PendingWait::FinishRound(reply));
                 self.start_ready();
+                if self.first_error.is_none()
+                    && let Err(error) = self.count_ready()
+                {
+                    self.first_error = Some((error, Vec::new(), Vec::new()));
+                }
                 self.try_resolve_wait();
             }
             CallCommand::Interrupt { initial, reply } => {
@@ -623,6 +628,30 @@ impl RoundCallsRunner<'_> {
         }));
     }
 
+    /// A successful call clears the failures *before* it, even when
+    /// later observations finished first. Replay reads this same order.
+    fn count_ready(&mut self) -> Result<(), AgentError> {
+        let Some(turn) = self.turn.as_deref_mut() else {
+            return Ok(());
+        };
+        // An unfinished preview might still precede the next result.
+        // Once the reply ends, only calls that ran are in the record.
+        let finished = matches!(self.pending_wait, Some(PendingWait::FinishRound(_)))
+            && self.running.is_empty();
+        for (key, slot) in &self.slots {
+            if !finished && !matches!(slot, Slot::Done) {
+                break;
+            }
+            if let Some((call, result)) = self.results.get_mut(key)
+                && let Some(outcome) = result.outcome.take()
+            {
+                turn.failures
+                    .note(call, outcome, &result.content, &self.agent.config)?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_finished(&mut self, done: Finished) {
         if done.observes {
             self.in_flight_reads = self.in_flight_reads.saturating_sub(1);
@@ -632,18 +661,12 @@ impl RoundCallsRunner<'_> {
         if let Some(slot) = self.slots.get_mut(&done.key) {
             *slot = Slot::Done;
         }
-        let result = done.result.and_then(|result| {
-            if let Some(turn) = self.turn.as_deref_mut() {
-                turn.failures
-                    .note(&done.call, &result, &self.agent.config)?;
-            }
-            Ok(result)
+        let result = done.result.and_then(|settled| {
+            self.results.insert(done.key, (done.call, settled));
+            self.count_ready()
         });
         match result {
-            Ok(settled) => {
-                self.results.insert(done.key, (done.call, settled));
-                self.start_ready();
-            }
+            Ok(()) => self.start_ready(),
             Err(error) => {
                 if !matches!(error, AgentError::Cancelled)
                     && let Some(turn) = &self.turn
