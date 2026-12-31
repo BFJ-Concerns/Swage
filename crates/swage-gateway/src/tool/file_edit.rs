@@ -113,7 +113,7 @@ impl Tool for FileEditTool {
                                         },
                                         "old_text": {
                                             "type": "string",
-                                            "description": "The text as the file holds it now, character for character. For `replace`, the passage to change, with enough of its surroundings to occur exactly once unless `replace_all` is set. For the two section edits, the whole current section, with or without its heading line: it shows that the section has not changed since it was read."
+                                            "description": "The text as the file holds it now, character for character, except its line endings: write plain ones here and in `new_text`, and the file keeps the endings it has. For `replace`, the passage to change, with enough of its surroundings to occur exactly once unless `replace_all` is set. For the two section edits, the whole current section, with or without its heading line: it shows that the section has not changed since it was read."
                                         },
                                         "new_text": {
                                             "type": "string",
