@@ -123,6 +123,7 @@ async fn the_store_holds_the_whole_report_after_every_write_of_a_turn() {
         budget: None,
         failure_reason: None,
         focus: None,
+        wording: None,
         calls: Vec::new(),
         diagnosis: None,
         duration_ms: None,
