@@ -3026,4 +3026,214 @@ async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_de
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_program_board_read_counts_as_delivered() {
+    use swage_protocol::client::workflow::board::{
+        AddressedTurns, BoardDeliveryState, BoardDestination, BoardDirectory, BoardMember,
+        BoardPostRequest, BoardRole,
+    };
+    use swage_storage::{
+        ContextSnapshotStore, NewBoardPost, NewSession, NewThread, NewTurn,
+        NewWorkflowJournalIntent, SessionOrigin, SessionStore, SqliteStorage, ThreadStore,
+        TopicStore, TurnState, TurnStore, WorkflowStore,
+    };
+
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let topic = sqlite.general_scope().await.unwrap();
+    let run = sqlite
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let worker_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 1,
+            kind: "worker".into(),
+            args_hash: "open".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let call_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 2,
+            kind: "agent_call".into(),
+            args_hash: "call".into(),
+            request: json!({"worker": worker_entry.id}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let board_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 3,
+            kind: "board".into(),
+            args_hash: "board".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let operator_id = Uuid::new_v4();
+    let writer_member_id = Uuid::new_v4();
+    sqlite
+        .open_workflow_board(
+            board_entry.id,
+            BoardDirectory {
+                run_id: run.id,
+                addressed_turns: AddressedTurns::NextTurn,
+                members: vec![
+                    BoardMember {
+                        id: operator_id,
+                        address: "operator".into(),
+                        responsibility: "Person".into(),
+                        role: BoardRole::Operator,
+                        available: true,
+                        cannot_post: false,
+                    },
+                    BoardMember {
+                        id: writer_member_id,
+                        address: "writer".into(),
+                        responsibility: "Draft".into(),
+                        role: BoardRole::Worker {
+                            worker_id: worker_entry.id,
+                        },
+                        available: true,
+                        cannot_post: false,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let receipt = sqlite
+        .send_board_post(
+            NewBoardPost {
+                run_id: run.id,
+                journal_entry_id: None,
+                author_id: operator_id,
+                source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                    surface: "operator".into(),
+                    session_id: None,
+                    turn_id: None,
+                    agent_id: None,
+                    agent_display_name: None,
+                },
+                request: BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination: BoardDestination::Open {
+                        title: "Margins".into(),
+                    },
+                    body: "Use wide gutters.".into(),
+                    addressed: vec![],
+                    reply_to: None,
+                    answers: None,
+                },
+            },
+            vec!["writer".into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt;
+    let worker_session = sqlite
+        .create_session(NewSession {
+            topic_id: topic.id,
+            agent_id: "gateway".into(),
+            origin: SessionOrigin::WorkflowWorker { run_id: run.id },
+            metadata: Some(json!({"agent_call_scope": call_entry.id})),
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &sqlite,
+        NewThread {
+            session_id: worker_session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = sqlite
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Continue".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    let inspect_payload = json!({
+        "run_id": run.id,
+        "discussion_id": receipt.post.id,
+        "title": "Margins",
+        "post": {
+            "post_id": receipt.post.id,
+            "seq": receipt.post.seq,
+            "author": "operator",
+            "body": "Use wide gutters.",
+        }
+    });
+    let session = Session::new(Program::ClaudeCode).await;
+    let payload_for_stage = inspect_payload.clone();
+    let ran = session
+        .run(
+            vec![system("Be brief."), user("Continue.")],
+            "Continue.",
+            [part(move |mut stage: Stage| async move {
+                stage.say(claude_opens("conv-board")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                let called = over_the_link(
+                    url,
+                    key,
+                    "tools/call",
+                    json!({
+                        "name": "note",
+                        "arguments": payload_for_stage,
+                        "_meta": { "claudecode/toolUseId": "toolu_board" },
+                    }),
+                )
+                .await;
+                assert_eq!(called["isError"], false);
+                claude_says(&mut stage, "m1", "Read the board post.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+
+    let report = json!({ "provider_attempts": [ran.attempt()] });
+    sqlite
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let board = sqlite.board_snapshot(run.id).await.unwrap();
+    assert!(
+        matches!(
+            board.deliveries[0].delivery,
+            BoardDeliveryState::Sent {
+                notice_only: false,
+                ..
+            }
+        ),
+        "a board read served to an installed program must mark the post delivered in full, got {:?}",
+        board.deliveries[0].delivery
+    );
+}
+
 mod steering;

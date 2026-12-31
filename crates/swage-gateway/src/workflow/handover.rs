@@ -61,6 +61,8 @@ async fn failed_agent_call_handover(
                 {
                     WorkflowHandoverEventDelivery::DeliveredToFailedCall
                 }
+                // Withdrawn before any wait took it, so nothing is owed.
+                None if event.delivered_at.is_some() => return None,
                 None => WorkflowHandoverEventDelivery::Pending,
                 Some(_) => return None,
             };

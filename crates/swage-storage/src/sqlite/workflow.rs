@@ -616,7 +616,16 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError> {
-        self.with_conn(move |conn| board::snapshot(conn, run_id))
+        self.with_conn(move |conn| board::snapshot(conn, run_id, None))
+            .await
+    }
+
+    async fn board_snapshot_for(
+        &self,
+        run_id: Uuid,
+        viewer: Option<Uuid>,
+    ) -> Result<WorkflowBoard, StorageError> {
+        self.with_conn(move |conn| board::snapshot(conn, run_id, viewer))
             .await
     }
 
@@ -627,7 +636,8 @@ impl WorkflowStore for SqliteStorage {
     ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError> {
         self.with_conn(move |conn| {
             conn.prepare_cached(
-                "SELECT post_id, prefix_turn_id, prefix_chars FROM workflow_board_deliveries
+                "SELECT post_id, prefix_turn_id, swage_mask(prefix_body), prefix_whole
+                 FROM workflow_board_deliveries
                  WHERE run_id=?1 AND member_id=?2 AND prefix_turn_id IS NOT NULL",
             )?
             .query_map(params![run_id.to_string(), member_id.to_string()], |row| {
@@ -635,7 +645,8 @@ impl WorkflowStore for SqliteStorage {
                     uuid(row.get(0)?)?,
                     crate::BoardPrefix {
                         turn_id: uuid(row.get(1)?)?,
-                        shown_chars: row.get::<_, i64>(2)? as usize,
+                        shown_body: row.get(2)?,
+                        whole: row.get(3)?,
                     },
                 ))
             })?
@@ -650,6 +661,23 @@ impl WorkflowStore for SqliteStorage {
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError> {
         self.with_conn(move |conn| board::send(conn, post, followers))
+            .await
+    }
+
+    async fn board_worker_settings(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::BoardWorkerSettings>, StorageError> {
+        self.with_conn(move |conn| board::worker_settings(conn, run_id))
+            .await
+    }
+
+    async fn reconsider_board_wakes(
+        &self,
+        run_id: Option<Uuid>,
+        worker_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        self.with_conn(move |conn| board::reconsider_wakes(conn, run_id, worker_id))
             .await
     }
 
