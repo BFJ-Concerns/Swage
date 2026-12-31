@@ -386,6 +386,15 @@
             "null"
           ]
         },
+        "result_images_carried": {
+          "description": "How many images of its tools' results the model that made the call is\nsent, the newest first. Absent where no model made the call.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "session_id": {
           "type": "string"
         },

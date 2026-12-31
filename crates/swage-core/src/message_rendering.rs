@@ -24,7 +24,8 @@ pub fn render_message_for_model_context(message: &ChatMessage) -> String {
 
 /// Messages as labelled prose for a reader outside the conversation: each
 /// opens with who it is from, with tool calls and their results rendered as
-/// the model context renders them.
+/// the model context renders them, and each result saying of its images that
+/// they are not there.
 pub fn transcript_for_model_context(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -32,7 +33,7 @@ pub fn transcript_for_model_context(messages: &[ChatMessage]) -> String {
             format!(
                 "[{}] {}",
                 speaker_label_for_model_context(message),
-                render_message_for_model_context(message)
+                render_message_for_model_context(&message.clone().without_result_image_data())
             )
         })
         .collect::<Vec<_>>()

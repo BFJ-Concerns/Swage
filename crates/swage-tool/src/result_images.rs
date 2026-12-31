@@ -21,7 +21,8 @@
 //! [`MOST_RESULT_IMAGE_BYTES`]. Every entry stays in the result's text, naming
 //! where its image is saved, so a model that is not sent the image still
 //! reads that reference; an entry whose image cannot be taken says why under
-//! `not_attached`, and nothing fails.
+//! `not_attached`, and nothing fails. The result of a call made by a model
+//! that is sent no images says so ([`note_images_not_shown`]).
 
 use std::io::Read;
 use std::path::Path;
@@ -37,6 +38,23 @@ pub const RESULT_IMAGES_FIELD: &str = "images";
 /// The largest image a result may carry: the most any adapter's provider
 /// takes for one image.
 pub const MOST_RESULT_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+pub use swage_core::model_images::IMAGES_NOT_SHOWN_FIELD;
+
+/// What that field says. It stays with the result in the conversation, where
+/// a model that is shown images may read it later.
+const IMAGES_NOT_SHOWN: &str = "The images listed in `images` were not sent to the model that made this call, so it \
+     did not see them. What there is to work from without them is the rest of this result's \
+     text, and the copy of each image saved at its entry's `path`, which the person, a program \
+     or a model that is sent images can open.";
+
+/// Say in `result`, whose images are settled, that the model was not shown
+/// them.
+pub fn note_images_not_shown(result: &mut Value) {
+    if let Some(fields) = result.as_object_mut() {
+        fields.insert(IMAGES_NOT_SHOWN_FIELD.into(), IMAGES_NOT_SHOWN.into());
+    }
+}
 
 /// Where a result's image comes from, before the host saves its copy.
 #[derive(Debug)]

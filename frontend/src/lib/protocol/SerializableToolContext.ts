@@ -15,4 +15,9 @@ tool_output_directory?: ToolOutputLocation | null, user_info?: UserInfo | null, 
  * The record of the call in its turn, which tells two calls of one
  * turn apart where they share a call id.
  */
-tool_call_record_id?: string | null, turn_id?: string | null, };
+tool_call_record_id?: string | null, turn_id?: string | null,
+/**
+ * How many images of its tools' results the model that made the call is
+ * sent, the newest first. Absent where no model made the call.
+ */
+result_images_carried?: number | null, };
