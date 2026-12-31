@@ -1190,7 +1190,8 @@ impl Tool for ScheduleTool {
                         give a time of day this way, as the person said it. `in N seconds`, \
                         `in N minutes`, `in N hours` or `in N days` is counted from when the \
                         schedule is saved. An RFC 3339 instant with its offset is that moment \
-                        whatever the zone. A moment already past runs at once."
+                        whatever the zone. On `create` a moment already past runs at once; on \
+                        `update` it completes the schedule with no run."
                 },
                 "every": {
                     "type": "string",
@@ -1205,18 +1206,20 @@ impl Tool for ScheduleTool {
                     "description": "For `cron`: a cron expression that starts with seconds, such \
                         as `0 0 9 * * Mon-Fri` for 09:00 on weekdays, read on the clock of \
                         `time_zone`. Give days of the week by name: by number they run from 1 \
-                        for Sunday. It keeps to that clock when the clocks change. A time they \
-                        skip runs as soon as they have gone forward, and one that comes twice \
-                        runs the first time."
+                        for Sunday. It keeps to that clock when the clocks change: a time of day \
+                        they skip runs as soon as they have gone forward, and one that comes \
+                        twice runs the first time."
                 },
                 "time_zone": {
                     "type": "string",
                     "description": "For `once` and `cron`: the IANA name, such as Europe/London, \
                         of the zone whose clock the time is on. Leave it out unless the person \
-                        means another place's clock. The time is then read in the zone the \
-                        schedule already goes by, or else in the person's own, which their browser \
-                        tells Swage, so give times as they said them and do not convert them to \
-                        UTC. A cron schedule whose `spec` shows no `time_zone` goes by UTC."
+                        means another place's clock, give times as they said them and do not \
+                        convert them to UTC. The time is then read in the zone the schedule \
+                        already goes by, or else in the person's own, as their browser last \
+                        reported it. A cron schedule whose `spec` shows no `time_zone` goes by \
+                        UTC. If a new one comes back so, or an `at` with no offset is refused, \
+                        Swage has not learned the person's zone: find it out and name it."
                 },
                 "times": {
                     "type": "integer",
