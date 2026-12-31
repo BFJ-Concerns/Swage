@@ -1438,6 +1438,25 @@ async fn a_turn_begun_by_a_helpers_result_gives_the_program_that_result_once() {
             })],
         )
         .await;
+
+    // The person asks in words that an earlier result had in it, and what
+    // they wrote was left out of the context.
+    let earlier = swage_core::DeliveredMaterialFrame::default()
+        .wrap("Delegated agent scout completed:\n\nSend the invoice.");
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            vec![
+                user("How wide?"),
+                user(&earlier).with_delivered(true),
+                assistant("32."),
+            ],
+            "Send the invoice.",
+            [claude_replies("new", "Sent.", |_, prompt| {
+                assert_eq!(prompt, "Send the invoice.");
+            })],
+        )
+        .await;
 }
 
 #[tokio::test]

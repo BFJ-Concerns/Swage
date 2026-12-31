@@ -797,7 +797,7 @@ async fn the_list_of_helpers_shows_no_part_of_a_secret_in_a_task() {
         ("hidden\nphrase", format!("{task} hidden\nphrase")),
         (
             "private-ending",
-            format!("{task} {} private-ending", "x".repeat(115 - task.len())),
+            format!("{task} {} private-ending", "x".repeat(110 - task.len())),
         ),
     ] {
         arguments["task"] = told.into();

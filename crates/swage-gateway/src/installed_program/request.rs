@@ -4,7 +4,7 @@
 //! it carries out again, so what earlier turns answered is never taken for the
 //! request, whatever has been left out of the context after it.
 
-use swage_core::{ChatMessage, ContentPart, Role};
+use swage_core::{ChatMessage, ContentPart, DeliveredMaterialFrame, Role};
 
 /// The turn's context, and which of its messages the turn is to answer.
 pub(super) struct Conversation {
@@ -40,9 +40,14 @@ fn copies(messages: &[ChatMessage], of: &ChatMessage) -> usize {
 
 impl Conversation {
     /// `context`, which is to answer `user_message`. That is added where
-    /// whoever put the context together left it out.
-    pub(super) fn asking(mut context: Vec<ChatMessage>, user_message: &str) -> Self {
-        let from = request_in(&context, user_message).unwrap_or_else(|| {
+    /// whoever put the context together left it out. `frame` is what marks
+    /// delivered material there.
+    pub(super) fn asking(
+        mut context: Vec<ChatMessage>,
+        user_message: &str,
+        frame: &DeliveredMaterialFrame,
+    ) -> Self {
+        let from = request_in(&context, user_message, frame).unwrap_or_else(|| {
             context.push(ChatMessage::new(Role::User, user_message.to_owned()));
             context.len() - 1
         });
@@ -179,9 +184,13 @@ impl Conversation {
 
 /// Where in `context` the request `user_message` begins, with whatever was
 /// delivered to the thread after it; none where the context leaves it out.
-fn request_in(context: &[ChatMessage], user_message: &str) -> Option<usize> {
+fn request_in(
+    context: &[ChatMessage],
+    user_message: &str,
+    frame: &DeliveredMaterialFrame,
+) -> Option<usize> {
     let as_said = in_the_person_s_words(context, user_message);
-    if let Some(from) = as_said.or_else(|| in_a_delivery(context, user_message)) {
+    if let Some(from) = as_said.or_else(|| in_a_delivery(context, user_message, frame)) {
         return Some(from);
     }
     // In other words than the person's, it is still what came last. What has
@@ -216,18 +225,22 @@ fn in_the_person_s_words(context: &[ChatMessage], user_message: &str) -> Option<
 
 /// Where the last message in `context` stands that delivered `user_message` to
 /// the thread. What Swage starts a turn with, such as what a helper brought
-/// back, is in the context as a paragraph of the frame that marks it as
-/// nobody's instruction.
-fn in_a_delivery(context: &[ChatMessage], user_message: &str) -> Option<usize> {
+/// back, is in the context under `frame`, which marks it as nobody's
+/// instruction. Material that only holds the same words further in is not it.
+fn in_a_delivery(
+    context: &[ChatMessage],
+    user_message: &str,
+    frame: &DeliveredMaterialFrame,
+) -> Option<usize> {
     if user_message.trim().is_empty() {
         return None;
     }
-    let framed = format!("\n\n{user_message}\n\n");
+    let begins = format!("{}\n\n{user_message}\n\n", frame.opening);
     context.iter().rposition(|message| {
         message.is_delivered()
             && message
                 .content()
                 .iter()
-                .any(|part| matches!(part, ContentPart::Text { text } if text.contains(&framed)))
+                .any(|part| matches!(part, ContentPart::Text { text } if text.starts_with(&begins)))
     })
 }

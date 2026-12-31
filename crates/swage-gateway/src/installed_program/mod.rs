@@ -561,7 +561,11 @@ async fn run_model<'a>(
     // The program is handed the turn's context once and makes its own model
     // calls inside it: the steps before the model call see that context
     // once, as round 1.
-    let given = Conversation::asking(turn.context().to_vec(), &request.user_message);
+    let given = Conversation::asking(
+        turn.context().to_vec(),
+        &request.user_message,
+        &turn.config().delivered_material_frame,
+    );
     let (context, history_changed) = match request.model_call_steps.as_ref() {
         Some(steps) => {
             let returned = tokio::select! {
