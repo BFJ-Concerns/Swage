@@ -1876,35 +1876,98 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
         } if turn_id != first),
             "{latest:?}"
         );
-        use swage_storage::{ThreadStore, TurnStore};
-        let turn = storage.get_turn(first).await.unwrap().unwrap();
-        let thread = ThreadStore::get(storage.as_ref(), turn.thread_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let transcript = gateway
-            .request(&format!("/api/conversations/{}", thread.session_id), None)
-            .await;
-        let posts: Vec<_> = transcript["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|message| {
-                message["parts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(move |part| (&message["turn_id"], part))
-            })
-            .filter(|(_, part)| part["type"] == "board_post")
-            .collect();
-        assert_eq!(posts.len(), 1);
-        let (turn_id, part) = posts[0];
-        assert_eq!(*turn_id, json!(first));
-        assert_eq!(part["post_id"], json!(post.id));
-        assert_eq!(part["unconfirmed"], true);
+        check_transcript(&gateway, &storage, first, post.id, true).await;
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
     .await;
+}
+
+async fn check_transcript(
+    gateway: &Gateway,
+    storage: &SqliteStorage,
+    receiving_turn: Uuid,
+    post_id: Uuid,
+    unconfirmed: bool,
+) {
+    use swage_storage::{ThreadStore, TurnStore};
+    let turn = storage.get_turn(receiving_turn).await.unwrap().unwrap();
+    let thread = ThreadStore::get(storage, turn.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let transcript = gateway
+        .request(&format!("/api/conversations/{}", thread.session_id), None)
+        .await;
+    let posts: Vec<_> = transcript["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| {
+            message["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |part| (&message["turn_id"], part))
+        })
+        .filter(|(_, part)| part["type"] == "board_post")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let (turn_id, part) = posts[0];
+    assert_eq!(*turn_id, json!(receiving_turn));
+    assert_eq!(part["post_id"], json!(post_id));
+    assert_eq!(part["unconfirmed"], unconfirmed);
+}
+
+/// The primary already stored the task. Only the fallback gets the correction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_that_reaches_the_fallback_appears_with_its_reply() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let mut config = swage_config::ResolvedConfig::default();
+        config.models.default = "primary".into();
+        for name in ["primary", "fallback"] {
+            config.providers.entries.insert(name.into(), Default::default());
+            config.models.entries.insert(name.into(), swage_config::ModelEndpointConfig {
+                provider_id: name.into(), model_id: name.into(), ..Default::default()
+            });
+        }
+        let (asked, mut arriving) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = Gateway::serving(
+            root.path(), storage.clone(), Arc::new(HeldModel(asked)), Arc::default(), config
+        ).await;
+        let source = r#"
+            const writer = await session({agent:"editor", model:"primary", fallbackModel:"fallback", tools:["workflow_board_read"]});
+            await openBoard({workers:[{worker_id:writer.workerId, address:"writer", responsibility:"Copy"}]});
+            await send(writer, "Draft the cover");
+            await awaitEvent({kinds: ["stage.finish"]});
+        "#;
+        let started = gateway.request(&format!("/api/topics/{topic}/workflow-runs"),
+            Some(json!({"source": source, "args": {}, "budget": null}))).await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        arriving.recv().await.unwrap().answer(vec![StreamChunk::Error { message:"primary failed".into() }]);
+        let fallback = arriving.recv().await.unwrap();
+        assert!(fallback.text().contains("Draft the cover"));
+        let board = gateway.board(run).await;
+        let post = gateway.post(run, json!({
+            "request_id":Uuid::new_v4(), "destination":{"kind":"direct"},
+            "body":"Change the title.",
+            "addressed":[{"kind":"mention","member_id":member(&board,"writer")}]
+        })).await.post;
+        fallback.answer(look_around("page"));
+        let next = arriving.recv().await.unwrap();
+        assert_eq!(next.text().matches(&post.post.body).count(), 1);
+        next.answer(text_round("Cover ready."));
+        gateway.wait(run, "stage.finish").await;
+        let board = gateway.board(run).await;
+        let BoardDeliveryState::Sent { turn_id, joined:true, .. } = delivery_to(&board, &post.post.body, "writer") else {
+            panic!("{board:?}");
+        };
+        check_transcript(&gateway, &storage, turn_id, post.id, false).await;
+        gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    }).await;
 }

@@ -498,25 +498,21 @@ impl TurnAccounts {
         }
         let turns: Vec<_> = turns.into_iter().collect();
         let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
-        let worker_turns: Vec<_> = messages
-            .iter()
-            .filter(|message| message.origin == swage_storage::MessageOrigin::Workflow)
-            .filter_map(|message| message.turn_id)
-            .collect();
-        if !worker_turns.is_empty() {
-            for post in crate::workflow::joined_posts(storage, &worker_turns).await? {
-                let turn = post.receipt.offer.turn_id;
-                let (place, _) = steering::place_of(post.receipt);
-                let owner = accounts
-                    .last_reply
-                    .get(&turn)
-                    .unwrap_or(&accounts.last_message[&turn]);
-                accounts
-                    .posts
-                    .entry(*owner)
-                    .or_default()
-                    .push((place, post.transcript));
-            }
+        // A fallback reuses the original input. Its turn can be represented
+        // by the reply alone, with no workflow message of its own.
+        let represented: Vec<_> = accounts.last_message.keys().copied().collect();
+        for post in crate::workflow::joined_posts(storage, &represented).await? {
+            let turn = post.receipt.offer.turn_id;
+            let (place, _) = steering::place_of(post.receipt);
+            let owner = accounts
+                .last_reply
+                .get(&turn)
+                .unwrap_or(&accounts.last_message[&turn]);
+            accounts
+                .posts
+                .entry(*owner)
+                .or_default()
+                .push((place, post.transcript));
         }
         let mut loaded = storage.loaded_skills(&ids).await?;
         for turn in turns {
