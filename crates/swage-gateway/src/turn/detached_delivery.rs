@@ -260,6 +260,15 @@ async fn deliver_waiting(
     thread_id: Uuid,
     point: DeliveryPoint,
 ) -> Result<(), GatewayError> {
+    // Read before the turns: one write takes a message from the queue and
+    // begins its turn, so a message that waited is found here or there.
+    let message_waits = matches!(point, DeliveryPoint::Arrival { .. })
+        && state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await?
+            .iter()
+            .any(|input| input.thread_id == thread_id);
     // Read under the thread's gate: a turn that begins or ends after this
     // read makes its own delivery once the gate is free.
     let turns = state.storage.list_turns_by_thread(thread_id).await?;
@@ -333,14 +342,7 @@ async fn deliver_waiting(
         start_again = is_direct && !rests_stopped;
         // A message that waits here starts a turn of its own, which begins
         // with them. Nothing goes ahead of what a person has written.
-        if start_again
-            && state
-                .storage
-                .list_queued_turn_inputs(session_id)
-                .await?
-                .iter()
-                .any(|input| input.thread_id == thread_id)
-        {
+        if start_again && message_waits {
             return Ok(());
         }
     }

@@ -425,8 +425,18 @@ async fn an_interrupted_reply_takes_only_its_own_helpers_with_it() {
     // It is heard from once, as is each that the agent has sent since.
     let finished = observe_until(async || {
         conversation.model.helper_may_finish.notify_one();
-        let waiting = conversation.storage.list_waiting_helper_results().await;
-        (conversation.at_work().is_empty() && waiting.unwrap().is_empty()).then_some(())
+        // In the order a result goes: from the helper to the mailbox, the
+        // queue and the turn that is given it.
+        let at_work = conversation.at_work();
+        let storage = &conversation.storage;
+        let waiting = storage.list_waiting_helper_results().await.unwrap();
+        let queued = storage.list_queued_turn_inputs(conversation.session).await;
+        let given = conversation.turns().await;
+        (at_work.is_empty()
+            && waiting.is_empty()
+            && queued.unwrap().is_empty()
+            && given.iter().all(|turn| turn.state.is_terminal()))
+        .then_some(())
     })
     .await;
     let told = conversation.told().await;
