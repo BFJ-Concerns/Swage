@@ -28,6 +28,7 @@ use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::tool::Tool;
 
 struct StreamingProvider {
+    input_limit: Option<usize>,
     rounds: Mutex<Vec<Vec<StreamChunk>>>,
     calls: AtomicUsize,
     requests: Mutex<Vec<CompletionRequest>>,
@@ -36,6 +37,7 @@ struct StreamingProvider {
 impl StreamingProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
+            input_limit: None,
             rounds: Mutex::new(rounds.into_iter().rev().collect()),
             calls: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
@@ -257,10 +259,19 @@ impl LlmProvider for StreamingProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let too_long = self.input_limit.is_some_and(|limit| {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+            TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages) > limit
+        });
         self.requests
             .lock()
             .expect("mock provider request lock should not be poisoned")
             .push(request);
+        if too_long {
+            return Box::pin(stream::iter([StreamChunk::Error {
+                message: "maximum context length exceeded".into(),
+            }]));
+        }
         let chunks = self
             .rounds
             .lock()
@@ -6666,7 +6677,18 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
-        for (window, earlier) in [(Some(8192), false), (Some(8192), true), (None, false)] {
+        // Enforce the actual limit on every send, including the one retry.
+        // A provider may also have less room than its advertised window.
+        for (window, earlier, stored) in [
+            (Some(8192), 0, false),
+            (Some(8192), 100, false),
+            (None, 0, false),
+            (None, 100, false),
+            (None, 1, false),
+            (None, 100, true),
+            (None, 1, true),
+            (Some(32768), 100, true),
+        ] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let writer = Arc::new(Receipts::default());
             let mut batch = (1..=18)
@@ -6679,12 +6701,10 @@ mod conversation_compaction {
             batch.push(StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),
             });
-            let mut steps = vec![batch];
-            if window.is_none() {
-                steps.push(length_refusal());
-            }
-            steps.push(done());
-            let provider = Arc::new(StreamingProvider::new(steps));
+            let provider = Arc::new(StreamingProvider {
+                input_limit: Some(8192),
+                ..StreamingProvider::new(vec![batch, done()])
+            });
             let mut config = resolved_config("agent-a");
             config.context_window = window;
             config.compaction_threshold =
@@ -6701,14 +6721,21 @@ mod conversation_compaction {
                 .unwrap();
             let task = "Check all eighteen invoices.";
             let mut request = test_request(topic.id, session.id, thread.id, task, None);
-            if earlier {
-                request.assembled_context.insert(
-                    0,
-                    ChatMessage::new(
-                        Role::Assistant,
-                        "I checked the previous deliveries. ".repeat(100),
-                    ),
-                );
+            if earlier > 0 {
+                let text = "I checked the previous deliveries. ".repeat(earlier);
+                let mut message = ChatMessage::new(Role::Assistant, text.clone());
+                if stored {
+                    let row = storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id,
+                            Role::Assistant,
+                            &text,
+                        ))
+                        .await
+                        .unwrap();
+                    message = message.with_record_id(row.id);
+                }
+                request.assembled_context.insert(0, message);
             }
             let result = agent
                 .process_turn_streaming(request, mpsc::unbounded_channel().0)
@@ -6726,7 +6753,7 @@ mod conversation_compaction {
             let history = storage.conversation_stretches(thread.id).await.unwrap();
             assert_eq!(history.len(), 1);
             let sent = provider.requests();
-            assert_eq!(sent.len(), if window.is_some() { 2 } else { 3 });
+            assert_eq!(sent.len(), if window == Some(8192) { 2 } else { 3 });
             let last = &sent.last().unwrap().messages;
             let transcript = swage_core::transcript_for_model_context(last);
             let current = last
@@ -6754,10 +6781,12 @@ mod conversation_compaction {
                         assert!(after.split_once(" clause").unwrap().0.contains("tool"));
                     }
                 }
-                assert!(parts > 1, "the invoice results must span requests");
+                if window == 8192 {
+                    assert!(parts > 1, "the invoice results must span requests");
+                }
             }
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
-            if earlier {
+            if earlier > 0 {
                 assert!(transcript.contains("previous deliveries"));
             }
             for number in 1..=18 {

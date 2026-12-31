@@ -343,7 +343,10 @@ impl Conversation {
         // whole exchange can still go into a stretch before we send it.
         let mut before = first.tokens;
         let model = request.model.clone();
-        let mut include_latest = false;
+        // A length refusal says our window estimate cannot be relied on.
+        // Spend the one retry on the whole batch, even if cutting earlier
+        // history alone would make the request a little shorter.
+        let mut include_latest = refused;
         loop {
             let started = std::time::Instant::now();
             let original = request.messages.clone();
@@ -373,7 +376,7 @@ impl Conversation {
                 let retained = first.scaled(whole.saturating_sub(removable), whole);
                 // Don't ask for a separate summary of earlier rounds when
                 // even removing them outright couldn't make this batch fit.
-                if cut.held_latest && (exceeds_window(retained) || (refused && cut.is_empty())) {
+                if cut.held_latest && exceeds_window(retained) {
                     request.messages = original;
                     include_latest = true;
                     continue;
@@ -470,7 +473,7 @@ impl Conversation {
                 shortened < whole
             };
             if exceeds_window(after) || (refused && !shorter) {
-                if held_latest && failure.is_none() {
+                if held_latest {
                     include_latest = true;
                     before = after;
                     continue;
