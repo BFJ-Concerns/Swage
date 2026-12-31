@@ -121,7 +121,6 @@ pub async fn list_recent_sessions(
 /// Returns 200 with the conversation detail, or 404 if not found.
 pub async fn get_conversation(
     State(state): State<AppState>,
-    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let config = state.active_config();
@@ -137,8 +136,7 @@ pub async fn get_conversation(
         arriving,
         ..svc.get_conversation(id).await?
     };
-    detail.compactions =
-        compactions(&state, &caller, detail.root_thread_id, &detail.messages).await?;
+    detail.compactions = compactions(&state, detail.root_thread_id, &detail.messages).await?;
     Ok(typed_response(
         state.storage.as_ref(),
         detail,
@@ -146,40 +144,65 @@ pub async fn get_conversation(
     ))
 }
 
-/// Only the person reading a full transcript gets these texts. The conversation
-/// tool uses the same routes. A later read of the summaries can also see a turn
-/// that hadn't begun when the transcript was read.
+/// The summaries written of `messages`, a full transcript, each beside the
+/// turn it was written in.
 async fn compactions(
     state: &AppState,
-    caller: &RouteCaller,
     thread_id: Uuid,
     messages: &[MessageView],
 ) -> Result<Vec<ConversationCompaction>, ApiError> {
-    if caller.agent().is_some() || messages.is_empty() {
+    if messages.is_empty() {
         return Ok(Vec::new());
     }
+    let failed = |error| ApiError::from(swage_core::GatewayError::Storage(error));
     let stretches = state
         .storage
         .conversation_stretches(thread_id)
         .await
-        .map_err(swage_core::GatewayError::Storage)?;
+        .map_err(failed)?;
     if stretches.is_empty() {
         return Ok(Vec::new());
     }
-    let turns: std::collections::HashSet<_> = messages
+    let last_of: std::collections::HashMap<_, _> = messages
         .iter()
-        .filter_map(|message| message.turn_id)
+        .filter_map(|message| Some((message.turn_id?, message.id)))
         .collect();
+    // A worker's work can be taken up again in a turn that is stopped before
+    // it writes a message. What it summed up follows the turn before it.
+    let turns = if stretches.iter().all(|s| last_of.contains_key(&s.turn_id)) {
+        Vec::new()
+    } else {
+        state
+            .storage
+            .list_turn_ids_in_written_order(thread_id)
+            .await
+            .map_err(failed)?
+    };
+    let follows = |turn_id: Uuid| {
+        let at = turns.iter().position(|&id| id == turn_id)?;
+        turns[..at]
+            .iter()
+            .rev()
+            .find_map(|id| last_of.get(id))
+            .copied()
+    };
     Ok(stretches
         .into_iter()
-        .filter(|stretch| stretch.thread_id == thread_id && turns.contains(&stretch.turn_id))
-        .map(|stretch| ConversationCompaction {
-            sequence: stretch.sequence,
-            turn_id: stretch.turn_id,
-            round: stretch.round,
-            reason: stretch.reason,
-            summary: stretch.summary,
-            account: stretch.account,
+        .filter_map(|stretch| {
+            let after_message_id = if last_of.contains_key(&stretch.turn_id) {
+                None
+            } else {
+                Some(follows(stretch.turn_id)?)
+            };
+            Some(ConversationCompaction {
+                sequence: stretch.sequence,
+                turn_id: stretch.turn_id,
+                after_message_id,
+                round: stretch.round,
+                reason: stretch.reason,
+                summary: stretch.summary,
+                account: stretch.account,
+            })
         })
         .collect())
 }
@@ -378,7 +401,6 @@ pub async fn search_conversations(
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
 pub async fn get_thread_detail(
     State(state): State<AppState>,
-    caller: RouteCaller,
     Query(query): Query<ThreadQuery>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
@@ -421,7 +443,7 @@ pub async fn get_thread_detail(
             resp.messages.truncate(index + NEIGHBOURS + 1);
             resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
         } else {
-            resp.compactions = compactions(&state, &caller, thread_id, &resp.messages).await?;
+            resp.compactions = compactions(&state, thread_id, &resp.messages).await?;
         }
         let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
         if registry.current() == secrets {

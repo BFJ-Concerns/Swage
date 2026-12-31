@@ -206,7 +206,7 @@ async fn get_conversation_by_id_returns_200_with_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
+async fn a_full_transcript_carries_its_masked_compactions_for_person_and_agent() {
     use crate::config_change::AgentCaller;
     use swage_core::Role;
     use swage_storage::model::{ConversationStretch, NewMessage, NewThread, NewTurn, TurnState};
@@ -221,6 +221,18 @@ async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
         .await
         .unwrap();
     let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    // Taken up again, and stopped before it wrote a message.
+    let again = state
         .storage
         .create_turn(NewTurn {
             thread_id: thread.id,
@@ -250,13 +262,13 @@ async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
             .unwrap();
         messages.push(row.id);
     }
-    for sequence in 1..=2 {
+    for sequence in 1..=3 {
         state
             .storage
             .save_stretch(ConversationStretch {
                 thread_id: thread.id,
                 sequence,
-                turn_id: turn.id,
+                turn_id: if sequence == 3 { again.id } else { turn.id },
                 round: sequence + 1,
                 covered: vec![messages[sequence - 1]],
                 summary: format!("Summary {sequence} private-value"),
@@ -298,7 +310,9 @@ async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
         assert_eq!(detail["messages"][0]["content"], "Original request");
         assert!(!detail.to_string().contains("private-value"));
         let records = detail["compactions"].as_array().unwrap();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2]["after_message_id"], messages[2].to_string());
+        assert!(records[1].get("after_message_id").is_none());
         assert_eq!(records[0]["summary"], "Summary 1 [REDACTED_SECRET]");
         assert!(records[0].get("account").is_none());
         assert_eq!(records[1]["turn_id"], turn.id.to_string());
@@ -308,7 +322,7 @@ async fn only_a_person_reading_the_full_thread_gets_its_masked_compactions() {
         assert!(records[1].get("covered").is_none());
         let agent = read(uri, true).await;
         assert_eq!(agent["messages"], detail["messages"]);
-        assert!(agent.get("compactions").is_none());
+        assert_eq!(agent["compactions"], detail["compactions"]);
     }
     let focus = read(format!("{path}?around_message_id={}", messages[0]), false).await;
     assert!(focus.get("compactions").is_none());

@@ -11,7 +11,12 @@ sequence: number,
 /**
  * The turn and upcoming request when the summary was written.
  */
-turn_id: string, round: number, reason: string,
+turn_id: string,
+/**
+ * The message it follows, where its turn was stopped before it had one
+ * of its own.
+ */
+after_message_id?: string | null, round: number, reason: string,
 /**
  * Only the part newly summarised.
  */

@@ -3515,6 +3515,14 @@
             "null"
           ]
         },
+        "after_message_id": {
+          "description": "The message it follows, where its turn was stopped before it had one\nof its own.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "type": "string"
         },

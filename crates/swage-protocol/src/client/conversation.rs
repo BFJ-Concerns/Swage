@@ -467,6 +467,10 @@ pub struct ConversationCompaction {
     pub sequence: usize,
     /// The turn and upcoming request when the summary was written.
     pub turn_id: Uuid,
+    /// The message it follows, where its turn was stopped before it had one
+    /// of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_message_id: Option<Uuid>,
     pub round: usize,
     pub reason: String,
     /// Only the part newly summarised.
