@@ -112,11 +112,7 @@ pub(super) async fn measure(
     accepts: bool,
 ) -> Result<Size, ProviderError> {
     let messages = SuppliedReasoning::for_model(accepts).as_sent(&request.messages);
-    let tools = if request.tool_definitions.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(&request.tool_definitions).expect("JSON tool definitions")
-    };
+    let tools = tools_text(request);
     let small = token_count_byte_upper_bound(&messages)
         .is_some_and(|n| n.saturating_add(tools.len() as u64) <= limit);
     if !small {
@@ -142,17 +138,44 @@ pub(super) async fn measure(
             _ => {}
         }
     }
+    Ok(Size {
+        tokens: estimated(request, &messages, &tools, provider),
+        confirmed: small,
+    })
+}
+
+/// The size of `request` by the local tokeniser alone, for setting one
+/// request beside another.
+pub(super) fn estimate(
+    request: &CompletionRequest,
+    provider: &dyn LlmProvider,
+    accepts: bool,
+) -> u64 {
+    let messages = SuppliedReasoning::for_model(accepts).as_sent(&request.messages);
+    estimated(request, &messages, &tools_text(request), provider)
+}
+
+fn tools_text(request: &CompletionRequest) -> String {
+    if request.tool_definitions.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&request.tool_definitions).expect("JSON tool definitions")
+    }
+}
+
+fn estimated(
+    request: &CompletionRequest,
+    messages: &[ChatMessage],
+    tools: &str,
+    provider: &dyn LlmProvider,
+) -> u64 {
     let codec = TiktokenTokeniser::new(
         request
             .model
             .as_deref()
             .unwrap_or_else(|| provider.model_id()),
     );
-    let tokens = codec.count_messages(&messages) + codec.count_text(&tools);
-    Ok(Size {
-        tokens: tokens as u64,
-        confirmed: small,
-    })
+    (codec.count_messages(messages) + codec.count_text(tools)) as u64
 }
 
 /// Return a safe byte upper bound for a text-only prompt.

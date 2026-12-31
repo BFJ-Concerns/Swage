@@ -1020,6 +1020,9 @@ pub(super) struct SentTurnOpening {
     /// What the runtime restates should it compact the conversation, where
     /// the turn opens as an earlier one did.
     pub standing_changes: Option<Arc<dyn StandingChanges>>,
+    /// Whether the assembly left the conversation's history out, and with it
+    /// any account of that history.
+    pub history_left_out: bool,
 }
 
 impl SettledOpening {
@@ -1176,6 +1179,7 @@ impl SettledOpening {
                 .await?;
         }
         Ok(SentTurnOpening {
+            history_left_out: is_left_out(super::succession::HISTORY_ELEMENT, report),
             definitions: self.definitions,
             account: self.account,
             standing_changes: self

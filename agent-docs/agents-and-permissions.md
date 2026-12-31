@@ -2391,9 +2391,9 @@ with four globals:
 
 Element names for `add()` and `omit()`: `orientation`, `working_norms`,
 `memory`, `materials` (with active reference material), `prompts`, `skills`,
-`history`, each briefing's `elements/<name>.md` name, and `succession` after a
-compaction. A baseline element neither added nor omitted is restored with a
-warning.
+`history`, each briefing's `elements/<name>.md` name, and `succession` in a
+turn that goes on from a [diagnosis](#wall-triggered-succession). A baseline
+element neither added nor omitted is restored with a warning.
 
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
@@ -2574,8 +2574,13 @@ account written then. The original messages stay available. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
-allows one shorter attempt. If there is nothing left to shorten or
+allows one shorter attempt. If the request can't be made shorter or
 the second attempt is refused, the turn stops.
+
+An assembly that leaves the history out is sent no account of it. What
+Swage summarises during such a turn, and any note a plugin supplied for one
+turn alone, serves that turn and isn't saved (`Conversation`,
+`swage-agent/src/compaction.rs`).
 
 A separate context `budget` can limit what the default assembly takes
 from history in the first place. It drops whole old rounds, keeping
@@ -2613,8 +2618,9 @@ history with the notes followed by the synthesis (`turn/succession.rs`).
   diagnosis answered carries that diagnosis and its notes again over the same
   split, with no model call. A recorded diagnosis without notes is written
   afresh.
-- **Restoration:** once the checks find no wall, the turn uses full history
-  unless the ordinary compaction threshold is exceeded.
+- **Restoration:** once the checks find no wall, the turn goes on from the
+  conversation's saved summary or account and what came after it, or from its
+  full history where it has not been compacted.
 
 The diagnosis readers and the synthesis are selected by model catalogue entry
 or alias, resolved as ordinary turns resolve a model. When unset, the session's

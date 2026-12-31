@@ -907,6 +907,7 @@ impl GatewayDelegatedContextAssembler {
             report,
             compaction_summariser,
             standing_changes: opened.standing_changes,
+            history_left_out: opened.history_left_out,
             model_call_steps,
             required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),

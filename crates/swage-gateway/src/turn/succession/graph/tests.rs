@@ -748,20 +748,24 @@ async fn the_runtime_summarises_a_context_programs_additions_through_the_capture
                 .await
                 .is_empty()
         );
-        let mut steps = steps_at_site(&storage, session_id, "compaction").await;
-        steps.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        let steps = steps_at_site(&storage, session_id, "compaction").await;
         assert_eq!(
             steps
                 .iter()
                 .map(|event| event.entity_id.as_str())
-                .collect::<Vec<_>>(),
-            ["add_title", "succession"],
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["add_title", "succession"].into(),
         );
         for step in steps {
             assert_eq!(step.metadata["outcome"], "completed");
             assert_eq!(step.metadata["revision"], revision.revision);
         }
     }
+    // The program adds its notes afresh each turn, so what is saved of the
+    // conversation holds none of them.
+    let saved = storage.conversation_stretches(thread.id).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].summary, "missing notes → titled");
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {

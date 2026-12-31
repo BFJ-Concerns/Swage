@@ -83,16 +83,26 @@ pub struct SummaryAnswer {
     pub calls: Vec<SuccessionCall>,
 }
 
+/// A summary of what has no record in the thread, such as a note a plugin
+/// supplied. It holds for this turn alone and is never saved.
+struct Passing {
+    text: String,
+    /// How many of the saved stretches it comes after.
+    after: usize,
+}
+
 /// The state belongs to a turn, including retries of its current request.
 #[derive(Default)]
 pub(crate) struct Conversation {
     focus: Option<String>,
     // Only stretches with records in the thread belong in its account.
     stretches: Vec<ConversationStretch>,
-    // An assembly can also supply history with no stored counterpart.
-    // Its notes travel beside the account for this turn alone.
-    temporary: Vec<String>,
-    temporary_account: Option<String>,
+    passing: Vec<Passing>,
+    /// One text in place of all of `passing`, once there are several.
+    passing_account: Option<Passing>,
+    /// The assembly left the thread's history out. What this turn sums up
+    /// then opens this turn alone, and is saved to nothing.
+    apart: bool,
     opening: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
@@ -129,15 +139,18 @@ impl Conversation {
             self.current = Some(messages[at].id());
             self.pin(messages[at].id());
         }
-        self.stretches = agent.storage.conversation_stretches(thread_id).await?;
-        if self.stretches.is_empty() {
-            return Ok(());
-        }
-        let covered: HashSet<_> = self
-            .stretches
+        let stretches = agent.storage.conversation_stretches(thread_id).await?;
+        let covered: HashSet<_> = stretches
             .iter()
             .flat_map(|s| s.covered.iter().copied())
             .collect();
+        // An assembly can declare history left out and still pass on
+        // messages of it. The account then stands for those it covers.
+        self.apart = agent.history_left_out && !messages.iter().any(|m| covered.contains(&m.id()));
+        if self.apart || stretches.is_empty() {
+            return Ok(());
+        }
+        self.stretches = stretches;
         let mut kept = Vec::new();
         restate(agent, messages, self.current);
         for range in rounds(messages) {
@@ -161,29 +174,45 @@ impl Conversation {
     /// Continue from the last complete account and just the uncovered
     /// summaries until synthesis succeeds. Never restart the stretch.
     fn place_opening(&mut self, messages: &mut Vec<ChatMessage>) {
-        if let Some(id) = self.opening.take() {
-            messages.retain(|m| m.id() != id);
-        }
         let first = self
             .stretches
             .iter()
             .rposition(|s| s.account.is_some())
             .unwrap_or(0);
-        let temporary = self
-            .temporary_account
-            .as_ref()
-            .map_or(self.temporary.as_slice(), std::slice::from_ref);
-        let body = self.stretches[first..]
-            .iter()
-            .map(|s| s.account.as_ref().unwrap_or(&s.summary))
-            .chain(temporary)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let texts = self.in_order(first, |s| s.account.as_ref().unwrap_or(&s.summary));
+        let body = texts.join("\n\n");
         self.insert_opening(messages, body);
     }
 
+    /// The texts of the stretches from `first` on, with those that hold for
+    /// this turn alone in the places they came in.
+    fn in_order<'a>(
+        &'a self,
+        first: usize,
+        text: impl Fn(&'a ConversationStretch) -> &'a String,
+    ) -> Vec<&'a str> {
+        let mut passing = self
+            .passing_account
+            .as_ref()
+            .map_or(self.passing.as_slice(), std::slice::from_ref)
+            .iter()
+            .peekable();
+        let mut texts = Vec::new();
+        for (index, stretch) in self.stretches.iter().enumerate().skip(first) {
+            while let Some(earlier) = passing.next_if(|p| p.after <= index) {
+                texts.push(earlier.text.as_str());
+            }
+            texts.push(text(stretch).as_str());
+        }
+        texts.extend(passing.map(|p| p.text.as_str()));
+        texts
+    }
+
+    /// Put `body` at the head of the conversation, in place of what stood there.
     fn insert_opening(&mut self, messages: &mut Vec<ChatMessage>, body: String) {
+        if let Some(id) = self.opening.take() {
+            messages.retain(|m| m.id() != id);
+        }
         let frame = SuccessionElement::new(body, 0, messages.len()).render();
         let opening = ChatMessage::new(Role::System, frame);
         self.opening = Some(opening.id());
@@ -242,11 +271,19 @@ impl Conversation {
         }
         let started = std::time::Instant::now();
         let original = request.messages.clone();
+        let estimate = |req: &CompletionRequest| {
+            size::estimate(
+                req,
+                agent.provider.as_ref(),
+                config.accepts_supplied_reasoning,
+            )
+        };
+        let whole = estimate(request);
         let mut cut = Cut::default();
         if due {
             restate(agent, &mut request.messages, self.current);
             cut = self.cut(&request.messages, execution, agent).await?;
-            if cut.source.is_empty()
+            if cut.is_empty()
                 && !pending
                 && (self.opening.is_none() || (!refused && !exceeds_window(before.tokens)))
             {
@@ -266,67 +303,128 @@ impl Conversation {
             "The request reached its token threshold."
         };
         let focus = self.focus.clone();
-        let mut writer =
-            writing::Writer::new(agent, request.model.as_deref(), focus.as_deref()).await?;
+        let mut work = Compaction {
+            writer: writing::Writer::new(agent, request.model.as_deref(), focus.as_deref()).await?,
+            events,
+            turn_id: execution.turn_id,
+            started,
+            settled: false,
+            record: CompactionRecord {
+                element: "history".into(),
+                requested_strategy: succession::THRESHOLD_STRATEGY.into(),
+                actual_strategy: "none".into(),
+                messages_removed: 0,
+                tokens_before: before.tokens as usize,
+                tokens_after: before.tokens as usize,
+                source_message_range: None,
+                budget: Some(limit as usize),
+                failure_reason: None,
+                focus: focus.clone(),
+                diagnosis: None,
+                calls: Vec::new(),
+                duration_ms: None,
+            },
+        };
         let mut failure = None;
-        let mut removed = 0;
-        let temporary = cut.covered.is_empty();
-        if !cut.source.is_empty() {
-            match writer.stretch(&cut.source, &cut.carried).await {
-                Ok(summary) => {
-                    if temporary {
-                        self.temporary.push(summary);
-                        self.temporary_account = None;
-                    } else {
-                        let stretch = ConversationStretch {
-                            thread_id: execution.thread_id,
-                            sequence: self.stretches.len() + 1,
-                            turn_id: execution.turn_id,
-                            round,
-                            covered: cut.covered,
-                            summary,
-                            account: None,
-                            reason: reason.into(),
-                        };
-                        agent.storage.save_stretch(stretch.clone()).await?;
-                        self.stretches.push(stretch);
-                    }
-                    removed = cut.source.len();
-                    request.messages = cut.kept;
+        let mut gone = Vec::new();
+        // Whatever the counts are taken with, the two estimates are alike.
+        let expected = |shortened: u64| before.tokens * shortened / whole.max(1);
+        let Cut {
+            mut covered,
+            stored,
+            passing,
+            carried,
+        } = cut;
+        let saves = !stored.is_empty();
+        let supplied = !passing.is_empty();
+        // Material for this turn alone keeps its place beside the stretch.
+        let place = self.stretches.len() + usize::from(saves && stored.last() < passing.last());
+        for (part, saved) in [(&stored, true), (&passing, false)] {
+            if part.is_empty() {
+                continue;
+            }
+            let source = part
+                .iter()
+                .map(|&at| request.messages[at].clone())
+                .collect::<Vec<_>>();
+            match work.writer.stretch(&source, &carried).await {
+                Ok(text) if saved => {
+                    let stretch = ConversationStretch {
+                        thread_id: execution.thread_id,
+                        sequence: self.stretches.len() + 1,
+                        turn_id: execution.turn_id,
+                        round,
+                        covered: std::mem::take(&mut covered),
+                        summary: text,
+                        account: None,
+                        reason: reason.into(),
+                    };
+                    agent.storage.save_stretch(stretch.clone()).await?;
+                    self.stretches.push(stretch);
+                    gone.extend_from_slice(part);
+                }
+                Ok(text) => {
+                    self.passing.push(Passing { text, after: place });
+                    self.passing_account = None;
+                    gone.extend_from_slice(part);
                 }
                 Err(AgentError::CompactionFailed(reason)) => {
                     failure = Some(reason);
-                    // Preserve the explicit message cap for embedders whose
-                    // writer is unavailable, without discarding live rounds.
-                    if matches!(config.compaction_threshold, CompactionThreshold::MessageCount(n) if cut.kept.len()>= n as usize)
-                        && round == 1
-                        && !refused
-                        && self.stretches.is_empty()
-                    {
-                        request.messages = cut.kept;
-                        removed = cut.source.len();
-                    } else {
-                        request.messages = original;
-                    }
+                    break;
                 }
                 Err(error) => return Err(error),
             }
-        } else {
-            request.messages = original;
+            work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
+            work.record.messages_removed = gone.len();
         }
-        let updated = removed > 0 && failure.is_none();
+        let updated = !gone.is_empty();
+        // Preserve the explicit message cap for embedders whose writer is
+        // unavailable, without discarding live rounds.
+        let kept = request.messages.len() - stored.len() - passing.len();
+        if failure.is_some()
+            && !updated
+            && matches!(config.compaction_threshold, CompactionThreshold::MessageCount(n) if kept >= n as usize)
+            && round == 1
+            && !refused
+            && self.stretches.is_empty()
+        {
+            gone = [stored, passing].concat();
+            work.record.actual_strategy = "truncation".into();
+            work.record.messages_removed = gone.len();
+        }
+        let removed = gone.len();
+        if removed == 0 {
+            request.messages = original;
+        } else {
+            let gone = gone.into_iter().collect::<HashSet<_>>();
+            let mut at = 0..;
+            request
+                .messages
+                .retain(|_| !gone.contains(&at.next().expect("a message's place")));
+        }
+        if updated {
+            // Stop can end the turn while an account is written. What was
+            // cut by then is already so.
+            self.place_opening(&mut request.messages);
+            work.record.tokens_after = expected(estimate(request)) as usize;
+        }
         let mut synthesised = false;
-        if updated && temporary && self.temporary.len() > 1 {
-            match writer.account(self.temporary.iter()).await {
-                Ok(text) => self.temporary_account = Some(text),
+        if updated && supplied && self.passing.len() > 1 {
+            match work
+                .writer
+                .account(self.passing.iter().map(|p| p.text.as_str()))
+                .await
+            {
+                Ok(text) => self.passing_account = Some(Passing { text, after: place }),
                 Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
                 Err(error) => return Err(error),
             }
         }
-        if ((updated && !temporary) || pending) && self.stretches.len() > 1 {
+        if ((updated && saves) || pending) && self.stretches.len() > 1 {
             self.tried_account = true;
-            match writer
-                .account(self.stretches.iter().map(|s| &s.summary))
+            match work
+                .writer
+                .account(self.stretches.iter().map(|s| s.summary.as_str()))
                 .await
             {
                 Ok(text) => {
@@ -348,14 +446,9 @@ impl Conversation {
             // A smaller model may not fit even the previous opening.
             // Fit a local version from the originals, leaving the saved
             // summary and account available in full.
-            let originals = self
-                .stretches
-                .iter()
-                .map(|s| &s.summary)
-                .chain(&self.temporary);
-            match writer.account(originals).await {
+            let originals = self.in_order(0, |s| &s.summary);
+            match work.writer.account(originals.into_iter()).await {
                 Ok(text) => {
-                    request.messages.retain(|m| Some(m.id()) != self.opening);
                     self.insert_opening(&mut request.messages, text);
                     synthesised = true;
                 }
@@ -363,41 +456,33 @@ impl Conversation {
                 Err(error) => return Err(error),
             }
         }
-        let after = count(request).await?;
+        let shortened = estimate(request);
+        let counted = count(request).await?;
+        // A count can be had for one request and not for the next. The
+        // first then says how far the estimate is out.
+        let after = if before.confirmed && !counted.confirmed {
+            expected(shortened)
+        } else {
+            counted.tokens
+        };
         if removed > 0
             && let Some(dispatcher) = &agent.tool_dispatcher
         {
             dispatcher.conversation_compacted(&request.messages);
         }
-        let _ = events.send(AgentEvent::CompactionApplied {
-            turn_id: execution.turn_id,
-            record: CompactionRecord {
-                element: "history".into(),
-                requested_strategy: succession::THRESHOLD_STRATEGY.into(),
-                actual_strategy: if updated || synthesised {
-                    succession::THRESHOLD_STRATEGY
-                } else if removed > 0 {
-                    "truncation"
-                } else {
-                    "none"
-                }
-                .into(),
-                messages_removed: removed,
-                tokens_before: before.tokens as usize,
-                tokens_after: after.tokens as usize,
-                source_message_range: None,
-                budget: Some(limit as usize),
-                failure_reason: failure.clone(),
-                focus: self.focus.clone(),
-                diagnosis: None,
-                calls: writer.calls,
-                duration_ms: Some(succession::elapsed_ms(started)),
-            },
-        });
-        if before.confirmed && before.tokens > limit && !after.confirmed {
-            return Err(AgentError::CompactionFailed("The model reported too many tokens and could not confirm the shortened request fits.".into()));
+        if synthesised {
+            work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
         }
-        if exceeds_window(after.tokens) || (refused && removed == 0 && !synthesised) {
+        work.record.tokens_after = after as usize;
+        work.record.failure_reason.clone_from(&failure);
+        work.settled = true;
+        drop(work);
+        let shorter = if before.confirmed && counted.confirmed {
+            counted.tokens < before.tokens
+        } else {
+            shortened < whole
+        };
+        if exceeds_window(after) || (refused && !shorter) {
             return Err(failure.map_or(AgentError::ContextTooLong, AgentError::CompactionFailed));
         }
         Ok(())
@@ -441,35 +526,68 @@ impl Conversation {
                 continue;
             }
             let group = &messages[range.clone()];
-            if first.role() == Role::System
-                || pinned.contains(&first.id())
-                || (range.start >= last_request
-                    && (Some(range.start) == latest || first.role() == Role::User))
+            if first.role() == Role::System || pinned.contains(&first.id()) {
+                cut.carried.extend_from_slice(group);
+            } else if range.start < last_request
+                || (Some(range.start) != latest && first.role() != Role::User)
             {
-                cut.kept.extend_from_slice(group);
-                if first.role() == Role::System || pinned.contains(&first.id()) {
-                    cut.carried.extend_from_slice(group);
-                }
-            } else {
-                if stored.contains(&first.id())
+                let recorded = stored.contains(&first.id())
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
-                        && agent.storage.get_tool_call(first.id()).await?.is_some())
-                {
+                        && agent.storage.get_tool_call(first.id()).await?.is_some());
+                if recorded && !self.apart {
                     cut.covered.push(first.id());
+                    cut.stored.extend(range);
+                } else {
+                    cut.passing.extend(range);
                 }
-                cut.source.extend_from_slice(group);
             }
         }
         Ok(cut)
     }
 }
 
+/// What a cut takes, by place in the messages it was made for.
 #[derive(Default)]
 struct Cut {
+    /// The records `stored` replays.
     covered: Vec<Uuid>,
-    source: Vec<ChatMessage>,
-    kept: Vec<ChatMessage>,
+    stored: Vec<usize>,
+    /// Material with no record in the thread, or for this turn alone.
+    passing: Vec<usize>,
     carried: Vec<ChatMessage>,
+}
+
+impl Cut {
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() && self.passing.is_empty()
+    }
+}
+
+/// A compaction under way. It is reported when it is over, and that is also
+/// where the turn is stopped or fails in the middle of it: what was saved by
+/// then is what the conversation goes on from.
+struct Compaction<'a> {
+    writer: writing::Writer<'a>,
+    record: CompactionRecord,
+    events: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    turn_id: Uuid,
+    started: std::time::Instant,
+    settled: bool,
+}
+
+impl Drop for Compaction<'_> {
+    fn drop(&mut self) {
+        let mut record = self.record.clone();
+        record.calls = self.writer.take_calls();
+        record.duration_ms = Some(succession::elapsed_ms(self.started));
+        if !self.settled {
+            record.failure_reason = Some("The turn ended before this was finished.".into());
+        }
+        let _ = self.events.send(AgentEvent::CompactionApplied {
+            turn_id: self.turn_id,
+            record,
+        });
+    }
 }
 
 fn restate(agent: &Agent, messages: &mut [ChatMessage], current: Option<Uuid>) {

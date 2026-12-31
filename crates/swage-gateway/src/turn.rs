@@ -2510,6 +2510,7 @@ async fn coordinate_turn(
                 assembled_messages,
                 compaction_summariser,
                 standing_changes: opened.standing_changes,
+                history_left_out: opened.history_left_out,
                 model_call_steps,
                 step_failures,
                 agent_config,

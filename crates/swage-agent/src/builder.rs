@@ -32,6 +32,7 @@ pub struct AgentBuilder {
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
     standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
+    history_left_out: bool,
     failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
 }
 
@@ -55,6 +56,7 @@ impl AgentBuilder {
             context_transfer_config: None,
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         }
     }
@@ -180,6 +182,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Say that the turn's context was put together without the thread's
+    /// history, so that no account of that history is put in its place.
+    pub fn history_left_out(mut self, left_out: bool) -> Self {
+        self.history_left_out = left_out;
+        self
+    }
+
     /// Word the explanation a failed turn records as the embedder shows it
     /// to the person, in place of the agent's own wording.
     pub fn failure_explanation(
@@ -223,6 +232,7 @@ impl AgentBuilder {
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,
             standing_changes: self.standing_changes,
+            history_left_out: self.history_left_out,
             failure_explanation: self.failure_explanation,
         })
     }

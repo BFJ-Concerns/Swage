@@ -2219,9 +2219,10 @@ The script receives four globals:
 The elements a script can `add()` or `omit()` are `orientation`,
 `working_norms`, `memory`, `materials` (where the conversation has reference
 material), `prompts`, `skills` and `history`, one for each briefing, named
-after its file `elements/<name>.md`, and `succession` once a conversation has
-been compacted. One it leaves out without `omit()` is put back, with a warning
-in the turn's report.
+after its file `elements/<name>.md`, and `succession`, the notes that stand
+for the older messages where [repeated failures were
+diagnosed](#wall-triggered-succession). One it leaves out without `omit()` is
+put back, with a warning in the turn's report.
 
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
@@ -2381,8 +2382,12 @@ account written then. The original messages stay available. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
-allows one shorter attempt. If there is nothing left to shorten or
+allows one shorter attempt. If the request can't be made shorter or
 the second attempt is refused, the turn stops.
+
+An assembly that leaves the history out is sent no account of it. What
+Swage summarises during such a turn, and any note a plugin supplied for one
+turn alone, serves that turn and isn't saved.
 
 A separate context `budget` can limit what the default assembly takes
 from history in the first place. It drops whole old rounds, keeping
@@ -2421,8 +2426,9 @@ synthesis.
 - A turn whose walls match the set the previous diagnosis answered carries
   the same notes and synthesis again over the same split, without any model
   call; the messages since that split are kept as they were.
-- Once the checks find no wall, the turn uses full history unless the
-  ordinary compaction threshold is exceeded.
+- Once the checks find no wall, the conversation goes on as it did before the
+  diagnosis: from its summary or account and what came after it if it has
+  been compacted, and from its full history if not.
 
 The diagnosis models are selected by model catalogue entry or alias, resolved
 the same way as ordinary turns resolve a model. `diagnosis_reader_model` names

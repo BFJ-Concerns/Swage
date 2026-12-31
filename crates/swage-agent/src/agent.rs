@@ -740,6 +740,7 @@ mod approval_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {
@@ -1439,6 +1440,7 @@ mod approval_tests {
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 standing_changes: None,
+                history_left_out: false,
                 failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1810,6 +1812,7 @@ mod compaction_caller_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: Some(Arc::new(RestatesOneLine)),
+            history_left_out: false,
             failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2286,6 +2289,7 @@ pub struct Agent {
     /// What the conversation has told the model of its instructions since
     /// they were first sent, for a context that is compacted.
     pub(crate) standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
+    pub(crate) history_left_out: bool,
     /// How a failed turn's explanation is worded where the embedder shows
     /// the person its own wording; otherwise the agent's own is recorded.
     pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
@@ -7176,6 +7180,7 @@ mod judge_seam_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {

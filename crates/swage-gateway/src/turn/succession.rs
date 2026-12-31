@@ -59,7 +59,7 @@ use swage_provider::LlmProvider;
 
 /// The name `HistoryElement` reports itself under; the element the pass
 /// replaces.
-const HISTORY_ELEMENT: &str = "history";
+pub(super) const HISTORY_ELEMENT: &str = "history";
 
 /// What the pass needs from the turn beyond the elements themselves.
 struct DiagnosisSite<'a> {

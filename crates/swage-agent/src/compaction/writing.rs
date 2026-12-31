@@ -6,6 +6,7 @@
 use super::{Agent, AgentError, ChatMessage, CompletionRequest, SuccessionCall, succession};
 use swage_context::succession::SuccessionError;
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+use swage_protocol::client::context::SuccessionStage;
 
 pub(super) struct Writer<'a> {
     agent: &'a Agent,
@@ -13,7 +14,9 @@ pub(super) struct Writer<'a> {
     focus: Option<&'a str>,
     instructions: &'static str,
     codec: TiktokenTokeniser,
-    pub calls: Vec<SuccessionCall>,
+    calls: Vec<SuccessionCall>,
+    /// The request being answered, on record even if nothing answers it.
+    asking: Option<SuccessionCall>,
 }
 
 impl<'a> Writer<'a> {
@@ -36,7 +39,13 @@ impl<'a> Writer<'a> {
             instructions,
             codec: TiktokenTokeniser::new(model.unwrap_or_else(|| agent.provider.model_id())),
             calls: Vec::new(),
+            asking: None,
         })
+    }
+
+    pub fn take_calls(&mut self) -> Vec<SuccessionCall> {
+        self.calls.extend(self.asking.take());
+        std::mem::take(&mut self.calls)
     }
 
     pub async fn stretch(
@@ -50,9 +59,9 @@ impl<'a> Writer<'a> {
 
     pub async fn account<'s>(
         &mut self,
-        summaries: impl Iterator<Item = &'s String>,
+        summaries: impl Iterator<Item = &'s str>,
     ) -> Result<String, AgentError> {
-        let summaries = summaries.map(String::as_str).collect::<Vec<_>>();
+        let summaries = summaries.collect::<Vec<_>>();
         self.write(&summaries.join("\n\n"), &[]).await
     }
 
@@ -107,11 +116,13 @@ impl<'a> Writer<'a> {
             while !remaining.is_empty() {
                 let (part, rest) = portion(remaining, budget, &self.codec)?;
                 let request = self.request(part, carried);
-                let limit = request.max_tokens.unwrap_or_default() as usize;
+                // Whether the answer kept to its allowance is the model's to
+                // say, and a cut one never gets this far: another count of
+                // the same text can come out well above the model's own.
                 let answer = self.ask(request).await?;
-                if answer.trim().is_empty() || self.codec.count_text(&answer) > limit {
+                if answer.trim().is_empty() {
                     return Err(AgentError::CompactionFailed(
-                        "The summary was empty or exceeded its allowance.".into(),
+                        "The summary was empty.".into(),
                     ));
                 }
                 answers.push(answer);
@@ -131,21 +142,47 @@ impl<'a> Writer<'a> {
     }
 
     async fn ask(&mut self, request: CompletionRequest) -> Result<String, AgentError> {
+        self.asking = Some(SuccessionCall {
+            stage: SuccessionStage::Summary,
+            model: request
+                .model
+                .clone()
+                .unwrap_or_else(|| self.agent.provider.model_id().to_owned()),
+            input_tokens: None,
+            output_tokens: None,
+            cost: None,
+            report: None,
+            failure_reason: Some("The turn ended before this was answered.".into()),
+            request: Some(succession::summary_request_record(&request)),
+            response: None,
+            provider_stop_reason: None,
+            duration_ms: None,
+        });
         let text = if let Some(step) = self.agent.compaction_summariser.as_deref() {
-            let answer = step.summarise(request).await?;
+            let answer = match step.summarise(request).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    if let Some(call) = &mut self.asking {
+                        call.failure_reason = Some(error.to_string());
+                    }
+                    return Err(error.into());
+                }
+            };
+            self.asking = None;
             self.calls.extend(answer.calls);
             if let Some(reason) = step.required_step_failure() {
                 return Err(AgentError::RequiredStepFailed(reason.to_owned()));
             }
             answer.summary.map_err(AgentError::CompactionFailed)?
         } else {
-            match succession::complete_summary(
+            let answer = succession::complete_summary(
                 self.agent.provider.as_ref(),
                 request,
                 &mut self.calls,
             )
-            .await
-            {
+            .await;
+            self.asking = None;
+            match answer {
                 Ok(text) => text,
                 Err(SuccessionError::Provider(error)) if error.is_key_failure() => {
                     return Err(error.into());
