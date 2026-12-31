@@ -124,6 +124,7 @@ impl LiveTurn {
                 result,
                 status,
                 duration_ms,
+                parent_call_id,
             } => ServerEvent::ToolEnd {
                 admitted_as,
                 execution,
@@ -134,7 +135,7 @@ impl LiveTurn {
                 duration_ms: duration_ms.unwrap_or(0),
                 truncated: false,
                 total_bytes: None,
-                parent_call_id: None,
+                parent_call_id,
             },
             AgentEvent::OutputSchemaRetry {
                 turn_id,

@@ -523,6 +523,7 @@ impl HostedTurn {
             result: Value::String(NO_LONGER_WANTED.to_owned()),
             status: CANCELLED_TOOL_STATUS.to_owned(),
             duration_ms: Some(0),
+            parent_call_id: None,
         });
         Ok(())
     }
@@ -712,6 +713,7 @@ impl HostedTurn {
             result: end.result,
             status: status.to_owned(),
             duration_ms: Some(duration_ms),
+            parent_call_id: None,
         });
         self.open_ids().release(&call.id);
         settled?;

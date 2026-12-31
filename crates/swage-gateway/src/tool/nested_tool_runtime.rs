@@ -297,6 +297,7 @@ impl NestedToolRuntime {
         // waits on this call, so the call answers with what it had done. A
         // program stopped before the call could start runs none of it.
         let stop = swage_tool::call_stop::CallStop::default();
+        cut_short.registration().stops_with(&stop);
         let reports = cut_short.progress().each_report(|mut message| {
             self.storage.registered_secret_values().mask(&mut message);
             let _ = self.ws_tx.send(ServerEvent::ToolProgress {
@@ -1007,6 +1008,7 @@ impl NestedToolRuntime {
                     // waits on the location: a Stop now settles a call that
                     // did not run, so its record holds no handover until it
                     // is handed over again.
+                    stop.report_execution(swage_tool::call_stop::CutOff::NotStarted.execution());
                     admission.withdraw().await;
                     let root = self
                         .reach_location(
@@ -1185,12 +1187,12 @@ impl CutShortNestedCall {
 }
 
 impl ArmedNestedCall {
+    fn registration(&self) -> &NestedCallProgress {
+        &self.0.as_ref().expect("armed until disarmed").progress
+    }
+
     fn progress(&self) -> &CallProgress {
-        self.0
-            .as_ref()
-            .expect("armed until disarmed")
-            .progress
-            .progress()
+        self.registration().progress()
     }
 
     /// The call returned and settles itself; hand back its registration,

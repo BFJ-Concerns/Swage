@@ -4412,26 +4412,37 @@ impl Agent {
                             Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break DispatchStop::Turn,
                             Err(AgentError::Cancelled) if approval_scope.reply_closed() => break DispatchStop::ReplyClosed,
                             Err(AgentError::ToolQuestionTimedOut { .. }) => break DispatchStop::QuestionTimedOut,
+                            // The turn is ending over something else: a Stop
+                            // still being recorded, or another call's ending.
+                            // This call is stopped with the turn, and says
+                            // then what it had done.
+                            Err(AgentError::Cancelled) => {
+                                cancel_token.cancelled().await;
+                                break DispatchStop::Turn;
+                            }
                             result => result?,
                         }
                     }
                     never = &mut reports => match never {},
                 }
             };
-            if !matches!(cause, DispatchStop::Turn) {
+            if !matches!(cause, DispatchStop::Turn)
+                || approval_scope.call_interruption.get().is_some()
+            {
                 // A question cut short is an interruption, even in a turn
-                // nobody stopped. Keep nested calls from settling as Stop.
+                // nobody stopped, and so is what another call ended. Keep
+                // nested calls from settling as Stop.
                 ctx.progress.settle_nested_with_turn();
             }
             // Let dispatch unwind before reading its final progress report.
             (cause, crate::stopped_call::stop_call(&ctx, dispatch).await)
         };
         use crate::stopped_call::StoppedCall;
-        if matches!(cause, DispatchStop::Turn)
-            && let StoppedCall::Answered(result) = stopped
-        {
-            return Ok(result);
-        }
+        let settles_nested = ctx.progress.nested_settles_with_turn();
+        let stopped = match stopped {
+            StoppedCall::Answered(result) if !settles_nested => return Ok(result),
+            stopped => stopped,
+        };
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -4446,9 +4457,17 @@ impl Agent {
                 "calls nested in a stopped call had not settled in time; the turn's ending settles them"
             );
         }
-        if matches!(cause, DispatchStop::ReplyClosed) {
-            self.settle_unfinished_nested(dispatcher, execution.turn_id, &ctx.progress, None)
+        if settles_nested {
+            let ending =
+                matches!(cause, DispatchStop::QuestionTimedOut).then_some(&mut *ending_calls);
+            self.settle_unfinished_nested(dispatcher, &ctx.progress, event_tx, ending)
                 .await;
+        }
+        let stopped = match (&cause, stopped) {
+            (DispatchStop::Turn, StoppedCall::Answered(result)) => return Ok(result),
+            (_, stopped) => stopped,
+        };
+        if matches!(cause, DispatchStop::ReplyClosed) {
             // Keep a tool's own result if it could answer the stop.
             // A refusal of the unanswered question, though, says nothing
             // about work done before it asked.
@@ -4464,13 +4483,6 @@ impl Agent {
         };
         approval_scope.taken.cut_off = Some(execution_outcome);
         if matches!(cause, DispatchStop::QuestionTimedOut) {
-            self.settle_unfinished_nested(
-                dispatcher,
-                execution.turn_id,
-                &ctx.progress,
-                Some(&mut ending_calls.settlements),
-            )
-            .await;
             return Err(AgentError::ToolQuestionTimedOut {
                 execution: execution_outcome,
                 account: ctx
@@ -4497,15 +4509,10 @@ impl Agent {
         };
         // A hook or a final file write can be interrupted after the work
         // finished. The generic interruption says its outcome is unknown.
-        use swage_protocol::client::conversation::ToolCompletion;
-        let settlement = match (settlement, execution_outcome.completion) {
-            (swage_storage::store::INTERRUPTED_TOOL_RESULT, ToolCompletion::Confirmed) => {
-                swage_storage::store::TOOL_RESULT_UNAVAILABLE
-            }
-            (swage_storage::store::INTERRUPTED_TOOL_RESULT, ToolCompletion::NotRun) => {
-                "tool call was interrupted before it ran"
-            }
-            _ => settlement,
+        let settlement = if settlement == swage_storage::store::INTERRUPTED_TOOL_RESULT {
+            swage_storage::store::interrupted_call_result(execution_outcome.completion)
+        } else {
+            settlement
         };
         let result = self.masked_account(
             dispatcher,
@@ -4546,6 +4553,7 @@ impl Agent {
             result: Value::String(result),
             status: status.to_string(),
             duration_ms: Some(duration_ms),
+            parent_call_id: None,
         });
         Err(AgentError::Cancelled)
     }
@@ -4558,18 +4566,20 @@ impl Agent {
         self.scan_output(&dispatcher.scan_output_text(&text))
     }
 
-    /// A timeout settles nested calls in the turn's ending. A provider
-    /// closing a question leaves the turn to follow the reply, so settle
-    /// these calls with their parent now.
+    /// Settle the calls a running tool had made and left unfinished, each
+    /// with how far it got. A question that ran out of time settles them in
+    /// the turn's ending, and shows them with it. Otherwise the turn follows
+    /// something else to its end, so they are settled and shown now.
     async fn settle_unfinished_nested(
         &self,
         dispatcher: &ToolDispatcher,
-        turn_id: Uuid,
         progress: &swage_tool::context::CallProgress,
-        mut ending: Option<&mut Vec<swage_storage::model::ToolCallSettlement>>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        mut ending: Option<&mut tool_call::CallEnding>,
     ) {
-        let (settlement, status) =
-            swage_storage::store::started_call_settlement(&TurnState::Interrupted);
+        use swage_protocol::client::conversation::ToolCompletion;
+        use swage_storage::store;
+
         for nested in progress.unfinished_nested_calls() {
             let record = match self.storage.get_tool_call(nested.record_id).await {
                 Ok(Some(record)) if record.status.is_none() => record,
@@ -4580,40 +4590,75 @@ impl Agent {
                     continue;
                 }
             };
+            // What a call says it had done outweighs having no word that it
+            // started.
+            let execution = nested.execution.filter(|execution| {
+                execution.completion != ToolCompletion::NotRun || nested.account.is_none()
+            });
+            let reason = store::interrupted_call_result(
+                execution.map_or(ToolCompletion::Unknown, |execution| execution.completion),
+            );
             let result = self.masked_account(
                 dispatcher,
-                swage_storage::store::cut_short_result(settlement, Some(&nested.account)),
+                store::cut_short_result(reason, nested.account.as_deref()),
             );
-            let Some(ending) = ending.as_deref_mut() else {
-                if let Err(error) = self
-                    .storage
-                    .settle_started_tool_call(record, &result, status)
-                    .await
-                {
-                    tracing::warn!(%error, record_id = %nested.record_id,
-                        "could not settle a nested call with its progress");
-                }
-                continue;
-            };
-            let (model_result, execution) = swage_storage::store::started_call_settled_record(
-                turn_id,
+            let (model_result, _) = store::started_call_settled_record(
+                record.turn_id,
                 &record.call_id,
                 record.id,
                 record.execution,
                 &result,
-                status,
+                store::INTERRUPTED_TOOL_STATUS,
             );
-            ending.push(swage_storage::model::ToolCallSettlement {
+            let settlement = swage_storage::model::ToolCallSettlement {
                 id: record.id,
-                result,
+                result: result.clone(),
                 model_result,
-                status: status.to_owned(),
+                status: store::INTERRUPTED_TOOL_STATUS.to_owned(),
                 duration_ms: 0,
                 truncated: false,
                 total_bytes: None,
                 execution,
+                admitted_as: record.admitted_as.clone(),
+            };
+            let end = AgentEvent::ToolEnd {
                 admitted_as: record.admitted_as,
-            });
+                execution,
+                call_id: record.call_id,
+                tool_name: record.tool,
+                result: Value::String(result),
+                status: settlement.status.clone(),
+                duration_ms: Some(0),
+                parent_call_id: record.parent_call_id,
+            };
+            if let Some(ending) = ending.as_deref_mut() {
+                ending.settlements.push(settlement);
+                ending.events.push(end);
+                continue;
+            }
+            let settled = self
+                .storage
+                .update_tool_call_result(
+                    settlement.id,
+                    &settlement.result,
+                    &settlement.model_result,
+                    &settlement.status,
+                    settlement.duration_ms,
+                    settlement.truncated,
+                    settlement.total_bytes,
+                    settlement.execution,
+                    settlement.admitted_as,
+                )
+                .await;
+            match settled {
+                Ok(()) => {
+                    let _ = event_tx.send(end);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, record_id = %nested.record_id,
+                        "could not settle a nested call with its progress");
+                }
+            }
         }
     }
 

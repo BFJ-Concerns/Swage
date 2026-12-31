@@ -198,6 +198,7 @@ impl Agent {
                     result: Value::String(refusal.clone()),
                     status: "error".to_string(),
                     duration_ms: Some(0),
+                    parent_call_id: None,
                 });
                 return Ok(SettledCall {
                     record_id: None,
@@ -577,6 +578,7 @@ impl Agent {
             result: end_result,
             status: end_status,
             duration_ms: Some(duration_ms),
+            parent_call_id: None,
         };
         if interruption.is_some() {
             // Settlement is held in `ending_calls` until the turn's ending

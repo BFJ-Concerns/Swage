@@ -1729,6 +1729,22 @@ pub const INTERRUPTED_TOOL_STATUS: &str = "interrupted";
 pub const INTERRUPTED_TOOL_RESULT: &str =
     "tool call did not report a result; its outcome is unknown";
 
+/// Result a started call settles with when it was interrupted while it still
+/// waited to run.
+pub const INTERRUPTED_BEFORE_RUN_RESULT: &str = "tool call was interrupted before it ran";
+
+/// What an interrupted call's record says of it, by what is known of its work.
+pub fn interrupted_call_result(
+    completion: swage_protocol::client::conversation::ToolCompletion,
+) -> &'static str {
+    use swage_protocol::client::conversation::ToolCompletion;
+    match completion {
+        ToolCompletion::NotRun => INTERRUPTED_BEFORE_RUN_RESULT,
+        ToolCompletion::Confirmed => TOOL_RESULT_UNAVAILABLE,
+        ToolCompletion::Unknown => INTERRUPTED_TOOL_RESULT,
+    }
+}
+
 /// Status for a started call whose turn was stopped while it ran.
 pub const CANCELLED_TOOL_STATUS: &str = "cancelled";
 

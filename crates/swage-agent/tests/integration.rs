@@ -2592,6 +2592,86 @@ struct AskingTool {
     storage: Arc<SqliteStorage>,
 }
 
+impl AskingTool {
+    /// The record of a call this one makes itself.
+    async fn nested_record(
+        &self,
+        call_id: &str,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> uuid::Uuid {
+        self.storage
+            .create_tool_call(swage_storage::model::NewToolCall {
+                execution: None,
+                turn_id: ctx.turn_id().expect("a turn"),
+                agent_id: "gateway".into(),
+                call_id: call_id.into(),
+                tool: "browser_act".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: ctx.call_id().map(str::to_owned),
+                display_summary: None,
+            })
+            .await
+            .expect("nested record")
+            .id
+    }
+}
+
+/// Both calls `asking` made are settled and shown under it: the one that had
+/// done something says what, and the one still waiting for its yes that it
+/// did not run.
+fn assert_nested_calls_settled(
+    calls: &[swage_storage::model::ToolCallRecord],
+    shown: &[AgentEvent],
+    parent: &str,
+) {
+    use swage_protocol::client::conversation::ToolExecution;
+    for (id, expected) in [
+        ("call-nested", None),
+        ("call-waiting", Some(ToolExecution::cancelled(false))),
+    ] {
+        let call = calls.iter().find(|call| call.call_id == id).expect(id);
+        assert_eq!(call.status.as_deref(), Some("interrupted"), "{call:?}");
+        assert_eq!(call.execution, expected, "{call:?}");
+        let ends: Vec<_> = shown
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolEnd {
+                    call_id,
+                    status,
+                    execution,
+                    result,
+                    parent_call_id,
+                    ..
+                } if call_id == id => Some((
+                    status.clone(),
+                    *execution,
+                    result.clone(),
+                    parent_call_id.as_deref(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            [(
+                "interrupted".to_owned(),
+                expected,
+                json!(call.result),
+                Some(parent)
+            )],
+            "shown once, as it is recorded"
+        );
+    }
+}
+
 #[async_trait]
 impl Tool for AskingTool {
     fn name(&self) -> &str {
@@ -2615,32 +2695,14 @@ impl Tool for AskingTool {
         progress.report("filled in the form");
         let _report = ReportOnDrop(progress.clone());
         let nested = progress.nested_call("browser_act");
-        let record = self
-            .storage
-            .create_tool_call(swage_storage::model::NewToolCall {
-                execution: None,
-                turn_id: ctx.turn_id().expect("a turn"),
-                agent_id: "gateway".into(),
-                call_id: "call-nested".into(),
-                tool: "browser_act".into(),
-                arguments: "{}".into(),
-                result: None,
-                model_result: None,
-                status: None,
-                duration_ms: None,
-                truncated: false,
-                total_bytes: None,
-                provider_round: 0,
-                position: 0,
-                parent_call_id: ctx.call_id().map(str::to_owned),
-                display_summary: None,
-            })
-            .await
-            .expect("nested record");
-        nested.recorded_as(record.id);
+        nested.recorded_as(self.nested_record("call-nested", ctx).await);
         nested.progress().report(format!(
             "clicked link \"Pay\", with {STORED_SECRET} and {UNHELD_CREDENTIAL}"
         ));
+        // Another waits for its first yes, so it has nothing to report.
+        let waiting = progress.nested_call("browser_act");
+        waiting.recorded_as(self.nested_record("call-waiting", ctx).await);
+        waiting.stops_with(&swage_tool::call_stop::CallStop::default());
         let mut question = swage_tool::question::ToolQuestion {
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "browser_act".into(),
@@ -2750,19 +2812,16 @@ async fn a_call_whose_question_runs_out_of_time_is_settled_with_what_it_had_done
         assert!(text.contains("clicked link"), "{text}");
         assert_holds_no_secret(text);
     }
-    let mut live_end = None;
-    while let Ok(event) = event_rx.try_recv() {
-        if let AgentEvent::ToolEnd {
-            call_id, result, ..
-        } = event
-            && call_id == "call-asking"
-        {
-            live_end = Some(result);
-        }
-    }
-    let shown = live_end
-        .as_ref()
-        .and_then(serde_json::Value::as_str)
+    let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+    assert_nested_calls_settled(&calls, &events, "call-asking");
+    let shown = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolEnd {
+                call_id, result, ..
+            } if call_id == "call-asking" => result.as_str(),
+            _ => None,
+        })
         .expect("the call's end is shown");
     assert!(shown.contains("the door was then ajar"), "{shown}");
     assert_holds_no_secret(shown);
@@ -6377,7 +6436,10 @@ mod concurrent_calls {
             let account = nested.result.as_deref().unwrap();
             assert!(account.contains("clicked link"), "{account}");
             assert_holds_no_secret(account);
-            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            let shown: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert_nested_calls_settled(&calls, &shown, "pay");
+            let ends: Vec<_> = shown
+                .into_iter()
                 .filter_map(|event| match event {
                     AgentEvent::ToolEnd {
                         call_id,
@@ -7036,6 +7098,121 @@ mod concurrent_calls {
         stop.cancel();
         assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
         assert_eq!(changes.call_count(), 0);
+    }
+
+    /// Opens a page, says so, and then asks about it.
+    struct OpenThenAsk(mpsc::UnboundedSender<()>);
+
+    #[async_trait]
+    impl Tool for OpenThenAsk {
+        fn name(&self) -> &str {
+            "open_then_ask"
+        }
+        fn description(&self) -> &str {
+            "Opens a page and asks about it."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        fn fixed_effect(&self) -> CallEffect {
+            CallEffect::Observe
+        }
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            ctx.call_progress()
+                .expect("progress")
+                .report(format!("opened page {}", params["page"]));
+            self.0.send(()).expect("the test is watching");
+            ctx.ask(swage_tool::question::ToolQuestion {
+                subject: swage_protocol::client::question::QuestionSubject::Site {
+                    host: format!("page-{}.example", params["page"]),
+                },
+                tool_name: self.name().into(),
+                arguments: params,
+                prompt: "Go on?".into(),
+                context: None,
+                timeout_secs: None,
+                timeout_policy: None,
+                hook_name: None,
+                under_way: None,
+                gone: None,
+            })
+            .await?;
+            Ok(json!("done"))
+        }
+    }
+
+    /// One question is open and a second call waits to put its own when Stop
+    /// is accepted. Both had opened a page by then, and both say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_keeps_what_a_call_waiting_to_ask_had_done() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let (register, mut questions) = mpsc::unbounded_channel();
+        let page = |n: u64| StreamChunk::ToolUse {
+            call_id: format!("page-{n}"),
+            name: "open_then_ask".into(),
+            arguments: json!({"page":n}),
+        };
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                page(1),
+                page(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(OpenThenAsk(opened)) as Arc<dyn Tool>
+            ]))
+            .approval_registrar(Arc::new(move |_, sender| {
+                register.send(sender).unwrap();
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Open both", None);
+        let withdrawal = tokio_util::sync::CancellationToken::new();
+        let stop = request.cancellation_token.clone();
+        request.provider_withdrawal = Some(withdrawal.clone());
+        let (tx, events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let _unanswered = tokio::time::timeout(Duration::from_secs(5), async {
+            pages.recv().await.unwrap();
+            pages.recv().await.unwrap();
+            questions.recv().await.unwrap()
+        })
+        .await
+        .expect("both pages opened, and one question");
+
+        // Stop is accepted, and recorded a moment later.
+        withdrawal.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.cancel();
+        let outcome = turn.await.unwrap();
+        assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        let events = drain_events(events);
+        for n in 1..=2 {
+            let id = format!("page-{n}");
+            let call = calls.iter().find(|call| call.call_id == id).unwrap();
+            assert_eq!(call.status.as_deref(), Some("cancelled"), "{call:?}");
+            let result = call.result.as_deref().unwrap();
+            assert!(result.contains(&format!("opened page {n}")), "{call:?}");
+            assert!(
+                events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolEnd { call_id, result: shown, .. }
+                        if *call_id == id && shown == result)),
+                "{id} is shown as it is recorded"
+            );
+        }
     }
 
     /// Item 3b repro: an interrupting approval timeout must not let a sibling

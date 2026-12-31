@@ -146,6 +146,9 @@ pub enum AgentEvent {
         status: String,
         /// Wall-clock time of the tool execution, if available.
         duration_ms: Option<u64>,
+        /// The call this one was made by, for a call a running tool had made
+        /// and that is settled with it.
+        parent_call_id: Option<String>,
     },
 
     /// The turn has settled; token counts and any incomplete account are final.
@@ -368,6 +371,7 @@ mod tests {
             result: serde_json::json!({"output": "file.txt"}),
             status: "success".to_string(),
             duration_ms: Some(42),
+            parent_call_id: None,
         };
         if let AgentEvent::ToolEnd {
             call_id,
@@ -398,6 +402,7 @@ mod tests {
             result: serde_json::Value::Null,
             status: "error".to_string(),
             duration_ms: None,
+            parent_call_id: None,
         };
         if let AgentEvent::ToolEnd { duration_ms, .. } = event {
             assert!(duration_ms.is_none());
@@ -482,6 +487,7 @@ mod tests {
             result: serde_json::Value::Null,
             status: "success".to_string(),
             duration_ms: None,
+            parent_call_id: None,
         })
         .unwrap();
         tx.send(AgentEvent::TurnCompleted {
