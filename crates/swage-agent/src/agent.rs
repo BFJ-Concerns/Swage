@@ -4257,6 +4257,7 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         }
         // Whole, and with no word of trying again: the question is asked.
         ToolError::WaitsForYes { told, .. } => format!("{told}."),
+        ToolError::Withdrawn => format!("{error}."),
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",
             call.name

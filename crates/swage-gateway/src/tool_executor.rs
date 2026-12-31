@@ -1263,7 +1263,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 }
             }
             if let Some(admission) = ctx.call_admission() {
-                admission.hand_over(tool_name, &arguments).await;
+                admission.hand_over(tool_name, &arguments).await?;
             }
         };
         self.storage
@@ -1430,6 +1430,7 @@ impl GatewayExecutionStrategy {
                 }
                 None => None,
             };
+            still_wanted(ctx).await?;
             let resolved = self
                 .secret_manager
                 .resolve_for_site(
@@ -1533,6 +1534,7 @@ impl GatewayExecutionStrategy {
                 }
                 .before_execution());
             }
+            still_wanted(ctx).await?;
             ctx.mark_execution_started();
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
@@ -1579,6 +1581,7 @@ impl GatewayExecutionStrategy {
             .map_err(ToolError::before_execution)?;
         }
 
+        still_wanted(ctx).await?;
         // Secret-aware tools stay on the host so raw values never enter
         // sandbox IPC. Only a handover to another worker starts at dispatch.
         if !tool.requires_device_execution()
@@ -1592,6 +1595,15 @@ impl GatewayExecutionStrategy {
                 .await;
         }
         swage_tool::dispatch::execute_direct(tool, resolved_params, gateway_ctx).await
+    }
+}
+
+/// Whether the call may still start, asked after what making it ready waits
+/// on: a sign-in the person allows, a place it names, a folder's access.
+async fn still_wanted(ctx: &dyn ToolContext) -> Result<(), ToolError> {
+    match ctx.call_admission() {
+        Some(admission) => admission.still_wanted().await,
+        None => Ok(()),
     }
 }
 

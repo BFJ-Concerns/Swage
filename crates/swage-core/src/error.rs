@@ -440,6 +440,13 @@ pub enum ToolError {
     #[error("{told}")]
     WaitsForYes { name: String, told: String },
 
+    /// The call was taken back before any of it ran: the reply that made it
+    /// failed or was stopped while the call waited to start. Nobody refused
+    /// it, so it is recorded as cancelled and not run, and no wrapper
+    /// restates that.
+    #[error("Tool call withdrawn before execution")]
+    Withdrawn,
+
     /// Tool requires human approval before it may execute.
     ///
     /// Returned by the permission check when an allowed tool also appears in
@@ -598,6 +605,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::Withdrawn
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -618,6 +626,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::Withdrawn
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -635,6 +644,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::Withdrawn
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),
@@ -670,6 +680,7 @@ impl ToolError {
                 stage: ToolExecutionStage::Unknown,
                 completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
             },
+            Self::Withdrawn => ToolExecution::cancelled(false),
             _ => ToolExecution::refused(),
         }
     }

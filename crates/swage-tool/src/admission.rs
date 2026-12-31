@@ -26,6 +26,14 @@
 //!   arguments are the ones the gates checked: an execution strategy
 //!   resolves secret references after this point, in its own copy, so a
 //!   resolved secret never reaches an admission.
+//! - **Each handover asks whether the call may still start.** A hook, an
+//!   approval or a place the call needs can take as long as the person does,
+//!   and the reply that made the call can fail or be stopped meanwhile.
+//!   Whoever queued the call says when it may start
+//!   ([`Admission::while_open`]). Every handover asks, and so does an
+//!   execution strategy after its own last wait ([`Admission::still_wanted`]).
+//!   A call that came too late is withdrawn, and settles as cancelled and not
+//!   run.
 //! - **The context of a raised call carries one `Admission` for it.** Clones
 //!   of the context share it, so the dispatch that follows an approval
 //!   reports into the cell the paused dispatch left empty. A call a running
@@ -62,6 +70,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use swage_core::ToolError;
 use swage_protocol::client::conversation::{ToolExecution, ToolInvocation, ToolOutcome};
 use swage_protocol::client::question::{AlsoOpens, QuestionSubject};
 
@@ -166,8 +175,16 @@ impl Admission {
         self
     }
 
-    pub(crate) fn may_start(&self) -> bool {
-        self.may_start.as_ref().is_none_or(|open| open())
+    /// Whether the call may still start. One that waited past its caller's
+    /// leave to start is withdrawn, and the error says that none of it ran.
+    /// Whatever hands a call to its tool asks this last, after everything it
+    /// waited for.
+    pub async fn still_wanted(&self) -> Result<(), ToolError> {
+        if self.may_start.as_ref().is_none_or(|open| open()) {
+            return Ok(());
+        }
+        self.withdraw().await;
+        Err(ToolError::Withdrawn)
     }
 
     /// Bind a resource-specific review to this call across its approval
@@ -341,22 +358,23 @@ impl Admission {
 
     /// Hand the call to execution as `tool` with `arguments`: admit it, and
     /// write onto the call's record, where it has one, what it runs as in
-    /// place of the call raised, before any of the work starts.
-    pub async fn hand_over(&self, tool: &str, arguments: &Value) {
+    /// place of the call raised, before any of the work starts. A call whose
+    /// caller's leave to start ended meanwhile is withdrawn instead.
+    pub async fn hand_over(&self, tool: &str, arguments: &Value) -> Result<(), ToolError> {
         self.admit(tool, arguments);
         self.withdrawn.store(false, Ordering::SeqCst);
-        let Some(recorded) = &self.recorded else {
-            return;
-        };
-        let replacement = self
-            .admitted()
-            .filter(|admitted| *admitted != recorded.raised);
-        let held = recorded
-            .holds_handover
-            .swap(replacement.is_some(), Ordering::SeqCst);
-        if replacement.is_some() || held {
-            recorded.record.write(replacement).await;
+        if let Some(recorded) = &self.recorded {
+            let replacement = self
+                .admitted()
+                .filter(|admitted| *admitted != recorded.raised);
+            let held = recorded
+                .holds_handover
+                .swap(replacement.is_some(), Ordering::SeqCst);
+            if replacement.is_some() || held {
+                recorded.record.write(replacement).await;
+            }
         }
+        self.still_wanted().await
     }
 
     /// Withdraw the call from execution, and clear the handover from its
@@ -523,17 +541,29 @@ mod tests {
         let record = Arc::new(Written::default());
         let admission = Admission::recorded("read", &json!({ "path": "a" }), record.clone());
 
-        admission.hand_over("read", &json!({ "path": "a" })).await;
+        admission
+            .hand_over("read", &json!({ "path": "a" }))
+            .await
+            .unwrap();
         assert!(
             record.0.lock().unwrap().is_empty(),
             "a call handed over as raised writes nothing"
         );
 
-        admission.hand_over("read", &json!({ "path": "b" })).await;
+        admission
+            .hand_over("read", &json!({ "path": "b" }))
+            .await
+            .unwrap();
         admission.withdraw().await;
         admission.withdraw().await;
-        admission.hand_over("list", &json!({ "path": "a" })).await;
-        admission.hand_over("read", &json!({ "path": "a" })).await;
+        admission
+            .hand_over("list", &json!({ "path": "a" }))
+            .await
+            .unwrap();
+        admission
+            .hand_over("read", &json!({ "path": "a" }))
+            .await
+            .unwrap();
         let invocation = |tool: &str, path: &str| {
             Some(ToolInvocation {
                 tool: tool.into(),
@@ -565,7 +595,10 @@ mod tests {
                 Arc::new(Written::default()),
             ),
         ] {
-            admission.hand_over("read", &json!({ "path": "b" })).await;
+            admission
+                .hand_over("read", &json!({ "path": "b" }))
+                .await
+                .unwrap();
             admission.withdraw().await;
             assert_eq!(
                 admission.admitted_as(
@@ -577,7 +610,10 @@ mod tests {
                 "a call stopped while it waits ran nothing"
             );
             assert!(admission.admitted().is_some(), "kept for its next dispatch");
-            admission.hand_over("read", &json!({ "path": "b" })).await;
+            admission
+                .hand_over("read", &json!({ "path": "b" }))
+                .await
+                .unwrap();
             assert!(
                 admission
                     .admitted_as(
@@ -594,11 +630,36 @@ mod tests {
     #[tokio::test]
     async fn an_unrecorded_call_is_admitted_alone() {
         let admission = Admission::default();
-        admission.hand_over("read", &json!({ "path": "b" })).await;
+        admission
+            .hand_over("read", &json!({ "path": "b" }))
+            .await
+            .unwrap();
         admission.withdraw().await;
         assert_eq!(
             admission.admitted().map(|admitted| admitted.tool),
             Some("read".into())
+        );
+    }
+
+    /// A call can be handed over more than once, and wait for a person in
+    /// between. Each time asks whether it is still wanted.
+    #[tokio::test]
+    async fn every_handover_asks_whether_the_call_may_still_start() {
+        let open = Arc::new(AtomicBool::new(true));
+        let asked = Arc::clone(&open);
+        let admission = Admission::default().while_open(move || asked.load(Ordering::SeqCst));
+        let arguments = json!({ "path": "b" });
+        admission.hand_over("read", &arguments).await.unwrap();
+        admission.withdraw().await;
+        admission.hand_over("read", &arguments).await.unwrap();
+        admission.withdraw().await;
+        open.store(false, Ordering::SeqCst);
+        let late = admission.hand_over("read", &arguments).await.unwrap_err();
+        assert_eq!(late.execution(), ToolExecution::cancelled(false));
+        assert_eq!(
+            admission.admitted_as("read", &json!({ "path": "a" }), &late.execution()),
+            None,
+            "nothing ran in place of the call raised"
         );
     }
 
