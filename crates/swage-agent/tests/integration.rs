@@ -8264,6 +8264,16 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_colon_after_each_receipt_keeps_the_payment_in_order() {
+        check_invoice_list(ReceiptList::Bulleted(|r| format!("{r}: confirmed")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parentheses_around_each_receipt_keep_the_payment_in_order() {
+        check_invoice_list(ReceiptList::Bulleted(|r| format!("Confirmed ({r}).")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_receipt_and_its_confirmation_stay_together() {
         run_invoices(
             swage_agent::CompactionThreshold::MessageCount(5),

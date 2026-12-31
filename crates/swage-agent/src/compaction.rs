@@ -1086,10 +1086,10 @@ fn divide_list<'a, 'b>(
     runs: impl Iterator<Item = impl Iterator<Item = &'a str>>,
     text: &'b str,
 ) -> Option<Vec<&'b str>> {
-    fn words(item: &str) -> impl Iterator<Item = &str> {
-        item.split_whitespace()
-            .map(|word| word.trim_end_matches([',', ';', '.', '!', '?']))
-            .filter(|word| !word.is_empty())
+    // Strip the surroundings of a source word, keeping signs and
+    // internal punctuation. Never match a fragment of a longer name.
+    fn part_of_name(c: char) -> bool {
+        c.is_alphanumeric() || matches!(c, '_' | '-' | '+')
     }
 
     let mut owners = HashMap::new();
@@ -1097,24 +1097,60 @@ fn divide_list<'a, 'b>(
     for run in runs {
         for word in run
             .flat_map(|summary| list_items(summary, true))
-            .flat_map(|(_, item, _)| words(item))
+            .flat_map(|(_, item, _)| item.split_whitespace())
+            .map(|word| word.trim_matches(|c| !part_of_name(c)))
+            .filter(|word| !word.is_empty())
         {
-            // A word repeated even within one run can be ordinary
-            // connecting prose. Only a unique occurrence locates a result.
+            // A word repeated even within one run can be connecting
+            // prose. A numbered reference repeated in that same run
+            // must still prevent us placing it elsewhere.
             owners
                 .entry(word)
-                .and_modify(|owner| *owner = None)
+                .and_modify(|owner| {
+                    if *owner != Some(count) || !word.contains(char::is_numeric) {
+                        *owner = None;
+                    }
+                })
                 .or_insert(Some(count));
         }
         count += 1;
     }
+    // Look for the actual source strings throughout the reply. Testing
+    // only whitespace-separated words can hide a reversed reference in
+    // punctuation while a verb still points to the expected source.
+    let (terms, runs): (Vec<_>, Vec<_>) = owners
+        .into_iter()
+        .filter_map(|(term, run)| Some((term, run?)))
+        .unzip();
+    // Where every run has a distinctive number or code, a copied
+    // verb alone cannot place it. Require a reference from each run.
+    let mut references = terms
+        .iter()
+        .zip(&runs)
+        .filter_map(|(term, &run)| term.contains(char::is_numeric).then_some(run))
+        .collect::<HashSet<_>>();
+    if references.len() != count {
+        references.clear();
+    }
+    // Prefer a complete reference to one that is a prefix of it.
+    let search = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&terms)
+        .ok()?;
+    let evidence = |item: &'b str| {
+        search.find_iter(item).filter_map(|found| {
+            let before = &item[..found.start()];
+            let after = &item[found.end()..];
+            (!before.ends_with(part_of_name) && !after.starts_with(part_of_name))
+                .then(|| found.pattern().as_usize())
+        })
+    };
     // A description can finish with an inline list, even when the
     // description itself is a bullet. Only use point boundaries when
     // the results really are spread over several lines.
-    let owner_of = |word: &str| owners.get(word).copied().flatten();
     let by_point = text
         .lines()
-        .filter(|line| words(line).any(|word| owner_of(word).is_some()))
+        .filter(|line| evidence(line).next().is_some())
         .nth(1)
         .is_some();
     let mut parts = Vec::new();
@@ -1124,7 +1160,13 @@ fn divide_list<'a, 'b>(
     for (at, item, bullet) in list_items(text, by_point) {
         // Shared or new words say nothing about where this point belongs.
         // All its distinctive details must agree on one run.
-        let mut matches = words(item).filter_map(owner_of);
+        let mut matches = evidence(item).map(|index| {
+            let run = runs[index];
+            if terms[index].contains(char::is_numeric) {
+                references.remove(&run);
+            }
+            run
+        });
         let owner = matches.next();
         if (bullet && owner.is_none()) || matches.any(|other| Some(other) != owner) {
             return None;
@@ -1142,7 +1184,7 @@ fn divide_list<'a, 'b>(
         previous = owner;
     }
     parts.push(text[start..].trim());
-    (parts.len() == count).then_some(parts)
+    (parts.len() == count && references.is_empty()).then_some(parts)
 }
 
 /// Consecutive material of one kind. A temporary note between two
@@ -1305,6 +1347,57 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::divide_list;
+
+    #[test]
+    fn the_verbs_cannot_place_reordered_receipts() {
+        for sources in [
+            ["Checked invoice-01-paid.", "Verified invoice-02-paid."],
+            ["Checked (invoice-01-paid).", "Verified [invoice-02-paid]."],
+            [
+                "Checked invoice-01-paid (invoice-01-paid).",
+                "Verified invoice-02-paid (invoice-02-paid).",
+            ],
+            [
+                "Checked invoice-01-paid: settled",
+                "Verified invoice-02-paid: settled",
+            ],
+        ] {
+            for reply in [
+                "- Checked (invoice-02-paid).\n- Verified (invoice-01-paid).",
+                "- Checked invoice-02-paid: settled\n- Verified invoice-01-paid: settled",
+                "- Checked ‘[invoice-02-paid]’\n- Verified ‘[invoice-01-paid]’",
+                "- Checked(receipt=invoice-02-paid)\n- Verified(receipt=invoice-01-paid)",
+                "Checked (invoice-02-paid) Verified (invoice-01-paid)",
+                "- Checked invoice-01-paid-extra\n- Verified invoice-02-paid-extra",
+                "- Checked.\n- Verified.",
+            ] {
+                assert!(
+                    divide_list(sources.into_iter().map(std::iter::once), reply).is_none(),
+                    "{reply}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copied_references_keep_internal_punctuation_and_the_whole_point() {
+        let runs = [
+            ["Paid: A:42"],
+            ["Paid: A:42.1"],
+            ["Paid: A:42.10"],
+            ["Paid: A:42-10"],
+        ];
+        let reply = "Paid:\n- A:42.\n- Confirmed ‘[A:42.1]’.\n- (A:42.10): confirmed\n- Confirmed(ref=A:42-10)";
+        assert_eq!(
+            divide_list(runs.into_iter().map(IntoIterator::into_iter), reply),
+            Some(vec![
+                "Paid:\n- A:42.",
+                "- Confirmed ‘[A:42.1]’.",
+                "- (A:42.10): confirmed",
+                "- Confirmed(ref=A:42-10)"
+            ])
+        );
+    }
 
     #[test]
     fn a_bullet_goes_with_its_point_but_a_sign_is_part_of_the_value() {
