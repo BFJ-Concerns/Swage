@@ -1064,23 +1064,7 @@ impl InvocationEffect for QuestionWait {
             .map_err(unrecorded)?;
         self.open = Some((approval.id, timeout_policy.to_string()));
         state
-            .send_to_session(
-                session_id,
-                &ServerEvent::ApprovalRequired {
-                    approval_id: approval.id,
-                    owner: approval.owner,
-                    agent_id: approval.agent_id.clone(),
-                    subject: approval.subject.clone(),
-                    alternatives: approval.alternatives.clone(),
-                    offered: approval.offered.clone(),
-                    tool_name: approval.tool_name.clone(),
-                    tool_arguments: approval.tool_arguments.clone(),
-                    prompt: approval.prompt.clone(),
-                    context: approval.context.clone(),
-                    timeout_at: timeout_at.map(|at| at.to_rfc3339()),
-                    timeout_policy: timeout_policy.to_string(),
-                },
-            )
+            .send_to_session(session_id, &crate::question::waiting::as_event(&approval))
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
         crate::question::chats::tell_of(&state, approval.id);
@@ -1223,7 +1207,10 @@ impl swage_python::NestedToolHost for ActionPythonHost {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
-        let arguments = &arguments;
+        let call =
+            crate::tool::nested_tool_runtime::nested_call(&self.dispatcher, tool_name, arguments)?;
+        let tool_name = call.tool.as_str();
+        let arguments = &call.arguments;
         self.action
             .call_keeping_result(
                 &self.storage,

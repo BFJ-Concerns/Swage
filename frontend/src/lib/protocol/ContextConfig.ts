@@ -25,11 +25,15 @@ timeout: number,
  */
 budget?: number | null,
 /**
- * When a turn's context is too large and the turn continues on a
- * successor: a message count or a token count. Unset, a turn compacts
- * once its thread holds more than 100 messages.
+ * Compact after a chosen number of messages or tokens. Unset,
+ * use 80% of the model's input capacity after allowing for a reply.
+ * An unknown context window is taken to be 32,768 tokens.
  */
 compaction_threshold?: CompactionThresholdConfig | null,
+/**
+ * When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.
+ */
+diagnose_failures: boolean,
 /**
  * The model entry (a catalogue name or alias) that reads the history
  * for where things went wrong when a session keeps hitting walls.

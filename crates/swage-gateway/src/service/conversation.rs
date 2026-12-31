@@ -1,4 +1,7 @@
 mod search;
+pub(crate) mod steering;
+
+pub(crate) use search::{matches_in_thread, result_from_match, text_from_match};
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -30,6 +33,54 @@ pub use swage_protocol::client::conversation::{
 use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 
+/// Facts of a thread that the wire leaves out and an agent's reading needs,
+/// from the same snapshot as its messages.
+#[derive(Clone, Default)]
+pub(crate) struct MessageProvenance {
+    /// Messages that were delivered to the conversation. The author alone
+    /// does not say so, and a model must still be able to tell.
+    delivered: std::collections::HashSet<Uuid>,
+    /// The message that carries each recorded call.
+    calls: HashMap<Uuid, Uuid>,
+}
+
+impl MessageProvenance {
+    fn in_snapshot(messages: &[swage_storage::Message], accounts: &TurnAccounts) -> Self {
+        Self {
+            delivered: messages
+                .iter()
+                .filter(|m| m.delivered)
+                .map(|m| m.id)
+                .collect(),
+            calls: accounts
+                .tool_calls_by_message
+                .iter()
+                .flat_map(|(message, calls)| calls.iter().map(|call| (call.id, *message)))
+                .collect(),
+        }
+    }
+
+    pub fn is_delivered(&self, id: Uuid) -> bool {
+        self.delivered.contains(&id)
+    }
+
+    /// The message that holds a record, which is a message or a call.
+    pub fn holding(&self, record: Uuid) -> Uuid {
+        self.calls.get(&record).copied().unwrap_or(record)
+    }
+}
+
+/// Which result a search hit belongs to. A provider can reuse a call
+/// id in different rounds on one message.
+#[derive(Clone, Default)]
+pub(crate) struct SearchHits(pub Vec<SearchHit>);
+
+#[derive(Clone)]
+pub(crate) struct SearchHit {
+    pub number: Option<usize>,
+    pub delivered: bool,
+}
+
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
 
@@ -58,6 +109,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        steer_turn_id: None,
         workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
@@ -68,6 +120,7 @@ fn message_view_of_parts(
         origin: message.origin,
         content: message.content,
         submitted_content: None,
+        steering_sent_to: None,
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
@@ -106,6 +159,7 @@ fn parts_in_no_recorded_order(
 /// outermost call it was made under.
 #[derive(Clone)]
 struct PlacedCall {
+    id: Uuid,
     round: i32,
     view: ToolCallView,
 }
@@ -252,8 +306,9 @@ pub(crate) async fn recorded_message_view(
         return message_view(message, None, Vec::new());
     };
     let turns = storage.get_turn(turn_id).await?;
-    let messages = storage.list_messages_by_thread(message.thread_id).await?;
-    TurnAccounts::load(storage, turns, &messages)
+    let mut messages = storage.list_messages_by_thread(message.thread_id).await?;
+    messages.retain(|row| row.turn_id == Some(turn_id));
+    TurnAccounts::load(storage, turns, &mut messages)
         .await?
         .view(message)
 }
@@ -263,16 +318,29 @@ pub(crate) async fn recorded_message_view(
 pub(crate) async fn recorded_turn_message_views(
     storage: &dyn Storage,
     turn: swage_storage::Turn,
-    messages: Vec<swage_storage::Message>,
+    mut messages: Vec<swage_storage::Message>,
 ) -> Result<Vec<MessageView>, GatewayError> {
-    let accounts = TurnAccounts::load(storage, std::iter::once(turn), &messages).await?;
+    let accounts = TurnAccounts::load(storage, std::iter::once(turn), &mut messages).await?;
     messages
         .into_iter()
         .map(|message| accounts.view(message))
         .collect()
 }
 
-/// Place each call on the first reply written after it started. The final
+/// Work the agent did before taking another input goes under the preceding
+/// request, as it does when a turn ends without a reply.
+fn before_steer(
+    boundaries: &[(steering::Place, Uuid)],
+    round: i32,
+    call: Option<i32>,
+) -> Option<Uuid> {
+    boundaries
+        .iter()
+        .find(|(place, _)| place.follows(round, call))
+        .map(|(_, owner)| *owner)
+}
+
+/// Place each remaining call on the first reply written after it started. The final
 /// reply also carries any calls after it, and a replyless turn puts its
 /// calls on its last message. Keep descendants beside the enclosing call.
 ///
@@ -285,11 +353,16 @@ fn place_tool_calls(
     records: Vec<swage_storage::model::ToolCallRecord>,
     replies: &[&swage_storage::Message],
     last_message: Uuid,
+    boundaries: &[(steering::Place, Uuid)],
     tool_calls_by_message: &mut HashMap<Uuid, Vec<PlacedCall>>,
 ) {
     let placed: Vec<Uuid> = records
         .iter()
         .map(|call| {
+            if let Some(owner) = before_steer(boundaries, call.provider_round, Some(call.position))
+            {
+                return owner;
+            }
             replies
                 .iter()
                 .find(|reply| reply.created_at >= call.created_at)
@@ -316,6 +389,7 @@ fn place_tool_calls(
                     .entry(owner)
                     .or_default()
                     .push(PlacedCall {
+                        id: call.id,
                         round: rounds[root],
                         view: tool_call_record_to_view(call),
                     });
@@ -329,6 +403,7 @@ fn place_tool_calls(
                 .entry(placed[roots[index]])
                 .or_default()
                 .push(PlacedCall {
+                    id: call.id,
                     round: rounds[index],
                     view: tool_call_record_to_view(call),
                 });
@@ -345,14 +420,16 @@ struct TurnFailure {
 /// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
 struct TurnAccounts {
+    steering_targets: HashMap<Uuid, Uuid>,
     state: HashMap<Uuid, TurnState>,
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
     loaded_skills: HashMap<Uuid, Vec<String>>,
-    round_text: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
+    rounds_by_message: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
     failures: HashMap<Uuid, TurnFailure>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
+    steering_sent_to: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -364,13 +441,47 @@ impl TurnAccounts {
     async fn load(
         storage: &dyn swage_storage::Storage,
         turns: impl IntoIterator<Item = swage_storage::model::Turn>,
-        messages: &[swage_storage::model::Message],
+        messages: &mut [swage_storage::model::Message],
     ) -> Result<Self, GatewayError> {
-        let mut accounts = Self::default();
+        let places = steering::places(storage, messages).await?;
+        // A steered message keeps its submission time. The store gives it
+        // its position by receipt order, even when confirmed after the reply.
+        if !places.is_empty() {
+            messages.sort_by_key(|message| message.position);
+        }
+        let mut boundaries = HashMap::<Uuid, Vec<_>>::new();
+        let mut previous_input = HashMap::new();
+        let requests: Vec<_> = messages
+            .iter()
+            .filter(|row| {
+                row.role == Role::User && row.origin == swage_storage::MessageOrigin::User
+            })
+            .map(|row| row.id)
+            .collect();
+        let mut accounts = Self {
+            steering_targets: storage.queued_steering_targets(&requests).await?,
+            ..Self::default()
+        };
         let mut submitted_inputs = HashMap::new();
         let mut replies = HashMap::<Uuid, Vec<_>>::new();
-        for message in messages {
+        for message in messages.iter() {
             if let Some(turn_id) = message.turn_id {
+                if message.role == Role::User && !message.delivered {
+                    if places.contains_key(&message.id) {
+                        accounts.steering_targets.insert(message.id, turn_id);
+                    }
+                    let previous = previous_input.insert(turn_id, message.id);
+                    if let Some((place, sent_to)) = places.get(&message.id) {
+                        if let Some(owner) = previous {
+                            boundaries.entry(turn_id).or_default().push((*place, owner));
+                        }
+                        if let Some(program) = sent_to {
+                            accounts
+                                .steering_sent_to
+                                .insert(message.id, program.clone());
+                        }
+                    }
+                }
                 accounts.last_message.insert(turn_id, message.id);
                 if message.role == Role::Assistant {
                     accounts.last_reply.insert(turn_id, message.id);
@@ -385,24 +496,55 @@ impl TurnAccounts {
             tokio::task::consume_budget().await;
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
+                let boundaries = boundaries.get(&turn_id).map_or(&[][..], Vec::as_slice);
                 if let Some(names) = loaded.remove(&turn_id)
                     && !names.is_empty()
                 {
-                    let owner = replies
-                        .get(&turn_id)
-                        .and_then(|rows| rows.first())
-                        .map_or(last_message, |reply| reply.id);
+                    let owner = boundaries
+                        .first()
+                        .map(|(_, owner)| *owner)
+                        .or_else(|| {
+                            replies
+                                .get(&turn_id)
+                                .and_then(|rows| rows.first())
+                                .map(|reply| reply.id)
+                        })
+                        .unwrap_or(last_message);
                     accounts.loaded_skills.insert(owner, names);
                 }
                 let records = storage.list_tool_calls_by_turn(turn_id).await?;
-                let rounds = recorded_rounds(storage, turn_id).await?;
+                let mut rounds = recorded_rounds(storage, turn_id).await?;
                 if !rounds.is_empty() {
-                    accounts.round_text.insert(turn_id, rounds);
+                    // Keep the whole text on its authored reply. The earlier
+                    // passages still count towards offsets within that text.
+                    for (&round, kept) in &mut rounds {
+                        if let Some(owner) = before_steer(boundaries, round, None)
+                            && let Some(reasoning) = kept.reasoning.take()
+                            && !reasoning.is_empty()
+                        {
+                            accounts.rounds_by_message.entry(owner).or_default().insert(
+                                round,
+                                ProviderRoundText {
+                                    round: kept.round,
+                                    text: String::new(),
+                                    emitted_text: Some(String::new()),
+                                    reasoning: Some(reasoning),
+                                },
+                            );
+                        }
+                    }
+                    let owner = accounts
+                        .last_reply
+                        .get(&turn_id)
+                        .copied()
+                        .unwrap_or(last_message);
+                    accounts.rounds_by_message.insert(owner, rounds);
                 }
                 place_tool_calls(
                     records,
                     replies.get(&turn_id).map_or(&[], Vec::as_slice),
                     last_message,
+                    boundaries,
                     &mut accounts.tool_calls_by_message,
                 );
             }
@@ -431,6 +573,7 @@ impl TurnAccounts {
             };
             if message.role == Role::User
                 && message.origin == swage_storage::MessageOrigin::User
+                && !places.contains_key(&message.id)
                 && let Some(text) = submitted_inputs
                     .get_mut(&turn_id)
                     .and_then(|inputs| inputs.next())
@@ -453,16 +596,9 @@ impl TurnAccounts {
             .tool_calls_by_message
             .get(&message.id)
             .map_or(&[][..], Vec::as_slice);
-        let rounds = turn_id
-            .filter(|id| {
-                self.last_reply
-                    .get(id)
-                    .or_else(|| self.last_message.get(id))
-                    == Some(&message.id)
-            })
-            .and_then(|id| self.round_text.get(&id));
-        // An unanswered turn carries its reasoning and tool calls on its last
-        // message, after the prompt text that started it.
+        let rounds = self.rounds_by_message.get(&message.id);
+        // On a request, show the work that followed it after the person's
+        // text. A reply carries its own text among the calls.
         let answers = message.role == Role::Assistant;
         let reply = if answers {
             message.content.as_str()
@@ -492,6 +628,7 @@ impl TurnAccounts {
             );
         }
         let mut view = message_view_of_parts(message, turn_state, parts)?;
+        view.steering_sent_to = self.steering_sent_to.get(&view.id).cloned();
         if let Some(failure) = turn_id
             .filter(|_| is_last)
             .and_then(|id| self.failures.get(&id))
@@ -511,6 +648,7 @@ impl TurnAccounts {
         {
             view.step_failure_notices.clone_from(notices);
         }
+        view.steer_turn_id = self.steering_targets.get(&view.id).copied();
         view.submitted_content = self.submitted_content.get(&view.id).cloned();
         Ok(view)
     }
@@ -916,6 +1054,13 @@ impl ConversationService {
 
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
+        Ok(self.conversation_with_provenance(id).await?.0)
+    }
+
+    pub(crate) async fn conversation_with_provenance(
+        &self,
+        id: Uuid,
+    ) -> Result<(ConversationDetail, MessageProvenance), GatewayError> {
         let session = self
             .storage
             .get_session(id)
@@ -944,7 +1089,8 @@ impl ConversationService {
                 .then(a.position.cmp(&b.position))
         });
 
-        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &all_messages).await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut all_messages).await?;
+        let provenance = MessageProvenance::in_snapshot(&all_messages, &accounts);
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -963,7 +1109,8 @@ impl ConversationService {
             .collect::<Result<Vec<_>, _>>()?;
         let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
-        Ok(ConversationDetail {
+        let detail = ConversationDetail {
+            compactions: Vec::new(),
             queued,
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -992,7 +1139,8 @@ impl ConversationService {
             // What the gateway's sockets know, which its route adds.
             arriving: Vec::new(),
             view: None,
-        })
+        };
+        Ok((detail, provenance))
     }
 
     /// List sessions belonging to a specific topic.
@@ -1350,6 +1498,13 @@ impl ConversationService {
         &self,
         thread_id: Uuid,
     ) -> Result<ConversationThreadDetail, GatewayError> {
+        Ok(self.thread_with_provenance(thread_id).await?.0)
+    }
+
+    pub(crate) async fn thread_with_provenance(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<(ConversationThreadDetail, MessageProvenance), GatewayError> {
         let thread = self.storage.get(thread_id).await?.ok_or_else(|| {
             GatewayError::Storage(StorageError::NotFound {
                 entity: "thread".into(),
@@ -1358,14 +1513,15 @@ impl ConversationService {
         })?;
 
         let ThreadSnapshot {
-            messages,
+            mut messages,
             turns,
             queued: waiting,
         } = self
             .storage
             .thread_snapshot(thread.session_id, thread.id)
             .await?;
-        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut messages).await?;
+        let provenance = MessageProvenance::in_snapshot(&messages, &accounts);
         let mut views = Vec::with_capacity(messages.len());
         for message in messages {
             tokio::task::consume_budget().await;
@@ -1376,7 +1532,8 @@ impl ConversationService {
             None => None,
         };
 
-        Ok(ConversationThreadDetail {
+        let detail = ConversationThreadDetail {
+            compactions: Vec::new(),
             queued: waiting
                 .iter()
                 .map(crate::turn_queue::queued_message_view)
@@ -1387,7 +1544,8 @@ impl ConversationService {
             state: thread.state.to_string(),
             messages: views,
             branch,
-        })
+        };
+        Ok((detail, provenance))
     }
 
     // ---------------------------------------------------------------------------
@@ -1604,6 +1762,7 @@ mod message_part_tests {
 
     fn placed(round: i32, call_id: &str) -> PlacedCall {
         PlacedCall {
+            id: Uuid::new_v4(),
             round,
             view: call(call_id),
         }

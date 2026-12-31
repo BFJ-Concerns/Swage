@@ -302,8 +302,11 @@ impl SqliteStorage {
 
 fn has_open_workflow_runs(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflow_runs
-             WHERE topic_id = ?1 AND state NOT IN ('completed', 'failed', 'cancelled'))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM workflow_runs r
+             WHERE r.topic_id = ?1 AND NOT {})",
+            super::workflow::NEVER_GOES_ON
+        ),
         params![id.to_string()],
         |row| row.get(0),
     )
@@ -316,7 +319,7 @@ fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Resu
             parse_uuid(&row.get::<_, String>(0)?)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    crate::sqlite::turn_queue::record_discarded_api_requests(
+    crate::sqlite::turn_queue::record_discarded_requests(
         tx,
         crate::sqlite::turn_queue::QueueRemoval::Topic,
         id,

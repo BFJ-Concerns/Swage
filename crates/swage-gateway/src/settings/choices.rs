@@ -14,6 +14,7 @@ use swage_core::GatewayError;
 use swage_protocol::client::settings_choices::{
     OfferedCatalogue, SettingsCatalogue, SettingsChoice, SettingsChoicesResponse,
 };
+use swage_tool::{operation, registry::ToolRegistry};
 
 use crate::state::AppState;
 
@@ -23,10 +24,11 @@ const DEFAULT_CONTEXT_ASSEMBLY: &str = "default";
 /// Every catalogue as the installation stands now.
 pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, GatewayError> {
     let config = state.active_config();
+    let (mut callable, tool_grants) = tools(state);
     let mut catalogues = Vec::with_capacity(SettingsCatalogue::ALL.len());
     for catalogue in SettingsCatalogue::ALL {
         let choices = match catalogue {
-            SettingsCatalogue::Tool => tools(state),
+            SettingsCatalogue::Tool => std::mem::take(&mut callable),
             SettingsCatalogue::OfferedModel => models(&config, |_| true),
             SettingsCatalogue::CompletionModel => models(&config, |key| {
                 crate::plugin::settings::is_completion_model(&config, key)
@@ -40,12 +42,19 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
     }
     let mut response = SettingsChoicesResponse {
         catalogues,
+        tool_grants,
         ..Default::default()
     };
     let unavailable: Vec<_> = rule_tool_names(state)
         .await?
         .into_iter()
-        .filter(|name| !response.offers(SettingsCatalogue::Tool, name))
+        .filter(|name| {
+            !response.offers(SettingsCatalogue::Tool, name)
+                && !response
+                    .tool_grants
+                    .iter()
+                    .any(|choice| choice.value == *name)
+        })
         .collect();
     if !unavailable.is_empty() {
         response.unavailable_tool_names = Some(unavailable);
@@ -56,7 +65,7 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
 /// Both the picker and a save protect names a tool may reclaim when
 /// enabled again. Read the saved manifests even for failed plugin loads.
 pub(super) async fn rule_tool_names(state: &AppState) -> Result<BTreeSet<String>, GatewayError> {
-    let mut names = state.tool_names();
+    let mut names = available_tool_names(state);
     if !state.active_config().runtime.tools.python_execute.enabled {
         names.insert("python_execute".into());
     }
@@ -82,20 +91,61 @@ fn opening_sentence(description: &str) -> String {
     }
 }
 
-/// Every tool an agent can be offered here, Swage's own first and then each
-/// serving plugin's, each with what an agent is told it does.
-fn tools(state: &AppState) -> Vec<SettingsChoice> {
+/// Settings can name a whole tool or an individual grant. A grant shared
+/// by several tools is still one choice, under every tool that uses it.
+fn built_in_names(registry: &ToolRegistry) -> BTreeMap<&str, BTreeSet<&str>> {
+    let mut names = BTreeMap::<_, BTreeSet<_>>::new();
+    for tool in registry.list() {
+        for name in std::iter::once(tool).chain(operation::of_tool(tool)) {
+            names.entry(name).or_default().insert(tool);
+        }
+    }
+    names
+}
+
+pub(crate) fn available_tool_names(state: &AppState) -> BTreeSet<String> {
+    built_in_names(state.active_tool_dispatcher().registry())
+        .into_keys()
+        .map(str::to_owned)
+        .chain(state.plugins.serving_tool_names())
+        .collect()
+}
+
+/// Show precisely which permissions a joined name covers. The tool's
+/// full description can also mention work that needs a separate grant.
+fn tools(state: &AppState) -> (Vec<SettingsChoice>, Vec<SettingsChoice>) {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher.registry();
-    let mut names = registry.list();
-    names.sort_unstable();
-    own_tools(registry, names, "Built in")
-        .chain(
-            plugin_tools(state.plugins.serving_tools())
-                .into_iter()
-                .filter(|tool| registry.get(&tool.value).is_none()),
-        )
-        .collect()
+    let names = built_in_names(registry);
+    let built_in = names.iter().map(|(&name, owners)| {
+        let description = match operation::keys(name).as_slice() {
+            [key] if *key == name => match registry.get(name) {
+                _ if name == "knowledge_search" => "Search gathered evidence for passages.".to_owned(),
+                _ if name == "knowledge_orient" => "See and search the knowledge base’s overview cards.".to_owned(),
+                _ if name == "docs_read" => "List and read Swage’s documentation.".to_owned(),
+                _ if name == "material_read" => "Read material attached to this conversation or its topic.".to_owned(),
+                _ if name == "tool_result_read" => "Read a stored tool result from this conversation.".to_owned(),
+                Some(tool) => opening_sentence(tool.description()),
+                None if name == operation::surfaces::ANY => "Read and change surfaces in any conversation, restore removed items and read, edit or delete saved Library entries.".to_owned(),
+                None => format!(
+                    "Used by {}.",
+                    listed(&owners.iter().copied().collect::<Vec<_>>())
+                ),
+            },
+            keys => format!("Covers {}.", listed(keys)),
+        };
+        SettingsChoice::named(name)
+            .described(description)
+            .grouped("Built in")
+    });
+    let (mut callable, grants): (Vec<_>, Vec<_>) =
+        built_in.partition(|choice| registry.get(&choice.value).is_some());
+    callable.extend(
+        plugin_tools(state.plugins.serving_tools())
+            .into_iter()
+            .filter(|tool| !names.contains_key(tool.value.as_str())),
+    );
+    (callable, grants)
 }
 
 /// A rule names a tool once, even when different topics get it from
@@ -124,22 +174,6 @@ fn plugin_tools(tools: Vec<crate::plugin::function::ServingTool>) -> Vec<Setting
         .collect();
     choices.sort_by(|a, b| a.group.cmp(&b.group));
     choices
-}
-
-/// Those of Swage's own tools that `names` holds, under `group`.
-fn own_tools<'a>(
-    registry: &'a swage_tool::registry::ToolRegistry,
-    names: Vec<&'a str>,
-    group: &'static str,
-) -> impl Iterator<Item = SettingsChoice> + 'a {
-    names.into_iter().filter_map(move |name| {
-        let tool = registry.get(name)?;
-        Some(
-            SettingsChoice::named(name)
-                .described(opening_sentence(tool.description()))
-                .grouped(group),
-        )
-    })
 }
 
 /// The switched-on models of the catalogue that `include` keeps, by key,
@@ -246,10 +280,11 @@ fn assemblies_in(directory: &Path) -> Vec<String> {
 }
 
 /// `items` as a sentence lists them: "a", "a and b", "a, b and c".
-fn listed(items: &[String]) -> String {
-    match items {
+fn listed(items: &[impl AsRef<str>]) -> String {
+    let items: Vec<_> = items.iter().map(AsRef::as_ref).collect();
+    match items.as_slice() {
         [] => String::new(),
-        [one] => one.clone(),
+        [one] => (*one).to_owned(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }

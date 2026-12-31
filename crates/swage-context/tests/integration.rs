@@ -207,6 +207,7 @@ fn budget_triggers_truncation_preserving_recent_messages() {
         timeout: 5,
         budget: Some(200), // Very small budget — forces truncation
         compaction_threshold: None,
+        diagnose_failures: true,
         diagnosis_reader_model: None,
         diagnosis_synthesis_model: None,
     };

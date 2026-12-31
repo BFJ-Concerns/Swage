@@ -41,6 +41,8 @@ axum = { workspace = true }
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { workspace = true }
+schemars = { workspace = true }
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -68,6 +70,14 @@ encoding_rs = "0.8"
 mime = "0.3"
 url = { workspace = true }
 html2text = "0.17"
+# Opens a PDF for file_read: its text, and pictures of its pages.
+hayro = "0.10"
+# Puts a line written from right to left in the order it is read.
+unicode-bidi = "0.3.18"
+# Gives the letters a typesetter joined into one shape.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+# Makes the smaller copy of a picture too large to send to a model.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 glob = "0.3"
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }

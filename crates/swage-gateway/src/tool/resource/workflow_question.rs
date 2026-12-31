@@ -69,7 +69,7 @@ pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option
         .await
         .ok()??;
     let name = RunName::of(state, &run);
-    if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+    if crate::tool::workflow_run_status::never_goes_on(&run) {
         return Some(format!(
             "This goes to the workflow run “{name}”, which has ended and takes nothing more."
         ));
@@ -104,19 +104,9 @@ pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option
             {
                 return Some(answers(question));
             }
-            let awaited = state
-                .storage
-                .list_workflow_journal(run.id)
+            let awaited = crate::workflow::awaits_event(state, run.id, kind)
                 .await
-                .ok()?
-                .iter()
-                .any(|entry| {
-                    entry.kind == "await_event"
-                        && entry.status == "started"
-                        && entry.request["kinds"]
-                            .as_array()
-                            .is_some_and(|kinds| kinds.iter().any(|awaited| awaited == kind))
-                });
+                .ok()?;
             Some(match (awaited, kind == DECISION_ANSWER) {
                 (true, true) => format!(
                     "This sends the workflow run “{name}” the event “{kind}”, which it is \

@@ -106,21 +106,19 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         .next()
         .expect("default thread exists");
 
-    for index in 0..101 {
-        let role = if index % 2 == 0 {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        storage
-            .append_message(append_message(
-                thread.id,
-                role,
-                format!("history message {index}"),
-            ))
-            .await
-            .expect("seed history message");
-    }
+    // Exceed the automatic token threshold with a long prior exchange.
+    storage
+        .append_message(append_message(thread.id, Role::User, "Review the minutes."))
+        .await
+        .unwrap();
+    storage
+        .append_message(append_message(
+            thread.id,
+            Role::Assistant,
+            " meeting".repeat(22_000),
+        ))
+        .await
+        .unwrap();
 
     let focus = "Preserve dates and named decisions";
     let turn_id = client
@@ -1074,7 +1072,7 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
     storage
         .registered_secret_values()
         .replace(vec!["medium".to_owned()]);
-    let mut report = serde_json::to_value(AssemblyReport {
+    let report = serde_json::to_value(AssemblyReport {
         provider_visible: Some(ProviderVisibleSummary {
             effort: Some(ResolvedEffort {
                 requested: Effort::Medium,
@@ -1095,6 +1093,7 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
         ..Default::default()
     })
     .unwrap();
+    let mut report = crate::turn::TurnReport::new(report);
     crate::turn::append_provider_visible_request(
         &mut report,
         1,
@@ -1102,7 +1101,7 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
     );
     let event = swage_protocol::client::websocket::ServerEvent::ContextAssembled {
         turn_id: turn.id,
-        report: serde_json::from_value(report.clone()).unwrap(),
+        report: serde_json::from_value(report.value().clone()).unwrap(),
     };
     let frame = crate::answer_masking::server_event_text(storage.as_ref(), event)
         .await
@@ -1118,22 +1117,14 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
     assert_eq!(visible.effort.unwrap().requested, Effort::Medium);
     assert_eq!(visible.requests[0].request["prompt"], "[REDACTED_SECRET]");
 
-    storage
-        .store_snapshot(turn.id, &report.to_string())
-        .await
-        .unwrap();
-    let mut report =
-        serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    report.store(storage.as_ref(), turn.id).await.unwrap();
     crate::turn::append_provider_visible_reasoning(
         &mut report,
         1,
         "thought about medium".into(),
         None,
     );
-    storage
-        .store_snapshot(turn.id, &report.to_string())
-        .await
-        .unwrap();
+    report.store(storage.as_ref(), turn.id).await.unwrap();
 
     // The turn told of a folder before the value in its path was stored.
     let recorded = storage.get_snapshot(turn.id).await.unwrap().unwrap();

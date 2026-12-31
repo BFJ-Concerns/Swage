@@ -13,7 +13,7 @@
 //! agent has settled.
 
 use super::{
-    AgentEvent, AppState, LiveTurn, ProviderSnapshotCapturePath, ServerEvent, Uuid,
+    AgentEvent, AppState, LiveTurn, ProviderSnapshotCapturePath, ServerEvent, TurnReport, Uuid,
     WorkflowProviderRoundOutcome, WorkflowTurnObserver, apply_provider_snapshot_event, mpsc,
     open_provider_round_record, record_durability, settle_provider_round_record,
 };
@@ -21,10 +21,12 @@ use crate::lifecycle::ActivityTracker;
 use swage_config::PricingConfig;
 use swage_protocol::client::context::AssemblyReport;
 use swage_protocol::client::conversation::ProviderFailure;
+use swage_storage::ReportList;
 
 /// What the coordinator resolved before the agent started, borrowed by the
 /// loop for the turn's life.
 pub(super) struct TurnProjection<'a> {
+    pub(super) corrections: Option<std::sync::Arc<super::steering::Corrections>>,
     pub(super) session_id: Uuid,
     pub(super) workflow_run_id: Option<Uuid>,
     /// The turn row the coordinator prepared; the parent of any delegation
@@ -32,7 +34,7 @@ pub(super) struct TurnProjection<'a> {
     pub(super) prepared_turn_id: Uuid,
     /// The context snapshot as assembled, extended by the provider-visible
     /// capture as rounds go out and come back.
-    pub(super) report_json: &'a mut serde_json::Value,
+    pub(super) report: TurnReport,
     pub(super) assembly_report: &'a AssemblyReport,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) activity_tracker: &'a ActivityTracker,
@@ -208,19 +210,36 @@ pub(super) struct ProjectedTurn {
     pub(super) record_integrity_lost: Option<String>,
 }
 
-pub(super) fn append_compaction_record(
-    report: &mut serde_json::Value,
-    record: &swage_protocol::client::context::CompactionRecord,
+pub(super) async fn append_compaction_record(
+    state: &AppState,
+    report: &mut TurnReport,
+    record: swage_protocol::client::context::CompactionRecord,
 ) {
-    if let Some(records) = report
-        .get_mut("compaction_applied")
-        .and_then(serde_json::Value::as_array_mut)
+    let secrets = super::provider_record::known_secret_values(state)
+        .await
+        .ok();
+    let mut records = vec![record];
+    swage_storage::mask_succession(&mut records, secrets.as_deref());
+    let Some(record) = records.pop() else { return };
+    if record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+        && let Some(name) = report
+            .value()
+            .pointer("/turn_graph/succession/summariser")
+            .cloned()
     {
-        records.push(
-            serde_json::to_value(record)
-                .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
-        );
+        let step = &mut report.base_mut()["turn_graph"]["succession"];
+        if record.actual_strategy == swage_context::succession::THRESHOLD_STRATEGY {
+            step["served"] = name;
+        }
+        if record.failure_reason.is_some() {
+            step["summary_failed"] = true.into();
+        }
     }
+    report.push(
+        ReportList::Compactions,
+        serde_json::to_value(record)
+            .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
+    );
 }
 
 /// Join the runtime while projecting its events. Once it ends, close
@@ -232,11 +251,13 @@ pub(super) async fn project_agent_events<T>(
     mut event_rx: mpsc::UnboundedReceiver<AgentEvent>,
     mut runtime: tokio::task::JoinHandle<T>,
 ) -> (ProjectedTurn, Result<T, tokio::task::JoinError>) {
+    let mut announced = std::collections::HashSet::new();
     let TurnProjection {
+        corrections,
         session_id,
         workflow_run_id,
         prepared_turn_id,
-        report_json,
+        mut report,
         assembly_report,
         ws_tx,
         activity_tracker,
@@ -248,7 +269,7 @@ pub(super) async fn project_agent_events<T>(
     } = projection;
     let mut turn_id: Option<Uuid> = None;
     let mut record_integrity_lost: Option<String> = None;
-    // Reasoning updates mutate `report_json` in memory and wait for the next
+    // Reasoning updates change `report` in memory and wait for the next
     // snapshot write or round/turn boundary so streaming reasoning chunks never
     // trigger a full context-snapshot write per delta.
     let mut pending_snapshot_flush: Option<(Uuid, &'static str)> = None;
@@ -321,13 +342,14 @@ pub(super) async fn project_agent_events<T>(
                 // A first turn's model becomes the conversation's in the
                 // same write as the snapshot that records why it was chosen:
                 // a write that fails leaves neither, and the next turn pins.
-                let report = report_json.to_string();
+                let masked_of = state.storage.registered_secret_values().current();
+                let text = report.value().to_string();
                 let stored = match initial_model.filter(|_| turn_id.is_none()) {
                     Some(model) => state
                         .storage
                         .store_snapshot_pinning_model(
                             started_id,
-                            &report,
+                            &text,
                             session_id,
                             model.to_owned(),
                         )
@@ -340,8 +362,11 @@ pub(super) async fn project_agent_events<T>(
                                 );
                             }
                         }),
-                    None => state.storage.store_snapshot(started_id, &report).await,
+                    None => state.storage.store_snapshot(started_id, &text).await,
                 };
+                if stored.is_ok() {
+                    report.stored_whole(masked_of);
+                }
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
                 // has created the Turn record.
@@ -382,13 +407,9 @@ pub(super) async fn project_agent_events<T>(
                 turn_id: snapshot_turn_id,
                 record,
             } => {
-                append_compaction_record(report_json, &record);
+                append_compaction_record(state, &mut report, record).await;
                 pending_snapshot_flush = None;
-                if let Err(error) = state
-                    .storage
-                    .store_snapshot(snapshot_turn_id, &report_json.to_string())
-                    .await
-                {
+                if let Err(error) = report.store(state.storage.as_ref(), snapshot_turn_id).await {
                     // Reconstructive record (record_durability.rs).
                     tracing::warn!(%error, "failed to persist compaction record");
                     if let Err(audit_error) = record_durability::record_reconstruction_gap(
@@ -409,6 +430,7 @@ pub(super) async fn project_agent_events<T>(
             AgentEvent::ProviderRequestPrepared {
                 turn_id: snapshot_turn_id,
                 round,
+                at,
                 request,
             } => {
                 open_provider_round_record(
@@ -416,27 +438,25 @@ pub(super) async fn project_agent_events<T>(
                     session_id,
                     snapshot_turn_id,
                     round,
+                    at,
                     &mut record_integrity_lost,
                 )
                 .await;
                 notify_workflow();
                 apply_provider_snapshot_event(
                     state,
-                    report_json,
+                    &mut report,
                     AgentEvent::ProviderRequestPrepared {
                         turn_id: snapshot_turn_id,
                         round,
+                        at,
                         request,
                     },
                     ProviderSnapshotCapturePath::Ordinary,
                 )
                 .await;
                 pending_snapshot_flush = None;
-                if let Err(e) = state
-                    .storage
-                    .store_snapshot(snapshot_turn_id, &report_json.to_string())
-                    .await
-                {
+                if let Err(e) = report.store(state.storage.as_ref(), snapshot_turn_id).await {
                     // Reconstructive record (record_durability.rs).
                     tracing::warn!(
                         error = %e,
@@ -457,15 +477,25 @@ pub(super) async fn project_agent_events<T>(
                     }
                 }
             }
+            AgentEvent::RequestInputsSettled => {
+                super::steering::announce(
+                    corrections.as_deref(),
+                    session_id,
+                    prepared_turn_id,
+                    &mut announced,
+                )
+                .await;
+            }
             AgentEvent::ProviderRoundSettled {
                 turn_id: round_turn_id,
                 round,
+                at,
                 outcome,
             } => {
                 flush_pending_snapshot(
                     state,
                     session_id,
-                    report_json,
+                    &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
                 )
@@ -486,8 +516,16 @@ pub(super) async fn project_agent_events<T>(
                     session_id,
                     round_turn_id,
                     round,
+                    at,
                     outcome,
                     &mut record_integrity_lost,
+                )
+                .await;
+                super::steering::announce(
+                    corrections.as_deref(),
+                    session_id,
+                    prepared_turn_id,
+                    &mut announced,
                 )
                 .await;
                 notify_workflow();
@@ -503,7 +541,7 @@ pub(super) async fn project_agent_events<T>(
                 let snapshot_turn_id = *snapshot_turn_id;
                 apply_provider_snapshot_event(
                     state,
-                    report_json,
+                    &mut report,
                     event,
                     ProviderSnapshotCapturePath::Ordinary,
                 )
@@ -527,17 +565,13 @@ pub(super) async fn project_agent_events<T>(
                 };
                 apply_provider_snapshot_event(
                     state,
-                    report_json,
+                    &mut report,
                     event,
                     ProviderSnapshotCapturePath::Ordinary,
                 )
                 .await;
                 pending_snapshot_flush = None;
-                if let Err(error) = state
-                    .storage
-                    .store_snapshot(snapshot_turn_id, &report_json.to_string())
-                    .await
-                {
+                if let Err(error) = report.store(state.storage.as_ref(), snapshot_turn_id).await {
                     tracing::warn!(%error, "failed to persist provider context snapshot");
                     if let Err(audit_error) = record_durability::record_reconstruction_gap(
                         state.storage.as_ref(),
@@ -562,7 +596,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
-                    report_json,
+                    &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
                 )
@@ -591,14 +625,14 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
-                    report_json,
+                    &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
                 )
                 .await;
                 let cost_microcents = compute_turn_cost(
                     turn_id,
-                    report_json,
+                    report.value(),
                     pricing_config,
                     Some(model_name),
                     input_tokens,
@@ -696,7 +730,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
-                    report_json,
+                    &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
                 )
@@ -728,7 +762,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
-                    report_json,
+                    &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
                 )
@@ -767,6 +801,7 @@ pub(super) async fn project_agent_events<T>(
             }
             // Shown above, and nothing of them is recorded here.
             AgentEvent::ToolPreparing { .. }
+            | AgentEvent::ToolPrepared { .. }
             | AgentEvent::Reasoning { .. }
             | AgentEvent::Token { .. }
             | AgentEvent::ToolStart { .. }
@@ -785,9 +820,16 @@ pub(super) async fn project_agent_events<T>(
     flush_pending_snapshot(
         state,
         session_id,
-        report_json,
+        &mut report,
         &mut pending_snapshot_flush,
         &mut record_integrity_lost,
+    )
+    .await;
+    super::steering::announce(
+        corrections.as_deref(),
+        session_id,
+        prepared_turn_id,
+        &mut announced,
     )
     .await;
     // The channel can close before the runtime returns or panics.
@@ -807,18 +849,14 @@ pub(super) async fn project_agent_events<T>(
 async fn flush_pending_snapshot(
     state: &AppState,
     session_id: Uuid,
-    report_json: &serde_json::Value,
+    report: &mut TurnReport,
     pending: &mut Option<(Uuid, &'static str)>,
     record_integrity_lost: &mut Option<String>,
 ) {
     let Some((snapshot_turn_id, record_kind)) = pending.take() else {
         return;
     };
-    if let Err(error) = state
-        .storage
-        .store_snapshot(snapshot_turn_id, &report_json.to_string())
-        .await
-    {
+    if let Err(error) = report.store(state.storage.as_ref(), snapshot_turn_id).await {
         tracing::warn!(%error, "failed to persist provider context snapshot");
         if let Err(audit_error) = record_durability::record_reconstruction_gap(
             state.storage.as_ref(),

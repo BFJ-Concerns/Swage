@@ -1,102 +1,63 @@
 # What a brand-new session is sent
 
-The size of each part of a new session's first request, in tokens as the gateway
-estimates them. `just measure-opening --parts` takes the figures again; write them
-over these, and `git diff` sets the two beside each other.
+The first request for “Hello.” on Linux, estimated by the gateway on
+30 December 2026. Each measurement uses a new data root with no search
+service set up. The provider counts tokens its own way. The orientation
+includes a path and time, so the figures vary slightly between runs.
 
-Taken on 29 December 2026, on Linux, from a data root made for the
-measurement, with no search service set up:
+Run `just measure-opening --parts` for the default. To measure the full
+list add `--settings FILE` with this TOML in the file.
 
-- **Fresh install**: the shipped settings.
-- **Everything on**: every shipped skill switched on (`--switch-on email`)
-  and `[tools]` with `allow = ["*"]` and `deny = []` (`--settings`). It is told
-  of the same tools as a fresh install, because the tools the wildcard leaves
-  out are given to an agent only by name.
+```toml
+[experimentation.locations."context.tool_offer"]
+enabled = true
+forced_variant = "in-full"
+```
 
-The seven tools that come with the `workflow-authoring` skill (`workflow`,
-`workflow_hold`, `workflow_list`, `workflow_question`, `workflow_run_account`,
-`workflow_save` and `run_event_post`) are left out where that skill is switched
-off.
+For the last two columns, use `--switch-on email --settings FILE` with
+`[tools]`, `allow = ["*", "workflow", "workflow_question"]` and
+`deny = []` on separate lines. This switches on every shipped skill and
+adds two grants that extend the workflow tools. With the wildcard alone
+and email on, the default request costs 9,178 tokens.
 
-A provider counts its own way, so what it charges for differs from these. The
-orientation gives the path of the data root, so its size moves by a few tokens from
-one measurement to the next. The whole is a few tokens under the sum of its parts,
-which each count the start of a request.
+| Part | Full list | Default | Full list with everything on | Default with everything on |
+|---|---:|---:|---:|---:|
+| orientation | 1,299 | 2,174 | 1,367 | 2,193 |
+| working norms | 202 | 202 | 202 | 202 |
+| memory index | 450 | 450 | 450 | 450 |
+| prompts | 0 | 0 | 0 | 0 |
+| active skills | 0 | 0 | 0 | 0 |
+| history | 36 | 36 | 36 | 36 |
+| tool definitions | 42,973 | 6,313 | 43,989 | 6,313 |
+| **everything** | **44,951** | **9,166** | **46,035** | **9,185** |
 
-| Part | What it holds | Fresh install | Everything on |
-|---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,282 | 1,355 |
-| working_norms | how to work | 202 | 202 |
-| memory | the index of what is remembered, empty here | 450 | 450 |
-| prompts | instructions and guidance files, none here | 0 | 0 |
-| skills | skills in use, none here | 0 | 0 |
-| history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 62 tools, each below | 43,071 | 43,071 |
-| **everything** | | 45,032 | 45,105 |
+The total counts the start of a request once. Each part counts it too.
+In the full list, the four workflow definitions together cost 3,194 tokens
+by default and 4,210 with both named grants. Switching off Workflow Authoring
+leaves the tools available.
 
-## The tools
+## Tool definitions in the default request
+
+The full list carries 53 definitions. The default carries nine of those
+and three for finding, reading up on and calling the rest. The orientation
+includes the short list. Search still covers entries that do not fit.
 
 | Tool | Tokens |
 |---|---:|
-| `schedule` | 3,518 |
-| `security_settings` | 2,406 |
-| `model_provider` | 2,257 |
-| `conversation` | 1,752 |
-| `topic` | 1,453 |
-| `agent_definition` | 1,375 |
-| `surface` | 1,250 |
-| `plugin_package` | 1,155 |
-| `pending_question` | 1,154 |
-| `secret` | 1,074 |
-| `shell` | 1,046 |
-| `login` | 1,022 |
-| `settings` | 996 |
-| `workflow_question` | 974 |
-| `task_definition` | 891 |
-| `turn_graph` | 879 |
-| `conversation_turn` | 851 |
+| `shell` | 1,143 |
+| `file_edit` | 900 |
 | `delegate` | 849 |
-| `file_edit` | 833 |
-| `administrator_command` | 812 |
-| `workflow` | 790 |
-| `workflow_save` | 744 |
-| `workflow_run_status` | 743 |
-| `browser_act` | 739 |
-| `plugin_settings` | 735 |
-| `surface_write` | 734 |
-| `workflow_run` | 627 |
-| `remembered_answer` | 625 |
-| `python_execute` | 611 |
-| `channel` | 579 |
-| `recovery_export` | 579 |
-| `skill` | 578 |
-| `browser_hand_over` | 545 |
-| `session_effort` | 520 |
-| `url_fetch` | 476 |
-| `model_list` | 435 |
+| `knowledge_search` | 659 |
+| `file_write` | 468 |
+| `url_fetch` | 459 |
+| `file_read` | 448 |
 | `memory_save` | 405 |
-| `file_write` | 401 |
-| `file_read` | 400 |
-| `surface_library` | 384 |
-| `browser_navigate` | 383 |
-| `knowledge_record` | 369 |
-| `memory_edit` | 355 |
-| `tool_result_read` | 319 |
-| `run_event_post` | 297 |
-| `wake_me_later` | 282 |
-| `docs_read` | 255 |
-| `material_read` | 227 |
-| `skill_activate` | 222 |
-| `knowledge_search` | 220 |
-| `workflow_hold` | 220 |
-| `surface_read` | 219 |
-| `memory_read` | 211 |
-| `memory_delete` | 165 |
-| `workflow_run_account` | 161 |
-| `knowledge_curate` | 158 |
-| `knowledge_curate_orientation` | 156 |
-| `workflow_list` | 153 |
-| `knowledge_cite` | 144 |
-| `session_values` | 127 |
-| `knowledge_orient` | 123 |
-| `browser_snapshot` | 108 |
+| `skill_activate` | 378 |
+| `tool_search` | 217 |
+| `tool_help` | 204 |
+| `tool_call` | 183 |
+
+## Starting-agent choice with the full list
+
+With the single starting-agent choice, `agent_definition` costs 1,821
+tokens and `topic` costs 1,267 in both full-list configurations.

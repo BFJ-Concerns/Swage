@@ -51,6 +51,10 @@ pub enum AgentEvent {
         success: bool,
     },
 
+    /// A hosted program settled one or more inputs while its round is
+    /// still running. The queue and conversation can be refreshed now.
+    RequestInputsSettled,
+
     /// The recorded state of an actual provider stream attempt.
     ProviderAttempt {
         turn_id: Uuid,
@@ -71,6 +75,8 @@ pub enum AgentEvent {
     ProviderRequestPrepared {
         turn_id: Uuid,
         round: usize,
+        /// When the request was made, whenever a consumer comes to record it.
+        at: chrono::DateTime<chrono::Utc>,
         request: serde_json::Value,
     },
 
@@ -82,6 +88,8 @@ pub enum AgentEvent {
     ProviderRoundSettled {
         turn_id: Uuid,
         round: usize,
+        /// When the round ended, whenever a consumer comes to record it.
+        at: chrono::DateTime<chrono::Utc>,
         outcome: ProviderRoundOutcome,
     },
 
@@ -110,6 +118,9 @@ pub enum AgentEvent {
         name: Option<String>,
         arguments: String,
     },
+
+    /// Connect the proposal to the call that will start or be refused.
+    ToolPrepared { index: u32, call_id: String },
 
     /// A tool call has started; consumers can show a "running…" indicator.
     ToolStart {
@@ -265,6 +276,22 @@ pub enum AgentEvent {
     /// A constitutive turn record could not be written. The coordinator owns
     /// the Failed transition after the agent has settled.
     RecordIntegrityLost { turn_id: Uuid, reason: String },
+}
+
+impl AgentEvent {
+    /// Whether this records part of what a turn's model was sent or what
+    /// came back of it.
+    pub fn is_of_a_request(&self) -> bool {
+        matches!(
+            self,
+            Self::CompactionApplied { .. }
+                | Self::ProviderAttempt { .. }
+                | Self::RuntimeModelServed { .. }
+                | Self::ProviderRequestPrepared { .. }
+                | Self::ProviderResponseCaptured { .. }
+                | Self::ProviderReasoningCaptured { .. }
+        )
+    }
 }
 
 /// How one provider request round ended.

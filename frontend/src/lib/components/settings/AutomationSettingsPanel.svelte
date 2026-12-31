@@ -8,10 +8,11 @@
 <script lang="ts">
   import { BundleRules, bundleToolNames } from "../../bundle-rules";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
+  import CompactionSettings from "./CompactionSettings.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import ToolBundles from "./ToolBundles.svelte";
   import ChoiceList from "../choices/ChoiceList.svelte";
-  import { choicesOf, type SettingsChoice, type SettingsChoicesResponse } from "../../settings-choices";
+  import { toolRuleChoices, type SettingsChoice, type SettingsChoicesResponse } from "../../settings-choices";
   import { trustServiceAddress } from "../../api/settings";
   import { searchProviders } from "../../runtime-settings";
   import { settingsLabels } from "../../protocol/settings-labels";
@@ -44,7 +45,7 @@
     { timer: settings.hitl.site, name: "an unfamiliar site" },
     { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
   ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
-  const tools = $derived(choicesOf(choices, "tool"));
+  const tools = $derived(toolRuleChoices(choices) ?? []);
   // A plugin that cannot serve still owns its name in existing rules.
   // Keep these names out of the picker while protecting both ends of a rename.
   const toolNames = $derived(bundleToolNames(choices));
@@ -169,6 +170,7 @@
 
 <section class="settings-group">
   <h2>What a turn is given</h2>
+  <CompactionSettings bind:settings problem={refusals["context.compaction_threshold"]} />
   <RuntimeSettingsFields panel="automation" sections={["context", "attachments"]} bind:settings {refusals} {choices} />
 </section>
 

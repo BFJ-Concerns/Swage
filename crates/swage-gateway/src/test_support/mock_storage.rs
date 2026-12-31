@@ -8,7 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use swage_core::{Role, StorageError};
 use swage_protocol::client::question::RememberedAnswer;
+use swage_protocol::client::workflow::{
+    WorkflowRunEventSource,
+    board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
+};
 use swage_protocol::hosting::SecretProblem;
+use swage_storage::ConversationStretch;
+use swage_storage::branch_copy::WrittenStretch;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
@@ -27,6 +33,7 @@ use swage_storage::store::{
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnOpeningStore,
     TurnStore, WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
+use swage_storage::{BoardPublication, BoardResult, NewBoardPost};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -87,6 +94,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        started_at: chrono::DateTime<chrono::Utc>,
         outcome: serde_json::Value,
     ) -> Result<swage_storage::ProviderRoundRecord, swage_core::StorageError> {
         if self.fail_provider_round_writes.load(Ordering::SeqCst) {
@@ -106,7 +114,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             id: Uuid::new_v4(),
             turn_id,
             round,
-            started_at: chrono::Utc::now(),
+            started_at,
             completed_at: None,
             outcome,
         };
@@ -118,6 +126,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        completed_at: chrono::DateTime<chrono::Utc>,
         outcome: serde_json::Value,
     ) -> Result<(), swage_core::StorageError> {
         if self.fail_provider_round_writes.load(Ordering::SeqCst) {
@@ -131,7 +140,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             .iter_mut()
             .find(|record| record.turn_id == turn_id && record.round == round)
         {
-            record.completed_at = Some(chrono::Utc::now());
+            record.completed_at = Some(completed_at);
             record.outcome = outcome;
         }
         Ok(())
@@ -243,6 +252,58 @@ impl swage_storage::ProviderRoundStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::WorkflowStore for MockStorage {
+    async fn open_workflow_board(
+        &self,
+        _: Uuid,
+        _: BoardDirectory,
+    ) -> Result<Option<swage_storage::WorkflowJournalRecord>, StorageError> {
+        Ok(None)
+    }
+
+    async fn workflow_board_inputs(
+        &self,
+        _: &[Uuid],
+    ) -> Result<HashMap<Uuid, HashSet<u64>>, StorageError> {
+        Ok(HashMap::new())
+    }
+
+    async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
+        Ok(None)
+    }
+
+    async fn board_worker(&self, _: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+        Ok(None)
+    }
+    async fn board_snapshot(&self, _: Uuid) -> Result<WorkflowBoard, StorageError> {
+        unimplemented!()
+    }
+
+    async fn board_prefixes(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> Result<std::collections::HashMap<Uuid, swage_storage::BoardPrefix>, StorageError> {
+        unimplemented!()
+    }
+
+    async fn send_board_post(
+        &self,
+        _: NewBoardPost,
+        _: Vec<String>,
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
+        unimplemented!()
+    }
+
+    async fn set_board_following(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: BoardFollowRequest,
+        _: WorkflowRunEventSource,
+    ) -> Result<BoardResult<WorkflowBoard>, StorageError> {
+        unimplemented!()
+    }
+
     async fn list_unacknowledged_workflow_runs(
         &self,
         _: Uuid,
@@ -322,7 +383,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
         Ok(Vec::new())
     }
-    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         Ok(None)
     }
     async fn open_workflow_questions(
@@ -446,6 +510,7 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn post_external_workflow_run_event(
         &self,
         _: swage_storage::NewWorkflowRunEvent,
+        _: Option<u64>,
     ) -> Result<Option<(swage_storage::WorkflowRunEventRecord, bool)>, StorageError> {
         unimplemented!()
     }
@@ -656,6 +721,7 @@ pub(crate) struct InMemoryDb {
     /// order the turn lists them; a branch cut reads it.
     pub(crate) step_failure_notice_recorded_at: HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
+    stretches: HashMap<Uuid, Vec<WrittenStretch>>,
     // Carried by branch copies independently of their context snapshots.
     history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
@@ -679,6 +745,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) login_requests: Vec<swage_storage::LoginRequest>,
     pub(crate) pending_login_answers: HashMap<Uuid, String>,
     pub(crate) login_request_schedules: HashMap<Uuid, Vec<Uuid>>,
+    pub(crate) login_request_schedule_routing:
+        HashMap<Uuid, Vec<swage_storage::ResumedScheduleRouting>>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
@@ -786,6 +854,7 @@ impl InMemoryDb {
         through: chrono::DateTime<chrono::Utc>,
         is_inclusive_anchor_turn: bool,
         is_unsettled: bool,
+        record_ids: &mut HashMap<Uuid, Uuid>,
     ) -> Option<BranchedTurn> {
         let parent = self.turns.get(&turn_id)?.clone();
         let mut written: Vec<&Message> = self
@@ -803,7 +872,14 @@ impl InMemoryDb {
             .rev()
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.content.clone());
-        if !parent.state.is_terminal() && retained_reply.is_none() {
+        let first_summary = self.stretches.get(&parent.thread_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.stretch.turn_id == turn_id)
+        });
+        let has_activity = retained_reply.is_some()
+            || first_summary.is_some_and(|entry| entry.written_at <= through);
+        if !parent.state.is_terminal() && !has_activity {
             return None;
         }
         let reaches_settlement = is_inclusive_anchor_turn
@@ -866,7 +942,7 @@ impl InMemoryDb {
             && (reaches_settlement || beyond.is_empty())
             && !later_activity
             && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
-        let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
+        let keeps_activity = keeps_turn_outcome || has_activity;
         let cut = (!keeps_turn_outcome).then_some(through);
         let within_cut =
             |recorded: &chrono::DateTime<chrono::Utc>| cut.is_none_or(|cut| *recorded <= cut);
@@ -931,7 +1007,7 @@ impl InMemoryDb {
                 },
             );
         }
-        if self.history_compacted.contains(&turn_id) {
+        if self.history_compacted.contains(&turn_id) && first_summary.is_none() {
             self.history_compacted.insert(child_turn_id);
         }
         self.step_failure_notice_recorded_at.insert(
@@ -942,7 +1018,7 @@ impl InMemoryDb {
                 .collect(),
         );
         if keeps_activity {
-            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
+            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut, record_ids);
             self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
         }
         if keeps_turn_outcome {
@@ -964,6 +1040,7 @@ impl InMemoryDb {
         turn_id: Uuid,
         child_turn_id: Uuid,
         cut: Option<chrono::DateTime<chrono::Utc>>,
+        record_ids: &mut HashMap<Uuid, Uuid>,
     ) {
         let calls: Vec<ToolCallRecord> = self
             .tool_calls
@@ -977,6 +1054,7 @@ impl InMemoryDb {
             let keeps_result =
                 cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
             let id = Uuid::new_v4();
+            record_ids.insert(call.id, id);
             let copy = if keeps_result {
                 ToolCallRecord {
                     id,
@@ -1230,6 +1308,10 @@ impl MockStorage {
 
     pub(crate) fn fail_snapshot_writes(&self) {
         self.fail_snapshot_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn allow_snapshot_writes(&self) {
+        self.fail_snapshot_writes.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn snapshot_write_count(&self) -> usize {
@@ -1707,7 +1789,11 @@ impl SessionStore for MockStorage {
     }
 
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
-        Ok(self.db.lock().await.sessions.remove(&id).is_some())
+        let mut db = self.db.lock().await;
+        let db = &mut *db;
+        db.stretches
+            .retain(|thread, _| db.threads.get(thread).is_none_or(|t| t.session_id != id));
+        Ok(db.sessions.remove(&id).is_some())
     }
 
     async fn update_activity(&self, id: Uuid) -> Result<(), StorageError> {
@@ -2124,6 +2210,16 @@ impl ChannelLinkStore for MockStorage {
         unimplemented!()
     }
 
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: NewChannelLink,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        unimplemented!()
+    }
+
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError> {
         let now = chrono::Utc::now();
         let key = (
@@ -2213,6 +2309,11 @@ impl ChannelLinkStore for MockStorage {
 impl InMemoryDb {
     fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
         let terminal = run.state.is_terminal();
+        let (fallback_instructions, fallback_routing) = self
+            .schedules
+            .get(&run.schedule_id)
+            .map(|s| (Some(s.message.clone()), Some(s.delivery_routing.clone())))
+            .unwrap_or((None, None));
         let created = ScheduleRun {
             id: Uuid::new_v4(),
             schedule_id: run.schedule_id,
@@ -2224,6 +2325,10 @@ impl InMemoryDb {
             turn_id: None,
             gate: None,
             script: None,
+            instructions: run.instructions.or(fallback_instructions),
+            delivery_routing: run.delivery_routing.or(fallback_routing),
+            sending_notice: false,
+            delivery_interruption: None,
             output_text: None,
             error_message: run.error_message,
             created_at: chrono::Utc::now(),
@@ -3138,7 +3243,9 @@ impl ThreadStore for MockStorage {
     }
 
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        Ok(self.db.lock().await.threads.remove(&id).is_some())
+        let mut db = self.db.lock().await;
+        db.stretches.remove(&id);
+        Ok(db.threads.remove(&id).is_some())
     }
 
     async fn create_branch_beside(
@@ -3206,6 +3313,7 @@ impl ThreadStore for MockStorage {
             .collect();
         messages_to_copy.sort_by_key(|message| message.position);
         let mut turn_id_map = HashMap::new();
+        let mut record_ids = HashMap::new();
         let mut ending_turn = None;
         for message in &messages_to_copy {
             let Some(turn_id) = message.turn_id else {
@@ -3221,6 +3329,7 @@ impl ThreadStore for MockStorage {
                 through,
                 !before && anchor_turn == Some(turn_id),
                 unsettled_turn == Some(turn_id),
+                &mut record_ids,
             ) {
                 if child_turn.carries_ending {
                     ending_turn = Some(turn_id);
@@ -3244,6 +3353,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             let id = Uuid::new_v4();
+            record_ids.insert(message.id, id);
             let source = db.branch_input_sources.get(&message.id).copied().or_else(|| {
                 db.turn_input_accounts.iter().find_map(|(_, account)| {
                     (account.message_id == message.id
@@ -3263,6 +3373,23 @@ impl ThreadStore for MockStorage {
                     .and_then(|turn_id| turn_id_map.get(&turn_id).copied()),
                 ..message
             });
+        }
+        if let Some(entries) = db.stretches.get(&parent_thread_id) {
+            let copies = entries
+                .iter()
+                .cloned()
+                .map_while(|entry| {
+                    let mut copy = entry.into_branch(
+                        branch.child_thread_id,
+                        through,
+                        &turn_id_map,
+                        &record_ids,
+                    )?;
+                    copy.stretch.mask(&self.secret_values);
+                    Some(copy)
+                })
+                .collect();
+            db.stretches.insert(branch.child_thread_id, copies);
         }
         db.thread_branches.push(branch.clone());
         Ok(branch)
@@ -3923,6 +4050,100 @@ impl TurnStore for MockStorage {
 
 #[async_trait]
 impl ContextSnapshotStore for MockStorage {
+    async fn conversation_stretches(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .stretches
+            .get(&thread_id)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let mut stretch = entry.stretch.clone();
+                stretch.mask(&self.secret_values);
+                stretch
+            })
+            .collect())
+    }
+
+    async fn save_stretch(&self, mut stretch: ConversationStretch) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if db
+            .turns
+            .get(&stretch.turn_id)
+            .is_none_or(|t| t.thread_id != stretch.thread_id)
+        {
+            return Err(StorageError::NotFound {
+                entity: "Turn".into(),
+                id: stretch.turn_id.to_string(),
+            });
+        }
+        let mut covered = HashSet::new();
+        for &id in &stretch.covered {
+            let message = db
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.thread_id == stretch.thread_id);
+            let call = db.tool_calls.iter().any(|c| {
+                c.id == id
+                    && c.parent_call_id.is_none()
+                    && db
+                        .turns
+                        .get(&c.turn_id)
+                        .is_some_and(|t| t.thread_id == stretch.thread_id)
+            });
+            if !(message || call) || !covered.insert(id) {
+                return Err(StorageError::ConstraintViolation(
+                    "Invalid summary coverage".into(),
+                ));
+            }
+        }
+        let entries = db.stretches.entry(stretch.thread_id).or_default();
+        if stretch.sequence != entries.len() + 1
+            || stretch.covered.is_empty()
+            || stretch.summary.trim().is_empty()
+            || stretch
+                .account
+                .as_ref()
+                .is_some_and(|a| stretch.sequence == 1 || a.trim().is_empty())
+            || entries
+                .iter()
+                .any(|e| e.stretch.covered.iter().any(|id| covered.contains(id)))
+        {
+            return Err(StorageError::ConstraintViolation(
+                "Invalid conversation stretch".into(),
+            ));
+        }
+        stretch.mask(&self.secret_values);
+        entries.push(WrittenStretch::new(stretch));
+        Ok(())
+    }
+
+    async fn save_stretch_account(
+        &self,
+        thread_id: Uuid,
+        sequence: usize,
+        mut account: String,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let entry = db
+            .stretches
+            .get_mut(&thread_id)
+            .and_then(|entries| entries.get_mut(sequence.checked_sub(1)?))
+            .filter(|entry| {
+                sequence > 1 && entry.stretch.account.is_none() && !account.trim().is_empty()
+            })
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation("No summary is awaiting that account".into())
+            })?;
+        self.secret_values.mask(&mut account);
+        entry.stretch.account = Some(account);
+        entry.account_written_at = Some(chrono::Utc::now());
+        Ok(())
+    }
+
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_snapshot_writes.load(Ordering::SeqCst) {
@@ -4081,7 +4302,13 @@ impl MessageStore for MockStorage {
         }
         let prior_compacted_turns = prior_turns
             .iter()
-            .filter(|id| db.turns.contains_key(*id) && db.history_compacted.contains(*id))
+            .filter(|id| {
+                db.turns.contains_key(*id)
+                    && (db.history_compacted.contains(*id)
+                        || db.stretches.get(&thread_id).is_some_and(|entries| {
+                            entries.iter().any(|e| e.stretch.turn_id == **id)
+                        }))
+            })
             .count() as u32;
         Ok(swage_protocol::plugin::ConversationPosition {
             prior_assistant_replies,
@@ -5117,6 +5344,29 @@ impl ApprovalStore for MockStorage {
         Ok(())
     }
 
+    async fn use_answer_for_resumption(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        _turn_id: Uuid,
+    ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(answer) = db.approvals.get_mut(&id) else {
+            return Ok(None);
+        };
+        if answer.state != ApprovalState::Approved
+            || answer.used_at.is_some()
+            || answer.owner != swage_protocol::client::question::QuestionOwner::Session(session_id)
+        {
+            return Ok(None);
+        }
+        let resource = answer.resumed_resource();
+        if resource.is_some() {
+            answer.used_at = Some(chrono::Utc::now());
+        }
+        Ok(resource)
+    }
+
     async fn use_answer_for_change(
         &self,
         sessions: Vec<Uuid>,
@@ -5323,6 +5573,42 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
+    async fn pending_chat_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::store::PendingChatTurn>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn discarded_chat_inputs(
+        &self,
+    ) -> Result<Vec<swage_storage::store::DiscardedChatInput>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn prepare_chat_deliveries(
+        &self,
+        _: swage_storage::store::ReplySource,
+        _: &[swage_storage::store::ChatDelivery],
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn pending_chat_deliveries(
+        &self,
+    ) -> Result<Vec<swage_storage::store::ChatDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    async fn reset_chat_delivery(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn settle_chat_delivery(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: Option<String>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
     async fn begin_schedule_deliveries(
         &self,
         _: swage_storage::NewScheduleDeliveries,
@@ -5432,9 +5718,55 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     presented_at: None,
                     sent_at: message.sent_at,
                     external_message_id: message.external_message_id,
+                    reply_to_message_id: message.reply_to_message_id,
                 });
         }
         Ok(count)
+    }
+
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<swage_storage::NewChannelInboundMessage>,
+        _link_commands: Vec<swage_storage::NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError> {
+        let count = self
+            .ingest_channel_inbound(messages, cursor_integration, cursor_account, cursor)
+            .await?;
+        Ok((count, 0))
+    }
+
+    async fn list_pending_link_commands(
+        &self,
+        _integration: &str,
+    ) -> Result<Vec<swage_storage::PendingChannelLinkCommand>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_pending_link_command_invalid(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn begin_pending_link_reply(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn reset_pending_link_reply(&self, _: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn finish_pending_link_command(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
     }
 
     async fn get_channel_cursor(
@@ -6183,10 +6515,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         };
         let thread_id = first.thread_id;
         let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
-        let group_len = queued
-            .iter()
-            .take_while(|item| item.shares_turn_with(first))
-            .count();
+        let group_len = swage_storage::QueuedTurnInput::group_len(&queued);
         queued.truncate(group_len);
         let user_input = queued
             .iter()
@@ -6794,6 +7123,7 @@ impl swage_storage::store::SecretStore for MockStorage {
                 old.id != previous || old.state != swage_storage::LoginRequestState::Waiting
             });
             db.login_request_schedules.remove(&previous);
+            db.login_request_schedule_routing.remove(&previous);
         }
         let mut request = request;
         let put_right = db.login_requests.iter().position(|waiting| {
@@ -6806,9 +7136,11 @@ impl swage_storage::store::SecretStore for MockStorage {
         if let Some(at) = put_right {
             let earlier = db.login_requests.remove(at);
             db.login_request_schedules.remove(&earlier.id);
+            db.login_request_schedule_routing.remove(&earlier.id);
             request.username = request.username.or(earlier.username);
         }
         let schedule_ids = request.schedule_ids;
+        let schedule_routing = request.schedule_routing;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
             session_id: request.session_id,
@@ -6833,9 +7165,13 @@ impl swage_storage::store::SecretStore for MockStorage {
             waiting.turn_id = request.turn_id;
             let waiting = waiting.clone();
             db.login_request_schedules.insert(waiting.id, schedule_ids);
+            db.login_request_schedule_routing
+                .insert(waiting.id, schedule_routing);
             return Ok((waiting, false));
         }
         db.login_request_schedules.insert(request.id, schedule_ids);
+        db.login_request_schedule_routing
+            .insert(request.id, schedule_routing);
         db.login_requests.push(request.clone());
         Ok((request, true))
     }
@@ -6861,6 +7197,19 @@ impl swage_storage::store::SecretStore for MockStorage {
             .get(&id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<swage_storage::ResumedScheduleRouting>>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .login_request_schedule_routing
+            .get(&id)
+            .cloned())
     }
 
     async fn waiting_login_requests(

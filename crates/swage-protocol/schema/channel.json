@@ -407,12 +407,28 @@
           "format": "uuid",
           "type": "string"
         },
+        "interrupt_turn_id": {
+          "description": "This message goes first after stopping the named turn.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "$ref": "#/$defs/MessageOrigin"
         },
         "queued_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "steer_turn_id": {
+          "description": "The turn this input should reach if it makes another request.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "thread_id": {
           "format": "uuid",

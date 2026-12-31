@@ -24,6 +24,9 @@ use crate::tool_executor::GatewayToolContext;
 
 /// The tool of the resource of kind `kind`.
 pub(super) fn resource_tool(kind: &str) -> Arc<dyn Tool> {
+    if kind == "surface" {
+        return super::legacy_surface();
+    }
     resource_tools()
         .into_iter()
         .find(|tool| tool.name() == kind)
@@ -793,6 +796,59 @@ async fn an_agent_cannot_clear_the_program_or_folder_of_a_provider() {
     change(json!({"plain": {"command": null}}))
         .await
         .expect("a change that takes nothing away");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_and_their_agent_share_the_saved_default_for_sending_during_work() {
+    use crate::settings::{load_settings, save_settings, saved_document};
+    use swage_protocol::client::runtime_settings::BusySend;
+
+    let (state, session_id, home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let page = load_settings(&state).await.unwrap();
+    assert_eq!(page.runtime.busy_send, BusySend::Steer);
+    let mut events = state.broadcast.subscribe();
+    let answer = tool
+        .execute(
+            json!({"operation": "change_settings", "body": {
+                "change": {"busy_send": "queue"}, "expecting": {"busy_send": "steer"}
+            }}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["busy_send"], "queue");
+    assert!(told_to_read_settings_again(&mut events));
+    assert_eq!(changes_by(&state, "settings").await.len(), 1);
+
+    // A page that predates this setting does not choose again on save.
+    let mut old = json!(saved_document(&page));
+    old.as_object_mut().unwrap().remove("busy_send");
+    let kept = save_settings(&state, serde_json::from_value(old).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(kept.runtime.busy_send, BusySend::Queue);
+    let reloaded = || {
+        swage_config::load_running_config_from(home.path())
+            .unwrap()
+            .runtime
+            .busy_send
+    };
+    assert_eq!(reloaded(), BusySend::Queue);
+
+    let mut edit = json!(saved_document(&kept));
+    edit["runtime_baseline"] = json!({"busy_send": "queue"});
+    edit["busy_send"] = json!("steer");
+    save_settings(&state, serde_json::from_value(edit).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reloaded(), BusySend::Steer);
+    let read = tool
+        .execute(json!({"operation": "get_settings"}), &context)
+        .await
+        .unwrap();
+    assert_eq!(read["busy_send"], "steer");
 }
 
 /// How the person's browsers draw Swage is held by the gateway, so an
@@ -2015,7 +2071,11 @@ pub(super) async fn put_to_the_person(
         Arc::clone(&state.storage) as Arc<dyn Storage>,
         Some(state.clone()),
     );
-    let tools = crate::tool::ToolDispatcher::allow_all([resource_tool(kind)]);
+    let tools = crate::tool::ToolDispatcher::allow_all([if kind == "workflow_question" {
+        Arc::new(crate::tool::workflows::CONTROL)
+    } else {
+        resource_tool(kind)
+    }]);
     let dispatcher = crate::tool::ToolDispatcher::new(
         Arc::clone(tools.registry()),
         swage_tool::permission::PermissionConfig {
@@ -2042,7 +2102,7 @@ pub(super) async fn put_to_the_person(
     let context = context(state, session_id).with_call_admission(Default::default());
     match dispatcher.dispatch(kind, call, &context, "gateway").await {
         Err(ToolError::RequiresApproval { call }) => Ok(dispatcher
-            .approval_note(kind, &call.arguments, &context)
+            .approval_note(&call.name, &call.arguments, &context)
             .await),
         Err(refused) => Err(refused.to_string()),
         Ok(done) => panic!("nobody was asked: {:?}", done.result),
@@ -2114,3 +2174,5 @@ async fn a_wrapper_write_the_agent_cannot_confirm_is_not_reported_as_invalid_arg
     assert!(changes[0].metadata["new_state"].is_null());
     assert!(!changes[0].metadata.to_string().contains(UNFINISHED));
 }
+
+mod agent_choice;

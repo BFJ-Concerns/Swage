@@ -10,8 +10,7 @@
 use chrono::{DateTime, Utc};
 use swage_core::GatewayError;
 use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
-use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
-use swage_protocol::client::resource::ResourceItem;
+use swage_protocol::client::question::{AnswerScope, OnceDuration, QuestionOwner, QuestionSubject};
 use swage_storage::{ApprovalRequest, ApprovalState, ChatDeliveryStatus, ChatQuestionDelivery};
 use uuid::Uuid;
 
@@ -110,7 +109,8 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
     let (Some(session_id), false) = (question.session_id, chats.is_empty()) else {
         return;
     };
-    let text = text_of(state, question).await;
+    let label = code_of(state, question).await;
+    let text = as_text_with_code(question, &label);
     let attribution = DeliveryAttribution {
         turn_id: question.owner.turn_id(),
         ..Default::default()
@@ -150,22 +150,28 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
             );
             continue;
         }
-        let outcome =
-            deliver_question_to_chat(state, session_id, attribution, &chat.home_target(), &text)
-                .await;
+        let outcome = deliver_question_to_chat(
+            state,
+            session_id,
+            attribution,
+            &chat.home_target(),
+            &text,
+            (question.id, &label),
+        )
+        .await;
         match outcome {
             QuestionChatDelivery::Delivered {
-                first_external_message_id,
-                external_message_id,
+                external_message_ids,
             } => {
-                // Keep `started_at` alongside the finish timestamp and first
-                // chunk message ID so a reply sent between multipart chunks
-                // still sees this question as overlapping and cannot silently
-                // land on an earlier question.
+                // Transports with receipts have already committed each part,
+                // including completion, before returning from the send.
+                if !external_message_ids.is_empty() {
+                    continue;
+                }
                 let delivered_at = Utc::now();
                 if let Err(error) = state
                     .storage
-                    .record_chat_delivery_range(
+                    .record_chat_delivery_parts(
                         question.id,
                         chat.integration.as_metadata_value(),
                         &chat.account,
@@ -173,8 +179,7 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
                         started_at,
                         delivered_at,
                         ChatDeliveryStatus::Delivered,
-                        first_external_message_id,
-                        external_message_id,
+                        external_message_ids,
                     )
                     .await
                 {
@@ -262,6 +267,7 @@ fn replies(question: &ApprovalRequest, suffix: &str) -> String {
     }
 }
 
+#[cfg(test)]
 /// The question as a chat shows it, with its stored short speakable code.
 async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
     let label = code_of(state, question).await;
@@ -271,12 +277,7 @@ async fn text_of(state: &AppState, question: &ApprovalRequest) -> String {
 /// The question as a chat shows it, with the words that answer it.
 pub(crate) fn as_text_with_code(question: &ApprovalRequest, label: &str) -> String {
     let mut text = format!("#{label} {}\n\n{}", question.prompt, replies(question, ""));
-    let needs_length = question.offered.len() > 1
-        || question
-            .offered
-            .first()
-            .is_some_and(|scope| !scope.is_once());
-    if needs_length {
+    if explain_duration(question) {
         text.push_str(&format!(" {}", ways_to_allow(question)));
         if question.offered.len() > 1
             && let Some(more) = allowed_for_longer(&question.subject)
@@ -289,6 +290,14 @@ pub(crate) fn as_text_with_code(question: &ApprovalRequest, label: &str) -> Stri
     text
 }
 
+fn explain_duration(question: &ApprovalRequest) -> bool {
+    match question.offered.as_slice() {
+        [] => false,
+        [AnswerScope::Once] => question.once_duration().is_some(),
+        _ => true,
+    }
+}
+
 /// How far each yes in words reaches, where a question offers these.
 pub(super) fn ways_to_allow(question: &ApprovalRequest) -> String {
     ways_with_code(question, "")
@@ -298,14 +307,19 @@ fn ways_with_code(question: &ApprovalRequest, suffix: &str) -> String {
     let [plain, others @ ..] = question.offered.as_slice() else {
         return String::new();
     };
-    let mut how = format!(
-        "“Allow” is {}.",
-        lasts(*plain, &question.subject, question.owner)
-    );
+    let duration = question.once_duration();
+    let mut how = format!("“Allow” is {}.", lasts(*plain, duration));
     if !others.is_empty() {
         let others: Vec<_> = others
             .iter()
-            .map(|scope| format!("“allow {}”", said_for(*scope)))
+            .map(|scope| {
+                let words = format!("“allow {}”", said_for(*scope));
+                if scope.is_once() && duration.is_some() {
+                    format!("{words} ({})", lasts(*scope, duration))
+                } else {
+                    words
+                }
+            })
             .collect();
         how.push_str(&format!(" You can also say {}.", others.join(", ")));
     }
@@ -378,25 +392,13 @@ pub(super) fn said_for(scope: AnswerScope) -> &'static str {
     }
 }
 
-/// How far a yes to `subject` reaches, told to the person. For this once can
-/// be more than one act: a login is given to the whole command, and a place
-/// is open for as long as the agent works in it (or for the duration of a
-/// plugin button's action).
-fn lasts(scope: AnswerScope, subject: &QuestionSubject, owner: QuestionOwner) -> &'static str {
-    let once = scope.is_once().then(|| subject.resource()).flatten();
-    match once.map(|resource| resource.item) {
-        Some(ResourceItem::Login { .. }) => "for this command",
-        Some(
-            ResourceItem::Folder { .. }
-            | ResourceItem::Site { .. }
-            | ResourceItem::LocalService { .. },
-        ) => {
-            if matches!(owner, QuestionOwner::ReplyAction(_)) {
-                "for this action"
-            } else {
-                "until the agent has finished this turn"
-            }
-        }
+/// The duration shown both with the question and when confirming a yes.
+fn lasts(scope: AnswerScope, duration: Option<OnceDuration>) -> &'static str {
+    match (scope, duration) {
+        (AnswerScope::Once, Some(OnceDuration::Command)) => "for this command",
+        (AnswerScope::Once, Some(OnceDuration::Action)) => "for this action",
+        (AnswerScope::Once, Some(OnceDuration::Turn)) => "until the agent has finished this turn",
+        (AnswerScope::Once, Some(OnceDuration::ResumedTurn)) => "for the turn your answer starts",
         _ => reaches(scope),
     }
 }
@@ -447,28 +449,20 @@ impl Reply {
             Self::Notice(text) => Ok(text),
             Self::Answer(reply) => match reply
                 .answer
-                .give_discarding(state, discard_inbox_id)
+                .give_discarding(
+                    state,
+                    Some(swage_storage::model::ChatAnswerSource {
+                        chat: swage_storage::PendingChannelOrigin {
+                            integration: reply.chat.integration.as_metadata_value().to_owned(),
+                            account: reply.chat.account,
+                            conversation: reply.chat.conversation,
+                        },
+                        inbox_id: discard_inbox_id,
+                    }),
+                )
                 .await?
             {
-                Ok(answered) => {
-                    if let Err(error) = state
-                        .storage
-                        .mark_chat_delivery_answered(
-                            answered.question.id,
-                            reply.chat.integration.as_metadata_value(),
-                            &reply.chat.account,
-                            &reply.chat.conversation,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            approval_id = %answered.question.id,
-                            %error,
-                            "could not mark chat delivery answered"
-                        );
-                    }
-                    Ok(taken(&answered))
-                }
+                Ok(answered) => Ok(taken(&answered)),
                 Err(told) => Ok(told),
             },
         }
@@ -567,24 +561,14 @@ fn which(choices: &[(ApprovalRequest, String)], said: Said, full: bool) -> Reply
                 "Reply “allow {} #{reference}” or “don’t allow #{reference}”.",
                 said_for(scope)
             );
-            let needs_length = question.offered.len() > 1
-                || question
-                    .offered
-                    .first()
-                    .is_some_and(|scope| !scope.is_once());
-            if needs_length {
+            if explain_duration(question) {
                 line.push(' ');
                 line.push_str(&ways_with_code(question, &format!(" #{reference}")));
             }
             line
         } else {
             let mut line = replies(question, &format!(" #{reference}"));
-            let needs_length = question.offered.len() > 1
-                || question
-                    .offered
-                    .first()
-                    .is_some_and(|scope| !scope.is_once());
-            if needs_length {
+            if explain_duration(question) {
                 line.push(' ');
                 line.push_str(&ways_with_code(question, &format!(" #{reference}")));
             }
@@ -607,10 +591,10 @@ fn wrong_words(question: &ApprovalRequest, reference: &str) -> String {
 }
 
 fn delivery_order(a: &ChatQuestionDelivery, b: &ChatQuestionDelivery) -> std::cmp::Ordering {
-    if let (Some(a_id), Some(b_id)) = (a.external_message_id, b.external_message_id)
+    if let (Some(a_id), Some(b_id)) = (a.external_message_ids.last(), b.external_message_ids.last())
         && a_id != b_id
     {
-        return a_id.cmp(&b_id);
+        return a_id.cmp(b_id);
     }
     (a.sent_at, a.started_at, a.question.created_at).cmp(&(
         b.sent_at,
@@ -647,9 +631,10 @@ fn reply_after_complete_delivery(
     if delivery.status != ChatDeliveryStatus::Delivered {
         return false;
     }
-    if let (Some(delivery_msg_id), Some(inbound_msg_id)) =
-        (delivery.external_message_id, external_message_id)
-    {
+    if let (Some(delivery_msg_id), Some(inbound_msg_id)) = (
+        delivery.external_message_ids.last().copied(),
+        external_message_id,
+    ) {
         return inbound_msg_id > delivery_msg_id;
     }
     match sent_at {
@@ -686,13 +671,11 @@ fn reply_may_have_seen_delivery(
     // Confirmed delivery whose final chunk had not finished yet when the reply
     // was sent: check whether the reply came after the first chunk (message ID
     // order) or after sending started (timestamp order).
-    if let (Some(first_id), Some(inbound_id)) =
-        (delivery.first_external_message_id, external_message_id)
-    {
+    if let (Some(first_id), Some(inbound_id)) = (
+        delivery.external_message_ids.first().copied(),
+        external_message_id,
+    ) {
         return inbound_id > first_id;
-    }
-    if external_message_id.is_some() && delivery.external_message_id.is_some() {
-        return false;
     }
     match sent_at {
         Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.started_at.timestamp(),
@@ -708,8 +691,8 @@ fn reply_between_multipart_chunks(
 ) -> bool {
     matches!(
         (
-            delivery.first_external_message_id,
-            delivery.external_message_id,
+            delivery.external_message_ids.first().copied(),
+            delivery.external_message_ids.last().copied(),
             external_message_id,
         ),
         (Some(first_id), Some(last_id), Some(inbound_id))
@@ -717,10 +700,6 @@ fn reply_between_multipart_chunks(
     )
 }
 
-/// Only a code at the end of an otherwise complete answer names a question.
-/// A code that has gone away never becomes an answer to the one left.
-/// Only questions completely delivered to `chat` before this message was sent,
-/// and still meant for `chat`, can be answered by this message.
 #[cfg(test)]
 pub(crate) async fn answer(
     state: &AppState,
@@ -729,9 +708,22 @@ pub(crate) async fn answer(
     message: &str,
     received_at: DateTime<Utc>,
 ) -> Result<Option<Reply>, GatewayError> {
-    answer_with_origin_meta(state, chat, session_id, message, received_at, None, None).await
+    answer_with_origin_meta(
+        state,
+        chat,
+        session_id,
+        message,
+        received_at,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
+/// Only questions completely delivered before the message and still meant
+/// for this chat can take an answer. Every reference must name the same
+/// question, whether given by replying to its message or typing its code.
 pub(crate) async fn answer_with_origin_meta(
     state: &AppState,
     chat: &ChannelOrigin,
@@ -740,6 +732,7 @@ pub(crate) async fn answer_with_origin_meta(
     received_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
     external_message_id: Option<i64>,
+    reply_to_message_id: Option<i64>,
 ) -> Result<Option<Reply>, GatewayError> {
     let (words, reference) = parse_reference(message);
     let Some(said) = in_words::read(words) else {
@@ -754,6 +747,17 @@ pub(crate) async fn answer_with_origin_meta(
             &chat.conversation,
         )
         .await?;
+    // A reply to an ordinary message belongs to the agent, whatever
+    // words it uses. Check the actual message before filtering for timing
+    // and eligibility: a question that no longer fits is still a question.
+    if let Some(id) = reply_to_message_id
+        && reference.is_none()
+        && !deliveries
+            .iter()
+            .any(|d| d.external_message_ids.contains(&id))
+    {
+        return Ok(None);
+    }
     // Keep every question that had started arriving in this chat before this
     // message was sent, recording both whether it is still meant for this chat
     // and whether it had completely finished arriving before the message.
@@ -763,7 +767,14 @@ pub(crate) async fn answer_with_origin_meta(
     // landing on another question open beside them.
     let mut delivered: Vec<(ChatQuestionDelivery, bool, bool)> = Vec::new();
     for delivery in deliveries {
-        if !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id) {
+        // A native reply names one message in this chat. A typed code
+        // can narrow that choice further, never redirect it.
+        if reply_to_message_id.is_some_and(|id| !delivery.external_message_ids.contains(&id)) {
+            continue;
+        }
+        if reply_to_message_id.is_none()
+            && !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id)
+        {
             continue;
         }
         if delivered
@@ -804,16 +815,24 @@ pub(crate) async fn answer_with_origin_meta(
 
     let effective_time = sent_at.unwrap_or(received_at);
 
-    if let Some(ref_code) = reference {
+    if reference.is_some() || reply_to_message_id.is_some() {
         let matching: Vec<_> = delivered
             .into_iter()
             .filter(|(d, still_for_chat, _)| {
-                *still_for_chat && ref_matches(&ref_code, &d.question, d.chat_code)
+                *still_for_chat
+                    && reference
+                        .as_ref()
+                        .is_none_or(|code| ref_matches(code, &d.question, d.chat_code))
             })
             .map(|(d, _, completely_delivered)| (d, completely_delivered))
             .collect();
         if matching.is_empty() {
-            return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
+            let notice = if reply_to_message_id.is_some() {
+                "Your reply does not match a question in that message. Nothing has changed. Send a new message with the question number."
+            } else {
+                in_words::TOO_LATE
+            };
+            return Ok(Some(Reply::Notice(notice.into())));
         }
         if matching.len() > 1 {
             let pending_matching: Vec<_> = matching
@@ -852,7 +871,7 @@ pub(crate) async fn answer_with_origin_meta(
         };
     }
 
-    // No explicit code: consider every delivered (or in-flight/overlapping)
+    // No explicit reference: consider every delivered (or in-flight/overlapping)
     // question that is still open or closed/withdrawn just before/around this
     // message — including ones no longer meant for this chat after relinking —
     // plus the latest fitting question shown to this chat if it closed
@@ -866,9 +885,11 @@ pub(crate) async fn answer_with_origin_meta(
     };
     let latest_closed_elsewhere: Option<Uuid> = delivered
         .iter()
-        .filter(|(d, _, _)| fits_said(d))
+        // An answer given here clears only its own question. It cannot
+        // hide a previous question that closed elsewhere.
+        .filter(|(d, _, _)| !d.answered_here && fits_said(d))
         .max_by(|(a, _, _), (b, _, _)| delivery_order(a, b))
-        .filter(|(d, _, _)| d.question.state != ApprovalState::Pending && !d.answered_here)
+        .filter(|(d, _, _)| d.question.state != ApprovalState::Pending)
         .map(|(d, _, _)| d.question.id);
 
     let mut visible: Vec<(ChatQuestionDelivery, bool, bool, String)> = delivered
@@ -1006,11 +1027,7 @@ fn taken(answered: &Answered) -> String {
         };
     }
     let what = if answered.allowed {
-        let lasts = lasts(
-            answered.scope,
-            &answered.question.subject,
-            answered.question.owner,
-        );
+        let lasts = lasts(answered.scope, answered.question.once_duration());
         let mut what = format!("Allowed, {lasts}.");
         if answered.alternative == Some(0)
             && let Some(commands) = in_words::wider_commands(&answered.question)

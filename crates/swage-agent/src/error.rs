@@ -52,7 +52,9 @@ pub enum AgentError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
-    #[error("context exceeds capacity even after compaction")]
+    #[error(
+        "The instructions, tools, current request and remaining work still exceed the model’s window. Choose a model with a larger window or shorten the request."
+    )]
     ContextTooLong,
 
     /// Output schema validation failed after all retry attempts were exhausted.
@@ -358,15 +360,6 @@ mod tests {
     fn display_invalid_config() {
         let err = AgentError::InvalidConfig("model required".into());
         assert_eq!(err.to_string(), "invalid configuration: model required");
-    }
-
-    #[test]
-    fn display_context_too_long() {
-        let err = AgentError::ContextTooLong;
-        assert_eq!(
-            err.to_string(),
-            "context exceeds capacity even after compaction"
-        );
     }
 
     #[test]

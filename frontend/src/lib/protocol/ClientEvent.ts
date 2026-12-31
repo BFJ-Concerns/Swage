@@ -7,6 +7,20 @@ import type { MessageAttachment } from "./MessageAttachment";
  */
 export type ClientEvent = { "type": "send_message",
 /**
+ * Stop only this turn and run this message first, in a turn of its own.
+ * If that turn cannot be stopped, the message is refused.
+ */
+interrupt_turn_id?: string | null,
+/**
+ * Deliver with this turn's next request, or queue if the turn finishes first.
+ * A message addressed to a turn cannot answer a question.
+ */
+steer_turn_id?: string | null,
+/**
+ * Hold for the next turn even if the words could answer a question.
+ */
+queue_only?: boolean,
+/**
  * Correlates a queued acknowledgement with this client's send.
  */
 client_id?: string | null,

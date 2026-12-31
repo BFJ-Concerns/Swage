@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Value, json};
 use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
-use swage_config::{ResolvedConfig, model::ExperimentationConfig};
+use swage_config::ResolvedConfig;
 use swage_context::{
     element::ContextElement,
     report::AssemblyOutput,
@@ -24,8 +24,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DiagnosisProviders, SessionSummaryInstructions, SuccessionSite, Summariser, diagnosis_models,
-    diagnosis_stage_provider, recent_degradation, succeed_over_threshold, summary_text,
+    DiagnosisProviders, DiagnosisSite, SessionSummaryInstructions, Shadow, ShadowOutcome,
+    Summariser, apply_diagnosis, diagnosis_models, diagnosis_stage_provider, recent_degradation,
+    selected_summary_instructions, summary_text,
 };
 use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
@@ -52,12 +53,8 @@ pub(in crate::turn) struct SuccessionTurn<'a> {
     pub failures: Option<&'a Arc<StepFailurePolicy>>,
 }
 
-/// What the succession site leaves the turn: the assembly it runs on, the
-/// account of what served the step, and, while the captured revision carries
-/// the step, the summariser the agent runtime writes a compaction summary
-/// through, so that a successor still over the threshold is compacted by the
-/// same step, recorded under the same revision. A revision without the step
-/// leaves the runtime its own summary.
+/// Assembly includes any diagnosis. The runtime writes summaries and
+/// joint accounts through the captured step when the revision has one.
 pub(in crate::turn) struct SuccessionOutcome {
     pub output: AssemblyOutput,
     pub account: SuccessionAccount,
@@ -119,137 +116,86 @@ async fn attributed_succession(
     summariser.use_provider(turn.state, &provider);
     summariser.serve_turn(&serving);
     let summariser_name = summariser.served_as();
-    let mut shadows = Vec::new();
-    let mut degradation = None;
-    if let Some(thread_id) = turn.diagnosis_thread {
-        degradation = recent_degradation(turn.state.storage.as_ref(), thread_id).await;
-        shadows = Box::pin(crate::turn::succession_shadows(
-            turn.state,
-            &turn.graph.graph,
-            turn.config,
-            turn.session_id,
-            turn.turn_id,
-            turn.context,
-            Some(turn.topic_id),
-        ))
-        .await;
-        for shadow in &mut shadows {
-            shadow.summariser.use_provider(turn.state, &provider);
-            shadow.summariser.serve_turn(&serving);
-        }
-    }
-    let diagnosis_models = diagnosis_models(turn.config);
-    let mut reader = Arc::clone(&provider);
-    let mut synthesis = Arc::clone(&provider);
-    if degradation.is_some() {
-        let entries = diagnosis_models.as_ref().ok();
-        reader = diagnosis_stage_provider(
-            turn.state,
-            turn.config,
-            entries.and_then(|models| models.reader_entry.as_deref()),
-            &provider,
-        )
-        .await;
-        synthesis = diagnosis_stage_provider(
-            turn.state,
-            turn.config,
-            entries.and_then(|models| models.synthesis_entry.as_deref()),
-            &provider,
-        )
-        .await;
+    let mut shadows = Box::pin(crate::turn::succession_shadows(
+        turn.state,
+        &turn.graph.graph,
+        turn.config,
+        turn.session_id,
+        turn.turn_id,
+        turn.context,
+        Some(turn.topic_id),
+    ))
+    .await;
+    for shadow in &mut shadows {
+        shadow.summariser.use_provider(turn.state, &provider);
+        shadow.summariser.serve_turn(&serving);
     }
     let model_key = Some(turn.config.models.default.as_str()).filter(|key| !key.is_empty());
     let visit = SummaryVisit {
         state: turn.state.clone(),
         graph: Arc::clone(turn.graph),
-        experimentation: turn.config.experimentation.clone(),
         context: turn.context.clone(),
-        topic_id: turn.topic_id,
         session_id: turn.session_id,
-        turn_id: turn.turn_id,
-        provider: Arc::clone(&provider),
-        summariser: summariser.clone(),
+        provider,
+        summariser,
+        shadows,
         fallback: fallback.clone(),
         model_key: model_key.map(str::to_owned),
-        site: SummarySite::Succession,
         failures: turn.failures.cloned(),
         serving,
     };
-    let instructions = SessionSummaryInstructions {
-        state: turn.state,
-        config: &turn.config.experimentation,
-        session_id: turn.session_id,
-        turn_id: turn.turn_id,
-    };
-    let site = SuccessionSite {
-        provider: provider.as_ref(),
-        diagnosis_providers: DiagnosisProviders {
-            reader: reader.as_ref(),
-            synthesis: synthesis.as_ref(),
-        },
-        threshold: &crate::turn::compaction_threshold(turn.config),
-        model: Some(turn.config.default_model_id()).filter(|model| !model.is_empty()),
-        model_key,
-        focus: turn.focus,
-        variables: turn.variables,
-        tokeniser: turn.tokeniser,
-        degradation,
-        diagnosis_models,
-        summariser,
-        graph_visit: Some(&visit),
-        shadows,
-        summary_instructions: &instructions,
-    };
-    let output = Box::pin(succeed_over_threshold(site, elements, output, assembler)).await;
-    if output
-        .as_ref()
-        .map_or(true, |output| !output.report.compaction_applied.is_empty())
+    let output = if let Some(thread_id) = turn.diagnosis_thread
+        && turn.config.runtime.context.diagnose_failures
+        && let Some(degradation) = recent_degradation(turn.state.storage.as_ref(), thread_id).await
     {
-        visit.compacting(false).await;
-    }
-    let output = output?;
-    let served = crate::turn::succession_ran(&output.report.compaction_applied)
-        .then(|| summariser_name.clone());
-    let summary_failed = output.report.compaction_applied.iter().any(|record| {
-        record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
-            && record.failure_reason.is_some()
-            && record
-                .calls
-                .iter()
-                .any(|call| call.stage == swage_protocol::client::context::SuccessionStage::Summary)
-    });
+        let diagnosis_models = diagnosis_models(turn.config);
+        let entries = diagnosis_models.as_ref().ok();
+        let reader = diagnosis_stage_provider(
+            turn.state,
+            turn.config,
+            entries.and_then(|models| models.reader_entry.as_deref()),
+            &visit.provider,
+        )
+        .await;
+        let synthesis = diagnosis_stage_provider(
+            turn.state,
+            turn.config,
+            entries.and_then(|models| models.synthesis_entry.as_deref()),
+            &visit.provider,
+        )
+        .await;
+        let instructions = visit.instruction_source();
+        let site = DiagnosisSite {
+            provider: visit.provider.as_ref(),
+            diagnosis_providers: DiagnosisProviders {
+                reader: reader.as_ref(),
+                synthesis: synthesis.as_ref(),
+            },
+            model: Some(turn.config.default_model_id()).filter(|model| !model.is_empty()),
+            focus: turn.focus,
+            variables: turn.variables,
+            tokeniser: turn.tokeniser,
+            degradation: Some(degradation),
+            diagnosis_models,
+            graph_visit: Some(&visit),
+            summary_instructions: &instructions,
+        };
+        Box::pin(apply_diagnosis(site, elements, output, assembler)).await?
+    } else {
+        output
+    };
     Ok(SuccessionOutcome {
         output,
         account: SuccessionAccount::Configured {
             filler,
             summariser: summariser_name,
-            served,
+            // The runtime's compaction records tell which requests were served.
+            served: None,
             fallback,
-            summary_failed,
+            summary_failed: false,
         },
-        compaction_summariser: Some(Arc::new(SummaryVisit {
-            site: SummarySite::Compaction,
-            ..visit
-        })),
+        compaction_summariser: Some(Arc::new(visit)),
     })
-}
-
-/// Which of the turn's summaries a visit to the succession step writes: the
-/// successor's, or the agent runtime's when a context is still over the
-/// threshold as the model is about to receive it.
-#[derive(Clone, Copy)]
-enum SummarySite {
-    Succession,
-    Compaction,
-}
-
-impl SummarySite {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Succession => "succession",
-            Self::Compaction => "compaction",
-        }
-    }
 }
 
 /// One turn's visits to its captured succession step: the revision, the
@@ -258,17 +204,14 @@ impl SummarySite {
 pub(super) struct SummaryVisit {
     state: AppState,
     graph: Arc<ActiveGraph>,
-    experimentation: ExperimentationConfig,
     context: InvocationContext,
-    topic_id: Uuid,
     session_id: Uuid,
-    turn_id: Uuid,
     provider: Arc<dyn LlmProvider>,
     summariser: Summariser,
     fallback: Option<String>,
     /// The session's catalogue entry, which a workflow filler's agents inherit.
     model_key: Option<String>,
-    site: SummarySite,
+    shadows: Vec<Shadow>,
     failures: Option<Arc<StepFailurePolicy>>,
     serving: ServingTurn,
 }
@@ -290,7 +233,76 @@ impl SummaryVisit {
             .await;
     }
 
-    pub(super) async fn run(
+    fn instruction_source(&self) -> SessionSummaryInstructions<'_> {
+        SessionSummaryInstructions {
+            state: &self.state,
+            config: &self.serving.config.experimentation,
+            session_id: self.session_id,
+            turn_id: self.serving.turn_id,
+        }
+    }
+
+    fn attribution(&self) -> CompletionAttribution {
+        CompletionAttribution {
+            session_id: self.session_id,
+            turn_id: Some(self.serving.turn_id),
+        }
+    }
+
+    /// The comparison can finish after the reply. Carry the turn's provider
+    /// scope across the task boundary so Stop and key refusals still apply.
+    fn run_shadows(&self, step_id: &str, request: &CompletionRequest, live: &str) {
+        for shadow in &self.shadows {
+            let step_id = step_id.to_owned();
+            let shadow = shadow.clone();
+            let provider = Arc::clone(&self.provider);
+            let model_key = self.model_key.clone();
+            let stop = self.serving.stop.clone();
+            let withdrawal = stop
+                .as_ref()
+                .map(|stop| stop.withdrawal.clone())
+                .unwrap_or_default();
+            let mut live_summary = live.to_owned();
+            let request = request.clone();
+            let secrets = self.state.storage.registered_secret_values();
+            let trial = async move {
+                let cancellation = stop.as_ref().map(|stop| &stop.execution);
+                let mut calls = Vec::new();
+                let mut shadow_summary = swage_agent::compaction::while_active(
+                    cancellation,
+                    shadow.summariser.complete(
+                        request,
+                        model_key.as_deref(),
+                        provider.as_ref(),
+                        &step_id,
+                        cancellation,
+                        &mut calls,
+                    ),
+                )
+                .await
+                .unwrap_or(Err(SuccessionError::Stopped))
+                .map_err(|error| error.to_string());
+                secrets.mask(&mut live_summary);
+                let text = match &mut shadow_summary {
+                    Ok(text) | Err(text) => text,
+                };
+                secrets.mask(text);
+                (shadow.record)(ShadowOutcome {
+                    branch: shadow.branch,
+                    live_summary,
+                    shadow_summary,
+                });
+            };
+            tokio::spawn(swage_provider::live_work::carried(
+                COMPLETION_ATTRIBUTION.scope(
+                    self.attribution(),
+                    swage_provider::withdrawal::within(withdrawal, trial),
+                ),
+            ));
+        }
+    }
+
+    async fn run(
         &self,
         request: CompletionRequest,
         calls: &mut Vec<SuccessionCall>,
@@ -335,8 +347,8 @@ impl SummaryVisit {
             StepRecord {
                 source: None,
                 session_id: self.session_id,
-                turn_id: self.turn_id,
-                site: self.site.as_str(),
+                turn_id: self.serving.turn_id,
+                site: "compaction",
                 implementation,
                 fallback,
                 location,
@@ -352,6 +364,13 @@ impl SummaryVisit {
 
 #[async_trait::async_trait]
 impl CompactionSummariser for SummaryVisit {
+    async fn instructions(&self) -> Result<&'static str, String> {
+        selected_summary_instructions(&self.instruction_source())
+            .await
+            .map(|instructions| instructions.from_conversation)
+            .map_err(|error| error.to_string())
+    }
+
     fn required_step_failure(&self) -> Option<&str> {
         self.failures
             .as_deref()
@@ -363,15 +382,11 @@ impl CompactionSummariser for SummaryVisit {
         request: CompletionRequest,
     ) -> Result<SummaryAnswer, swage_core::ProviderError> {
         let mut calls = Vec::new();
+        self.compacting(true).await;
         let summary = COMPLETION_ATTRIBUTION
-            .scope(
-                CompletionAttribution {
-                    session_id: self.session_id,
-                    turn_id: Some(self.turn_id),
-                },
-                self.run(request, &mut calls),
-            )
+            .scope(self.attribution(), self.run(request, &mut calls))
             .await;
+        self.compacting(false).await;
         let summary = match summary {
             Err(SuccessionError::Provider(error)) if error.is_key_failure() => return Err(error),
             result => result.map_err(|error| error.to_string()),
@@ -406,12 +421,12 @@ impl SummaryExecutor<'_> {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
                     &visit.state,
-                    &visit.experimentation,
+                    &visit.serving.config.experimentation,
                     call.step.function_name(),
                     name,
                     visit.session_id,
-                    Some(visit.turn_id),
-                    Some(visit.topic_id),
+                    Some(visit.serving.turn_id),
+                    Some(visit.serving.topic_id),
                 )
                 .await;
                 fallback.clone_from(&draw.refusal);
@@ -419,7 +434,7 @@ impl SummaryExecutor<'_> {
                     &visit.state,
                     &draw,
                     &visit.context,
-                    Some(visit.topic_id),
+                    Some(visit.serving.topic_id),
                     None,
                 )
                 .await
@@ -452,8 +467,8 @@ impl SummaryExecutor<'_> {
                     input,
                     std::time::Duration::from_secs(120),
                     Some(visit.session_id),
-                    Some(visit.turn_id),
-                    Some(visit.topic_id),
+                    Some(visit.serving.turn_id),
+                    Some(visit.serving.topic_id),
                     visit.model_key.clone(),
                     Some(&call.step.id),
                     visit.serving.cancellation(),
@@ -549,12 +564,15 @@ impl SlotExecutor for SummaryExecutor<'_> {
     ) -> Result<Self::Output, Self::Error> {
         let visit = self.visit;
         let given = succession::summary_request_record(&input);
+        let trial = (!visit.shadows.is_empty()).then(|| input.clone());
         let result = visit
             .summariser
             .complete(
                 input,
                 visit.model_key.as_deref(),
                 visit.provider.as_ref(),
+                &call.step.id,
+                visit.stop(),
                 self.calls,
             )
             .await;
@@ -572,6 +590,9 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 matches!(&result, Err(SuccessionError::Provider(error)) if error.is_key_failure()),
             )
             .await;
+        if let (Some(request), Ok(live)) = (trial, &result) {
+            visit.run_shadows(&call.step.id, &request, live);
+        }
         result
     }
 

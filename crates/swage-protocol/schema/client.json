@@ -64,6 +64,13 @@
       ],
       "type": "object"
     },
+    "AddressedTurns": {
+      "enum": [
+        "next_turn",
+        "when_idle"
+      ],
+      "type": "string"
+    },
     "AllowStoredLoginRequest": {
       "description": "Let the agent that asked for a login use one the person already has.",
       "properties": {
@@ -347,6 +354,17 @@
             "$ref": "#/$defs/AnswerScope"
           },
           "type": "array"
+        },
+        "once_duration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnceDuration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a one-time answer lasts, where it covers more than one use."
         },
         "prompt": {
           "type": "string"
@@ -770,6 +788,557 @@
         "off"
       ],
       "type": "string"
+    },
+    "BoardDelivery": {
+      "description": "One per (run, post, member). Answering and delivery are separate facts.\nLooking at progress consumes nothing.",
+      "properties": {
+        "answer_post_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delivery": {
+          "$ref": "#/$defs/BoardDeliveryState"
+        },
+        "member_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "post_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/BoardDeliveryReason"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "post_id",
+        "member_id",
+        "reason",
+        "delivery"
+      ],
+      "type": "object"
+    },
+    "BoardDeliveryReason": {
+      "enum": [
+        "following",
+        "mention",
+        "direct",
+        "question",
+        "specialist"
+      ],
+      "type": "string"
+    },
+    "BoardDeliveryState": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "waiting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "const": "inbox",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Evidence comes from the actual request, including tool results.",
+          "properties": {
+            "kind": {
+              "const": "sent",
+              "type": "string"
+            },
+            "notice_only": {
+              "type": "boolean"
+            },
+            "turn_failed": {
+              "description": "True when the turn that carried this post failed or was interrupted.",
+              "type": "boolean"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "turn_id",
+            "notice_only"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "missed",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BoardDestination": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "open",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "discussion_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "const": "discussion",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "discussion_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Exactly one addressee. A link to a discussion leaves this private.",
+          "properties": {
+            "kind": {
+              "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BoardDirectory": {
+      "properties": {
+        "addressed_turns": {
+          "$ref": "#/$defs/AddressedTurns"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/BoardMember"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "addressed_turns",
+        "members"
+      ],
+      "type": "object"
+    },
+    "BoardFollowRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "discussion_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "following": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "discussion_id",
+        "following"
+      ],
+      "type": "object"
+    },
+    "BoardFollower": {
+      "properties": {
+        "discussion_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "member_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "discussion_id",
+        "member_id"
+      ],
+      "type": "object"
+    },
+    "BoardMember": {
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "available": {
+          "description": "False once a worker has been closed; kept so earlier posts still name it.",
+          "type": "boolean"
+        },
+        "cannot_post": {
+          "description": "True where a worker given a turn now could not post here, and so could\nnot answer a question. By the settings in force when this was read.",
+          "type": "boolean"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "responsibility": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/BoardRole"
+        }
+      },
+      "required": [
+        "id",
+        "address",
+        "responsibility",
+        "role",
+        "available"
+      ],
+      "type": "object"
+    },
+    "BoardPost": {
+      "description": "An opening post's id is the discussion id. Decisions and evidence\ncite (run_id, id), so the original remains available in both directions.",
+      "properties": {
+        "author_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "post": {
+          "$ref": "#/$defs/BoardPostRequest"
+        },
+        "posted_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/WorkflowRunEventSource",
+          "description": "Who acted, including an agent acting for the person."
+        }
+      },
+      "required": [
+        "run_id",
+        "id",
+        "seq",
+        "author_id",
+        "source",
+        "posted_at",
+        "post"
+      ],
+      "type": "object"
+    },
+    "BoardPostRequest": {
+      "additionalProperties": false,
+      "description": "Reuse request_id only to retry this send. The gateway supplies the\nauthor and snapshots followers together with these explicit targets.",
+      "properties": {
+        "addressed": {
+          "items": {
+            "$ref": "#/$defs/BoardTarget"
+          },
+          "type": "array"
+        },
+        "answers": {
+          "description": "Explicitly settle the author's part of a particular request.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "destination": {
+          "$ref": "#/$defs/BoardDestination"
+        },
+        "reply_to": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "destination",
+        "body",
+        "addressed"
+      ],
+      "type": "object"
+    },
+    "BoardReceipt": {
+      "properties": {
+        "addressed_turns": {
+          "$ref": "#/$defs/AddressedTurns"
+        },
+        "already_sent": {
+          "type": "boolean"
+        },
+        "deliveries": {
+          "items": {
+            "$ref": "#/$defs/BoardDelivery"
+          },
+          "type": "array"
+        },
+        "following": {
+          "type": "boolean"
+        },
+        "goes_to": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "post": {
+          "$ref": "#/$defs/BoardPost"
+        }
+      },
+      "required": [
+        "post",
+        "already_sent",
+        "goes_to",
+        "following",
+        "addressed_turns",
+        "deliveries"
+      ],
+      "type": "object"
+    },
+    "BoardRole": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "operator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "workflow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "worker",
+              "type": "string"
+            },
+            "worker_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "worker_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Selecting this role requests new work under the script's limits.",
+          "properties": {
+            "kind": {
+              "const": "specialist",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BoardSetup": {
+      "additionalProperties": false,
+      "description": "Script-only. The person and the workflow itself belong to every board.\nA worker is identified by the journal entry that opened it.",
+      "properties": {
+        "addressed_turns": {
+          "$ref": "#/$defs/AddressedTurns",
+          "default": "next_turn"
+        },
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/BoardWorker"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "workers"
+      ],
+      "type": "object"
+    },
+    "BoardTarget": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "mention",
+              "type": "string"
+            },
+            "member_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "member_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "question",
+              "type": "string"
+            },
+            "member_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "member_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "specialist",
+              "type": "string"
+            },
+            "member_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "member_id",
+            "task"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BoardWorker": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "responsibility": {
+          "type": "string"
+        },
+        "worker_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worker_id",
+        "address",
+        "responsibility"
+      ],
+      "type": "object"
     },
     "BrowserPageDialog": {
       "description": "A message a page is showing through the browser.",
@@ -1728,6 +2297,14 @@
       ],
       "type": "object"
     },
+    "BusySend": {
+      "description": "When Send or Enter gives a message to an agent already at work.",
+      "enum": [
+        "steer",
+        "queue"
+      ],
+      "type": "string"
+    },
     "CapabilitySource": {
       "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
       "oneOf": [
@@ -2234,8 +2811,20 @@
             "content": {
               "type": "string"
             },
+            "interrupt_turn_id": {
+              "description": "Stop only this turn and run this message first, in a turn of its own.\nIf that turn cannot be stopped, the message is refused.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "no_question_shown": {
               "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
+              "type": "boolean"
+            },
+            "queue_only": {
+              "description": "Hold for the next turn even if the words could answer a question.",
               "type": "boolean"
             },
             "retry_of": {
@@ -2247,6 +2836,14 @@
               ]
             },
             "selected_model_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "steer_turn_id": {
+              "description": "Deliver with this turn's next request, or queue if the turn finishes first.\nA message addressed to a turn cannot answer a question.",
+              "format": "uuid",
               "type": [
                 "string",
                 "null"
@@ -2704,7 +3301,19 @@
               "type": "null"
             }
           ],
-          "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
+          "description": "Compact after a chosen number of messages or tokens. Unset,\nuse 80% of the model's input capacity after allowing for a reply.\nAn unknown context window is taken to be 32,768 tokens."
+        },
+        "diagnose_failures": {
+          "default": true,
+          "description": "When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.",
+          "title": "Repeated failures",
+          "type": "boolean",
+          "x-input-label": "Diagnose repeated failures",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         },
         "diagnosis_reader_model": {
           "description": "The model entry (a catalogue name or alias) that reads the history\nfor where things went wrong when a session keeps hitting walls.\nUnset, the session's own model reads it.",
@@ -2737,7 +3346,8 @@
       },
       "required": [
         "assembly",
-        "timeout"
+        "timeout",
+        "diagnose_failures"
       ],
       "type": "object",
       "x-settings-panel": "automation",
@@ -2919,6 +3529,49 @@
       ],
       "type": "object"
     },
+    "ConversationCompaction": {
+      "description": "What was written when the model needed room to carry on.",
+      "properties": {
+        "account": {
+          "description": "The joint account as it stood then, once there were several summaries.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "round": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "description": "Numbered from one within this thread.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "description": "Only the part newly summarised.",
+          "type": "string"
+        },
+        "turn_id": {
+          "description": "The turn and upcoming request when the summary was written.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "turn_id",
+        "round",
+        "reason",
+        "summary"
+      ],
+      "type": "object"
+    },
     "ConversationDeletionResponse": {
       "description": "What deleting a conversation did besides removing it and its messages.",
       "properties": {
@@ -2986,6 +3639,13 @@
           "description": "Whether what the session's agent would change waits for the person's\nyes.",
           "type": "boolean"
         },
+        "compactions": {
+          "description": "Summaries written on the main thread, in order.",
+          "items": {
+            "$ref": "#/$defs/ConversationCompaction"
+          },
+          "type": "array"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -3035,7 +3695,7 @@
           "description": "How much the session asks before it acts."
         },
         "queued": {
-          "description": "Messages accepted while a turn was running, waiting in arrival order\nto be the next turn's input. Empty when nothing waits.",
+          "description": "Messages accepted while a turn was running, waiting in delivery order\nto be the next turn's input. Empty when nothing waits.",
           "items": {
             "$ref": "#/$defs/QueuedMessageView"
           },
@@ -3472,6 +4132,13 @@
               "type": "null"
             }
           ]
+        },
+        "compactions": {
+          "description": "Summaries written on this thread, in order. Absent from a part of it.",
+          "items": {
+            "$ref": "#/$defs/ConversationCompaction"
+          },
+          "type": "array"
         },
         "id": {
           "format": "uuid",
@@ -6120,7 +6787,10 @@
     "KnowledgeSearchResponse": {
       "properties": {
         "guidance": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "results": {
           "items": {
@@ -6130,13 +6800,16 @@
         }
       },
       "required": [
-        "results",
-        "guidance"
+        "results"
       ],
       "type": "object"
     },
     "KnowledgeSearchResult": {
       "properties": {
+        "citable": {
+          "description": "Whether the passage was derived from retained source material.",
+          "type": "boolean"
+        },
         "observation_id": {
           "format": "uuid",
           "type": "string"
@@ -6172,7 +6845,8 @@
         "observation_id",
         "version",
         "retrieved_at",
-        "passage"
+        "passage",
+        "citable"
       ],
       "type": "object"
     },
@@ -7293,6 +7967,21 @@
         "role": {
           "type": "string"
         },
+        "steer_turn_id": {
+          "description": "The turn the person tried to steer. A different turn took a late correction from the queue.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steering_sent_to": {
+          "description": "A correction sent to this program without confirmation that its model read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "step_failure_notices": {
           "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
           "items": {
@@ -8147,6 +8836,16 @@
         "control"
       ],
       "type": "object"
+    },
+    "OnceDuration": {
+      "description": "What a one-time permission lasts for when it extends beyond one use.",
+      "enum": [
+        "command",
+        "action",
+        "turn",
+        "resumed_turn"
+      ],
+      "type": "string"
     },
     "OpenAiApi": {
       "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
@@ -10826,12 +11525,28 @@
           "format": "uuid",
           "type": "string"
         },
+        "interrupt_turn_id": {
+          "description": "This message goes first after stopping the named turn.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "$ref": "#/$defs/MessageOrigin"
         },
         "queued_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "steer_turn_id": {
+          "description": "The turn this input should reach if it makes another request.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "thread_id": {
           "format": "uuid",
@@ -11987,6 +12702,17 @@
           ],
           "default": null
         },
+        "busy_send": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BusySend"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "communication": {
           "anyOf": [
             {
@@ -12479,6 +13205,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/AttachmentsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "busy_send": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BusySend"
             },
             {
               "type": "null"
@@ -14135,8 +14872,16 @@
           "type": "object"
         },
         {
-          "description": "Discard all proposals when the attempt ends, even on retry.",
+          "description": "Drop the indexed proposal once it starts or ends without starting.\nNo index discards the whole attempt, including on retry.",
           "properties": {
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "type": {
               "const": "tool_preparation_ended",
               "type": "string"
@@ -14507,6 +15252,29 @@
             "type",
             "session_id",
             "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "This turn can receive a correction without ending the work in progress.",
+          "properties": {
+            "thread_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "steering_available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "thread_id"
           ],
           "type": "object"
         },
@@ -15398,6 +16166,17 @@
               },
               "type": "array"
             },
+            "once_duration": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OnceDuration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How long a one-time answer lasts, where it covers more than one use."
+            },
             "prompt": {
               "description": "Human-readable description of the action to be approved.",
               "type": "string"
@@ -16000,6 +16779,13 @@
           },
           "type": "array"
         },
+        "tool_grants": {
+          "description": "Additional names accepted in permission rules and bundles. These\nname parts of tools and cannot be selected as a plugin's tool.",
+          "items": {
+            "$ref": "#/$defs/SettingsChoice"
+          },
+          "type": "array"
+        },
         "unavailable_tool_names": {
           "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
           "items": {
@@ -16028,6 +16814,12 @@
         },
         "attachments": {
           "$ref": "#/$defs/AttachmentsConfig"
+        },
+        "busy_send": {
+          "$ref": "#/$defs/BusySend",
+          "default": "steer",
+          "x-settings-panel": "none",
+          "x-settings-save-route": "general"
         },
         "can_restart": {
           "type": "boolean"
@@ -17506,7 +18298,7 @@
           "type": "array"
         },
         "max_identical_failures": {
-          "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+          "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -17612,7 +18404,7 @@
           "type": "array"
         },
         "max_identical_failures": {
-          "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+          "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -19707,6 +20499,12 @@
           "$ref": "#/$defs/WorkflowCallUsage",
           "description": "What the call spent, or why that is not known. A call the provider\nreported no usage for reads as unavailable with a reason, so budget\nreconstruction never reads absence as zero spend."
         },
+        "waiting_for_permission": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "worktree": {
           "anyOf": [
             {
@@ -19892,6 +20690,19 @@
           "type": "object"
         },
         {
+          "description": "The worker continued after a permission decision.",
+          "properties": {
+            "cause": {
+              "const": "after_answer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Replay re-dispatched the call after a gateway death cut the attempt\nbefore it off: that attempt's outcome is unknown, and the tool calls\nit issued may have been applied.",
           "properties": {
             "cause": {
@@ -19939,6 +20750,43 @@
           "type": "object"
         }
       ]
+    },
+    "WorkflowBoard": {
+      "description": "A consistent view of the public discussions and their delivery records.",
+      "properties": {
+        "deliveries": {
+          "items": {
+            "$ref": "#/$defs/BoardDelivery"
+          },
+          "type": "array"
+        },
+        "directory": {
+          "$ref": "#/$defs/BoardDirectory"
+        },
+        "ended": {
+          "type": "boolean"
+        },
+        "followers": {
+          "items": {
+            "$ref": "#/$defs/BoardFollower"
+          },
+          "type": "array"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/$defs/BoardPost"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "directory",
+        "ended",
+        "posts",
+        "followers",
+        "deliveries"
+      ],
+      "type": "object"
     },
     "WorkflowBudget": {
       "properties": {
@@ -20476,7 +21324,8 @@
             "phase",
             "workflow_call",
             "timer",
-            "await_event"
+            "await_event",
+            "board"
           ],
           "type": "string"
         },
@@ -20547,6 +21396,37 @@
     "WorkflowJournalResult": {
       "description": "A completed workflow journal entry's client-visible result. Durable\nstorage keeps this as JSON, but clients receive only one of these\nkind-specific shapes.",
       "oneOf": [
+        {
+          "properties": {
+            "discussion_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "board",
+              "type": "string"
+            },
+            "post_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "kind": {
@@ -21541,6 +22421,9 @@
     },
     "WorkflowRunDetailResponse": {
       "properties": {
+        "has_board": {
+          "type": "boolean"
+        },
         "hold_metrics": {
           "$ref": "#/$defs/WorkflowHoldMetrics",
           "description": "Derived counts over those holds: what the run is still waiting on,\nwhat has been decided, and how often a decider offered something the\nhold does not accept."
@@ -21922,6 +22805,10 @@
           "format": "uuid",
           "type": "string"
         },
+        "journal_entry_id": {
+          "format": "uuid",
+          "type": "string"
+        },
         "note": {
           "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
           "type": [
@@ -21970,6 +22857,7 @@
       "required": [
         "id",
         "run_id",
+        "journal_entry_id",
         "seq",
         "content",
         "verdicts",
@@ -22128,6 +23016,10 @@
     },
     "WorkflowRunStanding": {
       "properties": {
+        "cannot_resume": {
+          "description": "A parked or interrupted run can end without resuming.",
+          "type": "boolean"
+        },
         "open_decisions": {
           "format": "uint32",
           "minimum": 0,
@@ -22651,7 +23543,7 @@
           ]
         },
         "placement": {
-          "description": "The directory the worker ran in — the worktree kept rather than torn\ndown when the run did not return, so its work is still on disk.",
+          "description": "The worker's directory, if kept. A successful worker keeps a Git\nworktree with changes or new commits however the run ends, and\nremoves an unchanged one when it finishes. A run that does not\nreturn also keeps unfinished work for inspection.",
           "type": [
             "string",
             "null"
@@ -23637,6 +24529,30 @@
     "workflow_argument_contract": {
       "$ref": "#/$defs/WorkflowArgumentContract"
     },
+    "workflow_board": {
+      "$ref": "#/$defs/WorkflowBoard"
+    },
+    "workflow_board_delivery": {
+      "$ref": "#/$defs/BoardDelivery"
+    },
+    "workflow_board_directory": {
+      "$ref": "#/$defs/BoardDirectory"
+    },
+    "workflow_board_follow": {
+      "$ref": "#/$defs/BoardFollowRequest"
+    },
+    "workflow_board_post": {
+      "$ref": "#/$defs/BoardPost"
+    },
+    "workflow_board_post_request": {
+      "$ref": "#/$defs/BoardPostRequest"
+    },
+    "workflow_board_receipt": {
+      "$ref": "#/$defs/BoardReceipt"
+    },
+    "workflow_board_setup": {
+      "$ref": "#/$defs/BoardSetup"
+    },
     "workflow_capabilities": {
       "$ref": "#/$defs/WorkflowCapabilitiesResponse"
     },
@@ -23880,6 +24796,14 @@
     "post_workflow_run_event_request",
     "post_workflow_run_event_response",
     "workflow_decision_event_payload",
+    "workflow_board",
+    "workflow_board_follow",
+    "workflow_board_receipt",
+    "workflow_board_setup",
+    "workflow_board_directory",
+    "workflow_board_post_request",
+    "workflow_board_post",
+    "workflow_board_delivery",
     "workflow_run_standing",
     "workflow_run_detail",
     "workflow_run_list_query",

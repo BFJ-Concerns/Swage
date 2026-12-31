@@ -2322,7 +2322,7 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
   });
 
-  it("shows the question a typed answer is given to: one a turn waits on, first asked first", () => {
+  it("shows questions blocking a turn first, in the order asked", () => {
     const store = createStreamingStore();
     store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
     store.handleServerEvent(question("first", "file_write"), "conv");
@@ -2434,7 +2434,7 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
   });
 
-  it("keeps the card shown at Send across reload and Send again even when a different question appears", () => {
+  it("keeps the message through reload and Send again without repeating a Stop or answering a question", () => {
     function makeMockWs(): {
       ws: WebSocketClient;
       triggerStatus: (s: ConnectionStatus) => void;
@@ -2465,7 +2465,7 @@ describe("approval card", () => {
       };
     }
 
-    for (const initialCard of [null, "card-a"] as const) {
+    for (const timing of [{}, { steer_turn_id: "original-turn" }, { queue_only: true }, { interrupt_turn_id: "original-turn" }] as const) {
       const shelf = new Map<string, KeptSend>();
       const storage = {
         put: (send: KeptSend) => { shelf.set(send.client_id, send); },
@@ -2482,22 +2482,16 @@ describe("approval card", () => {
         conversationStore: conv1,
         keptSends: storage,
       });
-      if (initialCard) {
-        store1.handleServerEvent(actionQuestion(initialCard, "reply"), "test-conversation");
-      }
-      store1.startTurn("allow");
+      store1.handleServerEvent(actionQuestion("card-a", "reply"), "test-conversation");
+      store1.startTurn({ content: "allow", ...timing });
 
       const firstFrames = firstWire.sentFrames().filter((f) => f.type === "send_message");
       expect(firstFrames).toHaveLength(1);
       const originalId = firstFrames[0].client_id as string;
       expect(typeof originalId).toBe("string");
-      if (initialCard) {
-        expect(firstFrames[0].answering_approval_id).toBe(initialCard);
-        expect(firstFrames[0].no_question_shown).toBeUndefined();
-      } else {
-        expect(firstFrames[0].answering_approval_id).toBeUndefined();
-        expect(firstFrames[0].no_question_shown).toBe(true);
-      }
+      expect(firstFrames[0]).toEqual({
+        type: "send_message", content: "allow", client_id: expect.any(String), no_question_shown: true, ...timing,
+      });
 
       // Simulate page reload: restore from the browser shelf, find the message
       // absent from the conversation record so it becomes unconfirmed, then a
@@ -2520,13 +2514,10 @@ describe("approval card", () => {
 
       const retryFrames = secondWire.sentFrames().filter((f) => f.type === "send_message");
       expect(retryFrames).toHaveLength(1);
-      if (initialCard) {
-        expect(retryFrames[0].answering_approval_id).toBe(initialCard);
-        expect(retryFrames[0].no_question_shown).toBeUndefined();
-      } else {
-        expect(retryFrames[0].answering_approval_id).toBeUndefined();
-        expect(retryFrames[0].no_question_shown).toBe(true);
-      }
+      expect(retryFrames[0]).toEqual({
+        type: "send_message", content: "allow", client_id: expect.any(String), no_question_shown: true,
+        ...("interrupt_turn_id" in timing ? { queue_only: true } : timing),
+      });
     }
   });
 });

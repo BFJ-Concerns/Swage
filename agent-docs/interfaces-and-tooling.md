@@ -593,9 +593,17 @@ Each assistant message with a `turn_id` has a **Turn context** button, and so
 has the last message of an ended turn that has no reply. It opens
 `TurnContextInspector.svelte`, which reads `GET /api/turns/{id}/context`.
 
-The endpoint reads a JSON snapshot from the `context_snapshots` table
-(`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
-`report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
+The endpoint reads the turn's report through
+`ContextSnapshotStore::get_snapshot`, which puts it together from two tables:
+`context_snapshots` holds the report as it was assembled, and
+`context_report_entries` holds one row for each entry its lists have gained or
+changed since (`provider_attempts`, `compaction_applied`, and
+`provider_visible`'s `requests`, `responses` and `reasoning`). A running turn
+writes only the entries that changed (`TurnReport` in the gateway,
+`ContextSnapshotStore::update_snapshot`), so recording a request costs what
+that request does however long the turn has been. Read a report through the
+store, never from `report_json` alone: a large text is held as shared parts in
+`record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or
 where a call's cost is unknown, `known_cost_microcents` is the least the turn
@@ -854,7 +862,7 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
-| `Antigravity`, `ClaudeSubscription` | No | — | Turn runs in the installed program; assembled text only |
+| `Antigravity`, `ClaudeSubscription` | Yes | `Inline` — base64 image `data:` URLs | ACP image blocks when advertised, or Claude Code base64 image blocks |
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
@@ -881,7 +889,7 @@ a `ModelAnswer` like the supplied-reasoning answers: the model's own value,
 else its listing's (`listed.reads_images`), else what a
 [check](#checks-of-a-model) found, else `Protocol::reads_images` (true where
 `carries_images`). The protocol is the ceiling: over a protocol that cannot
-carry images (`codex`, `antigravity`, `claude-subscription`, `plugin`) the
+carry images (`codex`, `plugin`) the
 answer is false whatever is set, and `validation.rs` refuses `reads_images =
 true` there. Consumers:
 
@@ -1086,11 +1094,11 @@ From a conversation, the `conversation` tool's `create_material`,
 Each turn's context lists the active material of its session and of its
 topic: title, type, size and id. A material with a `text/` MIME type is
 quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
-budget. Read any other with `material_read`: `id`, optional `offset_bytes`
+budget. Read any other with `reference_read` using the id as `reference`, optional `offset_bytes`
 (the last result's `next_offset_bytes`) and optional `max_output_bytes`,
 bounded by `[tools] max_output_bytes`. Archived material, and material of
 another session or topic, is left out of the context and refused by
-`material_read`. The requests above, and the `conversation` tool's
+`reference_read`. The requests above, and the `conversation` tool's
 `list_session_materials`, still return archived material with its text;
 only the `attached` listing leaves both out.
 
@@ -1584,10 +1592,11 @@ everything else is shared:
   with `ProgramAction` (`turn/access/program.rs`) and reviews it with
   `HostedTurn::review`, all but one on files the program keeps for itself
   (Antigravity's notes on the conversation, the descriptions of the session's
-  tools), which is let go ahead. Requests are served one at a time in arrival
-  order. Each answer is recorded first as an `installed_program_action` audit
-  event (`request`, `reviewed_as` with each tool and its arguments, `allowed`,
-  `reason`); if the record cannot be written, the action is declined.
+  tools), which is let go ahead. Requests for leave wait for earlier calls,
+  and the turn asks one question at a time. Each answer is recorded first as
+  an `installed_program_action` audit event (`request`, `reviewed_as` with
+  each tool and its arguments, `allowed`, `reason`); if the record cannot be
+  written, the action is declined.
 - **What nobody waits for.** An action or a call the program no longer waits
   on is stopped and settled as cancelled, and its question withdrawn, so
   neither holds the turn open.
@@ -1843,8 +1852,9 @@ Antigravity and Claude Code are started once for each prompt:
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
   answers) at a loopback port with a bearer token, both made for one run of the
-  program. The server is named `session`. Calls run one at a time, and one
-  still open when the program fails is stopped with the turn.
+  program. The server is named `session`. Calls known to be observations
+  can run together, and every call still open when the program fails is
+  stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
   `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
   the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
@@ -3193,8 +3203,10 @@ the provider attempt. To show arguments in an open preview, subscribe to
 `replace: true`. Replace the preview with that frame’s `content` and append
 subsequent fragments with `replace: false`. Unsubscribe when the preview
 closes, with `{"type":"unsubscribe","channels":["tool_arguments"]}`, which is
-not acknowledged. The text may be incomplete or truncated. Clear all previews
-on `tool_preparation_ended` or when the turn ends. A provider can abandon a
+not acknowledged. The text may be incomplete or truncated. When `tool_preparation_ended` carries
+an `index`, retire only the preview with that index so other calls still being
+prepared remain visible; when `index` is absent or the turn ends, clear all
+previews. A provider can abandon a
 call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A `tool_progress` frame gives a running
 call's latest `message` on what it has done so far, in place of any before it.
@@ -3213,6 +3225,23 @@ sending a message. `activate_skill` answers as above, or with an `error` of
 code `skill_not_found` for a name the session cannot use; `deactivate_skill`
 answers `skill_deactivated`, or an `error` of code `request_failed`, which is
 what an agent-level skill always gets.
+
+While a turn runs, `steering_available` identifies a `turn_id` and
+`thread_id` that can take further input. It is replayed on reconnect.
+A `send_message` with `steer_turn_id` set to that turn can reach its
+next request on the same thread. A message with `queue_only: true`
+waits until the turn ends. Neither can answer a question. Retries,
+changes of model and slash commands require a new turn.
+Clients that omit both fields keep the existing send behaviour unless
+`interrupt_turn_id` names the turn to stop before sending this message
+first, in which case a missed stop returns `message_refused`.
+
+The browser starts with `busy_send` set to `steer`. The setting also
+accepts `queue`. A message waits durably in either case. The
+`message_queued.queued.id` matches `queued_message_sent.queued_id`.
+If the recorded message's `turn_id` matches the target, the correction
+went to that turn. Where `steering_sent_to` names a program, delivery to
+its model is unconfirmed. A different turn ID means it ran as queued input. A queued acknowledgement alone confirms no delivery.
 
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
@@ -3273,10 +3302,11 @@ application/json` and a body such as
 HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
-a running turn or earlier messages; requests from every route reach turns in
-the order they were accepted. A turn that ends `cancelled` or `interrupted`
-does not start the queue: a request behind it stays `queued` until another
-message is sent to the conversation or the gateway restarts. When the queue
+a running turn or earlier messages. Requests waiting for a new turn reach
+turns in the order they were accepted, except that an interrupting message
+runs first in a turn of its own. Unless stopped by such a message, a turn
+that ends `cancelled` or `interrupted` leaves requests behind it `queued` until
+another message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and
 the options supplied in the request. The `queue_drained` event names that
 turn, and `queued_message_sent` maps the original queued message ID to the
@@ -3466,7 +3496,7 @@ Long completed results replay as a preview with `bytes`, `sha384` and an
 optional `full_result_ref`. The SHA-384 digest is of the whole model-facing
 result, and a stored result replaces the preview only where its digest is
 that one. When the reference is present and the current
-turn offers `tool_result_read`, the replay note gives the retrieval call.
+turn offers `reference_read` with the `tool_result_read` grant, the replay note gives the retrieval call.
 Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
 note says the preview is the extent available in the turn. The replay note
 depends on the reading turn's tool set and is generated when history is
@@ -3507,7 +3537,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and
@@ -3837,8 +3868,8 @@ is flat: no subdirectories.
 | `GET /api/docs` | `DocumentListResponse`: each document's `name`, `title`, and `description` |
 | `GET /api/docs/{name}` | `DocumentResponse`: the document's Markdown body, front matter included |
 
-The `docs_read` tool (`tool/docs_read.rs`) exposes this to agents: call with
-no arguments to list the documents with descriptions; call with a `name` to
+The `reference_read` tool (`tool/reference_read.rs`) exposes this to agents: call with
+no arguments to list the documents with descriptions; call with a name as `reference` to
 read one. A document longer than the tool's output limit pages by byte offset
 (`offset_bytes`), the same continuation shape `url_fetch` uses. On the
 local device, the tool executes in the gateway process
@@ -3905,7 +3936,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -3951,12 +3982,35 @@ grants it (`permission::withholds`). A review asked for on `file_read`,
 `file_list` or `shell_list_only` holds for `shell_read_only` too, with each
 tool checked against its own remembered answers.
 
-A result's `follow_up` fields name a tool the agent holds: where it lacks
-`file_read`, the dispatcher gives the same read as a command of a shell it
-has (`Tool::stands_in_for`), or leaves the field out where none can.
+Only fields declared by the producer as continuations are adapted. A saved
+text read uses `file_read` or a shell the agent holds (`Tool::stands_in_for`),
+preferring a call that goes ahead without asking on the target machine.
+Where neither can read it, the field is absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
+`file_read` tells a picture or a PDF by its first kilobyte
+(`read_opened` in `tool/file_read.rs`). A picture some provider would refuse
+(`can_be_sent` in `tool/picture.rs`: > 3.75 MiB, which is 5 MB as base64, or a
+side > 8000 pixels) is returned as a smaller copy (`smaller_copy`: ≤ 1568
+pixels and 1.7 megapixels, turned by its EXIF orientation, JPEG, or PNG where
+it is see-through), or described where none can be made (damaged, > 256 MiB, or
+past the decoder's memory limit). `tool/pdf.rs` reads the PDF
+(≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
+reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
+Text keeps the order it is drawn in, so columns are read one after the other;
+a word or link drawn apart from its line is put back into it
+(`Stretch::take_in`), and a line written from right to left is turned into
+reading order (`as_read`). A page most of whose glyphs name no letter counts
+as one with no text.
+PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from
+the start of the `page` it names, and the result has `total_pages` and
+`pages_without_text` in place of the byte counts. Pages asked for that hold
+no text at all come drawn. A drawn result has one page, or up to three where
+`page_count` asks for more, together ≤ 5 MiB past the first, the `page` of
+each in its `images` entry, and a `follow_up` for the next. It has no more than the turn's model is sent
+(`ToolContext::result_images_carried`, which goes with a call to a paired
+machine). Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
@@ -4171,41 +4225,36 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `knowledge_search` | Search the knowledge base visible to the session. |
+| `knowledge_search` | A `query` searches evidence (grant `knowledge_search`), returning passages with `citable`. With `search_in: "cards"`, search the cards or omit the query for the newest cards (grant `knowledge_orient`). With both grants, an empty call gives that overview. |
 | `knowledge_record` | Record a source-backed observation. |
 | `knowledge_curate` | Mark a captured observation as duplicate, superseded or stale. |
 | `knowledge_cite` | Record a verified citation using the observation, version and exact quote. |
-| `knowledge_orient` | Read orientation before searching or interpreting evidence. |
 | `knowledge_curate_orientation` | Author, supersede or retire orientation cards. |
 
 ### Workflow
 
-A tool that serves the users of a skill says so (`Tool::comes_with_a_skill`)
-and is unlisted unless a skill that is on names it in its frontmatter's
-`tools` or the agent's allow list names it; its grant stands, a call reaches
-it, and a run that names it in `needs` is told of it. `workflow_list`,
-`workflow_save`, `workflow_hold`, `workflow_run_account`, `run_event_post`,
-`workflow` and `workflow_question` are such tools, named by
-`workflow-authoring`, which ships on.
+The tools under `tool/workflows` and `tool/workflow_run.rs` are available
+independently of Workflow Authoring. Each projects its definition from the
+grants the caller holds. `swage-tool/src/operation/workflows.rs` maps the
+arguments to the grant, effect and approval subject before execution.
+Former calls keep their arguments and results. For the grants see
+[workflow permissions](../docs/agents-and-permissions.md#tools-outside-the-bundle).
 
 | Tool | Use |
 |---|---|
 | `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
-| `workflow_list` | List workflows available to the session. |
+| `workflow_scripts` | `list` workflows available to the session, `read` a saved script by name, `save` or `update` one in the session's topic. |
+| `workflow_inspect` | List runs and unacknowledged endings, read one run by `run_id`, with worker and event pages, or its terminal account with `view: "ending"`. `topic_id` for a listing or `any_topic: true` for one run selects the separate `workflow` grant. With that grant `view: "journal"` reads the whole run. |
+| `workflow_control` | `answer` a question by `question_id` and `verdict`, `post_event` with `kind` and `payload`, `stop` or `resume` a run. `for_person: true` on an answer or event needs `workflow_question` and a fresh approval. |
 | `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
-| `workflow_save` | Save a workflow script for future runs. |
-| `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
-| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, a run that was interrupted and cannot resume among them (state `interrupted`), `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
 | Tool | Use |
 |---|---|
-| `surface_read` | `surface.rs` — the calling session's surfaces |
-| `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
-| `run_event_post` | Post an event to a workflow run. |
+| `surface_read` | List the session's surfaces or open one by id or exact title with its page address, modules, revisions and open notes. The `surface` grant adds `session_id` and `resolved_notes`. |
+| `surface_write` | Create, rename, append, edit one passage, rewrite, move, remove, annotate, resolve or save a new library entry. The `surface` grant adds other sessions, note edits and removal, and restoration of modules and notes. |
+| `surface_library` | List summaries, optionally by tag, with topic matches first, or add a copy. The `surface` grant adds copies in other sessions and opening, updating and deleting saved entries. |
 
 ### Scheduling
 
@@ -4224,7 +4273,7 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `surface`, `workflow`, `workflow_question`,
+`pending_question`,
 `security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
@@ -4247,14 +4296,12 @@ it, and a run that names it in `needs` is told of it. `workflow_list`,
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists the names and descriptions that fit. With `list_from` in place of `name`, the call returns a page of names and descriptions from that position (counting from 1) and loads nothing. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |
 | `memory_edit` | `memory.rs` — replaces or removes one quoted passage of an entry, citing the operator message for new text; `Tool::person_conversation_only` |
 | `memory_delete` | `memory.rs` — removes an entry whole and returns what it held, recorded as `memory_entry_deleted`; `Tool::person_conversation_only` |
-| `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
-| `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
 ### Email
 
@@ -4288,11 +4335,11 @@ alone does not establish failure.
 | `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
-### Documentation
+### Reading by reference
 
 | Tool | Use |
 |---|---|
-| `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
+| `reference_read` | `reference` selects a [document](#hosted-documentation) by name (omit to list), active [material](#reference-material) by id or a finished result of this conversation by `full_result_ref`. Each part except the last includes `follow_up`. The grants are `docs_read`, `material_read` and `tool_result_read` respectively, or `reference_read` for all three. |
 
 ### Images in tool results
 
@@ -4335,9 +4382,17 @@ the `images` of a process's `result` value
   `not_attached`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes the
   settled entries with `settled_result_images` (an entry still holding `data`
-  is marked `not saved`). The result is the stored record and the `ToolEnd`
+  is marked `not saved`). Where the turn carries no result images to its model
+  (`result_images_carried`), a result with images gains `images_not_shown`
+  (`note_images_not_shown`). The result is the stored record and the `ToolEnd`
   content; a record that cannot be settled drops the call's images with its
-  result. Each image becomes a `ToolResultImage` on the round's
+  result. An installed program's call is handed its images at once, with their
+  bytes (`HostedToolResult.images`, `load_carried_images`, the last
+  `result_images_carried` of them), which the tool link sends as MCP `image`
+  items (`installed_program/link.rs`); Codex's models read none, so it has
+  text and `images_not_shown`. An image left out is named in the text it is
+  handed (`carry_result_images`, below). Otherwise each image becomes a
+  `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
   result's place in the round (`ChatMessage::with_images_at_result`), since
   calls can share an id.
@@ -4365,7 +4420,12 @@ the `images` of a process's `result` value
   only where the path, links resolved, lies under the turn's
   `<tool_output_directory or working_directory>/.swage/tool-output`, as a
   regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64 `data`
-  and clears `data` on the rest. The count is `turn_recent_result_images`:
+  and clears `data` on the rest. Each result's text gains a line for every
+  image of it that goes without its bytes, taken out again where a later
+  request carries it (`carry_result_images`); a result with
+  `images_not_shown` gains none while none of its images is carried. The
+  stored record has no such line. `ChatMessage::without_images` and
+  `transcript_for_model_context` add them too. The count is `turn_recent_result_images`:
   zero where the session model reads none, else `[tools]
   recent_result_images`, else the session's draw at
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
@@ -4499,7 +4559,7 @@ collected, as when a process outside the group holds it open, sets
 `partial` and `output_incomplete`, the reason. Check for changes before
 repeating. A truncated text stream saved at `stdout_artifact_path` or
 `stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
-to `file_read`. A stream that is not plain text — a NUL byte anywhere, or
+where an available reader can continue from the end of the shown beginning. A stream that is not plain text — a NUL byte anywhere, or
 text `file_read` would refuse — keeps its path without a follow-up. A
 stream holding bytes that are not UTF-8, however short, shows them
 replaced in `output`, sets `stdout_not_utf8` or `stderr_not_utf8`, and is
@@ -4541,9 +4601,8 @@ fetched body whole, whatever its size — `raw-body.html` for HTML,
 fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open
-text artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`; a browser action's screenshot is its result's
-`images` entry instead (see Images in tool results). `<record_id>` is the UUID
+text artefacts and screenshots directly. A browser action's screenshot is
+also its result's `images` entry (see Images in tool results). `<record_id>` is the UUID
 of the call's stored record, since calls of one turn can share a call id; work
 with no such record (a plugin reply action, a schedule's script) has no such
 level.

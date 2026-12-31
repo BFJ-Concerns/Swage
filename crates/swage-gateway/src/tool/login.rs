@@ -48,7 +48,13 @@ impl Tool for LoginTool {
         TOOL
     }
 
-    fn effect(&self, _params: &Value) -> CallEffect {
+    fn requires_call_order(&self) -> bool {
+        // A second `ask` under the same name corrects the first request, so
+        // login calls must keep their reply order even while arguments arrive.
+        true
+    }
+
+    fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }
 
@@ -137,6 +143,13 @@ impl Tool for LoginTool {
                 }
             },
             "additionalProperties": false,
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": { "action": { "const": "ask" }, "kind": true, "username": true, "site": true },
+                    "required": ["name", "purpose"]
+                }
+            ],
             "required": ["action"]
         })
     }
@@ -214,6 +227,7 @@ async fn ask(
             username: text("username"),
             site: text("site"),
             schedule_ids: Vec::new(),
+            schedule_routing: Vec::new(),
         },
     )
     .await

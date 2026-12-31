@@ -255,10 +255,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::SessionMaterialsChanged { .. }
         | ServerEvent::AgentDefinitionsChanged
         | ServerEvent::SettingsChanged
-        | ServerEvent::ToolPreparationEnded
+        | ServerEvent::ToolPreparationEnded { .. }
         | ServerEvent::ContextCompaction { .. }
         | ServerEvent::QueueDrained { .. }
         | ServerEvent::MessagesRemoved { .. }
+        | ServerEvent::SteeringAvailable { .. }
         | ServerEvent::TurnStarted { .. }
         | ServerEvent::DelegationStarted { .. }
         | ServerEvent::DelegationCompleted { .. }

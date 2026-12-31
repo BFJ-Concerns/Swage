@@ -30,32 +30,12 @@ async fn put(gateway: &Fixture) -> ApprovalRequest {
 }
 
 async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
-    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
-    let place = crate::question::question_place(&gateway.state, session_id)
+    gateway
+        .ask_for_administrator(
+            session_id,
+            "Let the assistant use administrator rights?".into(),
+        )
         .await
-        .unwrap();
-    let question = gateway
-        .state
-        .storage
-        .create_approval(NewApprovalRequest {
-            alternatives: Vec::new(),
-            owner: QuestionOwner::Session(session_id),
-            agent_id: gateway.agent_id.clone(),
-            offered: subject.offered_scopes(&place),
-            subject,
-            tool_name: Some("shell".into()),
-            tool_arguments: Some(json!({"command": "id"})),
-            hook_name: None,
-            prompt: "Let the assistant use administrator rights?".into(),
-            context: None,
-            timeout_at: None,
-            timeout_policy: Default::default(),
-            place: Some(place),
-        })
-        .await
-        .unwrap();
-    crate::question::waiting::put(&gateway.state, &question).await;
-    question
 }
 
 async fn sent(gateway: &Fixture, content: &str) {
@@ -467,7 +447,7 @@ async fn a_chat_is_told_how_much_a_longer_yes_allows() {
 /// once says which it is.
 #[test]
 fn a_yes_for_once_says_how_long_it_lasts() {
-    let session = QuestionOwner::Session(Uuid::nil());
+    let turn = QuestionOwner::Turn(Uuid::nil());
     let action = QuestionOwner::ReplyAction(swage_protocol::client::question::ReplyActionRef {
         invocation_id: Uuid::nil(),
         message_id: Uuid::nil(),
@@ -476,8 +456,11 @@ fn a_yes_for_once_says_how_long_it_lasts() {
         let resource = name.parse().unwrap();
         lasts(
             AnswerScope::Once,
-            &QuestionSubject::for_resource(&resource),
-            owner,
+            QuestionSubject::for_resource(&resource).once_duration(
+                Some(owner),
+                owner.turn_id(),
+                None,
+            ),
         )
     };
     let until_done = "until the agent has finished this turn";
@@ -488,7 +471,7 @@ fn a_yes_for_once_says_how_long_it_lasts() {
         ("tool:mail", "for this one time"),
         ("administrator", "for this one time"),
     ] {
-        assert_eq!(words(name, session), expected, "{name}");
+        assert_eq!(words(name, turn), expected, "{name}");
     }
     assert_eq!(words("folder:/srv/notes", action), "for this action");
     assert_eq!(words("service:/run/engine.sock", action), "for this action");
@@ -968,6 +951,7 @@ async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() 
         delivered_at + chrono::Duration::seconds(5),
         Some(delivered_at + chrono::Duration::seconds(5)),
         Some(99),
+        None,
     )
     .await
     .unwrap();
@@ -982,6 +966,7 @@ async fn message_predating_delivery_by_external_id_or_timestamp_cannot_answer() 
         delivered_at + chrono::Duration::seconds(5),
         Some(delivered_at + chrono::Duration::seconds(5)),
         Some(101),
+        None,
     )
     .await
     .unwrap();
@@ -1223,6 +1208,7 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
         delivered_at + chrono::Duration::milliseconds(500),
         Some(delivered_at),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1239,6 +1225,7 @@ async fn same_second_platform_timestamp_without_message_id_cannot_answer() {
         "allow",
         delivered_at + chrono::Duration::seconds(2),
         Some(delivered_at + chrono::Duration::seconds(1)),
+        None,
         None,
     )
     .await
@@ -1345,6 +1332,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(4),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1373,6 +1361,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(1),
         Some(t0 + chrono::Duration::seconds(1)),
         Some(101),
+        None,
     )
     .await
     .unwrap();
@@ -1394,6 +1383,7 @@ async fn in_flight_and_uncertain_delivery_blocks_unqualified_reply_to_earlier_qu
         t0 + chrono::Duration::seconds(5),
         Some(t0 + chrono::Duration::seconds(5)),
         Some(103),
+        None,
     )
     .await
     .unwrap();
@@ -1459,7 +1449,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
     gateway
         .state
         .storage
-        .record_chat_delivery_range(
+        .record_chat_delivery_parts(
             q_a.id,
             "dev_dm",
             "local",
@@ -1467,8 +1457,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             t0,
             t0,
             swage_storage::ChatDeliveryStatus::Delivered,
-            Some(100),
-            Some(100),
+            vec![100],
         )
         .await
         .unwrap();
@@ -1494,7 +1483,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
     gateway
         .state
         .storage
-        .record_chat_delivery_range(
+        .record_chat_delivery_parts(
             q_b.id,
             "dev_dm",
             "local",
@@ -1502,8 +1491,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
             b_started,
             b_finished,
             swage_storage::ChatDeliveryStatus::Delivered,
-            Some(101),
-            Some(103),
+            vec![101, 103],
         )
         .await
         .unwrap();
@@ -1518,6 +1506,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1554,6 +1543,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
         Some(102),
+        None,
     )
     .await
     .unwrap();
@@ -1579,6 +1569,7 @@ async fn completed_multipart_delivery_still_blocks_reply_sent_between_parts() {
         "allow",
         t0 + chrono::Duration::seconds(7),
         Some(t0 + chrono::Duration::seconds(3)),
+        None,
         None,
     )
     .await
@@ -1948,4 +1939,238 @@ async fn bare_allow_never_passes_over_closed_later_question_past_ten_seconds_unl
             .state,
         ApprovalState::Approved
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_allow_reaches_only_an_open_question_with_no_later_closure_elsewhere() {
+    let gateway = started().await;
+    let chat = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+    let third = put(&gateway).await;
+    gateway
+        .state
+        .storage
+        .withdraw_session_question(gateway.session_id, second.id, "changed")
+        .await
+        .unwrap();
+    let code = gateway
+        .state
+        .storage
+        .chat_code_of(third.id)
+        .await
+        .unwrap()
+        .unwrap();
+    reply(&gateway, &format!("allow #{code}")).await;
+    let [open] = gateway.waiting().await.try_into().unwrap();
+    assert_eq!(open.id, first.id);
+
+    let later = Utc::now() + chrono::Duration::minutes(1);
+    let response = answer(&gateway.state, &chat, gateway.session_id, "allow", later)
+        .await
+        .unwrap()
+        .unwrap()
+        .give_discarding(&gateway.state, None)
+        .await
+        .unwrap();
+    assert_eq!(gateway.waiting().await.len(), 1, "{response}");
+    assert!(response.contains("Which question"), "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_telegram_replies_are_for_the_agent_even_beside_a_question() {
+    let gateway = started().await;
+    let chat = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    for words in [
+        "undo that",
+        "keep it",
+        "approved",
+        "allow it",
+        "reject it",
+        "yes",
+        "no",
+    ] {
+        let reply = answer_with_origin_meta(
+            &gateway.state,
+            &chat,
+            gateway.session_id,
+            words,
+            Utc::now(),
+            None,
+            Some(12),
+            Some(11),
+        )
+        .await
+        .unwrap();
+        assert!(reply.is_none(), "{words} should reach the agent");
+    }
+    assert_eq!(gateway.waiting().await[0].id, question.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_answering_chat_cannot_leave_a_decision_from_elsewhere() {
+    use crate::channel_gateway::drain_channel_queue_checked;
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    linked(&gateway, "other", Some(gateway.session_id)).await;
+    let question = put(&gateway).await;
+    sent(&gateway, "allow").await;
+    gateway
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+        "CREATE TRIGGER interrupt_answer BEFORE UPDATE OF answered_here ON approval_chat_deliveries
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+    )
+        })
+        .await
+        .unwrap();
+    let _ = drain_channel_queue_checked(&gateway.state).await;
+    assert_eq!(gateway.waiting().await.len(), 1);
+    assert_eq!(
+        gateway
+            .state
+            .storage
+            .list_pending_channel_messages()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    gateway
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER interrupt_answer"))
+        .await
+        .unwrap();
+    drain_channel_queue_checked(&gateway.state).await.unwrap();
+    assert!(gateway.waiting().await.is_empty());
+    for chat in ["own", "other"] {
+        let records = gateway
+            .state
+            .storage
+            .chat_delivery_records_for("dev_dm", "local", chat)
+            .await
+            .unwrap();
+        assert_eq!(records[0].question.id, question.id);
+        assert_eq!(records[0].answered_here, chat == "own");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_folder_answer_in_chat_names_the_turn_it_starts() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let (id, _) = gateway
+        .waits_in_a_turn(QuestionSubject::for_resource(
+            &"folder:/srv/notes".parse().unwrap(),
+        ))
+        .await;
+    let state = &gateway.state;
+    let turn = state
+        .storage
+        .get_approval(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner
+        .turn_id()
+        .unwrap();
+    crate::question::waiting::let_go(state, gateway.session_id, turn)
+        .await
+        .unwrap();
+    let [left] = gateway.waiting().await.try_into().unwrap();
+    crate::question::waiting::put(state, &left).await;
+    let asked = text_of(state, &left).await;
+    let confirmed = reply(&gateway, "allow just this once").await;
+    assert!(confirmed.starts_with("Allowed"), "{confirmed}");
+    for words in [asked, confirmed] {
+        assert!(words.contains("turn your answer starts"), "{words}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_without_a_resumable_turn_never_promises_one_in_chat() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.subject = QuestionSubject::for_resource(&"folder:/srv/notes".parse().unwrap());
+    question.prompt = "Allow access to the notes?".into();
+    question.offered = vec![AnswerScope::Once, AnswerScope::Agent];
+    for (asked, hook) in [(None, None), (Some(Uuid::new_v4()), Some("check"))] {
+        question.place.as_mut().unwrap().turn_id = asked;
+        question.hook_name = hook.map(str::to_owned);
+        let shown = text_of(&gateway.state, &question).await;
+        let summary = crate::handlers::approvals::summary(question.clone());
+        assert!(summary.once_duration.is_none());
+        let confirmed = taken(&Answered {
+            question: question.clone(),
+            scope: AnswerScope::Once,
+            allowed: true,
+            alternative: None,
+            keep_change_undone: None,
+        });
+        for words in [shown, confirmed] {
+            assert!(words.contains("for this one time"), "{words}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_and_both_web_views_describe_the_same_one_time_permission() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.place.as_mut().unwrap().turn_id = Some(Uuid::new_v4());
+    question.prompt = "Allow access?".into();
+    for name in ["folder:/notes", "site:example.org", "service:/run/x.sock"] {
+        let mut resource: Resource = name.parse().unwrap();
+        for machine in [None, Some("desk".to_owned())] {
+            resource.machine = machine;
+            question.subject = QuestionSubject::for_resource(&resource);
+            for hook in [None, Some("check".to_owned())] {
+                question.hook_name = hook;
+                let opens = resource.machine.is_none() && question.hook_name.is_none();
+                let expected = if opens {
+                    json!("resumed_turn")
+                } else {
+                    json!(null)
+                };
+                for offered in [
+                    vec![AnswerScope::Once],
+                    vec![AnswerScope::Schedule, AnswerScope::Once],
+                ] {
+                    question.offered = offered;
+                    let event = crate::question::waiting::as_event(&question);
+                    let summary = crate::handlers::approvals::summary(question.clone());
+                    for shown in [json!(event), json!(summary)] {
+                        assert_eq!(shown["once_duration"], expected, "{shown}");
+                    }
+                    let words = text_of(&gateway.state, &question).await;
+                    assert_eq!(
+                        words.contains("turn your answer starts"),
+                        opens,
+                        "{name}: {words}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_reopened_on_the_original_call_describes_the_new_turn() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    let turn = Uuid::new_v4();
+    question.owner = QuestionOwner::Turn(turn);
+    question.place.as_mut().unwrap().turn_id = Some(turn);
+    question.subject = QuestionSubject::for_resource(&"folder:/notes".parse().unwrap());
+    for (state, duration) in [
+        (ApprovalState::Pending, OnceDuration::Turn),
+        (ApprovalState::Rejected, OnceDuration::ResumedTurn),
+        (ApprovalState::Expired, OnceDuration::ResumedTurn),
+    ] {
+        question.state = state;
+        let summary = crate::handlers::approvals::summary(question.clone());
+        assert_eq!(summary.once_duration, Some(duration));
+    }
 }

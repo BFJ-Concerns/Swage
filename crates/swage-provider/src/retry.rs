@@ -18,6 +18,7 @@ use swage_core::{
 use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
 use crate::attribution::{AttemptId, opening_attempt};
+use crate::is_context_length_refusal;
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, contains_user_visible_content,
     may_forward_before_attempt_commits, spawn_stream_forwarder,
@@ -263,6 +264,22 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
     inner.output_limit(model.unwrap_or_else(|| inner.model_id()))
 }
 
+/// A server error or a free-form stream failure can still be a definitive
+/// refusal of this input. The same decision governs retries and route health.
+pub(crate) fn transient(error: &ProviderError) -> bool {
+    error.is_retriable() && !is_context_length_refusal(&error.to_string())
+}
+
+pub(crate) fn stream_length_refusal(chunk: &StreamChunk) -> bool {
+    match chunk {
+        StreamChunk::ProviderFailure(error) => is_context_length_refusal(&error.to_string()),
+        StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message } => {
+            is_context_length_refusal(message)
+        }
+        _ => false,
+    }
+}
+
 /// A different request can correct a validation failure. It cannot
 /// repair a credential, or get round a call stopped by a wrapper.
 fn can_correct(error: &ProviderError) -> bool {
@@ -281,47 +298,36 @@ fn can_correct(error: &ProviderError) -> bool {
 /// inside a successful reply. Only interpret these diagnostics while trying
 /// a guessed layout. A busy server still merits a retry of the joined request.
 fn rejects_layout(error: &ProviderError) -> bool {
+    if is_context_length_refusal(&error.to_string()) {
+        return false;
+    }
     crate::http::rejects_the_request(error)
         || match error {
-            ProviderError::InvalidResponse(message) => layout_diagnostic(message),
-            _ => crate::http::server_error_body(error).is_some_and(layout_diagnostic),
+            ProviderError::InvalidResponse(message) => layout_diagnostic(message, false),
+            _ => crate::http::server_error_body(error)
+                .is_some_and(|body| layout_diagnostic(body, false)),
         }
 }
 
-fn layout_diagnostic(message: &str) -> bool {
-    // A streamed server failure may already have its display prefix. Read
-    // only the diagnostic from a JSON error, never the echoed request.
-    let parsed = message
-        .find('{')
-        .and_then(|start| serde_json::from_str::<serde_json::Value>(&message[start..]).ok());
-    let error = parsed
-        .as_ref()
-        .map(|reply| reply.get("error").unwrap_or(reply));
-    layout_candidate(error, message, false)
+pub(crate) fn layout_diagnostic(message: &str, validation: bool) -> bool {
+    layout_candidate(&crate::context_length::diagnostic(message), validation)
 }
 
-pub(crate) fn layout_candidate(
-    error: Option<&serde_json::Value>,
-    body: &str,
-    validation: bool,
-) -> bool {
-    let message = error.map_or(body, |error| {
-        error["message"]
-            .as_str()
-            .or_else(|| error["detail"].as_str())
-            .or_else(|| error.as_str())
-            .unwrap_or_default()
-    });
-    if error.is_some_and(|e| {
-        e["code"] == "context_length_exceeded"
-            || e["type"] == "exceed_context_size_error"
-            || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
-    }) {
+pub(crate) fn layout_candidate(error: &serde_json::Value, validation: bool) -> bool {
+    if crate::context_length::refused(error)
+        || matches!(error["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
+    {
         return false;
     }
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error["detail"].as_str())
+        .or_else(|| error.as_str())
+        .unwrap_or_default();
     let text = message.to_ascii_lowercase();
-    if text.contains("context_length_exceeded")
-        || text.contains("context length")
+    // Other size and validation errors can rule out a layout change
+    // without justifying compaction (for example, an overlong tool name).
+    if text.contains("context length")
         || text.contains("context window")
         || text.contains("context size")
         || text.contains("too long")
@@ -341,7 +347,7 @@ pub(crate) fn layout_candidate(
 fn ends_on_a_rejection(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::ProviderFailure(error) => rejects_layout(error),
-        StreamChunk::Error { message } => layout_diagnostic(message),
+        StreamChunk::Error { message } => layout_diagnostic(message, false),
         _ => false,
     }
 }
@@ -426,6 +432,9 @@ impl RetryProvider {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
+            if is_context_length_refusal(&failure.to_string()) {
+                return Err(failure);
+            }
             if can_correct(&failure) {
                 let limit_changed = max_tokens.is_none()
                     && provider_output_limit(self.inner.as_ref(), model) != limit_before;
@@ -821,11 +830,13 @@ impl LlmProvider for RetryProvider {
                     return;
                 }
 
-                let terminal = if matches!(
-                    terminal,
-                    StreamChunk::Error { .. }
-                        | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
-                ) {
+                let too_long = stream_length_refusal(&terminal);
+                let terminal = if !too_long
+                    && matches!(
+                        terminal,
+                        StreamChunk::Error { .. }
+                            | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
+                    ) {
                     let limit_changed = request.max_tokens.is_none()
                         && provider_output_limit(inner.as_ref(), request.model.as_deref())
                             != limit_before;
@@ -839,8 +850,9 @@ impl LlmProvider for RetryProvider {
 
                 // Every attempt keeps its actual error in the record. Only
                 // this one decides normal retries and what is shown.
-                let first = changes.refused_guess(|| ends_on_a_rejection(&terminal));
-                let permanent = first.is_some()
+                let first = changes.refused_guess(|| !too_long && ends_on_a_rejection(&terminal));
+                let permanent = too_long
+                    || first.is_some()
                     || match &terminal {
                         StreamChunk::ProviderFailure(error) => !error.is_retriable(),
                         StreamChunk::ProviderClientUnavailable { .. }
@@ -1466,6 +1478,45 @@ mod tests {
                 assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn context_refusals_in_successful_http_replies_reach_the_caller_once() {
+        for (adapter, body) in [
+            (
+                "anthropic",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 50000 tokens > 40000 maximum"}}"#,
+            ),
+            (
+                "google",
+                r#"{"error":{"code":400,"message":"The input token count (41000) exceeds the maximum number of tokens allowed (40960).","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            (
+                "responses",
+                r#"{"error":{"code":"context_length_exceeded","message":"Invalid request"}}"#,
+            ),
+        ] {
+            let endpoint = ErrorEndpoint::start(vec![200], body).await;
+            let retry = RetryProvider::new_erased(
+                http_provider(adapter, &endpoint.base_url),
+                zero_backoff(),
+            );
+            let error = retry.complete(completion_req()).await.unwrap_err();
+            assert!(
+                is_context_length_refusal(&error.to_string()),
+                "{adapter}: {error}"
+            );
+            assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
+        }
+
+        let frame = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Invalid request\"}}}\n\n";
+        let endpoint = ErrorEndpoint::start(vec![200], frame).await;
+        let chunks = http_error_chunks("responses", &endpoint).await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { message }) if is_context_length_refusal(message)),
+            "{chunks:?}"
+        );
+        assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2380,6 +2431,15 @@ mod tests {
             StreamChunk::Reasoning {
                 content: "working".into(),
                 details: None,
+            },
+            StreamChunk::ToolUseAt {
+                index: 1,
+                earlier: vec![(0, "lookup".into())],
+                call: swage_core::ToolCall {
+                    call_id: "second".into(),
+                    name: "lookup".into(),
+                    arguments: serde_json::json!({"query":"second"}),
+                },
             },
             StreamChunk::ToolUse {
                 call_id: "call-1".into(),

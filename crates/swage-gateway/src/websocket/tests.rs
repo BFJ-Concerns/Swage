@@ -692,6 +692,7 @@ fn message_appended_serialises_the_recorded_view() {
     let event = ServerEvent::MessageAppended {
         session_id,
         message: swage_protocol::client::conversation::MessageView {
+            steer_turn_id: None,
             workflow_run_id: None,
             id: message_id,
             position: 0,
@@ -702,6 +703,7 @@ fn message_appended_serialises_the_recorded_view() {
             origin: swage_storage::MessageOrigin::Schedule,
             content: "Summarise the inbox".into(),
             submitted_content: None,
+            steering_sent_to: None,
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
@@ -728,6 +730,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
     let event = ServerEvent::MessageAppended {
         session_id: mine,
         message: swage_protocol::client::conversation::MessageView {
+            steer_turn_id: None,
             workflow_run_id: None,
             id: Uuid::new_v4(),
             position: 0,
@@ -738,6 +741,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
             origin: swage_storage::MessageOrigin::Platform,
             content: "Memory updated".into(),
             submitted_content: None,
+            steering_sent_to: None,
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
@@ -932,6 +936,7 @@ fn server_event_approval_required_serialises() {
     let approval_id = Uuid::new_v4();
     let turn_id = Uuid::new_v4();
     let event = ServerEvent::ApprovalRequired {
+        once_duration: None,
         alternatives: Vec::new(),
         approval_id,
         owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
@@ -972,6 +977,7 @@ fn server_event_approval_required_serialises() {
 #[test]
 fn server_event_approval_required_omits_optional_fields_when_none() {
     let event = ServerEvent::ApprovalRequired {
+        once_duration: None,
         alternatives: Vec::new(),
         approval_id: Uuid::new_v4(),
         owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),

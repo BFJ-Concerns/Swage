@@ -8,6 +8,7 @@
 //! as the foundation that all other crates build upon.
 
 pub mod action_argument;
+pub mod board_post;
 pub mod config;
 pub mod delivered_material;
 pub mod dispatch;
@@ -69,8 +70,8 @@ pub use message_rendering::{
 };
 pub use messaging::{ContextTransferMode, MessageKind, MessageStatus};
 pub use model_images::{
-    AUTHORED_RECENT_RESULT_IMAGES, ImageKind, carry_recent_result_images, image_token_estimate,
-    sniff_image,
+    AUTHORED_RECENT_RESULT_IMAGES, ImageKind, carry_recent_result_images, carry_result_images,
+    image_token_estimate, sniff_image,
 };
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{

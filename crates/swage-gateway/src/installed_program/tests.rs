@@ -18,9 +18,7 @@ use swage_storage::{NewTurn, ThreadStore};
 use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
 use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 use swage_tool::tool::Tool;
-use tokio::io::{
-    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
 use super::process::{Installed, Launch, Running};
 use super::*;
@@ -48,14 +46,9 @@ impl Stage {
         Some(serde_json::from_str(&line).unwrap())
     }
 
-    async fn everything_heard(&mut self) -> String {
-        let mut heard = String::new();
-        self.input
-            .get_mut()
-            .read_to_string(&mut heard)
-            .await
-            .unwrap();
-        heard
+    async fn claude_prompt(&mut self) -> String {
+        let prompt = self.hear().await.expect("Claude Code gets a prompt");
+        prompt["message"]["content"].as_str().unwrap().to_owned()
     }
 
     /// What the program was started with after `name`.
@@ -231,9 +224,10 @@ impl ModelCallSteps for Steps {
 }
 
 /// One session's thread, over the turns a test runs in it.
-struct Session {
+struct Session<S = MockStorage> {
+    inputs: Option<Arc<dyn swage_agent::request_input::RequestInputs>>,
     folder: tempfile::TempDir,
-    storage: Arc<MockStorage>,
+    storage: Arc<S>,
     state: AppState,
     session_id: Uuid,
     thread_id: Uuid,
@@ -253,6 +247,7 @@ struct Session {
     here: bool,
     schema: Option<(Value, u32)>,
     answers: Vec<ApprovalDecisionValue>,
+    discover: bool,
     /// Stop the turn once a question is open that nobody answers.
     stops_at_an_open_question: bool,
     /// Withdraw the session's leave to write while a question is open.
@@ -261,6 +256,8 @@ struct Session {
     limits: crate::turn::Limits,
     /// Stop the turn once this piece of its reply is shown.
     stops_once_shown: Option<&'static str>,
+    /// Whether the turns' model reads images.
+    reads_images: bool,
 }
 
 struct Ran {
@@ -366,9 +363,18 @@ impl Ran {
 
 impl Session {
     async fn new(program: Program) -> Self {
-        let storage = Arc::new(MockStorage::new());
-        let (state, session_id) =
-            crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+        Self::on(program, Arc::new(MockStorage::new())).await
+    }
+}
+
+impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
+    async fn on(program: Program, storage: Arc<S>) -> Self {
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            Arc::clone(&storage),
+            None,
+        )
+        .await;
         let thread_id = storage.list_by_session(session_id).await.unwrap()[0].id;
         let folder = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(folder.path().join("work/.git")).unwrap();
@@ -379,6 +385,7 @@ impl Session {
             session_id,
             thread_id,
             program,
+            inputs: None,
             sign_in: Some(match program {
                 Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
                 Program::ClaudeCode => {
@@ -394,10 +401,12 @@ impl Session {
             here: true,
             schema: None,
             answers: Vec::new(),
+            discover: false,
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
             stops_once_shown: None,
+            reads_images: true,
         }
     }
 
@@ -405,18 +414,27 @@ impl Session {
         self.folder.path().canonicalize().unwrap().join("work")
     }
 
-    fn dispatcher() -> ToolDispatcher {
+    fn dispatcher(discover: bool) -> ToolDispatcher {
         let tools: [Arc<dyn Tool>; 4] = [
             Arc::new(NamedTool::echoing("note")),
             Arc::new(NamedTool::new("shell")),
             Arc::new(NamedTool::new("file_read")),
             Arc::new(NamedTool::new("file_write")),
         ];
+        let base = Arc::new(ToolDispatcher::allow_all(tools));
+        let mut registry = base.registry().withholding(&[]);
+        if discover {
+            crate::turn::discovery::register(&mut registry, base).unwrap();
+        }
         ToolDispatcher::new(
-            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            Arc::new(registry),
             PermissionConfig {
                 allow: vec!["*".into()],
-                deny: Vec::new(),
+                deny: if discover {
+                    vec!["file_read".into()]
+                } else {
+                    Vec::new()
+                },
                 bundles: Default::default(),
                 require_approval: ["shell", "file_write"]
                     .map(|name| RequireApprovalEntry {
@@ -451,8 +469,18 @@ impl Session {
         message: &str,
         parts: impl IntoIterator<Item = Part>,
     ) -> Ran {
+        self.run_with_dispatcher(context, message, parts, Self::dispatcher(self.discover))
+            .await
+    }
+
+    async fn run_with_dispatcher(
+        &self,
+        context: Vec<ChatMessage>,
+        message: &str,
+        parts: impl IntoIterator<Item = Part>,
+        dispatcher: ToolDispatcher,
+    ) -> Ran {
         let turn = {
-            use swage_storage::TurnStore;
             self.storage
                 .create_turn(NewTurn {
                     thread_id: self.thread_id,
@@ -478,6 +506,7 @@ impl Session {
         let workspace = self.workspace();
         let mut config =
             AgentConfig::new("gateway").with_workspace(&workspace, vec![workspace.clone()]);
+        config.reads_images = self.reads_images;
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
@@ -490,20 +519,22 @@ impl Session {
             access: crate::turn::TurnAccess::of_test_turn(&self.state, &config)
                 .under(self.limits.clone()),
         };
-        let agent = swage_agent::AgentBuilder::new()
+        let mut agent = swage_agent::AgentBuilder::new()
             .config(config)
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
                 "the program runs the model",
             )))
             .storage(self.state.storage.clone())
-            .tool_dispatcher(Self::dispatcher())
+            .tool_dispatcher(dispatcher)
             .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
             ))
-            .interruption(Arc::clone(&self.state.turn_interruption))
-            .build()
-            .unwrap();
+            .interruption(Arc::clone(&self.state.turn_interruption));
+        if let Some(inputs) = self.inputs.clone() {
+            agent = agent.request_inputs(inputs);
+        }
+        let agent = agent.build().unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let cancellation = CancellationToken::new();
         let request = ProgramTurn {
@@ -627,7 +658,9 @@ impl Session {
             turn_id: turn.id,
         }
     }
+}
 
+impl Session {
     async fn turn(&self, id: Uuid) -> swage_storage::model::Turn {
         self.storage.db.lock().await.turns[&id].clone()
     }
@@ -732,12 +765,198 @@ fn claude_replies(
     check: impl FnOnce(&Stage, &str) + Send + 'static,
 ) -> Part {
     part(move |mut stage| async move {
-        let prompt = stage.everything_heard().await;
+        let prompt = stage.claude_prompt().await;
         check(&stage, &prompt);
         stage.say(claude_opens(conversation)).await;
         claude_says(&mut stage, "m1", reply).await;
         stage.say(claude_done()).await;
     })
+}
+
+#[tokio::test]
+async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
+    struct Fetch(tokio::sync::Barrier);
+
+    #[async_trait::async_trait]
+    impl Tool for Fetch {
+        fn name(&self) -> &str {
+            "fetch"
+        }
+        fn description(&self) -> &str {
+            "Fetch a page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn effect(&self, _: &Value) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(
+            &self,
+            args: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            self.0.wait().await;
+            Ok(args)
+        }
+    }
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let run = session.run_with_dispatcher(
+        vec![user("Fetch both pages.")],
+        "Fetch both pages.",
+        [part(|mut stage: Stage| async move {
+            stage.claude_prompt().await;
+            stage.say(claude_opens("pages")).await;
+            let config: Value = serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+            let server = &config["mcpServers"]["session"];
+            let fetch = |page: &str| over_the_link(
+                server["url"].as_str().unwrap(),
+                server["headers"]["Authorization"].as_str().unwrap(),
+                "tools/call",
+                json!({"name":"fetch","arguments":{"page":page},"_meta":{"claudecode/toolUseId":"same"}}),
+            );
+            let (first, second) = tokio::join!(fetch("first"), fetch("second"));
+            for (result, page) in [(first, "first"), (second, "second")] {
+                assert_eq!(result["isError"], false);
+                assert!(result["content"][0]["text"].as_str().unwrap().contains(page));
+            }
+            claude_says(&mut stage, "m1", "Both fetched.").await;
+            stage.say(claude_done()).await;
+        })],
+        ToolDispatcher::allow_all([Arc::new(Fetch(tokio::sync::Barrier::new(2))) as Arc<dyn Tool>]),
+    );
+    let ran = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("both fetches must start before either finishes");
+    assert_eq!(ran.reply(), "Both fetched.");
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].call_id, calls[1].call_id);
+    for call in calls {
+        assert!(ran.events.iter().any(|event| matches!(event,
+            AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
+                && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
+        )));
+    }
+}
+
+/// The program's model sees what a tool returned to be looked at, the last
+/// of them where there are more than it is sent, and is told which it was not
+/// given. One that reads no images is told that it saw none.
+#[tokio::test]
+async fn an_installed_program_is_handed_the_pictures_of_a_result() {
+    struct Look(Vec<PathBuf>);
+
+    impl Look {
+        /// As the gateway leaves a result's images once it has saved them.
+        fn returns(&self) -> Value {
+            json!({
+                "output": "the page",
+                "images": self.0.iter().map(|path| json!({
+                    "path": path, "media_type": "image/png",
+                })).collect::<Vec<_>>(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Look {
+        fn name(&self) -> &str {
+            "look"
+        }
+        fn description(&self) -> &str {
+            "Look at the page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(
+            &self,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            Ok(self.returns())
+        }
+    }
+
+    // How many pictures one result has, beyond those that are sent.
+    let most = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
+    for (reads_images, beyond) in [(true, 1), (true, 0), (false, 0)] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.reads_images = reads_images;
+        let saved = session
+            .workspace()
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT)
+            .join("call");
+        std::fs::create_dir_all(&saved).unwrap();
+        let saved: Vec<_> = (0..most + beyond)
+            .map(|n| saved.join(format!("image-{n}.png")))
+            .collect();
+        for (width, path) in (1..).zip(&saved) {
+            image::RgbImage::new(width, 2).save(path).unwrap();
+        }
+        let look = Look(saved.clone());
+        let returned = look.returns();
+        let ran = session
+            .run_with_dispatcher(
+                vec![user("Look.")],
+                "Look.",
+                [part(move |mut stage: Stage| async move {
+                    stage.claude_prompt().await;
+                    stage.say(claude_opens("looking")).await;
+                    let config: Value =
+                        serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                    let server = &config["mcpServers"]["session"];
+                    let result = over_the_link(
+                        server["url"].as_str().unwrap(),
+                        server["headers"]["Authorization"].as_str().unwrap(),
+                        "tools/call",
+                        json!({"name": "look", "arguments": {}}),
+                    )
+                    .await;
+                    let content = result["content"].as_array().unwrap();
+                    let told = content[0]["text"].as_str().unwrap();
+                    assert!(told.contains("the page"), "{told}");
+                    assert_eq!(
+                        told.contains(swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD),
+                        !reads_images
+                    );
+                    if reads_images {
+                        use base64::Engine as _;
+                        assert_eq!(content.len(), 1 + most);
+                        for (item, picture) in content[1..].iter().zip(&saved[beyond..]) {
+                            assert_eq!(item["type"], "image");
+                            assert_eq!(item["mimeType"], "image/png");
+                            assert_eq!(
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(item["data"].as_str().unwrap())
+                                    .unwrap(),
+                                std::fs::read(picture).unwrap()
+                            );
+                        }
+                        // The text is what the tool returned, with more
+                        // after it where a picture was left out.
+                        let mut parts =
+                            serde_json::Deserializer::from_str(told).into_iter::<Value>();
+                        assert_eq!(parts.next().unwrap().unwrap(), returned);
+                        let added = told[parts.byte_offset()..].trim();
+                        assert_eq!(added.is_empty(), beyond == 0, "{told}");
+                    } else {
+                        assert_eq!(content.len(), 1);
+                    }
+                    claude_says(&mut stage, "m1", "Seen.").await;
+                    stage.say(claude_done()).await;
+                })],
+                ToolDispatcher::allow_all([Arc::new(look) as Arc<dyn Tool>]),
+            )
+            .await;
+        assert_eq!(ran.reply(), "Seen.");
+    }
 }
 
 #[tokio::test]
@@ -759,7 +978,7 @@ async fn claude_code_works_with_the_session_s_tools_and_nothing_of_its_own() {
                     stage.argument_file("--append-system-prompt-file"),
                     "Be brief."
                 );
-                assert_eq!(stage.everything_heard().await, "Take a note.");
+                assert_eq!(stage.claude_prompt().await, "Take a note.");
                 stage.say(claude_opens("conversation-1")).await;
                 claude_says(&mut stage, "m1", "One moment.").await;
 
@@ -1150,7 +1369,7 @@ async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
                 "Two?",
                 [
                     part(move |mut stage: Stage| async move {
-                        stage.everything_heard().await;
+                        stage.claude_prompt().await;
                         if asked {
                             stage.say(claude_starts("m1")).await;
                         }
@@ -1223,7 +1442,7 @@ async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
             vec![user("Hello?")],
             "Hello?",
             [part(|mut stage: Stage| async move {
-                stage.everything_heard().await;
+                stage.claude_prompt().await;
                 stage.say(claude_opens("none")).await;
                 stage
                     .say(json!({
@@ -1280,7 +1499,7 @@ async fn a_plan_whose_sign_in_ran_out_says_what_to_run_on_the_person_s_own_setup
             vec![user("Hello?")],
             "Hello?",
             [part(|mut stage: Stage| async move {
-                stage.everything_heard().await;
+                stage.claude_prompt().await;
                 stage.say(claude_opens("none")).await;
                 stage
                     .say(json!({
@@ -1481,7 +1700,7 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
             vec![user("Hello?")],
             "Hello?",
             [part(|mut stage: Stage| async move {
-                stage.everything_heard().await;
+                stage.claude_prompt().await;
                 stage.say(claude_opens("kept")).await;
                 claude_says(&mut stage, "m1", "I was given handed-").await;
                 let rest = json!({ "type": "text_delta", "text": "over-9Xw4 to use." });
@@ -1556,7 +1775,7 @@ async fn a_model_is_named_once_and_only_once_it_answered() {
             vec![user("Hello?")],
             "Hello?",
             [part(|mut stage: Stage| async move {
-                stage.everything_heard().await;
+                stage.claude_prompt().await;
                 stage.say(claude_opens("kept")).await;
                 stage
                     .say(json!({ "type": "stream_event", "event": {
@@ -1868,7 +2087,7 @@ async fn a_stopped_turn_counts_the_call_in_hand() {
             vec![user("Go.")],
             "Go.",
             [part(|mut stage: Stage| async move {
-                stage.everything_heard().await;
+                stage.claude_prompt().await;
                 stage.say(claude_opens("kept")).await;
                 claude_says(&mut stage, "m1", "One moment.").await;
                 stage
@@ -1966,12 +2185,17 @@ async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
 /// Answer what the program is asked up to its prompt, and give the prompt's
 /// request with the parameters the conversation was opened with.
 async fn antigravity_opens(stage: &mut Stage) -> (Value, Value) {
+    antigravity_version(stage, "1.6.6").await
+}
+
+async fn antigravity_version(stage: &mut Stage, version: &str) -> (Value, Value) {
     let mut opening = Value::Null;
     let mut chosen = Vec::new();
     loop {
         let asked = stage.hear().await.expect("the turn goes on");
         let result = match asked["method"].as_str().unwrap() {
-            "initialize" => json!({ "protocolVersion": 1 }),
+            "initialize" => json!({ "protocolVersion": 1, "agentInfo":{"version":version},
+                "agentCapabilities":{"promptCapabilities":{"image":true}} }),
             method @ ("session/new" | "session/resume") => {
                 opening = asked["params"].clone();
                 opening["method"] = method.into();
@@ -2462,7 +2686,7 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
 #[tokio::test]
 async fn antigravity_waits_once_for_a_tool_the_handing_agent_lacked() {
     let mut session = Session::new(Program::Antigravity).await;
-    (session.state).replace_tool_dispatcher(Session::dispatcher());
+    (session.state).replace_tool_dispatcher(Session::<MockStorage>::dispatcher(false));
     let workspace = session.workspace().canonicalize().unwrap();
     session.limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
     session.answers = vec![ApprovalDecisionValue::Approved];
@@ -2741,7 +2965,7 @@ async fn a_program_cut_short_leaves_the_turn_what_it_told_of_its_calls() {
                     vec![user("Go.")],
                     "Go.",
                     [part(move |mut stage: Stage| async move {
-                        stage.everything_heard().await;
+                        stage.claude_prompt().await;
                         stage.say(claude_opens("conversation-1")).await;
                         for call in 0..finished {
                             let last = !begun && call + 1 == finished;
@@ -2790,7 +3014,7 @@ async fn a_call_the_program_made_again_counts_for_what_it_had_told() {
                 vec![user("Go.")],
                 "Go.",
                 [part(move |mut stage: Stage| async move {
-                    stage.everything_heard().await;
+                    stage.claude_prompt().await;
                     stage.say(claude_opens("conversation-1")).await;
                     if broke_off {
                         claude_begins(&mut stage, "m1", "One mo").await;
@@ -2857,3 +3081,277 @@ async fn antigravity_cut_short_leaves_the_turn_what_it_had_counted() {
         assert_eq!(session.cost(&ran).await, (Some(107), None), "{cut:?}");
     }
 }
+
+#[tokio::test]
+async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_denials() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.discover = true;
+    session.answers = vec![
+        ApprovalDecisionValue::Rejected,
+        ApprovalDecisionValue::Approved,
+    ];
+    let ran = session
+        .run(
+            vec![user("Write a file.")],
+            "Write a file.",
+            [part(|mut stage: Stage| async move {
+                stage.claude_prompt().await;
+                stage.say(claude_opens("with-discovery")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                for (arguments, failed) in [
+                    (json!({}), true),
+                    (json!({"tool":"file_read","arguments":{"path":"a"}}), true),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"a","content":"a"}}),
+                        true,
+                    ),
+                    (
+                        json!({"tool":"file_write","arguments":{"path":"b","content":"b"}}),
+                        false,
+                    ),
+                ] {
+                    let reply = over_the_link(
+                        url,
+                        key,
+                        "tools/call",
+                        json!({"name":"tool_call","arguments":arguments}),
+                    )
+                    .await;
+                    assert_eq!(reply["isError"], failed, "{reply}");
+                }
+                claude_says(&mut stage, "m1", "Done.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["file_write", "file_write"]);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["tool_call", "file_read", "file_write", "file_write"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_program_board_read_counts_as_delivered() {
+    use swage_protocol::client::workflow::board::{
+        AddressedTurns, BoardDeliveryState, BoardDestination, BoardDirectory, BoardMember,
+        BoardPostRequest, BoardRole,
+    };
+    use swage_storage::{
+        ContextSnapshotStore, NewBoardPost, NewSession, NewThread, NewTurn,
+        NewWorkflowJournalIntent, SessionOrigin, SessionStore, SqliteStorage, ThreadStore,
+        TopicStore, TurnState, TurnStore, WorkflowStore,
+    };
+
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let topic = sqlite.general_scope().await.unwrap();
+    let run = sqlite
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let worker_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 1,
+            kind: "worker".into(),
+            args_hash: "open".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let call_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 2,
+            kind: "agent_call".into(),
+            args_hash: "call".into(),
+            request: json!({"worker": worker_entry.id}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let board_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 3,
+            kind: "board".into(),
+            args_hash: "board".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let operator_id = Uuid::new_v4();
+    let writer_member_id = Uuid::new_v4();
+    sqlite
+        .open_workflow_board(
+            board_entry.id,
+            BoardDirectory {
+                run_id: run.id,
+                addressed_turns: AddressedTurns::NextTurn,
+                members: vec![
+                    BoardMember {
+                        id: operator_id,
+                        address: "operator".into(),
+                        responsibility: "Person".into(),
+                        role: BoardRole::Operator,
+                        available: true,
+                        cannot_post: false,
+                    },
+                    BoardMember {
+                        id: writer_member_id,
+                        address: "writer".into(),
+                        responsibility: "Draft".into(),
+                        role: BoardRole::Worker {
+                            worker_id: worker_entry.id,
+                        },
+                        available: true,
+                        cannot_post: false,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let receipt = sqlite
+        .send_board_post(
+            NewBoardPost {
+                run_id: run.id,
+                journal_entry_id: None,
+                author_id: operator_id,
+                source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                    surface: "operator".into(),
+                    session_id: None,
+                    turn_id: None,
+                    agent_id: None,
+                    agent_display_name: None,
+                },
+                request: BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination: BoardDestination::Open {
+                        title: "Margins".into(),
+                    },
+                    body: "Use wide gutters.".into(),
+                    addressed: vec![],
+                    reply_to: None,
+                    answers: None,
+                },
+            },
+            vec!["writer".into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt;
+    let worker_session = sqlite
+        .create_session(NewSession {
+            topic_id: topic.id,
+            agent_id: "gateway".into(),
+            origin: SessionOrigin::WorkflowWorker { run_id: run.id },
+            metadata: Some(json!({"agent_call_scope": call_entry.id})),
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &sqlite,
+        NewThread {
+            session_id: worker_session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = sqlite
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Continue".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    let inspect_payload = json!({
+        "run_id": run.id,
+        "discussion_id": receipt.post.id,
+        "title": "Margins",
+        "post": {
+            "post_id": receipt.post.id,
+            "seq": receipt.post.seq,
+            "author": "operator",
+            "body": "Use wide gutters.",
+        }
+    });
+    let session = Session::new(Program::ClaudeCode).await;
+    let payload_for_stage = inspect_payload.clone();
+    let ran = session
+        .run(
+            vec![system("Be brief."), user("Continue.")],
+            "Continue.",
+            [part(move |mut stage: Stage| async move {
+                stage.say(claude_opens("conv-board")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                let called = over_the_link(
+                    url,
+                    key,
+                    "tools/call",
+                    json!({
+                        "name": "note",
+                        "arguments": payload_for_stage,
+                        "_meta": { "claudecode/toolUseId": "toolu_board" },
+                    }),
+                )
+                .await;
+                assert_eq!(called["isError"], false);
+                claude_says(&mut stage, "m1", "Read the board post.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+
+    let report = json!({ "provider_attempts": [ran.attempt()] });
+    sqlite
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let board = sqlite.board_snapshot(run.id).await.unwrap();
+    assert!(
+        matches!(
+            board.deliveries[0].delivery,
+            BoardDeliveryState::Sent {
+                notice_only: false,
+                ..
+            }
+        ),
+        "a board read served to an installed program must mark the post delivered in full, got {:?}",
+        board.deliveries[0].delivery
+    );
+}
+
+mod steering;

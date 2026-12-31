@@ -222,6 +222,7 @@ fn mask_result(result: &mut WorkflowJournalResult, secrets: &[String]) {
         WorkflowJournalResult::Log
         | WorkflowJournalResult::Phase
         | WorkflowJournalResult::Timer { .. }
+        | WorkflowJournalResult::Board { .. }
         | WorkflowJournalResult::EventDelivery { .. } => {}
     }
 }
@@ -253,6 +254,8 @@ fn mask_attempt_cause(cause: &mut WorkflowAttemptCause, secrets: &[String]) {
         } => {
             mask_record_text(primary_failure, secrets);
         }
-        WorkflowAttemptCause::First | WorkflowAttemptCause::AfterInterruption => {}
+        WorkflowAttemptCause::First
+        | WorkflowAttemptCause::AfterAnswer
+        | WorkflowAttemptCause::AfterInterruption => {}
     }
 }

@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use swage_core::extract_tool_result_metadata;
+use swage_protocol::client::conversation::ToolInvocation;
 use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
@@ -121,6 +122,25 @@ impl NestedToolRuntime {
     }
 }
 
+/// Both Python hosts open a record of their own, before dispatch.
+pub(crate) fn nested_call(
+    dispatcher: &ToolDispatcher,
+    name: &str,
+    arguments: Value,
+) -> Result<ToolInvocation, WorkerToolError> {
+    let target = dispatcher
+        .registry()
+        .resolve_call(name, &arguments)
+        .map_err(|error| WorkerToolError {
+            message: error.to_string(),
+            result: None,
+        })?;
+    Ok(target.unwrap_or_else(|| ToolInvocation {
+        tool: name.into(),
+        arguments,
+    }))
+}
+
 #[async_trait]
 impl swage_python::NestedToolHost for NestedToolRuntime {
     fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
@@ -132,6 +152,26 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, WorkerToolError> {
+        let call = self.resolve(tool_name, arguments)?;
+        self.dispatch_resolved(call).await
+    }
+}
+
+impl NestedToolRuntime {
+    pub(crate) fn resolve(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolInvocation, WorkerToolError> {
+        nested_call(&self.dispatcher, name, arguments)
+    }
+
+    pub(crate) async fn dispatch_resolved(
+        &self,
+        call: ToolInvocation,
+    ) -> Result<Value, WorkerToolError> {
+        let tool_name = call.tool.as_str();
+        let arguments = call.arguments;
         let call_id = Uuid::new_v4().to_string();
         let position = self.position_counter.fetch_add(1, Ordering::Relaxed);
         let start = Instant::now();
@@ -231,6 +271,8 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             call_id: Some(call_id.clone()),
             tool_call_record_id: Some(record.id),
             turn_id: Some(self.turn_id),
+            // The result goes to the program, which is sent no images.
+            result_images_carried: None,
             ..self.base_context.clone()
         };
         let agent_id = ctx.agent_id().to_owned();
@@ -825,7 +867,7 @@ impl NestedToolRuntime {
         let mut nested = GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
             .with_app_state(self.app_state.clone())
             .with_questions(self.questions.clone())
-            .on_session_behalf();
+            .on_session_behalf(Arc::clone(&self.dispatcher));
         nested.access = self.access.clone();
         nested
     }
@@ -1667,6 +1709,19 @@ mod tests {
                     crate::tool::shell::ShellEnvironment::Constructed,
                 ),
             ));
+            let mut registry = dispatcher.registry().withholding(&[]);
+            crate::turn::discovery::register(&mut registry, dispatcher).unwrap();
+            let dispatcher = Arc::new(crate::tool::ToolDispatcher::new(
+                Arc::new(registry),
+                swage_tool::permission::PermissionConfig {
+                    allow: vec!["*".into()],
+                    ..Default::default()
+                },
+                Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+                swage_tool::rate_limit::RateLimitConfig::default(),
+                Arc::new(swage_safety::LeakDetector::default()),
+                false,
+            ));
             let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut context = parent_context(turn_id);
             context.session_id = session.id.to_string();
@@ -1686,6 +1741,22 @@ mod tests {
                     json!({"path": "probe.txt", "content": "written"}),
                 )
                 .await;
+            let routed = runtime
+                .dispatch_tool(
+                    "tool_call",
+                    json!({"tool":"file_write","arguments":{"path":"other.txt","content":"also written"}}),
+                )
+                .await;
+            assert_eq!(
+                root.path().join("other.txt").exists(),
+                writable,
+                "{routed:?}"
+            );
+            if writable {
+                assert!(routed.is_ok(), "{routed:?}");
+            } else {
+                assert!(routed.unwrap_err().message.contains("read-only access"));
+            }
             let edit = runtime
                 .dispatch_tool(
                     "file_edit",
@@ -1731,7 +1802,7 @@ mod tests {
             }
             assert_eq!(
                 statuses,
-                vec![if writable { "success" } else { "error" }; 2]
+                vec![if writable { "success" } else { "error" }; 3]
             );
         }
     }
@@ -2870,7 +2941,7 @@ mod tests {
             .unwrap();
         let target_root = if scenario == "child" {
             child.as_path()
-        } else if scenario == "trimmed" {
+        } else if scenario == "separate" {
             other.path()
         } else {
             root.path()
@@ -2924,14 +2995,17 @@ mod tests {
             "python_parent".into(),
             serialise_tool_context(&context),
         );
-        let path = if scenario == "trimmed" {
-            format!("  {}  ", target.display())
-        } else {
-            "existing.txt".into()
+        let change = |path: &std::path::Path| {
+            json!({"changes": [
+                {"path": path, "edits": [{"type": "replace", "old_text": "original", "new_text": "edited"}]}
+            ]})
         };
-        let edit = runtime.dispatch_tool("file_edit", json!({"changes": [
-            {"path": path, "edits": [{"type": "replace", "old_text": "original", "new_text": "edited"}]}
-        ]})).await;
+        let path = if scenario == "separate" {
+            target.as_path()
+        } else {
+            std::path::Path::new("existing.txt")
+        };
+        let edit = runtime.dispatch_tool("file_edit", change(path)).await;
         if scenario == "child" {
             assert!(edit.is_ok(), "active writable child edit failed: {edit:?}");
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
@@ -2958,6 +3032,20 @@ mod tests {
                     "{error:?}"
                 );
             }
+        }
+        if scenario == "separate" {
+            // Spaces before the slash make this a different, relative path.
+            let relative = std::path::PathBuf::from(format!("  {}  ", target.display()));
+            let writable = root.path().join(&relative);
+            std::fs::create_dir_all(writable.parent().unwrap()).unwrap();
+            std::fs::write(&writable, "original").unwrap();
+            let result = runtime
+                .dispatch_tool("file_edit", change(&relative))
+                .await
+                .unwrap();
+            assert_eq!(result["files"][0]["path"], json!(relative));
+            assert_eq!(std::fs::read_to_string(writable).unwrap(), "edited");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         }
         let write = runtime
             .dispatch_tool(
@@ -3009,14 +3097,15 @@ mod tests {
             match scenario {
                 "child" => vec!["success", "success"],
                 "lookup" => vec!["error", "error"],
-                _ => vec!["error", "success"],
+                "separate" => vec!["error", "success", "success"],
+                _ => panic!("unknown scenario: {scenario}"),
             }
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn nested_file_edit_refuses_trimmed_read_only_path() {
-        nested_attachment_regression("trimmed").await;
+    async fn nested_file_edit_checks_the_exact_path_across_attachments() {
+        nested_attachment_regression("separate").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

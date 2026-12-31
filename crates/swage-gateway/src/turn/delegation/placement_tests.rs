@@ -871,7 +871,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         !storage.result_was_created_without_working_directory(),
         "successful and failed detached Results must carry placement in their initial durable payloads"
     );
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(!wait_worktree.exists());
     assert!(!worktree.exists());
 }
@@ -1789,5 +1789,6 @@ async fn check_worker_file_access(state: &AppState, session_id: Uuid, folder: &s
         }
     })
     .await;
-    assert_eq!(received, ["file_read"]);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0, "file_read");
 }

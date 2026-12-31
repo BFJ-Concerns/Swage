@@ -131,20 +131,22 @@ async fn answered_in_words(
     Ok(None)
 }
 
-/// Parse and dispatch a raw text frame from the client.
-///
-/// Subscribe/Unsubscribe update per-connection [`SubscriptionState`].
-/// SendMessage intercepts slash commands before spawning a turn.
-/// ActivateSkill and DeactivateSkill delegate to [`crate::skill::SkillManager`].
-/// Run a person's message as a turn on its own task. A message that finds a
-/// turn already running is not an error to the person: it is queued for the
-/// next turn and announced as queued. A turn that waits for an answer then
-/// goes on without it, and the question can still be answered.
+/// Only a normal message can also be an answer to a pending question.
+#[derive(Clone, Copy)]
+enum SendTiming {
+    Normal,
+    Queue,
+    Steer(Uuid),
+    Interrupt(Uuid),
+}
+
+/// Start a new turn or queue the message with the timing the person chose.
 async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
     mut input: turn::TurnInput,
+    timing: SendTiming,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     // A send that fails before it has a turn is that send's failure: it
@@ -158,23 +160,30 @@ async fn submit_person_turn(
             message: error.to_string(),
         });
     };
-    let found_holding = match turn::claim_person_turn(state, session_id, thread_id, &input).await {
-        Ok((turn, owner)) => {
-            // How the turn ends reaches the views open on the session
-            // as the turn hands the session on.
-            // It is not in the conversation yet: the turn records it once
-            // its hooks have passed it, and records nothing if they do not.
-            let arrival = client_id.map(|client_id| state.arrivals.take_in(session_id, client_id));
-            let state = state.clone();
-            tokio::spawn(async move {
-                let _arrival = arrival;
-                let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
-            });
-            return;
+    // Addressed messages always use the queue. A late steer becomes a
+    // normal queued message. A late interrupt must go back to its sender.
+    let found_holding = if matches!(timing, SendTiming::Steer(_) | SendTiming::Interrupt(_)) {
+        state.turn_ownership.session(session_id).holder().await
+    } else {
+        match turn::claim_person_turn(state, session_id, thread_id, &input).await {
+            Ok((turn, owner)) => {
+                // How the turn ends reaches the views open on the session
+                // as the turn hands the session on.
+                // It is not in the conversation yet: the turn records it once
+                // its hooks have passed it, and records nothing if they do not.
+                let arrival =
+                    client_id.map(|client_id| state.arrivals.take_in(session_id, client_id));
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _arrival = arrival;
+                    let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
+                });
+                return;
+            }
+            Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
+            Err(turn::PersonTurnRefusal::Queued) => None,
+            Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
         }
-        Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
-        Err(turn::PersonTurnRefusal::Queued) => None,
-        Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
     };
     let thread = match crate::thread_selection::resolve_thread_for_session(
         state.storage.as_ref(),
@@ -186,6 +195,16 @@ async fn submit_person_turn(
         Ok(thread) => thread,
         Err(error) => return send_failed(error),
     };
+    if let SendTiming::Interrupt(target) = timing {
+        if found_holding != Some(target) {
+            return send_failed(turn::ownership::interrupt_missed());
+        }
+        match state.storage.get_turn(target).await {
+            Ok(Some(turn)) if turn.thread_id == thread.id && !turn.state.is_terminal() => {}
+            Ok(_) => return send_failed(turn::ownership::interrupt_missed()),
+            Err(error) => return send_failed(error.into()),
+        }
+    }
     // A message that waits takes its choice of model now, as the
     // conversation's, and waits holding the key it was sent for, so a later
     // message's choice does not move it.
@@ -195,14 +214,56 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error),
         }
     }
-    if let Err(error) =
+    let options = match timing {
+        SendTiming::Interrupt(target) => Some(swage_storage::QueuedTurnOptions {
+            interrupt_turn_id: Some(target),
+            ..Default::default()
+        }),
+        SendTiming::Steer(target) => Some(swage_storage::QueuedTurnOptions {
+            steer_turn_id: Some(target),
+            ..Default::default()
+        }),
+        SendTiming::Normal | SendTiming::Queue => None,
+    };
+    let queued = if options.is_some() {
+        let model = input.model_choice.clone();
+        crate::turn_queue::queue_input_with_options(
+            state,
+            session_id,
+            thread.id,
+            input,
+            model,
+            options,
+            crate::turn_queue::QueueAttendance::Attended,
+            found_holding,
+        )
+        .await
+    } else {
         crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
-    {
+    };
+    if let Err(error) = queued {
         return send_failed(error);
     }
-    if let Some(holding) = found_holding
-        && let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await
-    {
+    // A queued assignment can wait for a decision. A correction lets the
+    // intended turn go on without a yes, never a successor on another thread.
+    let Some(holding) = found_holding else { return };
+    if matches!(timing, SendTiming::Queue | SendTiming::Interrupt(_)) {
+        return;
+    }
+    if let SendTiming::Steer(target) = timing {
+        if target != holding {
+            return;
+        }
+        match state.storage.get_turn(holding).await {
+            Ok(Some(turn)) if turn.thread_id == thread.id => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not check the thread of a waiting turn");
+                return;
+            }
+        }
+    }
+    if let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
@@ -274,6 +335,9 @@ pub(crate) async fn dispatch_client_message(
         }
 
         ClientEvent::SendMessage {
+            interrupt_turn_id,
+            steer_turn_id,
+            queue_only,
             client_id,
             retry_of,
             content,
@@ -298,7 +362,22 @@ pub(crate) async fn dispatch_client_message(
             // Retrying a failed turn ("Try again") or sending when the view
             // confirmed no question card was showing repeats or sends that
             // message to the agent and never answers a pending question.
-            if retry_of.is_none() && !no_question_shown {
+            let timing = match (interrupt_turn_id, steer_turn_id, queue_only) {
+                (None, None, false) => SendTiming::Normal,
+                (None, None, true) => SendTiming::Queue,
+                (None, Some(id), false) if retry_of.is_none() => SendTiming::Steer(id),
+                (Some(id), None, false) if retry_of.is_none() => SendTiming::Interrupt(id),
+                _ => {
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code: error_codes::REQUEST_FAILED.to_string(),
+                        message: "Choose one way to send this message. A retry starts a new turn."
+                            .into(),
+                    });
+                    return;
+                }
+            };
+            if retry_of.is_none() && !no_question_shown && matches!(timing, SendTiming::Normal) {
                 let answered = answered_in_words(
                     state,
                     session_id,
@@ -348,6 +427,7 @@ pub(crate) async fn dispatch_client_message(
                     .with_retry_of(retry_of)
                     .with_model_choice(model_choice)
                     .with_skill_names(skill_names),
+                timing,
                 tx.clone(),
             )
             .await;

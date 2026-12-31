@@ -399,10 +399,6 @@ impl Tool for WorkflowSaveTool {
         WORKFLOW_SAVE_TOOL
     }
 
-    fn comes_with_a_skill(&self) -> bool {
-        true
-    }
-
     fn description(&self) -> &str {
         "Keep a workflow script under a name, so that sessions in this topic can start it \
          by that name with `workflow_run`. `save` stores the whole script: under a new name \
@@ -416,7 +412,7 @@ impl Tool for WorkflowSaveTool {
          be run: `workflow_run` takes source directly, and saving is for one worth starting \
          again. The result gives the name the workflow is kept under, its version and \
          whether it was newly created. The script interface is set out by the \
-         `workflow-authoring` skill and by the `workflow-engine` document that `docs_read` \
+         `workflow-authoring` skill and by the `workflow-engine` document that `reference_read` \
          returns."
     }
 
@@ -597,9 +593,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_grant_smuggled_into_the_parameters_is_rejected_by_the_schema() {
-        let dispatcher = crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(WorkflowSaveTool) as Arc<dyn Tool>
-        ]);
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(crate::tool::workflows::SCRIPTS) as Arc<dyn Tool>
+            ]);
         let context = MockToolContext::new("agent", Uuid::new_v4().to_string());
         let error = dispatcher
             .dispatch(

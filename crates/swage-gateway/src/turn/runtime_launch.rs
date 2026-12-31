@@ -230,6 +230,7 @@ pub(super) fn installed_program(
 /// where the coordinator keeps using a value afterwards, owned where the
 /// runtime takes it over.
 pub(super) struct RuntimeLaunch<'a> {
+    pub(super) corrections: Option<Arc<super::steering::Corrections>>,
     pub(super) config: &'a swage_config::ResolvedConfig,
     pub(super) session_id: Uuid,
     pub(super) thread_id: Uuid,
@@ -279,6 +280,7 @@ pub(super) async fn launch_turn_runtime(
     launch: RuntimeLaunch<'_>,
 ) -> Result<JoinHandle<Result<OutboundMessage, AgentError>>, GatewayError> {
     let RuntimeLaunch {
+        corrections,
         config,
         session_id,
         thread_id,
@@ -334,6 +336,9 @@ pub(super) async fn launch_turn_runtime(
         .interruption(Arc::clone(&state.turn_interruption))
         .restart_completing_turn(Arc::clone(&state.restart_completing_turn))
         .context_transfer_config(config.runtime.communication.context_transfer.clone());
+    if let Some(inputs) = corrections {
+        agent_builder = agent_builder.request_inputs(inputs);
+    }
     if let Some(hook_registry) = state.hook_registry.clone() {
         agent_builder = agent_builder.hook_registry(hook_registry);
     }
@@ -430,6 +435,10 @@ pub(super) async fn launch_turn_runtime(
             provider_id,
         )
         .await;
+        let assembled_messages = agent
+            .restored_conversation(thread_id, assembled_messages)
+            .await
+            .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
                 agent,
@@ -437,7 +446,8 @@ pub(super) async fn launch_turn_runtime(
                 assembled_messages,
                 event_tx,
                 cancel_token,
-            ),
+            )
+            .with_withdrawal(provider_withdrawal),
             reach,
             program,
             command: crate::installed_program::account::command(program, provider),

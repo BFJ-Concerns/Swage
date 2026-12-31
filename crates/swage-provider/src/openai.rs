@@ -22,7 +22,7 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
-    spawn_stream_forwarder,
+    complete_object, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -867,15 +867,11 @@ impl ChatCompletionsRequest {
         };
         // Template authors choose their own diagnostics. A validation
         // failure warrants a trial even when it says nothing about roles.
-        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-        let error = parsed
-            .as_ref()
-            .map(|value| value.get("error").unwrap_or(value));
-        crate::retry::layout_candidate(error, body, validation)
+        crate::retry::layout_diagnostic(body, validation)
     }
 
     fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
-        self.has_late_system() && crate::retry::layout_candidate(Some(error), "", false)
+        self.has_late_system() && crate::retry::layout_candidate(error, false)
     }
 }
 
@@ -939,7 +935,7 @@ impl OpenAiProvider {
             .filter(|_| response.choices.is_empty())
         {
             let failure = ProviderError::InvalidResponse(crate::provider::without_key(
-                &stream_error_message(error),
+                &crate::context_length::with_reason(error, stream_error_message(error)),
                 self.config.api_key.as_deref(),
             ));
             return Err((failure, body.embedded_refusal(error)));
@@ -960,15 +956,18 @@ impl OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .as_deref()
-            .map(Self::parse_tool_calls)
-            .transpose()?
-            .unwrap_or_default();
-
         let (content, finish_reason) = Self::message_outcome(&choice, report);
+        let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+        let tool_calls = match finish_reason {
+            FinishReason::Refusal => Vec::new(),
+            FinishReason::Length | FinishReason::ContentFilter => calls
+                .iter()
+                .filter_map(|call| {
+                    complete_object(&call.id, &call.function.name, &call.function.arguments)
+                })
+                .collect(),
+            _ => Self::parse_tool_calls(calls)?,
+        };
         Ok(ToolCompletionResponse {
             content,
             usage: response.reported,
@@ -1774,9 +1773,37 @@ impl OpenAiProvider {
             chunks.extend(refusal);
 
             for tc in choice.delta.tool_calls.iter().flatten() {
+                if let Some(call) = tool_acc.calls.get(tc.index).filter(|call| call.sent) {
+                    let bad_id = tc
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && id != call.id);
+                    let bad_name = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.as_deref())
+                        .is_some_and(|name| !name.trim().is_empty() && name != call.name);
+                    // Trailing whitespace can arrive after the closing brace.
+                    let extra_args = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.as_deref())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if bad_id || bad_name || extra_args {
+                        chunks.extend(usage);
+                        chunks.push(StreamChunk::Error {
+                            message: "Chat Completions continued a completed tool call".into(),
+                        });
+                        return chunks;
+                    }
+                    continue;
+                }
                 if let Some(progress) = tool_acc.accumulate(tc) {
                     chunks.push(progress);
                 }
+            }
+            if !*refused {
+                tool_acc.send_ready(&mut chunks);
             }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
@@ -1786,11 +1813,11 @@ impl OpenAiProvider {
                 };
 
                 // A limit or filter can cut off a call mid-arguments.
-                let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
-                {
-                    Ok(tool_acc.take_finished())
-                } else {
-                    tool_acc.take()
+                let calls = match finish {
+                    FinishReason::Refusal | FinishReason::Length | FinishReason::ContentFilter => {
+                        Ok(Vec::new())
+                    }
+                    _ => tool_acc.take(),
                 };
                 let terminal = match calls {
                     Ok(calls) => {
@@ -2007,10 +2034,12 @@ struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
 }
 
+#[derive(Default)]
 struct AccumulatingToolCall {
     id: String,
     name: String,
     arguments: String,
+    sent: bool,
 }
 
 impl ToolCallAccumulator {
@@ -2022,11 +2051,7 @@ impl ToolCallAccumulator {
     fn accumulate(&mut self, tc: &StreamingToolCall) -> Option<StreamChunk> {
         // Grow the vec if needed.
         while self.calls.len() <= tc.index {
-            self.calls.push(AccumulatingToolCall {
-                id: String::new(),
-                name: String::new(),
-                arguments: String::new(),
-            });
+            self.calls.push(AccumulatingToolCall::default());
         }
 
         let entry = &mut self.calls[tc.index];
@@ -2057,19 +2082,48 @@ impl ToolCallAccumulator {
         })
     }
 
+    /// A closed argument object can finish before an earlier one. In
+    /// that case tell the turn which names are still ahead of the call,
+    /// so it can decide whether running it now preserves effect order.
+    fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
+        let mut gap = false;
+        for index in 0..self.calls.len() {
+            let entry = &mut self.calls[index];
+            if entry.sent {
+                continue;
+            }
+            let Some(call) = complete_object(&entry.id, &entry.name, &entry.arguments) else {
+                gap = true;
+                continue;
+            };
+            entry.sent = true;
+            entry.arguments.clear();
+            chunks.push(if gap {
+                StreamChunk::ToolUseAt {
+                    index: index as u64,
+                    earlier: self.calls[..index]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (i as u64, c.name.clone()))
+                        .collect(),
+                    call,
+                }
+            } else {
+                StreamChunk::ToolUse {
+                    call_id: call.call_id,
+                    name: call.name,
+                    arguments: call.arguments,
+                }
+            });
+        }
+    }
+
     /// Drain all accumulated tool calls, returning them as complete ToolCalls.
     fn take(&mut self) -> Result<Vec<ToolCall>, ProviderError> {
         self.calls
             .drain(..)
+            .filter(|call| !call.sent)
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
-            .collect()
-    }
-
-    /// Drain the accumulated tool calls whose arguments arrived whole.
-    fn take_finished(&mut self) -> Vec<ToolCall> {
-        self.calls
-            .drain(..)
-            .filter_map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments).ok())
             .collect()
     }
 }
@@ -4086,6 +4140,74 @@ mod tests {
                     None,
                 )
                 .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_context_returns_to_the_caller_and_leaves_the_route_ready() {
+        use crate::builder::ProviderChainBuilder;
+        use crate::circuit_breaker::CircuitBreakerConfig;
+        use crate::retry::RetryConfig;
+
+        for (status, trial) in [
+            ("500 Internal Server Error", false),
+            ("200 OK", false),
+            ("400 Bad Request", true),
+        ] {
+            for stream in [false, true] {
+                let server = crate::test_support::serve_requests(
+                    if trial { 3 } else { 2 },
+                    move |body| {
+                        if trial && body["messages"][1]["role"] == "system" {
+                            return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+                        }
+                        if body["messages"].as_array().unwrap().len() == 1 {
+                            return ("200 OK", "application/json", HELLO_REPLY.into());
+                        }
+                        let refusal = r#"{"error":{"code":"context_length_exceeded","message":"Invalid system message"}}"#;
+                        if stream && status == "200 OK" {
+                            (status, "text/event-stream", format!("data: {refusal}\n\n"))
+                        } else {
+                            (status, "application/json", refusal.into())
+                        }
+                    },
+                );
+                let provider = OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "local",
+                    server.base_url(),
+                ));
+                let caller = ProviderChainBuilder::new()
+                    .provider(provider)
+                    .with_circuit_breaker(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..Default::default()
+                    })
+                    .with_retry(RetryConfig {
+                        initial_backoff: std::time::Duration::ZERO,
+                        max_retries: 1,
+                        ..Default::default()
+                    })
+                    .provider(crate::UnsupportedLlmProvider::new("unexpected failover"))
+                    .build();
+                let mut request = two_system_messages();
+                let message = if stream {
+                    let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+                    match chunks.last() {
+                        Some(StreamChunk::Error { message }) => message.clone(),
+                        Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
+                        _ => panic!("{chunks:?}"),
+                    }
+                } else {
+                    caller
+                        .complete(request.clone())
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                };
+                assert!(crate::is_context_length_refusal(&message), "{message}");
+                request.messages.drain(..2);
+                assert_eq!(caller.complete(request).await.unwrap().content, "Hello");
             }
         }
     }

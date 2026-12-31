@@ -2,6 +2,7 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
+import type { OnceDuration } from "./OnceDuration";
 import type { ProviderFailure } from "./ProviderFailure";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
@@ -56,7 +57,7 @@ began_ms_ago?: number | null, } | { "type": "tool_preparing", index: number, too
  * through counts the wait from its beginning. Absent on the frame
  * sent as it happens.
  */
-began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended", index?: number | null, } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -93,7 +94,7 @@ parent_call_id?: string | null, } | { "type": "lagged", dropped: number, } | { "
 /**
  * The module written; absent for surface-level changes (creation).
  */
-module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "schedules_changed" } | { "type": "logins_changed" } | { "type": "session_updated", session_id: string, } | { "type": "session_materials_changed", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "settings_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
+module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "schedules_changed" } | { "type": "logins_changed" } | { "type": "session_updated", session_id: string, } | { "type": "session_materials_changed", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "settings_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "steering_available", turn_id: string, thread_id: string, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
 /**
  * Correlates a WebSocket submission with its local request.
  */
@@ -191,6 +192,10 @@ alternatives?: Array<QuestionSubject>,
  * client offers exactly these; a refusal is always open as well.
  */
 offered: Array<AnswerScope>,
+/**
+ * How long a one-time answer lasts, where it covers more than one use.
+ */
+once_duration?: OnceDuration | null,
 /**
  * The tool whose call raised the question, where a call did.
  */

@@ -1411,6 +1411,13 @@ impl PluginCallHook {
 
 #[async_trait]
 impl ToolCallHook for PluginCallHook {
+    fn may_rewrite(&self, _: Option<&str>, _: &str) -> bool {
+        // Veto attachments can also return a rewrite.
+        self.hooks
+            .iter()
+            .any(|(mode, _)| *mode != HookMode::Observe)
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,

@@ -7,6 +7,10 @@ import type { TurnState } from "./TurnState";
 
 export type MessageView = {
 /**
+ * The turn the person tried to steer. A different turn took a late correction from the queue.
+ */
+steer_turn_id?: string | null,
+/**
  * The run a workflow notice links to, even if its starting call never returned.
  */
 workflow_run_id?: string | null,
@@ -36,6 +40,10 @@ content: string,
  * recorded content was rewritten on admission.
  */
 submitted_content?: string | null,
+/**
+ * A correction sent to this program without confirmation that its model read it.
+ */
+steering_sent_to?: string | null,
 /**
  * Content parts recorded beside the text when the message was
  * submitted; absent for text-only messages.

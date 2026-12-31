@@ -290,16 +290,17 @@ describe("ActivityPage", () => {
         await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(`/api/workflow-runs/${id}/cancel`, { method: "POST", headers: { "x-swage-page-request": "1" } }));
         await vi.advanceTimersByTimeAsync(0);
       }
+      expect(sectionHeaded("Running").textContent).toContain("Cancellation requested.");
       vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({ ...overview, sessions: [], workflow_runs: [] });
       channel.signal({ type: "workflow_run_updated", run_id: "run-1" });
       await vi.advanceTimersByTimeAsync(100);
       expect(document.querySelector('a.row-title[href="/workflow-runs/run-1"]')).toBeNull();
       expect(sectionHeaded("Running").textContent).toContain("Nothing is running.");
-      const accountLinks = Array.from(document.querySelectorAll("a"))
-        .filter((link) => link.textContent === "View run");
+      expect(sectionHeaded("Running").textContent).not.toContain("Cancellation requested.");
+      const accountLinks = Array.from(sectionHeaded("Last active").querySelectorAll<HTMLAnchorElement>('a[href^="/workflow-runs/"]'));
+      expect(accountLinks.map((link) => link.textContent)).toEqual(["Second sweep", "Research sweep"]);
       expect(accountLinks.map((link) => link.getAttribute("href"))).toEqual(["/workflow-runs/run-2", "/workflow-runs/run-1"]);
-      expect(sectionHeaded("Running").textContent).toContain("Cancellation requested.");
-      expect(sectionHeaded("Running").textContent).not.toContain("Run cancelled.");
+      expect(document.body.textContent).not.toContain("Run cancelled.");
       flushSync(() => accountLinks[1].click());
       expect(onNavigate).toHaveBeenCalledWith("/workflow-runs/run-1");
       expect(document.querySelector('a[href="/conversations/child-1"]')).toBeNull();
@@ -1005,6 +1006,18 @@ describe("ActivityPage", () => {
     flushSync(() => buttonNamed("Allow")!.click());
     await settleUi();
     expect(operatorApi.approvePendingAction).toHaveBeenCalledWith("weekly", "allowed from the activity page", "schedule", 0);
+  });
+
+  it("keeps a schedule's folder question without a run to resume to a single use", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview({ approvals: [{
+      id: "folder", session_id: "conv-1", agent_id: "gateway", prompt: "Read the notes?",
+      subject: { kind: "location", path: "/notes", access: "read" },
+      schedule_id: "s1", offered: ["schedule", "once"],
+    }] }));
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const once = sectionHeaded("Waiting on you").querySelector('option[value="once"]');
+    expect(once?.textContent).toBe("just this once");
   });
 
   it("allows a waiting question from the activity page", async () => {

@@ -3,6 +3,7 @@ use super::{
     ToolCallRecord, ToolResult, Uuid, opening::StandingOpening,
     provider_record::known_secret_values,
 };
+use crate::service::steering;
 use std::collections::VecDeque;
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 use swage_core::{NativeReasoning, build_tool_round_messages_with_reasoning};
@@ -11,6 +12,8 @@ use swage_core::{NativeReasoning, build_tool_round_messages_with_reasoning};
 mod branch_tests;
 #[cfg(test)]
 mod reasoning_tests;
+#[cfg(test)]
+mod steering_tests;
 
 #[cfg(test)]
 pub(super) async fn rebuild_thread_history_messages(
@@ -60,9 +63,26 @@ pub(super) struct RebuiltHistory {
     pub told_at: Vec<usize>,
     /// The message a change this turn tells goes on, by its place in either.
     pub tell_on: Option<usize>,
+    /// Input row by turn, including a fallback that reused an earlier input.
+    pub inputs: HashMap<Uuid, usize>,
 }
 
 impl RebuiltHistory {
+    /// Keep both openings in step, including when a retry has no message
+    /// of its own. The task, attachments and time stay on the same row.
+    pub(super) fn prefix_request(&mut self, index: usize, prefix: &str) {
+        for messages in std::iter::once(&mut self.messages).chain(self.under_opening.as_mut()) {
+            let mut message = messages[index].as_ref().clone();
+            message.content.insert(
+                0,
+                swage_core::ContentPart::Text {
+                    text: prefix.to_owned(),
+                },
+            );
+            messages[index] = message.into();
+        }
+    }
+
     /// Each form with [`keep_reasoning_sent_back`] applied, which leaves
     /// every message in its place.
     pub(super) fn keep_reasoning_sent_back(
@@ -77,6 +97,7 @@ impl RebuiltHistory {
                 .map(|messages| keep_reasoning_sent_back(messages, config, reach)),
             told_at: self.told_at,
             tell_on: self.tell_on,
+            inputs: self.inputs,
         }
     }
 }
@@ -185,7 +206,36 @@ async fn rebuild_thread_history(
 ) -> Result<RebuiltHistory, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
-    // Each message a turn was sent carries the time the turn began, the
+    // A steer belongs to the request that took it. Keep it out of the
+    // opening inputs (including retry selection and turn-time stamping).
+    let places = steering::places(storage, &stored_history).await?;
+    let mut replay = TurnReplay {
+        storage,
+        retrieval,
+        secret_values,
+        frame,
+        steers: HashMap::new(),
+        turns_with_rounds: HashSet::new(),
+    };
+    for message in stored_history.extract_if(.., |message| places.contains_key(&message.id)) {
+        let turn_id = message.turn_id.expect("receipt matched by turn");
+        let attachments = super::message_attachments(&message.attachments)?;
+        let input = ChatMessage::recorded_parts(
+            message.id,
+            message.created_at,
+            message.role,
+            super::content_parts(message.content, &attachments),
+        );
+        replay
+            .steers
+            .entry(turn_id)
+            .or_default()
+            .push((places[&message.id].0, input));
+    }
+    for inputs in replay.steers.values_mut() {
+        inputs.sort_by_key(|(place, _)| *place);
+    }
+    // Each opening message a turn was sent carries the time the turn began, the
     // current turn's included, as it did on the turn's own requests: every
     // one of them, so that whichever a compaction or a cut keeps still says
     // it. A platform notice carries none, since no turn opened with it: one
@@ -243,7 +293,6 @@ async fn rebuild_thread_history(
     // The first message each turn was sent, which a change it told goes on.
     let mut first_sent: HashMap<Uuid, usize> = HashMap::new();
     let mut turn_starts: HashMap<Uuid, usize> = HashMap::new();
-    let mut turns_with_rounds: HashSet<Uuid> = HashSet::new();
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -258,12 +307,14 @@ async fn rebuild_thread_history(
         .filter_map(|message| message.turn_id)
         .collect();
 
+    let mut answered = turns_with_assistant_message.clone();
+    answered.extend(replay.steers.keys().copied());
     omit_retried_inputs(
         storage,
         &turns,
         &mut stored_history,
         &turns_sent_input,
-        &turns_with_assistant_message,
+        &answered,
     )
     .await?;
 
@@ -281,25 +332,11 @@ async fn rebuild_thread_history(
         }
     }
 
-    // The reasoning a turn's rounds returned, read once for the turn: its
-    // tool rounds take theirs, and the reply takes its final round's.
-    let mut turn_reasoning: HashMap<Uuid, TurnReasoning> = HashMap::new();
     for (index, message) in stored_history.into_iter().enumerate() {
         if let Some(position) = message.turn_id.and_then(|id| turn_position.get(&id)) {
             while let Some((_, turn_id)) = rowless_turns.next_if(|(before, _)| before < position) {
                 turn_starts.insert(turn_id, rebuilt.len());
-                rebuilt.extend(
-                    rowless_turn_rounds(
-                        storage,
-                        turn_id,
-                        &mut turn_reasoning,
-                        &mut turns_with_rounds,
-                        retrieval,
-                        secret_values,
-                        frame,
-                    )
-                    .await?,
-                );
+                rebuilt.extend(replay.rounds(turn_id, None).await?);
             }
         }
         if let Some(turn_id) = message.turn_id {
@@ -315,30 +352,33 @@ async fn rebuild_thread_history(
         let replay_after = replay_turn.filter(|_| message.role != Role::Assistant);
 
         let mut message = message;
+        let mut reply_reasoning = Vec::new();
         if let Some(turn_id) = replay_before {
             replay_inserted_for_turn.insert(turn_id);
-            let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
-            if !tool_calls.is_empty() {
-                turns_with_rounds.insert(turn_id);
+            let had_text = !message.content.is_empty();
+            rebuilt.extend(
+                replay
+                    .rounds(turn_id, Some((&mut message.content, &mut reply_reasoning)))
+                    .await?,
+            );
+            // Stop can leave a partial reply containing only the text
+            // already returned to the rounds before a steer.
+            if had_text
+                && message.content.is_empty()
+                && reply_reasoning.is_empty()
+                && message.attachments.is_empty()
+            {
+                continue;
             }
-            let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
-            rebuilt.extend(compact_tool_replay_messages_with_retrieval(
-                &tool_calls,
-                retrieval,
-                secret_values,
-                frame,
-                RoundReplies {
-                    reasoning: &reasoning.rounds,
-                    text: &reasoning.round_text,
-                    reply: Some(&mut message.content),
-                },
-            )?);
         }
 
         match message.role {
             Role::Tool => {
                 if let Some(call_id) = message.tool_call_id {
-                    rebuilt.push(ChatMessage::tool_result(call_id, message.content));
+                    rebuilt.push(
+                        ChatMessage::tool_result(call_id, message.content)
+                            .with_record_id(message.id),
+                    );
                 }
             }
             role => {
@@ -360,20 +400,14 @@ async fn rebuild_thread_history(
                 } else {
                     message.content
                 };
-                let reasoning = match (role, message.turn_id) {
-                    // Taken, not copied: a turn's reply reasoning opens one
-                    // message, its first assistant message.
-                    (Role::Assistant, Some(turn_id)) => std::mem::take(
-                        &mut turn_reasoning_for(storage, &mut turn_reasoning, turn_id)
-                            .await?
-                            .reply,
-                    ),
-                    _ => Vec::new(),
-                };
-                let mut rebuilt_message =
-                    ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reasoning)
-                        .with_delivered(message.delivered);
+                let mut rebuilt_message = ChatMessage::recorded_parts(
+                    message.id,
+                    message.created_at,
+                    role,
+                    super::content_parts(text, &attachments),
+                )
+                .with_reasoning(reply_reasoning)
+                .with_delivered(message.delivered);
                 if role == Role::User
                     && !(message.delivered
                         && message.origin == swage_storage::MessageOrigin::Platform)
@@ -392,22 +426,7 @@ async fn rebuild_thread_history(
 
         if let Some(turn_id) = replay_after {
             replay_inserted_for_turn.insert(turn_id);
-            let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
-            if !tool_calls.is_empty() {
-                turns_with_rounds.insert(turn_id);
-            }
-            let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
-            rebuilt.extend(compact_tool_replay_messages_with_retrieval(
-                &tool_calls,
-                retrieval,
-                secret_values,
-                frame,
-                RoundReplies {
-                    reasoning: &reasoning.rounds,
-                    text: &reasoning.round_text,
-                    reply: None,
-                },
-            )?);
+            rebuilt.extend(replay.rounds(turn_id, None).await?);
         }
     }
 
@@ -416,18 +435,7 @@ async fn rebuild_thread_history(
         .chain(rowless_running.into_iter().map(|(_, turn_id)| turn_id))
     {
         turn_starts.insert(turn_id, rebuilt.len());
-        rebuilt.extend(
-            rowless_turn_rounds(
-                storage,
-                turn_id,
-                &mut turn_reasoning,
-                &mut turns_with_rounds,
-                retrieval,
-                secret_values,
-                frame,
-            )
-            .await?,
-        );
+        rebuilt.extend(replay.rounds(turn_id, None).await?);
     }
 
     // A retry's request opens with the person's latest message before the
@@ -439,22 +447,24 @@ async fn rebuild_thread_history(
     // tool round. Where the retry stands is read from the order its rows
     // were written in, not from its clock, and a later retry of the same
     // message dates it last.
-    let mut retries: Vec<(usize, chrono::DateTime<chrono::Utc>)> = turns
+    let mut retries: Vec<_> = turns
         .iter()
         .filter(|turn| {
             !turns_sent_input.contains(&turn.id)
                 && (!turn.state.is_terminal()
                     || turns_with_assistant_message.contains(&turn.id)
-                    || turns_with_rounds.contains(&turn.id))
+                    || replay.turns_with_rounds.contains(&turn.id))
         })
         .map(|turn| {
             let start = turn_starts.get(&turn.id).copied().unwrap_or(rebuilt.len());
-            (start, turn.created_at)
+            (start, turn.created_at, turn.id)
         })
         .collect();
-    retries.sort_by_key(|(start, _)| *start);
-    for (start, began) in retries {
+    retries.sort_by_key(|(start, _, _)| *start);
+    let mut reused_inputs = Vec::new();
+    for (start, began, turn_id) in retries {
         if let Some(&index) = person_messages.iter().rev().find(|&&index| index < start) {
+            reused_inputs.push((turn_id, index));
             rebuilt[index] = swage_context::turn_time::restamped(rebuilt[index].clone(), began);
         }
     }
@@ -516,11 +526,15 @@ async fn rebuild_thread_history(
         under_opening = differs.then_some(messages);
     }
     let tell_on = for_turn.and_then(|(turn_id, _)| tell_on(turn_id));
+    for (turn, index) in reused_inputs {
+        first_sent.entry(turn).or_insert(index);
+    }
     Ok(RebuiltHistory {
         messages: rebuilt,
         under_opening,
         told_at,
         tell_on,
+        inputs: first_sent,
     })
 }
 
@@ -606,36 +620,48 @@ async fn carry_skills_whole(
     Ok(carried)
 }
 
-/// The rounds a turn that left no row ran, rebuilt as a turn interrupted
-/// before its reply replays them; `turns_with_rounds` learns whether it ran
-/// any.
-#[allow(clippy::too_many_arguments)]
-async fn rowless_turn_rounds(
-    storage: &dyn swage_storage::store::Storage,
-    turn_id: Uuid,
-    turn_reasoning: &mut HashMap<Uuid, TurnReasoning>,
-    turns_with_rounds: &mut HashSet<Uuid>,
+/// The rounds of a turn, whether followed by a reply or cut off before
+/// one was written. A request can have taken input even without any calls.
+struct TurnReplay<'a> {
+    storage: &'a dyn swage_storage::Storage,
     retrieval: Option<swage_core::ReplayRetrieval>,
-    secret_values: Option<&[String]>,
-    frame: &swage_core::DeliveredMaterialFrame,
-) -> Result<Vec<ChatMessage>, GatewayError> {
-    let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
-    if tool_calls.is_empty() {
-        return Ok(Vec::new());
+    secret_values: Option<&'a [String]>,
+    frame: &'a swage_core::DeliveredMaterialFrame,
+    steers: HashMap<Uuid, Vec<(steering::Place, ChatMessage)>>,
+    turns_with_rounds: HashSet<Uuid>,
+}
+
+impl TurnReplay<'_> {
+    async fn rounds(
+        &mut self,
+        turn_id: Uuid,
+        reply: Option<(&mut String, &mut Vec<NativeReasoning>)>,
+    ) -> Result<Vec<ChatMessage>, GatewayError> {
+        let calls = self.storage.list_tool_calls_by_turn(turn_id).await?;
+        let steers = self.steers.remove(&turn_id).unwrap_or_default();
+        if !calls.is_empty() || !steers.is_empty() {
+            self.turns_with_rounds.insert(turn_id);
+        } else if reply.is_none() {
+            return Ok(Vec::new());
+        }
+        let reasoning = load_turn_reasoning(self.storage, turn_id, &calls).await?;
+        let reply = reply.map(|(text, kept)| {
+            *kept = reasoning.reply;
+            text
+        });
+        Ok(compact_tool_replay_messages_with_retrieval(
+            &calls,
+            self.retrieval,
+            self.secret_values,
+            self.frame,
+            steers,
+            RoundReplies {
+                reasoning: &reasoning.rounds,
+                text: &reasoning.round_text,
+                reply,
+            },
+        )?)
     }
-    turns_with_rounds.insert(turn_id);
-    let reasoning = turn_reasoning_for(storage, turn_reasoning, turn_id).await?;
-    Ok(compact_tool_replay_messages_with_retrieval(
-        &tool_calls,
-        retrieval,
-        secret_values,
-        frame,
-        RoundReplies {
-            reasoning: &reasoning.rounds,
-            text: &reasoning.round_text,
-            reply: None,
-        },
-    )?)
 }
 
 #[cfg(test)]
@@ -647,6 +673,7 @@ pub(super) fn compact_tool_replay_messages(
         None,
         Some(&[]),
         &swage_core::DeliveredMaterialFrame::authored(),
+        Vec::new(),
         RoundReplies {
             reasoning: &BTreeMap::new(),
             text: &BTreeMap::new(),
@@ -722,21 +749,10 @@ struct TurnReasoning {
     round_text: BTreeMap<i32, String>,
 }
 
-async fn turn_reasoning_for<'a>(
-    storage: &dyn swage_storage::store::Storage,
-    cache: &'a mut HashMap<Uuid, TurnReasoning>,
-    turn_id: Uuid,
-) -> Result<&'a mut TurnReasoning, GatewayError> {
-    use std::collections::hash_map::Entry;
-    Ok(match cache.entry(turn_id) {
-        Entry::Occupied(kept) => kept.into_mut(),
-        Entry::Vacant(slot) => slot.insert(load_turn_reasoning(storage, turn_id).await?),
-    })
-}
-
 async fn load_turn_reasoning(
     storage: &dyn swage_storage::store::Storage,
     turn_id: Uuid,
+    calls: &[ToolCallRecord],
 ) -> Result<TurnReasoning, GatewayError> {
     let kept = storage.list_provider_round_reasoning(turn_id).await?;
     let mut reasoning = TurnReasoning::default();
@@ -747,12 +763,7 @@ async fn load_turn_reasoning(
             reasoning.round_text.insert(round, kept.text);
         }
     }
-    let tool_rounds: HashSet<i32> = storage
-        .list_tool_calls_by_turn(turn_id)
-        .await?
-        .iter()
-        .map(|record| record.provider_round)
-        .collect();
+    let tool_rounds: HashSet<i32> = calls.iter().map(|record| record.provider_round).collect();
     for kept in kept {
         let Ok(round) = i32::try_from(kept.round) else {
             continue;
@@ -790,7 +801,11 @@ impl RoundReplies<'_> {
     /// keeps the rest. Otherwise every round goes back without text and the
     /// reply whole, as a reply rewritten after its rounds, or a round whose
     /// text was not kept, leaves no way to tell the rounds' text apart.
-    fn round_text(&mut self, rounds: impl Iterator<Item = i32>) -> BTreeMap<i32, String> {
+    fn round_text(
+        &mut self,
+        rounds: impl Iterator<Item = i32>,
+        steered: bool,
+    ) -> BTreeMap<i32, String> {
         let Some(known) = rounds
             .map(|round| Some((round, self.text.get(&round)?.clone())))
             .collect::<Option<BTreeMap<_, _>>>()
@@ -802,7 +817,7 @@ impl RoundReplies<'_> {
         };
         let opening: String = known.values().map(String::as_str).collect();
         match reply.strip_prefix(&opening) {
-            Some(rest) if !rest.is_empty() => {
+            Some(rest) if steered || !rest.is_empty() => {
                 *reply = rest.to_owned();
                 known
             }
@@ -816,9 +831,13 @@ fn compact_tool_replay_messages_with_retrieval(
     retrieval: Option<swage_core::ReplayRetrieval>,
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
+    steers: Vec<(steering::Place, ChatMessage)>,
     mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
-    let mut records_by_round: BTreeMap<i32, Vec<(Vec<i32>, &ToolCallRecord)>> = BTreeMap::new();
+    // A normal request takes its inputs before every call of the round.
+    // A hosted program can make another request between complete calls.
+    // Group by the outer call so its descendants never straddle an input.
+    let mut records_by_round = BTreeMap::<_, Vec<_>>::new();
 
     for (index, record) in records.iter().enumerate().filter(|(_, record)| {
         (record.model_result.is_some() || (record.result.is_none() && record.status.is_none()))
@@ -836,23 +855,33 @@ fn compact_tool_replay_messages_with_retrieval(
                 ),
             });
         }
-        let effective_round =
-            records[swage_storage::model::outermost_call(records, index)].provider_round;
+        let root = &records[swage_storage::model::outermost_call(records, index)];
+        let preceding = steers
+            .partition_point(|(place, _)| !place.follows(root.provider_round, Some(root.position)));
         records_by_round
-            .entry(effective_round)
+            .entry((root.provider_round, preceding))
             .or_default()
             .push((swage_storage::model::call_order(records, index), record));
     }
 
-    let round_text = replies.round_text(records_by_round.keys().copied());
+    let mut round_text = replies.round_text(
+        records_by_round.keys().map(|&(round, _)| round),
+        !steers.is_empty(),
+    );
     let mut replay_messages = Vec::new();
-    for (round, mut round_records) in records_by_round {
+    let mut inputs = steers.into_iter().map(|(_, message)| message);
+    let mut sent = 0;
+    let mut previous = None;
+    for ((round, preceding), mut round_records) in records_by_round {
+        replay_messages.extend(inputs.by_ref().take(preceding - sent));
+        sent = preceding;
         // A nested call goes after the call that made it.
         round_records.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
         let mut result_images = Vec::new();
 
+        let round_id = round_records[0].1.id;
         for (_, record) in round_records {
             // The images the result named travel by reference; the turn
             // decides which are read again and sent (`carry_recent_result_images`).
@@ -886,18 +915,24 @@ fn compact_tool_replay_messages_with_retrieval(
             let mut round_messages = build_tool_round_messages_with_reasoning(
                 &tool_calls,
                 &tool_results,
-                round_text.get(&round).map_or("", String::as_str),
-                replies.reasoning.get(&round).map_or(&[], Vec::as_slice),
+                &round_text.remove(&round).unwrap_or_default(),
+                if previous == Some(round) {
+                    &[]
+                } else {
+                    replies.reasoning.get(&round).map_or(&[], Vec::as_slice)
+                },
             );
             if let Some(results) = round_messages.last_mut() {
                 for (position, images) in result_images {
                     *results = results.clone().with_images_at_result(position, images);
                 }
             }
+            round_messages[0] = round_messages[0].clone().with_record_id(round_id);
             replay_messages.extend(round_messages);
+            previous = Some(round);
         }
     }
-
+    replay_messages.extend(inputs);
     Ok(replay_messages)
 }
 
@@ -1139,7 +1174,7 @@ mod tests {
             noted
                 .note
                 .as_deref()
-                .is_some_and(|note| note.contains("tool_result_read")),
+                .is_some_and(|note| note.contains("reference_read")),
             "the note names the tool that reads the rest"
         );
     }

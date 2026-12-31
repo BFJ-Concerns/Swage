@@ -12,6 +12,7 @@ mod confinement;
 mod items;
 mod limits;
 mod requests;
+mod steering;
 mod turns;
 mod whole_machine;
 mod work;
@@ -305,6 +306,7 @@ struct Thread {
     opened: Value,
     events: ThreadEvents,
     work: Work,
+    steering: steering::Steering,
     /// What the turn's own model has said since it was last asked something.
     said: Option<Said>,
     /// The model calls Codex has told of.
@@ -425,6 +427,7 @@ impl Thread {
         if !turns.is_asked_for(params) {
             return None;
         }
+        self.steering.note(notification, tell);
         said.hear(&notification.method, params, tell)
     }
 
@@ -762,6 +765,7 @@ impl<'a> Codex<'a> {
             opened,
             events,
             work: Work::default(),
+            steering: steering::Steering::default(),
             said: None,
             calls,
             held: Vec::new(),
@@ -775,7 +779,7 @@ impl<'a> Codex<'a> {
     /// its own goes with it, since the thread keeps what it began with: the
     /// model and the instructions of a conversation can both have changed.
     /// Codex adds the instructions to the thread only where they have.
-    fn begin(&self, task: &Task<'_>, thread: &Thread) -> turns::Starting {
+    fn begin(&self, task: &Task<'_>, thread: &mut Thread) -> turns::Starting {
         let effort = task.effort.map(|effort| Value::from(effort.as_str()));
         // The level Codex is set up to give the thread's model. What it says
         // of a thread it goes on with is the level of the turn before.
@@ -808,6 +812,7 @@ impl<'a> Codex<'a> {
         if let Some(effort) = effort {
             params["effort"] = effort;
         }
+        thread.steering.begin(self.turn, &mut params);
         self.turns.start(&thread.client, &thread.id, params)
     }
 
@@ -845,28 +850,37 @@ impl<'a> Codex<'a> {
         let starting = self.begin(task, thread);
         thread.said = Some(Said::on(&thread.opened, task.model));
         let begun = tokio::time::timeout(thread.client.time_limit(), starting);
-        match begun.await.unwrap_or_else(|_| {
+        let turn_id = match begun.await.unwrap_or_else(|_| {
             Err(NotStarted::Unsure(
                 "it did not say in time whether it had begun".to_owned(),
             ))
         }) {
-            Ok(_) => {}
+            Ok(id) => id,
             Err(NotStarted::Refused(why)) => return Err(failure(why)),
             Err(NotStarted::Unsure(why)) => {
                 // Codex may be at work on it, so it is not to be asked again.
                 task.hear(Heard::TookUp);
                 return Err(Failure::Failed(why));
             }
-        }
+        };
         task.hear(Heard::TookUp);
         // Dropped with the rest once the turn's own model is done: an agent
         // it started may still be waiting for leave, which nobody then needs
         // to give.
         let mut answers = FuturesUnordered::new();
+        let mut offers = std::pin::pin!(task.offers());
         loop {
             let event = tokio::select! {
                 Some(()) = answers.next() => continue,
                 event = thread.events.recv() => event,
+                Some(candidate) = offers.next(), if thread.steering.ready && !self.turn.is_closing() => {
+                    let id = candidate.offer.origin.message_id();
+                    if !self.turn.is_closing() && let Some(answer) = thread.steering.send(&thread.client, &thread.id, &turn_id, candidate) {
+                        task.hear(Heard::InputSent(id));
+                        answers.push(answer);
+                    }
+                    continue;
+                }
             };
             match event {
                 None => {
@@ -1163,6 +1177,7 @@ impl Said {
             | "item/started"
             | "item/updated"
             | "item/fileChange/patchUpdated"
+            | "rawResponse/completed"
             | "rawResponseItem/completed" => {}
             _ => tracing::debug!(%method, "ignoring a Codex notification"),
         }

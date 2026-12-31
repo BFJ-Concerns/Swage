@@ -1,17 +1,25 @@
 //! File read tool — reads file contents within the workspace.
 //!
-//! Validates the requested path against the workspace root before reading,
-//! rejects binary files, and truncates output that exceeds the configured limit.
+//! Validates the requested path against the workspace root before reading, and
+//! truncates output that exceeds the configured limit. A picture is returned as
+//! the result's image and a PDF as the text or the pictures of its pages. Any
+//! other binary file is refused.
 
 use super::call_limits;
 use super::cut_edges::{AROUND, TextCut, note_cut};
 use super::output_window::optional_offset_bytes;
+use super::pdf::{self, Document, Unopened};
+use super::picture;
+use super::reading_definitions as wording;
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
-use swage_core::ToolError;
 use swage_core::secret_masking::whole_characters;
+use swage_core::{ToolError, sniff_image};
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
+use swage_tool::result_images::{MOST_RESULT_IMAGE_BYTES, RESULT_IMAGES_FIELD};
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
@@ -28,10 +36,14 @@ pub struct FileReadTool {
 
 #[async_trait]
 impl Tool for FileReadTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["follow_up"]
+    }
+
     fn name(&self) -> &str {
         "file_read"
     }
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -42,13 +54,34 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file as `output`. Use `start_line` and `line_count` for a passage around a \
-         search hit. A result longer than the \
-         installation's output limit comes back cut at that limit and marked `truncated`, \
-         with the file's size in `total_bytes` and the place to carry on from in \
-         `next_offset_bytes`; use `follow_up` to continue the same selection. A file that \
-         does not exist fails saying so, and a binary file is refused, not shown. Reading \
-         changes nothing."
+        "Read a text file, look at a picture, or read the pages of a PDF. A file is taken \
+         for what its contents are, whatever its name says. A file that does not exist \
+         fails saying so, a binary file of any other kind is refused, and reading changes \
+         nothing.\n\n\
+         Text comes back as `output`. Use `start_line` and `line_count` for a passage \
+         around a search hit. A result longer than the installation's output limit comes \
+         back cut at that limit and marked `truncated`, with the file's size in \
+         `total_bytes` and the place to carry on from in `next_offset_bytes`; use \
+         `follow_up` to continue the same selection.\n\n\
+         A PNG, JPEG, GIF or WebP picture is attached to the result as an image, and \
+         `output` gives its format, its size in pixels and its size in bytes. One too \
+         large to send as it is comes as a smaller copy of the whole picture, and \
+         `output` then says how the copy differs from the original. Where no copy can be \
+         made, `output` gives the same facts and the reason, and nothing is attached.\n\n\
+         A PDF comes back as the text of its pages, each under a line that gives its \
+         number, with the number of pages it has in `total_pages`. A long one is continued \
+         with `follow_up` like any long text, and `page` and `page_count` go straight to \
+         the pages wanted. The text is the words of a page without where they stood on \
+         it: a table's empty cells leave no gap, so a value can read as though it stood in \
+         another column, and a formula, a filled-in form or the numbers on a chart's axes \
+         come out in pieces. Where an answer rests on one of these, look at the page: \
+         `as_pictures` returns pages as pictures in place of their text, at most three in \
+         a result with `follow_up` for the next. A picture takes far more room than a page \
+         of text, and only the most recent pictures stay in view as later results arrive, \
+         so take what you need from the pages you have before reading on. A page with no \
+         text that can be read, such as a scan, is listed in `pages_without_text` and can \
+         be read as a picture; where none of the pages asked for has any, they come as \
+         pictures unasked."
     }
 
     fn parameters(&self) -> Value {
@@ -76,6 +109,18 @@ impl Tool for FileReadTool {
                     "minimum": 0,
                     "description": "Where in the file to start, counted in bytes: the `next_offset_bytes` of the result being continued. Omit to read from the beginning."
                 },
+                "page": {
+                    "type": "integer", "minimum": 1,
+                    "description": "In a PDF, the first page to read, counting the file's pages from 1, which need not be the number printed on the page. Omit to start at the first page."
+                },
+                "page_count": {
+                    "type": "integer", "minimum": 1,
+                    "description": "In a PDF, the most pages to read, starting at `page`. Omit to read text on to the last page, or for one page as a picture."
+                },
+                "as_pictures": {
+                    "type": "boolean",
+                    "description": "In a PDF, true returns the pages as pictures in place of their text: for a layout, table, formula, chart, figure, form or handwriting, which the text loses or carries out of place. Omit for text."
+                },
                 "justification": {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
@@ -102,7 +147,11 @@ impl Tool for FileReadTool {
                 message: "Missing required argument: path".to_owned(),
             })?
             .to_string();
-        let selection = ReadSelection::parse(&params)?;
+        let mut selection = ReadSelection::parse(&params)?;
+        // A model that is sent none still has the pages where they are saved.
+        if let Some(carried) = ctx.result_images_carried().filter(|&count| count > 0) {
+            selection.most_pictures = carried.min(MOST_PAGES_DRAWN);
+        }
 
         let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
             location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, false)
@@ -136,7 +185,7 @@ impl Tool for FileReadTool {
                 .len();
             // Window validation follows file inspection, so a bad offset
             // discovered here was rejected after the tool ran.
-            let mut result = read_window(file, len, &path_str, selection, max_bytes)?;
+            let mut result = read_opened(file, len, &path_str, selection, max_bytes)?;
             if let Some(size) = requested_size
                 && let Some(follow) = result.get_mut("follow_up")
             {
@@ -157,6 +206,11 @@ struct ReadSelection {
     offset: usize,
     start_line: Option<usize>,
     line_count: Option<usize>,
+    page: Option<usize>,
+    page_count: Option<usize>,
+    as_pictures: bool,
+    /// The most pages returned as pictures at once.
+    most_pictures: usize,
 }
 
 impl ReadSelection {
@@ -181,12 +235,395 @@ impl ReadSelection {
         if start_line.is_some() && params.get("offset_bytes").is_some() {
             return Err(invalid("Choose either start_line or offset_bytes".into()));
         }
+        let as_pictures = match params.get("as_pictures") {
+            None | Some(Value::Null) => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid("as_pictures must be true or false".into()))?,
+        };
         Ok(Self {
             offset: optional_offset_bytes(params, "file_read")?,
             start_line,
             line_count: positive("line_count")?,
+            page: positive("page")?,
+            page_count: positive("page_count")?,
+            as_pictures,
+            most_pictures: MOST_PAGES_DRAWN,
         })
     }
+
+    /// Whether `text`, the beginning of what is read, already holds all that
+    /// one result of `max_bytes` can take from the place selected.
+    fn is_filled_by(&self, text: &str, max_bytes: usize) -> bool {
+        let start = match self.start_line {
+            Some(line) if line > 1 => match text.match_indices('\n').nth(line - 2) {
+                Some((at, _)) => at + 1,
+                None => return false,
+            },
+            _ => self.offset,
+        };
+        text.len() >= start.saturating_add(window_size(max_bytes, 0))
+    }
+}
+
+fn read_failed(message: impl std::fmt::Display) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "file_read".into(),
+        message: message.to_string(),
+    }
+    .after_execution()
+}
+
+/// A call whose arguments do not suit what the file turned out to be. The
+/// model is told to correct them, so a file that no arguments open is a
+/// [`read_failed`].
+fn refused_after_reading(message: String) -> ToolError {
+    ToolError::InvalidParameters {
+        name: "file_read".into(),
+        message,
+    }
+    .after_execution()
+}
+
+/// The last part of `path`, for a refusal that goes on to say what can still
+/// be read: a model is given only so much of an error, and a long path would
+/// take the room of its end.
+fn file_name(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(path)
+}
+
+/// Read an opened file as what its first bytes say it is.
+fn read_opened(
+    mut file: std::fs::File,
+    total_bytes: u64,
+    path: &str,
+    selection: ReadSelection,
+    max_bytes: usize,
+) -> Result<Value, ToolError> {
+    use std::io::{Read, Seek};
+
+    let mut opening = Vec::new();
+    file.by_ref()
+        .take(OPENING_BYTES)
+        .read_to_end(&mut opening)
+        .map_err(read_failed)?;
+    file.rewind().map_err(read_failed)?;
+    // Text can begin with the letters a GIF or a WebP does, but not with the
+    // first byte of a JPEG or a PNG.
+    let could_be_text = opening.first().is_some_and(u8::is_ascii) && !opening.contains(&0);
+    // Before a PDF, whose mark can stand in a picture's own comment.
+    if !could_be_text && sniff_image(&opening).is_some() {
+        return read_picture(file, total_bytes, path);
+    }
+    if pdf::is_pdf(&opening) {
+        return read_pdf(file, total_bytes, path, selection, max_bytes);
+    }
+    if selection.as_pictures || selection.page.is_some_and(|page| page > 1) {
+        let refusal = match read_text_sample(&mut file).map_err(read_failed)? {
+            Some(_) => wording::has_no_pages(file_name(path)),
+            None => return Err(read_failed(binary_refusal(total_bytes))),
+        };
+        return Err(refused_after_reading(refusal));
+    }
+    read_window(file, total_bytes, path, selection, max_bytes)
+}
+
+/// How much of a file tells a picture or a PDF from anything else.
+const OPENING_BYTES: u64 = 1024;
+
+fn binary_refusal(total_bytes: u64) -> String {
+    format!(
+        "File appears to be binary ({}). Cannot display binary content",
+        binary_size_description((total_bytes > 0).then_some(total_bytes))
+    )
+}
+
+/// The picture as the result's image, with what it is as the text. One too
+/// large to be sent to a model is returned as a smaller copy.
+fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Value, ToolError> {
+    use std::io::Read;
+
+    // Of one too large to copy, only what says how large it is.
+    let wanted = if total_bytes > picture::MOST_PICTURE_BYTES {
+        MOST_RESULT_IMAGE_BYTES
+    } else {
+        picture::MOST_PICTURE_BYTES
+    };
+    let mut bytes = Vec::new();
+    file.take(wanted)
+        .read_to_end(&mut bytes)
+        .map_err(read_failed)?;
+    let size = total_bytes.max(bytes.len() as u64);
+    let Some(kind) = sniff_image(&bytes) else {
+        return Err(read_failed(format!("{path} changed while it was read")));
+    };
+    let mut told = wording::picture_read(path, &kind, size);
+    let whole = bytes.len() as u64 == size;
+    let shown = if whole && picture::can_be_sent(&bytes, &kind) {
+        Some(bytes)
+    } else {
+        let copy = whole.then(|| picture::smaller_copy(&bytes)).flatten();
+        let copied = copy
+            .as_ref()
+            .and_then(|copy| Some((sniff_image(&copy.bytes)?, copy.turned)));
+        told += &match copied {
+            Some((copy, turned)) => wording::picture_shown_smaller(&kind, &copy, turned),
+            None => wording::picture_not_shown(
+                (size > picture::MOST_PICTURE_BYTES).then_some(picture::MOST_PICTURE_BYTES),
+            ),
+        };
+        copy.map(|copy| copy.bytes)
+    };
+    let mut result = json!({"output": told});
+    if let Some(image) = shown.as_deref().and_then(image_entry) {
+        result[RESULT_IMAGES_FIELD] = json!([image]);
+    }
+    Ok(result)
+}
+
+/// An image the call holds in memory. The gateway saves it as the call
+/// returns, on whichever machine the file was read.
+fn image_entry(bytes: &[u8]) -> Option<Value> {
+    let kind = sniff_image(bytes)?;
+    Some(json!({"data": BASE64.encode(bytes), "media_type": kind.media_type}))
+}
+
+fn read_pdf(
+    file: std::fs::File,
+    total_bytes: u64,
+    path: &str,
+    selection: ReadSelection,
+    max_bytes: usize,
+) -> Result<Value, ToolError> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    file.take(pdf::MOST_PDF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_failed)?;
+    let size = bytes.len() as u64;
+    if size > pdf::MOST_PDF_BYTES {
+        return Err(read_failed(wording::pdf_too_large(
+            file_name(path),
+            total_bytes.max(size),
+            pdf::MOST_PDF_BYTES,
+        )));
+    }
+    pdf::apart(|| read_pages(bytes, path, selection, max_bytes))
+        .unwrap_or_else(|| Err(read_failed(wording::pdf_unreadable(file_name(path)))))
+}
+
+fn read_pages(
+    bytes: Vec<u8>,
+    path: &str,
+    selection: ReadSelection,
+    max_bytes: usize,
+) -> Result<Value, ToolError> {
+    let document = Document::open(bytes).map_err(|why| {
+        read_failed(match why {
+            Unopened::Locked => wording::pdf_locked(file_name(path)),
+            Unopened::Unreadable => wording::pdf_unreadable(file_name(path)),
+        })
+    })?;
+    let pages = document.page_count();
+    let first = selection.page.unwrap_or(1);
+    if pages == 0 {
+        return Err(read_failed(wording::pdf_unreadable(file_name(path))));
+    }
+    if first > pages {
+        return Err(refused_after_reading(wording::pdf_has_no_such_page(
+            file_name(path),
+            first,
+            pages,
+        )));
+    }
+    let asked = PagesAsked {
+        first,
+        last: selection
+            .page_count
+            .map_or(pages, |count| first.saturating_add(count - 1).min(pages)),
+        counted: selection.page_count.is_some(),
+        most_pictures: selection.most_pictures,
+        of: pages,
+    };
+    if selection.as_pictures {
+        return pages_drawn(&document, path, &asked, false);
+    }
+    match pages_as_text(&document, path, &asked, selection, max_bytes)? {
+        PagesRead::NoText => pages_drawn(&document, path, &asked, true),
+        PagesRead::Text(result) => Ok(result),
+    }
+}
+
+/// The pages of a PDF a call names, each counted from 1.
+struct PagesAsked {
+    first: usize,
+    last: usize,
+    /// Whether the call says how many.
+    counted: bool,
+    /// The most of them returned as pictures at once.
+    most_pictures: usize,
+    /// How many the PDF has.
+    of: usize,
+}
+
+enum PagesRead {
+    Text(Value),
+    /// None of the pages asked for, or left to read, has any text.
+    NoText,
+}
+
+/// The text of the pages, each under a line that names it, read in parts as
+/// a text file is. A place in it is counted from the start of its page, so
+/// that reading on opens no page already read.
+fn pages_as_text(
+    document: &Document,
+    path: &str,
+    asked: &PagesAsked,
+    selection: ReadSelection,
+    max_bytes: usize,
+) -> Result<PagesRead, ToolError> {
+    let mut text = String::new();
+    // Each page read: where it begins in the text, and whether it has any.
+    let mut read: Vec<(usize, bool)> = Vec::new();
+    let mut texts = document
+        .texts(asked.first)
+        .take(asked.last - asked.first + 1);
+    let whole = loop {
+        // Lines that only name pages without text fill no result: whether
+        // there is any to give shows further on.
+        if read.iter().any(|(_, has_text)| *has_text) && selection.is_filled_by(&text, max_bytes) {
+            break false;
+        }
+        let Some(page) = texts.next() else {
+            break true;
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        read.push((text.len(), page.is_some()));
+        text.push_str(&wording::pdf_page(
+            asked.first + read.len() - 1,
+            page.is_some(),
+        ));
+        text.push('\n');
+        if let Some(page) = page {
+            text.push_str(&page);
+            text.push('\n');
+        }
+    };
+    if !read.iter().any(|(_, has_text)| *has_text) {
+        return Ok(PagesRead::NoText);
+    }
+    let length = text.len();
+    let mut result = read_window(
+        std::io::Cursor::new(text.into_bytes()),
+        // Not known until every page has been read.
+        if whole { length as u64 } else { 0 },
+        path,
+        selection,
+        max_bytes,
+    )?;
+
+    let place = |field: &Value| field.as_u64().and_then(|at| usize::try_from(at).ok());
+    let from = place(&result["offset_bytes"]).unwrap_or(0);
+    let next = place(&result["next_offset_bytes"]);
+    let without: Vec<usize> = read
+        .iter()
+        .enumerate()
+        .filter(|(_, (start, has_text))| {
+            !has_text && (from..next.unwrap_or(length)).contains(start)
+        })
+        .map(|(index, _)| asked.first + index)
+        .collect();
+    if let Some(next) = next {
+        let index = read.partition_point(|(start, _)| *start <= next).max(1) - 1;
+        let page = asked.first + index;
+        let arguments = &mut result["follow_up"]["arguments"];
+        arguments["page"] = json!(page);
+        arguments["offset_bytes"] = json!(next - read[index].0);
+        if asked.counted {
+            arguments["page_count"] = json!(asked.last - page + 1);
+        }
+    }
+    // These count from the page this part began at, and `follow_up` from
+    // its own.
+    if let Some(fields) = result.as_object_mut() {
+        for field in ["offset_bytes", "next_offset_bytes", "total_bytes"] {
+            fields.remove(field);
+        }
+    }
+    result["total_pages"] = json!(asked.of);
+    if !without.is_empty() {
+        result["pages_without_text"] = json!(without);
+    }
+    Ok(PagesRead::Text(result))
+}
+
+/// The most pages one result shows as pictures, which the tool's description
+/// states. A turn whose model is sent fewer images is shown fewer.
+const MOST_PAGES_DRAWN: usize = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
+
+/// The pages as pictures, one where the call does not say how many.
+fn pages_drawn(
+    document: &Document,
+    path: &str,
+    asked: &PagesAsked,
+    no_text: bool,
+) -> Result<Value, ToolError> {
+    let wanted = if asked.counted {
+        asked.last - asked.first + 1
+    } else {
+        1
+    };
+    let mut images = Vec::new();
+    let mut bytes = 0;
+    for picture in document
+        .pictures(asked.first)
+        .take(wanted.min(asked.most_pictures))
+    {
+        let unreadable = || read_failed(wording::pdf_unreadable(file_name(path)));
+        let mut picture = picture.map_err(|error| {
+            tracing::debug!(%error, "a page of a PDF could not be drawn");
+            unreadable()
+        })?;
+        // A page that is one photograph hardly compresses as it is drawn.
+        if sniff_image(&picture).is_none_or(|kind| !picture::can_be_sent(&picture, &kind)) {
+            picture = picture::smaller_copy(&picture)
+                .ok_or_else(unreadable)?
+                .bytes;
+        }
+        bytes += picture.len() as u64;
+        // One result has to pass between two machines in one message.
+        if !images.is_empty() && bytes > MOST_RESULT_IMAGE_BYTES {
+            break;
+        }
+        // Which page a saved copy shows, for a model that is sent some of
+        // the pictures and reads the paths of the rest.
+        let page = asked.first + images.len();
+        images.extend(image_entry(&picture).map(|mut entry| {
+            entry["page"] = json!(page);
+            entry
+        }));
+    }
+    let shown = asked.first + images.len() - 1;
+    let mut result = json!({
+        "output": wording::pdf_pages_drawn(asked.first, shown, asked.of, no_text),
+        "total_pages": asked.of,
+        (RESULT_IMAGES_FIELD): images,
+    });
+    if shown < asked.last {
+        let mut arguments = json!({"path": path, "page": shown + 1, "as_pictures": true});
+        if asked.counted {
+            arguments["page_count"] = json!(asked.last - shown);
+            result["truncated"] = json!(true);
+        }
+        result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
+    }
+    Ok(result)
 }
 
 fn read_window(
@@ -197,32 +634,8 @@ fn read_window(
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
-    let failure = |message| {
-        ToolError::ExecutionFailed {
-            name: "file_read".into(),
-            message,
-        }
-        .after_execution()
-    };
-    let invalid = || {
-        ToolError::InvalidParameters {
-            name: "file_read".into(),
-            message: "offset_bytes must be within the file".into(),
-        }
-        .after_execution()
-    };
-    let sample = match read_text_sample(&mut source).map_err(|e| failure(e.to_string()))? {
-        Some(sample) => sample,
-        None => {
-            return Err(ToolError::InvalidParameters {
-                name: "file_read".into(),
-                message: format!(
-                    "File appears to be binary ({}). Cannot display binary content",
-                    binary_size_description((total_bytes > 0).then_some(total_bytes))
-                ),
-            }
-            .after_execution());
-        }
+    let Some(sample) = read_text_sample(&mut source).map_err(read_failed)? else {
+        return Err(read_failed(binary_refusal(total_bytes)));
     };
     let known_total = if total_bytes == 0 && !sample.is_empty() {
         None
@@ -232,46 +645,77 @@ fn read_window(
     let mut offset = selection.offset;
     if let Some(line) = selection.start_line.filter(|&line| line > 1) {
         use std::io::{BufRead, BufReader};
-        source
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| failure(e.to_string()))?;
+        source.seek(SeekFrom::Start(0)).map_err(read_failed)?;
         let mut reader = BufReader::new(&mut source);
         for _ in 1..line {
-            let skipped = reader
-                .skip_until(b'\n')
-                .map_err(|e| failure(e.to_string()))?;
+            let skipped = reader.skip_until(b'\n').map_err(read_failed)?;
             if skipped == 0 {
                 break;
             }
             offset += skipped;
         }
-        if reader
-            .fill_buf()
-            .map_err(|e| failure(e.to_string()))?
-            .is_empty()
-        {
-            return Err(ToolError::InvalidParameters {
-                name: "file_read".into(),
-                message: format!("start_line {line} is beyond the end of {path}"),
-            }
-            .after_execution());
+        if reader.fill_buf().map_err(read_failed)?.is_empty() {
+            return Err(refused_after_reading(format!(
+                "start_line {line} is beyond the end of {path}"
+            )));
         }
     }
     if known_total.is_some_and(|total| offset as u64 > total) {
-        return Err(invalid());
+        return Err(refused_after_reading(
+            "offset_bytes must be within the file".into(),
+        ));
     }
     let before = offset.min(AROUND);
     source
         .seek(SeekFrom::Start((offset - before) as u64))
-        .map_err(|e| failure(e.to_string()))?;
+        .map_err(read_failed)?;
     let mut around = Vec::with_capacity(before + max_bytes.min(8192));
-    // Include one byte of lookahead even when a single wide character exceeds the budget.
-    let window_bytes = max_bytes.saturating_add(3).max(5);
-    let wanted = window_bytes.saturating_add(before + AROUND);
+    let wanted = window_size(max_bytes, before);
     source
         .take(wanted as u64)
         .read_to_end(&mut around)
-        .map_err(|e| failure(e.to_string()))?;
+        .map_err(read_failed)?;
+    Ok(page(
+        Window {
+            bytes: &around,
+            goes_on: around.len() == wanted,
+            stdout: false,
+        },
+        path,
+        offset,
+        max_bytes,
+        selection.line_count,
+        known_total,
+    ))
+}
+
+/// Always read past the first character, even on a one-byte budget.
+pub(super) fn window_size(limit: usize, before: usize) -> usize {
+    limit
+        .saturating_add(3)
+        .max(5)
+        .saturating_add(before + AROUND)
+}
+
+pub(super) struct Window<'a> {
+    pub bytes: &'a [u8],
+    /// The window filled or the read ended before reaching EOF.
+    pub goes_on: bool,
+    pub stdout: bool,
+}
+
+/// Decode the same byte window whether a file handle or a confined
+/// command read it. The bytes either side are for masking at both cuts.
+pub(super) fn page(
+    window: Window<'_>,
+    path: &str,
+    mut offset: usize,
+    max_bytes: usize,
+    line_count: Option<usize>,
+    known_total: Option<u64>,
+) -> Value {
+    let before = offset.min(AROUND);
+    let around = window.bytes;
     let mut begins = before.min(around.len());
     // A place inside a character is read from the start of it: neither half
     // is part of any text, and so of no stored value.
@@ -291,7 +735,7 @@ fn read_window(
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
     let mut consumed = 0;
-    let mut remaining_lines = selection.line_count;
+    let mut remaining_lines = line_count;
     'window: for chunk in bytes.utf8_chunks() {
         let invalid = (!chunk.invalid().is_empty()).then_some(('\u{fffd}', chunk.invalid().len()));
         for (ch, source_width) in chunk
@@ -317,17 +761,23 @@ fn read_window(
         }
     }
     let next = offset + consumed;
-    let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
+    let has_more =
+        remaining_lines != Some(0) && (bytes.len() > consumed || (window.goes_on && consumed > 0));
     let mut result = json!({"output": output});
     let left = &bytes[consumed..];
     let after = whole_characters(&left[..left.len().min(AROUND)]);
-    if !before.is_empty() || !left.is_empty() {
+    if !before.is_empty() || !left.is_empty() || window.goes_on {
         note_cut(
             &mut result,
             TextCut::Page {
+                stdout_bytes: window.stdout.then_some(output.len()),
+                replacement_widths: super::cut_edges::replacement_widths(&[
+                    &bytes[..consumed],
+                    after,
+                ]),
                 before: String::from_utf8_lossy(before).into_owned(),
                 after: String::from_utf8_lossy(after).into_owned(),
-                goes_on: around.len() == wanted || after.len() < left.len(),
+                goes_on: window.goes_on || after.len() < left.len(),
             },
         );
     }
@@ -344,7 +794,7 @@ fn read_window(
         }
         result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
     }
-    Ok(result)
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -480,7 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn detects_binary_file() {
-        use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+        use swage_protocol::client::conversation::ToolExecution;
 
         let dir = TempDir::new().unwrap();
         // Write a file with null bytes — reliably detected as binary.
@@ -491,20 +941,342 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("binary"), "got: {err}");
         let err = err.execution_uncertain();
-        assert_eq!(
-            err.execution(),
-            ToolExecution {
-                outcome: ToolOutcome::Rejected,
-                ..ToolExecution::failed()
-            }
-        );
+        // No arguments open it, so it is not rejected for those it was given.
+        assert_eq!(err.execution(), ToolExecution::failed());
         let rendered = swage_agent::agent::format_tool_error_for_model(&err);
-        assert!(rendered.contains("operation ran before its result was rejected"));
         assert!(
             rendered.contains("Cannot display binary content.")
                 && !rendered.contains("Cannot display binary content.."),
             "got: {rendered}"
         );
+    }
+
+    /// A picture is the result's image, whatever the file is called, and
+    /// its text says what it is.
+    #[tokio::test]
+    async fn a_picture_is_returned_as_the_results_image() {
+        use image::ImageFormat;
+
+        let dir = TempDir::new().unwrap();
+        let picture = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, 90]));
+        for (format, name) in [
+            (ImageFormat::Png, "PNG"),
+            (ImageFormat::Jpeg, "JPEG"),
+            (ImageFormat::Gif, "GIF"),
+            (ImageFormat::WebP, "WebP"),
+        ] {
+            let path = dir.path().join("screenshot");
+            picture.save_with_format(&path, format).unwrap();
+            let shown = tool(&dir)
+                .execute(json!({"path": "screenshot", "start_line": 1}), &ctx(&dir))
+                .await
+                .unwrap();
+            assert_eq!(
+                BASE64
+                    .decode(shown["images"][0]["data"].as_str().unwrap())
+                    .unwrap(),
+                std::fs::read(&path).unwrap()
+            );
+            assert_eq!(shown["images"][0]["media_type"], format.to_mime_type());
+            let told = shown["output"].as_str().unwrap();
+            assert!(told.contains(name) && told.contains("64"), "{told}");
+        }
+
+        // One too large to send that cannot be made smaller, since nothing
+        // follows its header, is told of and not refused.
+        let mut damaged = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        damaged.extend(640u32.to_be_bytes());
+        damaged.extend(480u32.to_be_bytes());
+        damaged.resize(usize::try_from(MOST_RESULT_IMAGE_BYTES).unwrap() + 1, 0);
+        std::fs::write(dir.path().join("large.png"), &damaged).unwrap();
+        let large = tool(&dir)
+            .execute(json!({"path": "large.png"}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert!(large.get("images").is_none());
+        assert!(large["output"].as_str().unwrap().contains("480"));
+    }
+
+    /// A comment stored ahead of a picture's pixels, however long and whatever
+    /// it speaks of, leaves the file a picture.
+    #[tokio::test]
+    async fn a_picture_that_opens_with_a_comment_is_still_a_picture() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.jpg");
+        image::RgbImage::new(64, 48).save(&path).unwrap();
+        let plain = std::fs::read(&path).unwrap();
+        // Straight after the two bytes every JPEG starts with, or after the
+        // header of 18 that usually comes next.
+        for (at, comment) in [
+            (2, "A long caption. ".repeat(100)),
+            (20, "From %PDF-1.7".into()),
+        ] {
+            let mut segment = vec![0xFF, 0xFE];
+            segment.extend(u16::try_from(comment.len() + 2).unwrap().to_be_bytes());
+            segment.extend(comment.as_bytes());
+            let mut commented = plain.clone();
+            commented.splice(at..at, segment);
+            assert!(image::load_from_memory(&commented).is_ok());
+            std::fs::write(&path, &commented).unwrap();
+
+            let shown = tool(&dir)
+                .execute(json!({"path": "photo.jpg"}), &ctx(&dir))
+                .await
+                .unwrap();
+            assert_eq!(shown["images"][0]["data"], BASE64.encode(&commented));
+        }
+    }
+
+    /// A phone's or a camera's picture is often larger than a provider takes.
+    #[tokio::test]
+    async fn a_picture_too_large_to_send_is_shown_as_a_smaller_copy() {
+        let dir = TempDir::new().unwrap();
+        // Noise, so that the file is as large as its pixels.
+        let mut noise = 1u32;
+        let photo = image::RgbImage::from_fn(1800, 1000, |_, _| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(noise >> 24) as u8, (noise >> 16) as u8, (noise >> 8) as u8])
+        });
+        let path = dir.path().join("photo.png");
+        photo.save(&path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MOST_RESULT_IMAGE_BYTES);
+
+        let shown = tool(&dir)
+            .execute(json!({"path": "photo.png"}), &ctx(&dir))
+            .await
+            .unwrap();
+        let copy = BASE64
+            .decode(shown["images"][0]["data"].as_str().unwrap())
+            .unwrap();
+        let (width, height) = sniff_image(&copy).unwrap().dimensions.unwrap();
+        assert!(width < 1800 && width > height, "{width} {height}");
+        // The model reads both sizes, since places in one are not places in
+        // the other.
+        let told = shown["output"].as_str().unwrap();
+        assert!(
+            told.contains("1800") && told.contains(&width.to_string()),
+            "{told}"
+        );
+    }
+
+    fn write_pdf(dir: &TempDir, pages: &[&str]) {
+        let bytes = crate::tool::pdf::tests::pdf(pages);
+        std::fs::write(dir.path().join("report.pdf"), bytes).unwrap();
+    }
+
+    /// Following each result's call gives every page once and in order,
+    /// however small a part is.
+    #[tokio::test]
+    async fn the_text_of_a_pdf_is_read_on_through_its_pages() {
+        use crate::tool::pdf::tests::{BLUE_SQUARE, lines};
+
+        let dir = TempDir::new().unwrap();
+        let pages = [
+            lines(&["Alpha first", "Alpha second"]),
+            BLUE_SQUARE.to_owned(),
+            lines(&["Gamma first"]),
+            lines(&["Delta first"]),
+        ];
+        write_pdf(&dir, &pages.each_ref().map(String::as_str));
+        let tool = tool(&dir);
+
+        let whole = tool
+            .execute(json!({"path": "report.pdf"}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert_eq!(whole["total_pages"], 4);
+        assert_eq!(whole["pages_without_text"], json!([2]));
+        assert!(whole.get("follow_up").is_none() && whole.get("images").is_none());
+        let expected = whole["output"].as_str().unwrap();
+        let place = |text: &str| expected.find(text).unwrap_or_else(|| panic!("{expected}"));
+        assert!(place("Alpha first\nAlpha second") < place("Gamma first"));
+        assert!(place("Gamma first") < place("Delta first"));
+
+        for size in [1, 7, 40] {
+            let mut arguments = json!({"path": "report.pdf", "max_output_bytes": size});
+            let mut text = String::new();
+            loop {
+                let part = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+                text.push_str(part["output"].as_str().unwrap());
+                match part.get("follow_up") {
+                    Some(next) => arguments = next["arguments"].clone(),
+                    None => break,
+                }
+            }
+            assert_eq!(text, expected, "in parts of {size}");
+        }
+
+        let third = tool
+            .execute(
+                json!({"path": "report.pdf", "page": 3, "page_count": 1}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        let third_text = third["output"].as_str().unwrap();
+        assert!(third_text.contains("Gamma first") && !third_text.contains("Delta"));
+        assert!(third.get("follow_up").is_none());
+
+        let error = tool
+            .execute(json!({"path": "report.pdf", "page": 5}), &ctx(&dir))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains('4'), "{error}");
+    }
+
+    /// Pages come as pictures where they are asked for so, and where there
+    /// is no text to give.
+    #[tokio::test]
+    async fn the_pages_of_a_pdf_can_be_looked_at() {
+        use crate::tool::pdf::tests::{BLUE_SQUARE, lines};
+
+        let dir = TempDir::new().unwrap();
+        let tool = tool(&dir);
+        let alpha = lines(&["Alpha"]);
+        write_pdf(&dir, &[&alpha, &alpha, &alpha, &alpha, &alpha]);
+        let pictures = |result: &Value| result["images"].as_array().map_or(0, Vec::len);
+
+        let first = tool
+            .execute(
+                json!({"path": "report.pdf", "as_pictures": true, "page_count": 5}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        let shown = pictures(&first);
+        assert!((1..5).contains(&shown));
+        let rest = tool
+            .execute(first["follow_up"]["arguments"].clone(), &ctx(&dir))
+            .await
+            .unwrap();
+        assert_eq!(shown + pictures(&rest), 5);
+        let pages: Vec<_> = [&first, &rest]
+            .into_iter()
+            .flat_map(|result| result["images"].as_array().unwrap())
+            .map(|image| image["page"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pages, [1, 2, 3, 4, 5]);
+        assert!(rest.get("follow_up").is_none());
+
+        // No more are attached than the turn's model is sent.
+        let mut sent_two = swage_agent::context::AgentToolContext::new("a", "s", dir.path());
+        sent_two.result_images_carried = Some(2);
+        let two = tool
+            .execute(
+                json!({"path": "report.pdf", "as_pictures": true, "page_count": 5}),
+                &sent_two,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pictures(&two), 2);
+        assert_eq!(two["follow_up"]["arguments"]["page"], 3);
+        // Nor where the call runs on a paired machine, which has the turn's
+        // context as it was sent there.
+        let sent = serde_json::to_string(&swage_tool::context::serialise_tool_context(&sent_two));
+        let paired: swage_tool::context::SerializableToolContext =
+            serde_json::from_str(&sent.unwrap()).unwrap();
+        let there = tool
+            .execute(
+                json!({"path": "report.pdf", "as_pictures": true, "page_count": 5}),
+                &paired,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pictures(&there), 2);
+
+        write_pdf(&dir, &[BLUE_SQUARE, BLUE_SQUARE]);
+        let scan = tool
+            .execute(json!({"path": "report.pdf"}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert_eq!(pictures(&scan), 1);
+        let second = tool
+            .execute(scan["follow_up"]["arguments"].clone(), &ctx(&dir))
+            .await
+            .unwrap();
+        assert_eq!(pictures(&second), 1);
+        assert!(second.get("follow_up").is_none());
+    }
+
+    /// Pages without text come as pictures however little of a text one
+    /// result has room for, and wherever in the PDF they begin.
+    #[tokio::test]
+    async fn a_long_scan_is_shown_in_a_small_result() {
+        use crate::tool::pdf::tests::{BLUE_SQUARE, lines};
+
+        let dir = TempDir::new().unwrap();
+        let tool = tool(&dir);
+        let scan = [BLUE_SQUARE; 60];
+        write_pdf(&dir, &scan);
+        let shown = async |arguments: Value| {
+            let result = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            result["images"].as_array().map_or(0, Vec::len)
+        };
+        for size in [1, 200] {
+            for arguments in [
+                json!({"path": "report.pdf", "max_output_bytes": size}),
+                json!({"path": "report.pdf", "max_output_bytes": size, "page": 9, "page_count": 1}),
+                json!({"path": "report.pdf", "max_output_bytes": size, "start_line": 2, "line_count": 5}),
+            ] {
+                assert_eq!(shown(arguments.clone()).await, 1, "{arguments}");
+            }
+        }
+
+        // A text with a scan behind it, read on into the scan.
+        let alpha = lines(&["Alpha"]);
+        let mut pages = scan.to_vec();
+        pages[0] = &alpha;
+        write_pdf(&dir, &pages);
+        let mut arguments = json!({"path": "report.pdf", "max_output_bytes": 50});
+        let mut text = String::new();
+        let picture = loop {
+            let part = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            if part.get("images").is_some() {
+                break part;
+            }
+            text.push_str(part["output"].as_str().unwrap());
+            arguments = part["follow_up"]["arguments"].clone();
+        };
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(picture["follow_up"]["arguments"]["page"].as_u64().unwrap() < 6);
+
+        // One page of text far into a scan is still reached.
+        let mut pages = scan.to_vec();
+        pages[59] = &alpha;
+        write_pdf(&dir, &pages);
+        let mut arguments = json!({"path": "report.pdf", "max_output_bytes": 200});
+        let mut text = String::new();
+        loop {
+            let part = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            text.push_str(part["output"].as_str().unwrap());
+            match part.get("follow_up") {
+                Some(next) => arguments = next["arguments"].clone(),
+                None => break,
+            }
+        }
+        assert!(text.contains("Alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_damaged_pdf_and_a_page_of_a_text_file_are_refused() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("report.pdf"), "%PDF-1.7\nnothing more").unwrap();
+        std::fs::write(dir.path().join("notes"), "one\n").unwrap();
+        for arguments in [
+            json!({"path": "report.pdf"}),
+            json!({"path": "notes", "page": 2}),
+        ] {
+            assert!(tool(&dir).execute(arguments, &ctx(&dir)).await.is_err());
+        }
+        // A model that fills in every argument asks nothing by these.
+        let read = tool(&dir)
+            .execute(
+                json!({"path": "notes", "page": 1, "as_pictures": false}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["output"], "one\n");
     }
 
     #[tokio::test]

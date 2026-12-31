@@ -210,15 +210,25 @@ impl ChatMessage {
     ///
     /// Use this when constructing multimodal messages (e.g. text + image).
     pub fn new_parts(role: Role, content: Vec<ContentPart>) -> Self {
+        Self::recorded_parts(Uuid::new_v4(), Utc::now(), role, content)
+    }
+
+    /// Rebuild a message with the identity and time its source recorded.
+    pub fn recorded_parts(
+        id: Uuid,
+        created_at: DateTime<Utc>,
+        role: Role,
+        content: Vec<ContentPart>,
+    ) -> Self {
         assert!(
             !matches!(role, Role::Tool),
             "tool messages must be built with ChatMessage::tool_result"
         );
         Self(ProviderMessage {
-            id: Uuid::new_v4(),
+            id,
             role,
             content,
-            created_at: Utc::now(),
+            created_at,
             name: None,
             tool_call_id: None,
             tool_calls: None,
@@ -291,6 +301,12 @@ impl ChatMessage {
         self
     }
 
+    /// Keep the source row's identity across live delivery and history replay.
+    pub fn with_record_id(mut self, id: Uuid) -> Self {
+        self.0.id = id;
+        self
+    }
+
     pub fn id(&self) -> Uuid {
         self.0.id
     }
@@ -343,21 +359,26 @@ impl ChatMessage {
         &mut self.0.content
     }
 
-    /// The images this message's tool results carry, oldest first, open to
-    /// change.
-    pub(crate) fn result_images_mut(
+    /// The text and images of each tool result this message carries, oldest
+    /// first, open to change.
+    pub(crate) fn tool_results_mut(
         &mut self,
-    ) -> impl DoubleEndedIterator<Item = &mut swage_protocol::provider::message::ToolResultImage>
-    {
+    ) -> impl DoubleEndedIterator<
+        Item = (
+            &mut String,
+            &mut Vec<swage_protocol::provider::message::ToolResultImage>,
+        ),
+    > {
         self.0
             .tool_replay
             .iter_mut()
             .flatten()
             .filter_map(|part| match part {
-                ToolReplayPart::ToolResult { images, .. } => Some(images),
+                ToolReplayPart::ToolResult {
+                    content, images, ..
+                } => Some((content, images)),
                 _ => None,
             })
-            .flatten()
     }
 
     /// The images of this message's `position`th tool result, where it

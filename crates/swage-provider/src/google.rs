@@ -1031,6 +1031,15 @@ impl GoogleProvider {
     fn parse_response(
         response: &GenerateContentResponse,
     ) -> Result<(String, Vec<ToolCall>, FinishReason), ProviderError> {
+        if response
+            .error
+            .as_ref()
+            .is_some_and(crate::context_length::refused)
+        {
+            return Err(ProviderError::InvalidResponse(
+                crate::context_length::FULL_CONTEXT.into(),
+            ));
+        }
         // A prompt Google blocked has no candidates: it is filtered, not
         // malformed.
         if response.candidates.is_empty() && response.prompt_block().is_some() {
@@ -1077,7 +1086,7 @@ struct GeminiStream {
     /// its text and where it started; kept once the response's text is
     /// whole, so each can be placed from the response's end.
     signed_text: Vec<(String, String, usize)>,
-    saw_tool_call: bool,
+    call_ids: swage_core::tool::CallIds,
     finish_reason: Option<FinishReason>,
     stop_reason: Option<String>,
     model_version: Option<String>,
@@ -1183,8 +1192,9 @@ impl GeminiStream {
                     }
                     let mut call_id = None;
                     if let Some(function) = part.function_call {
-                        let call = function.to_tool_call();
-                        self.saw_tool_call = true;
+                        let mut call = function.to_tool_call();
+                        // The signature below must follow the same call on replay.
+                        self.call_ids.claim(&mut call.call_id);
                         call_id = Some(call.call_id.clone());
                         chunks.push(StreamChunk::ToolUse {
                             call_id: call.call_id,
@@ -1234,7 +1244,7 @@ impl GeminiStream {
 
     fn take_finish_reason(&mut self) -> FinishReason {
         match self.finish_reason.take() {
-            Some(FinishReason::Stop) if self.saw_tool_call => FinishReason::ToolUse,
+            Some(FinishReason::Stop) if !self.call_ids.is_empty() => FinishReason::ToolUse,
             Some(reason) => reason,
             None => FinishReason::Unknown,
         }
@@ -2834,6 +2844,61 @@ mod tests {
             serde_json::json!([{ "text": "Yes." }])
         );
         assert!(!refused.to_string().contains(SUPPLIED));
+    }
+
+    #[test]
+    fn repeated_ids_keep_each_signature_and_response_on_its_call() {
+        let config =
+            ProviderConfig::new("key", "gemini-test", "http://localhost").with_provider_id("house");
+        let mut stream = GeminiStream {
+            origin: Some(config.reasoning_origin(ADAPTER, "gemini-test")),
+            ..GeminiStream::default()
+        };
+        let mut calls = Vec::new();
+        let mut signatures = Vec::new();
+        for signature in ["first", "second"] {
+            let frame = serde_json::json!({"candidates":[{"content":{"role":"model","parts":[
+                {"functionCall":{"id":"same","name":"read","args":{}},"thoughtSignature":signature}
+            ]}}]});
+            for chunk in stream.parse_event(&frame.to_string()).unwrap() {
+                match chunk {
+                    StreamChunk::ToolUse {
+                        call_id,
+                        name,
+                        arguments,
+                    } => calls.push(ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    }),
+                    StreamChunk::NativeReasoning(kept) => signatures.push(kept),
+                    _ => {}
+                }
+            }
+        }
+        let results = calls
+            .iter()
+            .map(|call| swage_core::ToolResult {
+                call_id: call.call_id.clone(),
+                content: "text".into(),
+                is_error: false,
+            })
+            .collect::<Vec<_>>();
+        let round =
+            swage_core::build_tool_round_messages_with_reasoning(&calls, &results, "", &signatures);
+        let provider = GoogleProvider::from_config(config);
+        let wire =
+            serde_json::to_value(provider.wire_contents(&[&round[0], &round[1]], "gemini-test"))
+                .unwrap();
+        let sent = &wire[0]["parts"];
+        assert_ne!(sent[0]["functionCall"]["id"], sent[1]["functionCall"]["id"]);
+        for (i, signature) in ["first", "second"].iter().enumerate() {
+            assert_eq!(sent[i]["thoughtSignature"], *signature);
+            assert_eq!(
+                sent[i]["functionCall"]["id"],
+                wire[1]["parts"][i]["functionResponse"]["id"]
+            );
+        }
     }
 
     /// Kept signatures go back on the parts they came on: the call's on its

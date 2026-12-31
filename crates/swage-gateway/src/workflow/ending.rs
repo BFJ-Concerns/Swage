@@ -525,12 +525,9 @@ fn partial_reason(ending: &WorkflowRunEnding) -> String {
     }
 }
 
-/// The worker directories a run's ending kept, as its own account names them.
-///
-/// A run that returned has a result of its own, and its workers' directories
-/// are reclaimed with the rest of the run's scaffolding as they always were.
-/// Every other ending leaves the account pointing a reader at them, so those
-/// are the directories the host must stop reclaiming.
+/// Additional claims for a run that did not return, including unfinished
+/// work. Successful workers already keep changed worktrees and new commits
+/// through any ending. They remove unchanged checkouts when they finish.
 pub(super) fn retained_placements(account: &WorkflowRunTerminalAccount) -> Vec<String> {
     if matches!(account.ending, WorkflowRunEnding::Returned) {
         return Vec::new();

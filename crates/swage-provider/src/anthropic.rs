@@ -508,8 +508,7 @@ impl ApiUsage {
 /// `content_block_start` event — announces a new content block (text or tool_use).
 #[derive(Deserialize)]
 struct ContentBlockStartPayload {
-    #[serde(default)]
-    index: u32,
+    index: Option<u32>,
     content_block: ContentBlockInfo,
 }
 
@@ -530,6 +529,7 @@ struct ContentBlockInfo {
 /// `content_block_delta` event — carries a text delta or partial tool input.
 #[derive(Deserialize)]
 struct ContentBlockDeltaPayload {
+    index: Option<u32>,
     delta: DeltaBlock,
 }
 
@@ -580,7 +580,8 @@ struct AnthropicStreamWitness {
     block_totals: BTreeMap<String, (u32, u64)>,
     visible_text_bytes: u64,
     tool_outputs: u32,
-    current_block_type: Option<String>,
+    open_blocks: BTreeMap<u32, String>,
+    next_block_index: u32,
     /// The latest reported value of each count, including the uncached
     /// input needed to reconstruct the complete prompt size.
     usage: ApiUsage,
@@ -597,7 +598,8 @@ impl AnthropicStreamWitness {
             block_totals: BTreeMap::new(),
             visible_text_bytes: 0,
             tool_outputs: 0,
-            current_block_type: None,
+            open_blocks: BTreeMap::new(),
+            next_block_index: 0,
             usage: ApiUsage::default(),
         }
     }
@@ -641,7 +643,10 @@ impl AnthropicStreamWitness {
             }
             Some("content_block_start") => {
                 if let Ok(payload) = serde_json::from_str::<ContentBlockStartPayload>(&event.data) {
-                    self.current_block_type = Some(payload.content_block.block_type.clone());
+                    let index = payload.index.unwrap_or(self.next_block_index);
+                    self.next_block_index = self.next_block_index.max(index.saturating_add(1));
+                    self.open_blocks
+                        .insert(index, payload.content_block.block_type.clone());
                     let totals = self
                         .block_totals
                         .entry(payload.content_block.block_type)
@@ -662,12 +667,36 @@ impl AnthropicStreamWitness {
                         }
                         _ => payload.delta.thinking.as_deref().unwrap_or("").len() as u64,
                     };
-                    if let Some(block_type) = &self.current_block_type {
+                    let block_type = payload
+                        .index
+                        .and_then(|index| self.open_blocks.get(&index))
+                        .or_else(|| {
+                            (self.open_blocks.len() == 1)
+                                .then(|| self.open_blocks.values().next())
+                                .flatten()
+                        });
+                    if let Some(block_type) = block_type {
                         self.block_totals.entry(block_type.clone()).or_default().1 += bytes;
                     }
                 }
             }
-            Some("content_block_stop") => self.current_block_type = None,
+            Some("content_block_stop") => {
+                #[derive(Deserialize)]
+                struct Stop {
+                    index: Option<u32>,
+                }
+                let index = serde_json::from_str::<Stop>(&event.data)
+                    .ok()
+                    .and_then(|stop| stop.index)
+                    .or_else(|| {
+                        (self.open_blocks.len() == 1)
+                            .then(|| self.open_blocks.keys().next().copied())
+                            .flatten()
+                    });
+                if let Some(index) = index {
+                    self.open_blocks.remove(&index);
+                }
+            }
             Some("message_delta") => {
                 let payload: MessageDeltaPayload = serde_json::from_str(&event.data)?;
                 if let Some(usage) = payload.usage {
@@ -797,9 +826,6 @@ async fn forward_anthropic_stream(
         }
 
         if let Some(chunk) = tool_acc.process_event(&event) {
-            if matches!(chunk, StreamChunk::ToolUse { .. }) {
-                witness.record_tool_output();
-            }
             if matches!(chunk, StreamChunk::Error { .. }) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
@@ -812,8 +838,20 @@ async fn forward_anthropic_stream(
                 )
                 .await;
             }
-            if tx.send(chunk).is_err() {
-                return;
+            let ready = match &chunk {
+                StreamChunk::ToolPreparing { index, .. } => tool_acc.tools.ready((*index).into()),
+                _ => None,
+            };
+            for part in std::iter::once(chunk).chain(ready) {
+                if matches!(
+                    part,
+                    StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+                ) {
+                    witness.record_tool_output();
+                }
+                if tx.send(part).is_err() {
+                    return;
+                }
             }
             continue;
         }
@@ -856,9 +894,7 @@ async fn forward_anthropic_stream(
     // closed on arguments that do not parse; the reply reads as cut short,
     // not as a broken stream.
     let unfinished = tool_acc.unparsed.take().or_else(|| {
-        tool_acc
-            .pending
-            .is_some()
+        (!tool_acc.inputs.is_empty())
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
     let terminal = if let Some(message) = unfinished
@@ -995,33 +1031,43 @@ impl ThinkingAccumulator {
 ///   2. `content_block_delta` with `type: "input_json_delta"` — partial JSON fragments
 ///   3. `content_block_stop` — signals the block is complete
 ///
-/// The accumulator gathers the JSON fragments and emits a single
-/// `StreamChunk::ToolUse` when the block completes.
+/// Gather the JSON fragments by block and emit each complete call once.
 struct ToolUseAccumulator {
-    pending: Option<PendingToolUse>,
+    /// Some compatible servers omit indexes for sequential blocks.
+    next_index: u32,
+    /// An empty opening input can be a placeholder. Use it only at
+    /// block stop if the provider never streamed arguments.
+    inputs: std::collections::BTreeMap<u32, Option<serde_json::Value>>,
+    /// Tool block indexes already closed by `content_block_stop`.
+    closed: std::collections::BTreeSet<u32>,
+    tools: crate::provider::ToolBlocks,
     /// Why a closed tool_use block's arguments did not parse. It is reported
     /// once the stream ends, unless the stop reason shows the output limit
     /// cut the arguments off.
     unparsed: Option<String>,
 }
 
-struct PendingToolUse {
-    index: u32,
-    call_id: String,
-    name: String,
-    input: Option<serde_json::Value>,
-    json: String,
-}
-
 impl ToolUseAccumulator {
     fn new() -> Self {
         Self {
-            pending: None,
+            next_index: 0,
+            inputs: Default::default(),
+            closed: Default::default(),
+            tools: Default::default(),
             unparsed: None,
         }
     }
 
-    /// Announce the name at the start and the complete call at the end.
+    /// Some endpoints omit the index when only one block is open.
+    fn block_index(&self, index: Option<u32>) -> Option<u32> {
+        match index {
+            None if self.inputs.len() == 1 => self.inputs.keys().next().copied(),
+            _ => index,
+        }
+    }
+
+    /// Send progress as fragments arrive. A block stop supplies the call
+    /// only if its arguments did not already complete it.
     fn process_event(&mut self, event: &SseEvent) -> Option<StreamChunk> {
         match event.event_type.as_deref() {
             Some("content_block_start") => {
@@ -1044,23 +1090,66 @@ impl ToolUseAccumulator {
                             message: "Anthropic tool_use block is missing a name".into(),
                         });
                     };
-                    self.pending = Some(PendingToolUse {
-                        index: payload.index,
-                        call_id,
-                        name: name.clone(),
-                        input: payload.content_block.input,
-                        json: String::new(),
-                    });
+                    let index = payload.index.unwrap_or(self.next_index);
+                    self.next_index = self.next_index.max(index.saturating_add(1));
+                    if self.tools.get(index.into()).is_some() {
+                        return Some(StreamChunk::Error {
+                            message: format!(
+                                "Anthropic stream reused tool_use block index {index}"
+                            ),
+                        });
+                    }
+                    let pending = self.tools.pending(index.into())?;
+                    // A non-empty opening input supplies a whole call.
+                    // An empty object can still be a placeholder.
+                    let input = match payload.content_block.input {
+                        Some(serde_json::Value::Object(fields))
+                            if !fields.is_empty() && !call_id.trim().is_empty() =>
+                        {
+                            self.inputs.insert(index, None);
+                            let call = ToolCall {
+                                call_id,
+                                name,
+                                arguments: serde_json::Value::Object(fields),
+                            };
+                            return Some(self.tools.finished(index.into(), call));
+                        }
+                        Some(serde_json::Value::Object(fields)) => {
+                            Some(serde_json::Value::Object(fields))
+                        }
+                        Some(serde_json::Value::Null) | None => None,
+                        Some(_) => {
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic tool_use block {index} carried non-object input"
+                                ),
+                            });
+                        }
+                    };
+                    pending.call_id = call_id;
+                    pending.name.clone_from(&name);
+                    self.inputs.insert(index, input);
                     return Some(StreamChunk::ToolPreparing {
-                        index: payload.index,
+                        index,
                         name: Some(name),
                         arguments: String::new(),
                     });
                 }
+                if let Some(index) = payload.index {
+                    self.next_index = self.next_index.max(index.saturating_add(1));
+                    if self.tools.get(index.into()).is_some() {
+                        return Some(StreamChunk::Error {
+                            message: format!(
+                                "Anthropic stream reused tool_use block index {index} as '{}'",
+                                payload.content_block.block_type
+                            ),
+                        });
+                    }
+                }
                 None
             }
             Some("content_block_delta") => {
-                if let Some(pending) = &mut self.pending {
+                if !self.inputs.is_empty() || !self.tools.is_empty() {
                     let payload: ContentBlockDeltaPayload = match serde_json::from_str(&event.data)
                     {
                         Ok(payload) => payload,
@@ -1072,12 +1161,50 @@ impl ToolUseAccumulator {
                             });
                         }
                     };
-                    if payload.delta.block_type == "input_json_delta"
-                        && let Some(fragment) = payload.delta.partial_json
-                    {
-                        pending.json.push_str(&fragment);
+                    if payload.delta.block_type == "input_json_delta" {
+                        let Some(fragment) = payload.delta.partial_json else {
+                            return Some(StreamChunk::Error {
+                                message: "Anthropic input_json_delta is missing partial_json"
+                                    .into(),
+                            });
+                        };
+                        let Some(index) = self.block_index(payload.index) else {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: "Anthropic stream sent tool arguments without an open tool_use block"
+                                    .into(),
+                            });
+                        };
+                        if self.tools.emitted(index.into()).is_some()
+                            || self.closed.contains(&index)
+                        {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic stream sent extra tool arguments after block {index} completed"
+                                ),
+                            });
+                        }
+                        if !self.inputs.contains_key(&index) {
+                            if fragment.trim().is_empty() {
+                                return None;
+                            }
+                            return Some(StreamChunk::Error {
+                                message: format!(
+                                    "Anthropic stream sent tool arguments for unknown block {index}"
+                                ),
+                            });
+                        }
+                        self.tools
+                            .pending(index.into())?
+                            .arguments
+                            .push_str(&fragment);
                         return Some(StreamChunk::ToolPreparing {
-                            index: pending.index,
+                            index,
                             name: None,
                             arguments: fragment,
                         });
@@ -1086,11 +1213,19 @@ impl ToolUseAccumulator {
                 None
             }
             Some("content_block_stop") => {
-                let pending = self.pending.take()?;
-                let arguments = if pending.json.is_empty() {
-                    pending.input.unwrap_or_else(|| serde_json::json!({}))
+                #[derive(Deserialize)]
+                struct Stop {
+                    index: Option<u32>,
+                }
+                let stop = serde_json::from_str::<Stop>(&event.data).ok()?;
+                let index = self.block_index(stop.index)?;
+                let input = self.inputs.remove(&index)?;
+                self.closed.insert(index);
+                let pending = self.tools.pending(index.into())?;
+                let arguments = if pending.arguments.is_empty() {
+                    input.unwrap_or_else(|| serde_json::json!({}))
                 } else {
-                    match serde_json::from_str(&pending.json) {
+                    match serde_json::from_str(&pending.arguments) {
                         Ok(arguments) => arguments,
                         Err(error) => {
                             self.unparsed =
@@ -1099,11 +1234,12 @@ impl ToolUseAccumulator {
                         }
                     }
                 };
-                Some(StreamChunk::ToolUse {
-                    call_id: pending.call_id,
-                    name: pending.name,
+                let call = ToolCall {
+                    call_id: std::mem::take(&mut pending.call_id),
+                    name: std::mem::take(&mut pending.name),
                     arguments,
-                })
+                };
+                Some(self.tools.finished(index.into(), call))
             }
             _ => None,
         }
@@ -2537,11 +2673,10 @@ mod tests {
         ])
         .await;
 
-        assert!(
-            chunks
-                .iter()
-                .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-        );
+        assert!(chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+        )));
         assert!(
             chunks
                 .iter()
@@ -2673,9 +2808,10 @@ mod tests {
             StreamChunk::Error { message } if message.contains("tool_use block is missing a name")
         ));
         assert!(
-            chunks
-                .iter()
-                .all(|chunk| !matches!(chunk, StreamChunk::ToolUse { .. })),
+            chunks.iter().all(|chunk| !matches!(
+                chunk,
+                StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+            )),
             "a malformed provider block must not enter the tool replay path"
         );
         assert_eq!(
@@ -3871,10 +4007,15 @@ mod tests {
             .process_event(&stop)
             .expect("should emit ToolUse on stop");
         match chunk {
-            StreamChunk::ToolUse {
-                call_id,
-                name,
-                arguments,
+            StreamChunk::ToolUseAt {
+                index: 1,
+                call:
+                    ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    },
+                ..
             } => {
                 assert_eq!(call_id, "toolu_01abc");
                 assert_eq!(name, "bash");
@@ -3945,7 +4086,10 @@ mod tests {
         );
         let chunk = acc.process_event(&stop).unwrap();
         match chunk {
-            StreamChunk::ToolUse { arguments, .. } => {
+            StreamChunk::ToolUseAt {
+                call: ToolCall { arguments, .. },
+                ..
+            } => {
                 assert_eq!(arguments, serde_json::json!({}));
             }
             other => panic!("expected ToolUse, got {other:?}"),
@@ -4262,7 +4406,10 @@ mod tests {
             ))
             .unwrap();
         match second {
-            StreamChunk::ToolUse { call_id, name, .. } => {
+            StreamChunk::ToolUseAt {
+                call: ToolCall { call_id, name, .. },
+                ..
+            } => {
                 assert_eq!(call_id, "toolu_02");
                 assert_eq!(name, "read_file");
             }

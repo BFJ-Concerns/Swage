@@ -391,4 +391,13 @@ describe("what the reader opens inside a run that opened by itself", () => {
     expect(header).toHaveAttribute("aria-expanded", "false");
     expect(openGroups.get("turn-1/0")).toBe(false);
   });
+
+  it("shows all concurrent running calls in the folded line and spoken label", () => {
+    const header = renderGroup([
+      makeCall({ call_id: "c1", tool: "knowledge_search", status: null, result: null, duration_ms: null }),
+      makeCall({ call_id: "c2", tool: "url_fetch", status: null, result: null, duration_ms: null }),
+    ], { live: true });
+    expect(header).toHaveTextContent(/Running knowledge_search, url_fetch/);
+    expect(header).toHaveAccessibleName(/Running knowledge_search, url_fetch/);
+  });
 });

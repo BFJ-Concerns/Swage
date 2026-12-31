@@ -137,14 +137,13 @@ header only when it carries new source: then the header's `description`
 takes precedence over a description supplied with it; an update that
 carries a description alone sets that description.
 
-A script may open with `export const defaults = { ... };` to set default
-options (agent name, model, schema) merged into every `agent()` and
-`agentStart()` call. Call-site values override; unset fields fall through to
-the default, and `null` at the call clears it. A [held worker](#held-workers)
-takes the options that make it from the header as it opens, and each `send()`
-takes only those of a turn, such as `schema` and `timeoutMs`. A call that
-[continues an earlier worker](#worker-session-continuity) is not asked to
-change what that worker started with.
+Use `export const defaults = { ... };` at the start of a script to set
+defaults for `agent()` and `agentStart()`. A value at the call overrides
+the default, `undefined` inherits it and `null` clears it. A
+[held worker](#held-workers) takes its creation settings when it opens
+and inherits separate defaults for each turn. A call that
+[continues an earlier worker](#worker-session-continuity) keeps the
+settings fixed when that worker started.
 
 ### Choosing worker models
 
@@ -164,20 +163,12 @@ Catalogue keys take precedence over unique aliases. A role left without a
 model runs where a call naming no model does: on the model its conversation
 is on, or, in a run no conversation started, on the topic's Default.
 
-The shipped workflows name no `defaultModel`, so each starts whatever your
-models are called. To put a role on a model of your choice, name it in the
-arguments the workflow's opening comment lists, usually `models`. A workflow
-that checks one reader's work with another says in its result which model
-and family answered each side's calls, and how many of those calls answered:
-name models of two families to have the check cross families. Its
-`cross_family` is `true` only where both sides' work came back for each piece
-they were both given, from models of known families that differ. What counts is
-the model that answered. Where another model stood in for a reader, the piece
-still has its second family if the stand-in's family is known and differs from
-the other reader's. A piece only one reader answered for does not make it true.
-The commitment audit reads a transcript again where a miner found nothing in
-it, and goes by that second reading for both `cross_family` and the gaps it
-reports.
+For a script you keep, check `overrideFrom` before passing a model name.
+For example, the `writer` role in a copy of 0.4.0’s `docs-update` reads
+`/models/writer`, so put the model’s name in `args.models.writer`.
+Swage’s only built-in workflow, [research-sweep](#running-a-research-sweep),
+uses the conversation’s model, or the topic’s Default when started outside
+a conversation. It takes no model choices in its arguments.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
@@ -241,8 +232,9 @@ model that answered is of no known family. Read it once the work is done.
 `familiesDiffer(a, b)` is `true` only where both sides answered, every answer
 on both came from a model of a known family, and no family answered on both.
 Each side is a role name, the `answeredBy` of a single call, or an array of
-either. Use a role name to compare everything two roles did, and `answeredBy`
-values to compare the particular calls a claim rests on:
+either. Use a role name to compare all the answers for a role. To check each
+piece of work separately, compare the two calls’ `answeredBy` values for
+that piece. This script returns the comparison as `cross_family`.
 
 ```js
 const finder = agentStart(findPrompt, { role: "first", schema: findingSchema });
@@ -293,7 +285,7 @@ Every option may be left out:
 | `model` | catalogue key or alias | see [Choosing worker models](#choosing-worker-models) | The model to run on |
 | `role` | model role name | none | Runs the call on that role's model and counts it as the role's work; given in place of `model`. See [Saying which model did the work](#saying-which-model-did-the-work) |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
-| `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
+| `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from lowest to highest — `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
 | `tools` | array of tool names | the worker's grants | Narrows the worker to these tools. It never adds one the worker was not granted, and a call that continues a session is refused if it gives another list |
 | `skills` | array of skill names | none | Skills loaded before the worker starts |
@@ -340,10 +332,15 @@ A worker opened with a `task` keeps it for every send: each turn runs under
 the task's instructions, permissions and output schema as they then stand, on
 the model the worker opened on, or on the `fallbackModel` that served it.
 
-`send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
-sequential: a second turn cannot start while the worker is busy. Effective
-authority is checked again for every turn even though the requested tools and
-skills stay fixed.
+Each turn inherits `schema`, `maxAttempts`, `timeoutMs`, `phase`,
+`identity` and `minEffort` from the script’s `defaults`. You can pass
+only `schema`, `maxAttempts`, `timeoutMs` and `label` directly to `send()`.
+A turn label applies to that turn alone. Passing `phase`, `identity`
+or `minEffort` directly raises `HeldWorkerError`.
+
+Wait for each turn to finish before sending another. Swage checks the
+worker’s permissions again on every turn, even though the requested tools
+and skills stay fixed.
 
 `staleness()` returns `{stale, idleMs, thresholdMs, route}`. It measures idle
 time from the last completed turn against the worker route's threshold,
@@ -355,6 +352,81 @@ journalled and therefore replays identically.
 Call `close()` when the work is finished. Swage also closes open workers when
 the run returns, throws, or is cancelled; parking retains them so the run can
 resume. Repeated `close()` calls with the same worker object are harmless.
+
+### Team discussions
+
+A board belongs to one run. Its page shows the discussions, who follows
+each one, and which posts reached the person's inbox or a worker's turn.
+Opening a discussion subscribes its author. A reply or a visit leaves
+subscriptions alone. Following starts with the next post, and leaving
+stops future updates. A post already waiting still goes to its recipient.
+
+A post can also name members, whether they follow the discussion or not.
+Each is sent that post once and follows nothing new. Naming takes a choice
+in the page's picker or an address in a tool's arguments. A name in the
+words of a post, quoted or not, does nothing. A post can ask the members it
+names for an answer, and the question stays open for each until they give
+one. The answer goes where the question was asked and is sent to whoever
+asked it, follower or not. The page and the tools show the asker whether each
+recipient is still waiting, was sent the post, missed it or answered, with a
+link to the answer.
+
+The person and the workers can also write to one another in private. Only the
+two of them see such a message on the page or through a tool. The script
+cannot send or receive one. The run's stored record keeps it with the rest.
+
+`openBoard({ workers, addressed_turns })` creates the empty board once. Each
+entry of `workers` names a held worker by `worker_id` (its `workerId` from
+`session()`), a distinct `address` and a `responsibility`. The person and the
+script already have the addresses `operator` and `script`. A second job can
+use the same addresses without sharing a single discussion.
+
+`addressed_turns` says what happens when a post is sent by name to a worker
+that has no turn under way. With `next_turn`, the default, it waits for
+whatever turn the script gives that worker next. With `when_idle`, the run is
+posted a `board.worker_due` event whose payload has the worker's `worker_id`,
+and a parked run wakes for it. The script still gives the turn, under its
+usual limits:
+
+```js
+for (;;) {
+  const event = await awaitEvent({ kinds: ["board.worker_due", "work.done"] });
+  if (event.kind === "work.done") break;
+  await send(
+    workers[event.payload.worker_id],
+    "Deal on the board with what it has sent you. Reply here in a line, and repeat nothing sent to you in private.",
+  );
+}
+```
+
+Here `workers` maps each `workerId` to its worker. The reply to `send()` stays
+in the run's journal, so keep private messages out of it. A worker needs
+`workflow_board_post`, and a model that can call tools, to answer. A question
+to one without them is still sent and stays open. The page and the tools tell
+whoever asks that no answer can come, going by the worker's settings at that
+moment.
+
+One event covers all that waits for a worker. If a turn the script had
+already planned carries those posts first, the event is withdrawn. If a turn ends without
+carrying them, as when it fails before reaching its model, the event is posted once
+more. After that they wait for the worker's next turn, whatever it is given
+for. A script that never waits for the event gives no extra turn.
+
+`openDiscussion({ title, body, followers })` opens a discussion as the
+script and returns `run_id`, `discussion_id` and `post_id`. The optional
+`followers` array names the addresses to enrol and send the opening post
+to. Resuming the run preserves any later changes of following. An invalid
+address or a second board raises `BoardError`.
+
+A member worker can read discussions and its own messages through
+`workflow_inspect` with `workflow_board_read`, and participate through
+`workflow_control` with `workflow_board_post`. A conversation agent needs the separately named
+`workflow_board_read_for_person` or `workflow_board_post_for_person`
+permission to act for the person. Changes in their place need their
+approval each time. The post records who made it.
+
+Posts reach a worker as a turn begins. Following a discussion never wakes a
+parked run, and no post answers a decision. The run keeps its board for reading when work ends.
 
 ### Structured output extraction
 
@@ -396,20 +468,31 @@ started independently, this applies to each worker’s attempts separately.
 
 ### Effort floor
 
-`agent()` and `agentStart()` accept `minEffort`, the least effort the call
-accepts being served at, in the same vocabulary as `effort`. The gateway
-resolves the call's effort against the model it would run on before any worker
-starts, and refuses the call with an `EffortFloorError` naming the shortfall
-in four cases. The level the model would serve is below the floor: the level
-asked for is itself lower, or the model lacks it and clamps it to a lower one.
-No effort is found: the call sets none, a continued worker's session recorded
-none, and the model has no default effort, of its own or from its provider's
-listing. Or the model takes no effort setting at all, or only switches its
-reasoning on and off, which meets no floor above `off`. The refusal is
-journalled with the call, and no provider request is made. The `model_list`
-tool gives each catalogue model's `effort_levels`, the levels it serves as
-asked. A declared `fallbackModel` that serves the call is not checked against
-the floor.
+Use `minEffort` on `agent()` or `agentStart()` to set the lowest reasoning
+effort you’ll accept. Choose from the same [levels as `effort`](#agent-calls).
+The `model_list` tool shows which levels each model supports in
+`effort_levels`.
+
+If you get `EffortFloorError`, Swage has recorded the refusal without
+sending a request to the provider. Check which of these reasons it gives.
+
+- The effort the model would use falls below your minimum. This can happen
+  if you ask for less or the model rounds an unsupported level down.
+- Swage found no effort setting on the call or the session it continues,
+  and no default on the model or in the provider’s listing.
+- The model has no effort control, or it accepts only `off` and you
+  requested another level. In the latter case, Swage leaves out the
+  setting even if your minimum is `off`. To turn reasoning off, set
+  both `effort` and `minEffort` to `"off"`.
+- The model can only switch reasoning on or off, and your minimum is
+  above `off`.
+
+If `effort_levels` lists only `"off"`, look for
+`effort_switches_reasoning: true`. That flag identifies an on/off switch.
+Without it, the model accepts only `off`.
+
+Swage checks the initial model only. If a `fallbackModel` takes over, it
+can run below your minimum.
 
 ### Composition
 
@@ -417,10 +500,10 @@ the floor.
 child run, however the run was started, so there is nothing to switch on and
 nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
-The call waits while the child runs, is parked on a timer, hold or event
-wait, or is interrupted and waiting to resume, and returns the child's
-output once it completes; a child that fails or is cancelled rejects the
-call with `WorkflowCompositionError`.
+The call waits while the child runs, is parked or is waiting to resume.
+It returns the child’s output on success. If the child fails, is cancelled
+or is interrupted with a [terminal account](#terminal-account) saying it
+can’t resume, the wait ends and the call raises `WorkflowCompositionError`.
 
 ### Delivering results
 
@@ -633,25 +716,22 @@ by `max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set, and 0
 counts as 1) where you declare no total, rounded down but never below 1. A
 `max_agent_calls` of 0 refuses every agent call, whatever the reserve.
 
-Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
-finds the working partition's remaining capacity has dropped below the working
-estimate, one equal share of the working partition, and the `closing_limit`
-latches to `spent + reserved_closing_tokens`. When an agent call triggers it,
-a `wind_down` journal entry is written with a budget reading. When
-`budgetSnapshot()` triggers it, the snapshot's own `budget` entry records the
-reading with `winding_down: true` and the snapshot succeeds; the next agent
-call is admitted against the closing allowance.
+Wind-down starts when a new agent call or `budgetSnapshot()` finds
+less than one working reservation left. The closing limit starts at
+the tokens already spent plus `reserved_closing_tokens`. If an agent
+call triggers wind-down, the top-level `wind_down` journal entry shows
+the reserve in `closing_remaining` and leaves `closing_limit` null.
+If a snapshot triggers it, the snapshot succeeds and its `budget` entry
+records `winding_down: true`.
 
-After wind-down, new agent calls are admitted against `closing_limit` rather
-than `max_total_tokens`. When the closing partition is also exhausted, calls
-are refused with `BudgetExceededError`.
+After wind-down, each new agent call must fit within the closing
+allowance or Swage refuses it with `BudgetExceededError`.
 
 ### In-flight working calls
 
 Working-partition calls admitted before wind-down but settling after it do not
-consume the closing allowance. Their actual token spend extends
-`closing_limit`, so the closing partition is not penalised for work the
-run had already committed to.
+consume the closing allowance. Their actual token spend raises the
+closing limit by the same amount.
 Replay rebuilds the same closing limit from the journal.
 
 ### Budget reads
@@ -710,17 +790,28 @@ const [choice, summary] = await Promise.all([
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass first ends the parked
-runs that are not due but are owed an ending: one the engine reached, or a
-cancellation (see Cancellation). It then takes the interrupted runs, and after
-them the parked runs whose `wake_at` has arrived, and ends each one that is
-owed an ending or relaunches it by replaying its journal. Where the engine
-cannot be prepared for a relaunch, or the run cannot be read back once it is
-marked running, it returns to interrupted for the next pass, and that write is
-tried again until it succeeds. Resuming a run by hand goes the same way. The first pass runs
-immediately at gateway startup — the boot resume — picking up both stale
-interrupted runs and any parked runs that became due while the gateway was
-down.
+Swage checks for interrupted runs and parked runs due to wake as soon as
+the gateway starts, then waits five seconds between checks. It resumes
+each run from its journal. If Swage already recorded an ending or a
+cancellation, it finishes the run without replaying it, even if a
+parked run’s wake time hasn’t arrived.
+
+If Swage temporarily can’t read the script or its delivery permissions,
+a run due to wake can still show as `parked`. If it reaches `running` but
+can’t finish restarting, it can return to `interrupted`. Swage retries
+on the next pass. If the run stays in either state, see
+[Recovering a run](#recovering-a-run) or [Cancellation](#cancellation).
+
+### Recovering a run
+
+Check [how the run ended](#how-a-run-ended) first. If it says
+**Interrupted without resume**, read the reason in the run’s account.
+Restarting the gateway won’t restore a missing script or version.
+
+To retry an interrupted run yourself, choose **Resume run** on its page
+or send `POST /api/workflow-runs/{id}/resume` with no body. Work that
+was in progress may run again. If the request returns HTTP 409, check
+the run’s current state before trying again.
 
 ### Timer replay
 
@@ -731,8 +822,8 @@ resume, not four.
 ## Run events and the wake gate
 
 A workflow script appends to its run's pending queue with
-`postEvent(kind, payload)`. An agent worker with the `run_event_post` tool
-sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
+`postEvent(kind, payload)`. An agent worker with the `run_event_post` grant
+uses `workflow_control` with `action: "post_event"`, the target run UUID in `run_id`, a `kind` and a JSON
 `payload`. The run must be in the topic of the session that calls the tool: a
 run in another topic is answered as not found, as a run that does not exist
 is. An agent granted `workflow_question` can post to a run in any topic in
@@ -750,11 +841,11 @@ Swage saves the event and the wake time together, so a restart between
 receipt and resumption won’t lose the wake time. Only a matching event
 answers an [event wait](#waiting-for-an-event).
 
-A script that asks for a decision this way, as some shipped workflows do,
-posts `decision.needed` with `{ stage, nonce, content, options }` and waits
-for a `decision.answer` event carrying `{ nonce, verdict, note? }`. The run's
-page shows such a question under **Decisions**, beside its holds, with a
-button for each option and a place for a note, and posts the answer for you.
+A script can ask for a decision by posting `decision.needed` with
+`{ stage, nonce, content, options }` and waiting for a `decision.answer` event
+carrying `{ nonce, verdict, note? }`. The run’s page shows the question
+under **Decisions**, beside its holds, with a button for each option and a
+place for a note, and posts the answer for you.
 The page shows the whole question, including a structured restatement or
 review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
@@ -769,12 +860,17 @@ of the following.
 - **Contract question** says it can't be settled without a decision about what
   was asked for.
 
-The page then holds back an option that doesn’t fit your choices. **fix**
-needs at least one finding marked **Fix**. **land** needs a note on every
-finding whose `severity` is `severe`, and nothing marked **Fix**. Only
-**park** goes with a contract question. What the run does with your answer is
-up to its script. If the question comes back, check the run’s log for the
-reason.
+For every **Accept with a note**, give a reason beside that finding.
+Until you do, you can’t send any answer, even **park**.
+
+A **Contract question** rules out **land** and **fix**. Otherwise you can
+choose **land** once you’ve accepted every severe finding with a note and
+marked none **Fix**. To choose **fix**, mark at least one finding **Fix**.
+That choice is unavailable once the run has used all its repair rounds.
+The script decides what to do with the answer. If the question comes back,
+the script may have logged a reason. Fetch `GET /api/workflow-runs/{id}`
+and look in `journal` for entries with `kind` set to `log`. Read
+`request.message` in each entry.
 
 For events in any other form, post the event yourself or ask an agent.
 
@@ -856,13 +952,15 @@ have been refused.
 
 To answer over HTTP, copy the ID of a run waiting on a decision from its
 page address. In a terminal with `curl` and `jq`, enter that ID when asked
-to list the open holds.
+to list the open holds. The command skips runs with a terminal account.
+A run that can’t resume can still have a hold recorded as open.
 
 ```sh
 printf 'Run ID: '
 read -r run_id
 curl -fsS "http://127.0.0.1:3000/api/workflow-runs/${run_id}" |
-  jq '.holds[] | select(.state == "open") | {id, content, verdicts}'
+  jq 'select(.run.terminal_account == null) | .holds[]
+      | select(.state == "open") | {id, content, verdicts}'
 ```
 
 Check the question. In the same terminal enter its hold ID and one of
@@ -879,21 +977,20 @@ jq -n --arg id "$hold_id" --arg verdict "$verdict" '{hold_id: $id, verdict: $ver
     -H 'Content-Type: application/json' --data-binary @-
 ```
 
-An agent can answer with one of two tools:
+An agent reads a question with `workflow_inspect` and gives
+`workflow_control` the `action` `answer`, the `question_id`, one of the
+offered verdicts as `verdict` and an optional text `note`. This works for
+holds and questions asked by event alike. In the agent's own topic the
+answer is its own.
 
-- `workflow_hold` lists the open holds in the agent's own topic
-  (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
-  and a `verdict`). It answers as itself, not for you.
-- `workflow_question` answers one in your place, in any topic, except on a run
-  the agent's own work started. See [Tools outside the
-  bundle](agents-and-permissions.md#tools-outside-the-bundle).
-  Where you are asked to allow such a call, the question names the run and
-  says what the run asks. For an event, it says that only where the run
-  would take the event as the answer. Otherwise it says whether the run is
-  waiting for an event of that kind, since one it is not waiting for is kept
-  and may be taken later.
+An agent with `workflow_question` can answer in your place with
+`for_person: true`, in any topic except on a run its own work started.
+See [Tools outside the bundle](agents-and-permissions.md#tools-outside-the-bundle).
+Each time, the question you see names the run and says what it asks.
+For an event, it says that only where the run would take the event as the
+answer. Otherwise it says whether the run is waiting for that kind, since
+an event it is not waiting for is kept and may be taken later.
 
-Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 
@@ -919,52 +1016,17 @@ await draft.result;
 return await agent("Shorten it to one paragraph.", { session: draft.session });
 ```
 
-The session must come from the same run; one from any other run is refused.
-The worker keeps its model. A continued call that selects one directly or
-through a role is refused. You can use a role with no model of its own.
-So is one with a `cwd` or `isolation`, or with `tools` or `skills` other than
-those the worker started with. The script's `defaults` never cause this: what
-they give a new worker is left out of a call that continues one. The session can still be continued after
-the run has parked and resumed, because a replayed run gets it back from its
-journal. To send a worker several turns, use a [held worker](#held-workers).
+Use a session from this run. The worker keeps its model, so a continued
+call can use a role only if the role has no model of its own. Swage
+refuses a continued call that selects a model, supplies `cwd` or
+`isolation`, or changes the original `tools` or `skills`. You can leave
+those settings in the script’s `defaults`. They won’t override the
+worker’s original choices.
+
+You can continue a session after the run parks and resumes. To send a
+worker several turns, use a [held worker](#held-workers).
 
 ## Cancellation
-
-Cancelling a running workflow stops the script while it runs or waits for a
-host call, and halts the work it has in flight. A cancellation is accepted
-for as long as anything of the run is still working: one that arrives after
-the script has returned or thrown, while its workers are still finishing,
-halts them and leaves the run's ending the script's own; the audit trail
-records it as a Stop during the drain, not as a cancellation. A run that has
-come to no ending of its own, because it is still being launched, is parking or
-was halted by the gateway stopping, always ends as cancelled. Finalisation
-records the ending, settles open journal entries as cut short and closes their
-workers' open provider rounds, all in one write.
-
-A parked run, or one a gateway stop interrupted and that has not resumed yet,
-has no engine to signal. The gateway ends it in its record: it writes the
-account, settles open entries, records who cancelled it and changes the state
-to `cancelled` in one transaction, so the run never wakes.
-
-A cancelled parent stops its composed child too. A parked or interrupted
-child is ended in its record, and the parent's own ending waits until that
-is written. A running child is stopped through its engine and ends on its
-own, possibly after the parent: the parent's ending does not wait for it,
-and where the child's record of the Stop cannot be written, the child
-carries the parent's Stop until its ending can be written with it.
-
-A run whose start returned an error never runs: it ends as failed.
-
-A run whose ending fails to write keeps the outcome its script reached and
-tries again until it succeeds. Meanwhile the run still shows as `running`.
-The audit trail can already show the outcome under `ending_reached`. If Swage
-stops after saving this event, it uses the recorded outcome the next time
-it takes up the run, without running the script again. Only if neither could be written is the run
-treated as after a crash: one a cancellation was accepted for, even while its
-last work drained, is ended as cancelled, and any other is replayed from its
-journal. A composed child whose parent has been stopped, has ended, has
-reached an ending not yet written, or can never resume because its script is
-no longer there is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
 *Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.
@@ -972,16 +1034,38 @@ A client sends `POST /api/workflow-runs/{id}/cancel` with no body. What the
 request returns depends on the run:
 
 - A parked or interrupted run comes back already `cancelled`.
-- A running run comes back as it stood when the cancellation was accepted,
-  still `running`, and settles a moment later. To confirm, open the run's page
+- A run still in progress comes back as `running`. To confirm, open the run's page
   (**View run** on Activity) or fetch `GET /api/workflow-runs/{id}` until its
   state is `completed`, `failed` or `cancelled`.
 - A run that has already ended comes back as it ended, unchanged.
 
-The request returns HTTP 409 and changes nothing when a parked or
-interrupted run was woken or resumed before the cancellation could claim
-it, or when a run recorded as running has no engine to stop for as long as
-the gateway waits for one.
+HTTP 409 means Swage couldn’t stop the run. It may have resumed or
+woken while you were cancelling it, or Swage may have found no active
+work to stop. Check the current state before sending another request.
+
+### What cancellation stops
+
+Cancelling stops the script and its outstanding work. A parked or interrupted
+run ends as `cancelled` and won’t wake again. A run stopped while starting
+or parking also ends as `cancelled`.
+
+If the script has already returned or thrown an error while its workers
+are finishing, **Cancel run** stops the workers and preserves the script’s
+result or error. The audit trail records `drain_stop_requested`. The run’s
+account shows which calls were cut short.
+
+Cancelling a parent stops its child workflow too. The parent waits for a
+parked or interrupted child to end. A running child may finish stopping
+after its parent.
+
+### If the ending takes time to appear
+
+A run can still show as `running` while Swage retries saving the ending.
+If the gateway restarts, it uses the outcome recorded in the audit event
+`ending_reached` without running the script again. If no outcome was saved,
+a recorded stop ends the run as `cancelled`. Otherwise Swage resumes from
+the journal. A child won’t resume if its parent has stopped, ended or
+can no longer resume. A run whose initial launch failed stays failed.
 
 ## Failure attribution and handover records
 
@@ -1186,8 +1270,9 @@ Three places expose the terminal account:
    where each worker stood, the partial results and each agent call. The rest
    of the journal, such as logs, timers and budget readings, is only in the
    run detail.
-3. **The `workflow_run_account` tool** — an agent tool that reads the terminal
-   account for one run, scoped to the caller's topic. Useful after a run ends
+3. **The ending view** — `workflow_inspect` with `view: "ending"` reads the
+   terminal account for one run in the caller's topic, or across topics
+   with the `workflow` grant and `any_topic: true`. Useful after a run ends
    without returning, to find what survived and where.
 
 ### Worker directory retention
@@ -1211,14 +1296,21 @@ whose header is invalid is left out, and the audit trail says why. Where two
 skills carry a workflow of the same name, the skill that comes first in
 precedence order supplies it.
 
-Of the shipped skills, research carries a workflow, `research-sweep`. A skill
-switched off in Settings → Skills carries no workflows until it is switched on
-again. A session's
-workflows are those saved in its topic and those carried by every skill
-available to the session's topic and agent, whether or not the skill has been
-activated; `workflow_list` lists them, and any of them starts by name through
-`workflow_run`. Starting a carried workflow that way activates its skill in
-the conversation that started it.
+Research carries `research-sweep`. If you kept a skill from 0.4.0, use the
+file names to find its workflows.
+For example, Shakedown’s `driver-wave.js` runs as `driver-wave`, even though
+its header says `shakedown-driver-wave`. The copy has its own workflow ID.
+If you start it by ID, look up the new one with
+`GET /api/topics/{id}/workflow-scripts`.
+
+A skill switched off in Settings → Skills carries no workflows until you
+switch it on again. A session’s workflows are those saved in its topic
+and those carried by the skills available to the session’s topic and agent.
+The skills needn’t be active. An agent with the `workflow_list` grant can use
+`workflow_scripts` with `action: "list"` to list the
+workflows. With `workflow_run` it can start one by name even without
+`workflow_list`. Swage then tries to activate the carrying skill in that
+conversation.
 
 ### Running a research sweep
 
@@ -1233,11 +1325,15 @@ To run a research sweep, start the carried workflow by name:
   against this, so it should carry the user's actual need.
 - **`maxSources`** — optional number of sources the planning step is asked to
   choose (default 8). It is guidance to that step, not an enforced cap: the
-  sweep gathers every source the plan returns.
+  sweep tries every source the plan returns.
 
-The sweep runs unattended: sources are gathered as immutable observations,
-an organising pass signposts what landed using `knowledge_curate_orientation`
-(which can author, supersede, and retire orientation cards), and a synthesis
-pass delivers cited findings. The sweep's internal roles — scout, gatherers,
-organiser, synthesist — are bare dispatches inside the script, not standalone
-agent definitions.
+When the sweep succeeds, open the run’s page and look under **Result**.
+Each finding includes a quotation and the ID of the source record. The
+report also lists sources the sweep couldn’t gather and claims it left
+out, with the reasons.
+
+The sweep adds the sources it gathers to the topic’s knowledge base.
+It can add, replace or retire orientation cards that tell you where to
+look, and mark material as duplicated or superseded. The original source
+records stay in the collection. If every source in the plan fails,
+the run fails and its error lists those sources.

@@ -11,7 +11,7 @@
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
   import AskBeforeChanges from "../AskBeforeChanges.svelte";
-  import { choiceValues, type SettingsChoicesResponse } from "../../settings-choices";
+  import { toolRuleChoices, type SettingsChoicesResponse } from "../../settings-choices";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import WaitsForYesList from "./WaitsForYesList.svelte";
@@ -33,7 +33,7 @@
     onNavigate?: (path: string) => void;
   } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
-  const offeredTools = $derived(choiceValues(choices, "tool"));
+  const offeredTools = $derived(toolRuleChoices(choices)?.map(choice => choice.value));
   let sandbox = $state("inherit");
   let network = $state("inherit");
   let approvalMode = $state("inherit");

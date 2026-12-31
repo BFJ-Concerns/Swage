@@ -1,4 +1,6 @@
+pub(super) mod entries;
 pub(super) mod redaction;
+pub(super) mod stretches;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +13,9 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use super::record_content::{self, Record};
-use crate::model::ContextSnapshotRecord;
+use crate::branch_copy::WrittenStretch;
+use crate::model::{ContextSnapshotRecord, ConversationStretch};
+use crate::report_update::ReportUpdate;
 use crate::sqlite::SqliteStorage;
 use crate::store::ContextSnapshotStore;
 
@@ -90,7 +94,83 @@ fn write_snapshot(
             )?;
         }
     }
-    Ok(())
+    super::workflow::record_deliveries(tx, turn_id, Requests::OfTurn)?;
+    super::turn_queue::steering::record(tx, turn_id, Requests::OfTurn)
+}
+
+/// Which of a turn's recorded requests to look in for what reached the model.
+#[derive(Clone, Copy)]
+pub(super) enum Requests<'a> {
+    /// All the turn has made.
+    OfTurn,
+    /// Those of a round that has just been answered.
+    OfAnsweredRound(i64),
+    /// Those in a report that holds only the entries just written.
+    JustWritten(&'a serde_json::Value),
+}
+
+impl Requests<'_> {
+    pub(super) fn answered(self) -> Option<i64> {
+        match self {
+            Self::OfAnsweredRound(round) => Some(round),
+            Self::OfTurn | Self::JustWritten(_) => None,
+        }
+    }
+
+    /// A report holding at least these requests, or `None` where the turn
+    /// has none. Reading the whole report costs what the turn has cost so
+    /// far, so one round is read by itself.
+    pub(super) fn report(
+        &self,
+        conn: &rusqlite::Connection,
+        turn_id: &str,
+    ) -> rusqlite::Result<Option<std::borrow::Cow<'_, serde_json::Value>>> {
+        use std::borrow::Cow;
+        match self {
+            Self::JustWritten(report) => return Ok(Some(Cow::Borrowed(report))),
+            Self::OfAnsweredRound(round) => {
+                if let Some(report) = entries::requests_of_round(conn, turn_id, *round)? {
+                    return Ok(Some(Cow::Owned(report)));
+                }
+            }
+            Self::OfTurn => {}
+        }
+        read_snapshot(conn, turn_id)?
+            .map(|report| serde_json::from_str(&report).map(Cow::Owned))
+            .transpose()
+            .map_err(json_error)
+    }
+}
+
+fn json_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+pub(super) fn read_snapshot(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT report_json, shared_bytes FROM context_snapshots WHERE turn_id = ?1",
+        [id],
+        |row| read_report(conn, id, row.get(0)?, row.get(1)?),
+    )
+    .optional()
+}
+
+/// The whole report of turn `id`, from its row's inline text or the size of
+/// its shared document.
+fn read_report(
+    conn: &rusqlite::Connection,
+    id: &str,
+    inline: String,
+    shared_bytes: Option<i64>,
+) -> rusqlite::Result<String> {
+    let assembled = match shared_bytes {
+        Some(size) => Record::Snapshot(id).read(conn, size)?,
+        None => inline,
+    };
+    entries::put_in_place(conn, id, assembled)
 }
 
 impl SqliteStorage {
@@ -141,6 +221,73 @@ impl SqliteStorage {
 
 #[async_trait]
 impl ContextSnapshotStore for SqliteStorage {
+    async fn conversation_stretches(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        self.with_conn(|conn| {
+            Ok(stretches::read(conn, thread_id)?
+                .into_iter()
+                .map(|entry| entry.stretch)
+                .collect())
+        })
+        .await
+    }
+
+    async fn save_stretch(&self, mut stretch: ConversationStretch) -> Result<(), StorageError> {
+        let saved = self
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                stretch.mask(&self.secret_values);
+                if !stretches::append(&tx, &WrittenStretch::new(stretch))? {
+                    return Ok(false);
+                }
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if !saved {
+            return Err(StorageError::ConstraintViolation(
+                "The summary does not cover the next stretch of this conversation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn save_stretch_account(
+        &self,
+        thread_id: Uuid,
+        sequence: usize,
+        mut account: String,
+    ) -> Result<(), StorageError> {
+        if account.trim().is_empty() {
+            return Err(StorageError::ConstraintViolation(
+                "The conversation account is empty".into(),
+            ));
+        }
+        let saved = self
+            .with_conn(|conn| {
+                self.mask(&mut account);
+                conn.execute(
+                    "UPDATE conversation_stretches SET account = ?3, account_written_at = ?4
+                 WHERE thread_id = ?1 AND sequence = ?2 AND sequence > 1 AND account IS NULL",
+                    params![
+                        thread_id.to_string(),
+                        sequence as i64,
+                        account,
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+            })
+            .await?;
+        if saved == 0 {
+            return Err(StorageError::ConstraintViolation(
+                "No conversation summary is awaiting that account".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         let prepared = self.prepare_snapshot(report_json).await?;
         let secret_values = self.secret_values.clone();
@@ -181,20 +328,42 @@ impl ContextSnapshotStore for SqliteStorage {
         .await
     }
 
-    async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
-        self.with_conn(move |conn| {
-            let id = turn_id.to_string();
-            conn.query_row(
-                "SELECT report_json, shared_bytes FROM context_snapshots WHERE turn_id = ?1",
-                [&id],
-                |row| match row.get(1)? {
-                    Some(size) => Record::Snapshot(&id).read(conn, size),
-                    None => row.get(0),
-                },
-            )
-            .optional()
+    async fn update_snapshot(
+        &self,
+        turn_id: Uuid,
+        update: ReportUpdate,
+    ) -> Result<(), StorageError> {
+        let secrets = self.secret_values.current();
+        // Masking and serialising a long request is work enough to hold up
+        // whatever else this thread serves.
+        let mut prepared = {
+            let secrets = Arc::clone(&secrets);
+            tokio::task::spawn_blocking(move || entries::Prepared::new(update, &secrets))
+                .await
+                .map_err(|error| {
+                    StorageError::QueryFailed(format!("report masking task failed: {error}"))
+                })?
+        };
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            // As for a whole report, a value registered while this writer
+            // waited is masked before anything is written.
+            let current = self.secret_values.current();
+            if !Arc::ptr_eq(&secrets, &current) {
+                prepared = std::mem::take(&mut prepared).masked_again(&current);
+            }
+            self.skip_context_snapshot_trigger
+                .store(true, Ordering::Relaxed);
+            let _skip_guard = SkipTriggerGuard(&self.skip_context_snapshot_trigger);
+            prepared.write(&tx, turn_id)?;
+            tx.commit()
         })
         .await
+    }
+
+    async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
+        self.with_conn(move |conn| read_snapshot(conn, &turn_id.to_string()))
+            .await
     }
 
     async fn loaded_skills(
@@ -271,10 +440,12 @@ impl ContextSnapshotStore for SqliteStorage {
                         )
                     })?,
                     created_at: parse_dt(&row.get::<_, String>(3)?)?,
-                    report_json: match row.get(5)? {
-                        Some(size) => Record::Snapshot(row.get_ref(0)?.as_str()?).read(conn, size)?,
-                        None => row.get(4)?,
-                    },
+                    report_json: read_report(
+                        conn,
+                        row.get_ref(0)?.as_str()?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    )?,
                 })
             })?;
             rows.collect()

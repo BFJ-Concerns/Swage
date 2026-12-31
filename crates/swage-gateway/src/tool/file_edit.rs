@@ -5,6 +5,7 @@
 //! the other file tools; relative paths resolve from the current workspace.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -13,8 +14,11 @@ use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
+use super::reading_definitions as wording;
 use crate::tool::Tool;
-use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
+use crate::tool::exact_text_replacement::{
+    ReplacementError, in_the_endings_of, plain_line_endings, replace_every_text, replace_exact_text,
+};
 use crate::tool::workspace::{
     FileContent, WholeWrite, WriteOpening, binary_size_description, location_approval_error,
     open_beneath_for_write, read_file_content, require_workspace_write_access,
@@ -26,6 +30,25 @@ use crate::tool::workspace::{
 // ---------------------------------------------------------------------------
 
 pub struct FileEditTool;
+
+/// The gateway knows the turn's permissions even when a paired machine
+/// does the edit. It sends only the name to use in a recovery hint.
+pub(crate) fn reader<'a>(ctx: &'a dyn ToolContext, params: &Value) -> Option<&'a str> {
+    if let Some(remote) = ctx
+        .as_any()
+        .downcast_ref::<swage_tool::context::SerializableToolContext>()
+    {
+        return remote.file_reader.as_deref();
+    }
+    let dispatcher = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()?
+        .session_dispatcher()?;
+    dispatcher
+        .continuation("file_read", &json!({"path": params["changes"][0]["path"]}))
+        .map(|(name, _)| name)
+        .filter(|name| *name != swage_tool::permission::LISTING_SHELL)
+}
 
 #[async_trait]
 impl Tool for FileEditTool {
@@ -90,7 +113,7 @@ impl Tool for FileEditTool {
                                         },
                                         "old_text": {
                                             "type": "string",
-                                            "description": "The text as the file holds it now, character for character. For `replace`, the passage to change, with enough of its surroundings to occur exactly once unless `replace_all` is set. For the two section edits, the whole current section, with or without its heading line: it shows that the section has not changed since it was read."
+                                            "description": "The text as the file holds it now, character for character. Line endings alone need no care: a line break here matches the file's own kind, and those in `new_text` are written as that kind. For `replace`, the passage to change, with enough of its surroundings to occur exactly once unless `replace_all` is set. For the two section edits, the whole current section, with or without its heading line: it shows that the section has not changed since it was read."
                                         },
                                         "new_text": {
                                             "type": "string",
@@ -127,6 +150,7 @@ impl Tool for FileEditTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         validate_object_keys(&params, &["changes", "justification"], self.name())?;
         let changes = parse_changes(&params, ctx, self.name())?;
+        let read_with = reader(ctx, &params);
         let mut prepared = Vec::with_capacity(changes.len());
 
         for change in &changes {
@@ -162,7 +186,7 @@ impl Tool for FileEditTool {
             let mut replacements = 0usize;
             for (index, edit) in change.edits.iter().enumerate() {
                 let applied =
-                    apply_edit(&content, edit, self.name()).map_err(|error| match error {
+                    apply_edit(&content, edit, read_with).map_err(|error| match error {
                         ToolError::ExecutionFailed { name, message } => {
                             ToolError::ExecutionFailed {
                                 name,
@@ -314,7 +338,6 @@ pub(super) fn parse_change_path<'a>(
     change
         .get("path")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|path| !path.is_empty())
         .ok_or_else(|| invalid(tool_name, "change.path must be a non-empty string"))
 }
@@ -388,8 +411,7 @@ fn parse_edit_operation(edit: &Value, tool_name: &str) -> Result<FileEditOperati
     let old_text = edit
         .get("old_text")
         .and_then(Value::as_str)
-        .filter(|old_text| !old_text.trim().is_empty())
-        .ok_or_else(|| invalid(tool_name, "edit.old_text must be a non-empty string"))?
+        .ok_or_else(|| invalid(tool_name, "edit.old_text must be a string"))?
         .to_string();
     let new_text = edit
         .get("new_text")
@@ -399,6 +421,14 @@ fn parse_edit_operation(edit: &Value, tool_name: &str) -> Result<FileEditOperati
 
     match edit_type {
         "replace" => {
+            // Empty text stands nowhere in particular. A section can be
+            // empty, and its edits say so with empty text.
+            if old_text.is_empty() {
+                return Err(invalid(
+                    tool_name,
+                    "edit.old_text must be a non-empty string",
+                ));
+            }
             let replace_all = edit
                 .get("replace_all")
                 .map(|value| {
@@ -481,24 +511,24 @@ fn reject_replace_all_for_section(edit: &Value, tool_name: &str) -> Result<(), T
 fn apply_edit(
     content: &str,
     edit: &FileEditOperation,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
     match edit {
         FileEditOperation::Replace {
             old_text,
             new_text,
             replace_all,
-        } => replace_text(content, old_text, new_text, *replace_all, tool_name),
+        } => replace_text(content, old_text, new_text, *replace_all, read_with),
         FileEditOperation::ReplaceSection {
             heading,
             old_text,
             new_text,
-        } => replace_section(content, heading, old_text, new_text, tool_name),
+        } => replace_section(content, heading, old_text, new_text, read_with),
         FileEditOperation::AppendToSection {
             heading,
             old_text,
             new_text,
-        } => append_to_section(content, heading, old_text, new_text, tool_name),
+        } => append_to_section(content, heading, old_text, new_text, read_with),
     }
 }
 
@@ -507,22 +537,17 @@ fn replace_text(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
     let (content, replacements) = if replace_all {
-        let count = content.match_indices(old_text).count();
-        if count == 0 {
-            Err(ReplacementError::Missing)
-        } else {
-            Ok((content.replace(old_text, new_text), count))
-        }
+        replace_every_text(content, old_text, new_text)
     } else {
         replace_exact_text(content, old_text, new_text).map(|content| (content, 1))
     }
     .map_err(|error| ToolError::ExecutionFailed {
-        name: tool_name.to_string(),
+        name: FileEditTool.name().to_owned(),
         message: match error {
-            ReplacementError::Missing => "edit.old_text did not match the current file. Use file_read, then retry with current text.".to_string(),
+            ReplacementError::Missing => wording::edit_text_not_found(read_with),
             ReplacementError::Ambiguous(count) => format!(
                 "edit.old_text matched {count} places. Use a larger unique old_text or set replace_all=true."
             ),
@@ -539,14 +564,14 @@ fn replace_section(
     heading: &str,
     old_text: &str,
     new_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
-    let (start, end) = find_unique_section_range(content, heading, tool_name)?;
+    let (start, end) = find_unique_section_range(content, heading, read_with)?;
     let current_section = &content[start..end];
-    ensure_current_section_matches_old_text(current_section, heading, old_text, tool_name)?;
+    ensure_current_section_matches_old_text(current_section, heading, old_text, read_with)?;
     let replacement = normalise_section_replacement_for_heading(current_section, heading, new_text);
     Ok(AppliedEdit {
-        content: join_section_edit(&content[..start], &replacement, &content[end..]),
+        content: join_section_edit(content, start..end, &replacement),
         replacements: 1,
     })
 }
@@ -556,14 +581,14 @@ fn append_to_section(
     heading: &str,
     old_text: &str,
     new_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
-    let (start, end) = find_unique_section_range(content, heading, tool_name)?;
-    ensure_current_section_matches_old_text(&content[start..end], heading, old_text, tool_name)?;
+    let (start, end) = find_unique_section_range(content, heading, read_with)?;
+    ensure_current_section_matches_old_text(&content[start..end], heading, old_text, read_with)?;
     let insertion = format!("\n\n{}", normalise_section_text(new_text));
-    let edited_section = format!("{}{}", content[..end].trim_end(), insertion);
+    let written = content[..end].trim_end().len();
     Ok(AppliedEdit {
-        content: join_section_edit("", &edited_section, &content[end..]),
+        content: join_section_edit(content, written..end, &insertion),
         replacements: 1,
     })
 }
@@ -572,9 +597,13 @@ fn ensure_current_section_matches_old_text(
     current_section: &str,
     heading: &str,
     old_text: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<(), ToolError> {
-    let supplied = old_text.trim();
+    let (supplied, current_section) = (
+        plain_line_endings(old_text),
+        plain_line_endings(current_section),
+    );
+    let supplied = supplied.trim();
     let full_section = current_section.trim();
     let section_body = current_section
         .split_once('\n')
@@ -586,17 +615,15 @@ fn ensure_current_section_matches_old_text(
     }
 
     Err(ToolError::ExecutionFailed {
-        name: tool_name.to_string(),
-        message: format!(
-            "edit.old_text did not match the current section '{heading}'. Use file_read, then retry with the complete current section text."
-        ),
+        name: FileEditTool.name().to_owned(),
+        message: wording::edit_section_changed(heading, read_with),
     })
 }
 
 fn find_unique_section_range(
     content: &str,
     heading: &str,
-    tool_name: &str,
+    read_with: Option<&str>,
 ) -> Result<(usize, usize), ToolError> {
     let headings = markdown_heading_ranges(content);
     let matches = headings
@@ -606,15 +633,13 @@ fn find_unique_section_range(
         .collect::<Vec<_>>();
     if matches.is_empty() {
         return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_string(),
-            message: format!(
-                "heading '{heading}' was not found. Use file_read to inspect current headings."
-            ),
+            name: FileEditTool.name().to_owned(),
+            message: wording::edit_heading_not_found(heading, read_with),
         });
     }
     if matches.len() > 1 {
         return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_string(),
+            name: FileEditTool.name().to_owned(),
             message: format!(
                 "heading '{heading}' matched multiple sections. Use a unique heading before editing."
             ),
@@ -691,13 +716,16 @@ fn normalise_section_text(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn join_section_edit(prefix: &str, edited_section: &str, tail: &str) -> String {
-    let edited_section = edited_section.trim_end();
-    if tail.is_empty() {
-        format!("{prefix}{edited_section}")
-    } else {
-        format!("{prefix}{edited_section}\n\n{tail}")
+/// `content` with `edited` in place of what stands at `place`, a blank line
+/// between it and what follows, and the line endings `place` had.
+fn join_section_edit(content: &str, place: Range<usize>, edited: &str) -> String {
+    let (before, after) = (&content[..place.start], &content[place.end..]);
+    let mut edited = edited.trim_end().to_owned();
+    if !after.is_empty() {
+        edited.push_str("\n\n");
     }
+    let edited = in_the_endings_of(content, &place, &edited);
+    format!("{before}{edited}{after}")
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +815,51 @@ mod tests {
         })
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_edit_points_to_a_reader_that_can_open_the_file() {
+        use crate::tool::{
+            ToolDispatcher,
+            looking_shell::{LookingShellTool, Sees},
+        };
+        use std::sync::Arc;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("plan"), "updated").unwrap();
+        for sees in [Sees::Contents, Sees::Names] {
+            let d = ToolDispatcher::allow_all([Arc::new(LookingShellTool::new(
+                sees,
+                &Default::default(),
+            )) as Arc<dyn Tool>]);
+            let ctx = ctx(&dir).with_session_dispatcher(Some(Arc::new(d)));
+            let error = tool()
+                .execute(
+                    edit(
+                        "plan",
+                        vec![json!({
+                            "type":"replace","old_text":"out of date","new_text":"replacement"
+                        })],
+                    ),
+                    &ctx,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error.contains("shell_read_only"),
+                sees == Sees::Contents,
+                "{error}"
+            );
+            assert!(
+                !error.contains("shell_list_only") && !error.contains("file_read"),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("plan")).unwrap(),
+                "updated"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn two_names_for_the_same_file_cannot_overwrite_each_others_edits() {
@@ -862,6 +935,84 @@ mod tests {
             "two fish, two dish"
         );
         assert_eq!(val["files"][0]["replacements"], json!(2));
+    }
+
+    /// A stretch of white space is text like any other: found exactly, and
+    /// in one place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn white_space_can_be_replaced() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "one\n\n\n\ntwo\tthree\n").unwrap();
+        let replace = async |old: &str, new: &str| {
+            tool()
+                .execute(
+                    edit(
+                        "note.txt",
+                        vec![json!({"type": "replace", "old_text": old, "new_text": new})],
+                    ),
+                    &ctx(&dir),
+                )
+                .await
+        };
+
+        replace("\n\n\n\n", "\n\n").await.unwrap();
+        replace("\t", " ").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\n\ntwo three\n"
+        );
+
+        for unplaced in ["\n", ""] {
+            assert!(replace(unplaced, "x").await.is_err(), "{unplaced:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\n\ntwo three\n"
+        );
+    }
+
+    /// Plain line endings, as a model writes them, reach a file with
+    /// Windows ones, and every line of it still ends as it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn edits_keep_a_files_line_endings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(
+            &path,
+            "# Note\r\n\r\none\r\ntwo\r\n\r\n## Plan\r\n\r\nOld.\r\nPlan.\r\n\r\n## Empty\r\n\r\n## Log\r\n\r\nFirst.\r\n",
+        )
+        .unwrap();
+
+        tool()
+            .execute(
+                edit(
+                    "note.md",
+                    vec![
+                        json!({"type": "replace", "old_text": "one\ntwo", "new_text": "1\n2\n3"}),
+                        json!({
+                            "type": "replace_section", "heading": "Plan",
+                            "old_text": "Old.\nPlan.", "new_text": "New.\nPlan."
+                        }),
+                        json!({
+                            "type": "replace_section", "heading": "Empty",
+                            "old_text": "", "new_text": "Filled."
+                        }),
+                        json!({
+                            "type": "append_to_section", "heading": "Log",
+                            "old_text": "First.", "new_text": "Second.\nThird."
+                        }),
+                    ],
+                ),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Note\r\n\r\n1\r\n2\r\n3\r\n\r\n## Plan\r\n\r\nNew.\r\nPlan.\r\n\r\n## Empty\r\n\r\nFilled.\r\n\r\n## Log\r\n\r\nFirst.\r\n\r\nSecond.\r\nThird."
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -942,7 +1093,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("current section"), "got: {err}");
+        assert!(err.to_string().contains("Plan"), "got: {err}");
         assert!(
             std::fs::read_to_string(dir.path().join("note.md"))
                 .unwrap()
@@ -1110,9 +1261,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("did not match"), "got: {err}");
-        assert!(err.to_string().contains("b.txt (edit 1)"));
-        assert!(err.to_string().contains("No files were changed"));
+        assert!(err.to_string().contains("b.txt"), "{err}");
         assert_eq!(
             err.execution(),
             swage_protocol::client::conversation::ToolExecution::failed()

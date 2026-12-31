@@ -453,6 +453,12 @@ pub(super) fn provider_round_wire(
     })
 }
 
+/// Only the action belongs in a run's journal. Apply this at both
+/// boundaries so a more detailed stored request cannot reach observers.
+pub(super) fn board_request(request: &Value) -> Value {
+    serde_json::json!({"action": request["action"].as_str()})
+}
+
 /// Project a stored journal record onto the wire contract.
 ///
 /// `provider_rounds` is the rounds this entry's turn ran where the caller
@@ -462,7 +468,7 @@ pub(super) fn provider_round_wire(
 /// named, because a blob that no longer parses is a bug to fix, not a shape
 /// to tolerate.
 pub(super) fn journal_wire(
-    entry: WorkflowJournalRecord,
+    mut entry: WorkflowJournalRecord,
     provider_rounds: Option<Vec<swage_protocol::client::workflow::WorkflowProviderRound>>,
 ) -> Result<swage_protocol::client::workflow::WorkflowJournalEntry, String> {
     use swage_protocol::client::workflow::{
@@ -487,6 +493,10 @@ pub(super) fn journal_wire(
         "captured_sources" => WorkflowJournalEntryKind::CapturedSources,
         "wind_down" => WorkflowJournalEntryKind::WindDown,
         "worker" => WorkflowJournalEntryKind::Worker,
+        "board" => {
+            entry.request = board_request(&entry.request);
+            WorkflowJournalEntryKind::Board
+        }
         other => return Err(format!("unknown workflow entry kind: {other}")),
     };
     // The termination record is the authority on how the entry ended; the
@@ -621,6 +631,7 @@ pub(super) fn journal_wire(
             .as_ref()
             .and_then(|dispatch| dispatch.attempts.last());
         Some(WorkflowAgentCallDetail {
+            waiting_for_permission: None,
             agent_definition_id: entry
                 .request
                 .get("agent")
@@ -780,6 +791,7 @@ pub(super) fn journal_result_from_storage(
         WorkflowJournalEntryKind::Hold => tagged_object("hold")?,
         WorkflowJournalEntryKind::CapturedSources => tagged_object("captured_sources")?,
         WorkflowJournalEntryKind::WindDown => tagged_object("wind_down")?,
+        WorkflowJournalEntryKind::Board => tagged_object("board")?,
     };
 
     serde_json::from_value(tagged)
@@ -809,6 +821,7 @@ fn is_journal_result_tag(tag: &str) -> bool {
             | "hold"
             | "captured_sources"
             | "wind_down"
+            | "board"
     )
 }
 
@@ -840,6 +853,7 @@ fn journal_result_tag_matches_kind(kind: WorkflowJournalEntryKind, tag: &str) ->
                 "captured_sources"
             )
             | (WorkflowJournalEntryKind::WindDown, "wind_down")
+            | (WorkflowJournalEntryKind::Board, "board")
     )
 }
 
@@ -970,6 +984,13 @@ pub(crate) async fn journal_with_live_workers(
             .collect::<Result<Vec<_>, _>>()?
     };
     for entry in &mut journal {
+        if entry.status == swage_protocol::client::workflow::WorkflowJournalEntryStatus::Started
+            && let Some(call) = entry.agent_call.as_mut()
+            && let (Some(session), Some(turn)) = (call.session_id, call.turn_id)
+            && super::worker_answers::pending(state.storage.as_ref(), session, turn).await?
+        {
+            call.waiting_for_permission = Some(true);
+        }
         if let Some(liveness) = live_workers.get(&entry.id)
             && let Some(agent_call) = entry.agent_call.as_mut()
         {

@@ -1000,12 +1000,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --model) printf %s "$2" > "run-$run/model"; shift ;;
     --resume) printf %s "$2" > "run-$run/resumed"; conversation=$2; shift ;;
-    --append-system-prompt-file) cat "$2" > "run-$run/handed"; shift ;;
+    --append-system-prompt-file) cat "$2" > "run-$run/instructions"; shift ;;
     esac
     shift
 done
-cat > "run-$run/asked"
-cat "run-$run/asked" >> "run-$run/handed"
+IFS= read -r asked
+printf '%s\n' "$asked" > "run-$run/asked"
 cat <<SAID
 {"type":"system","subtype":"init","session_id":"$conversation","mcp_servers":[{"name":"session","status":"connected"}]}
 {"type":"stream_event","event":{"type":"message_start","message":{"id":"m$run","model":"a-model"}}}
@@ -1063,12 +1063,18 @@ impl Claude {
 
     /// The message alone that it was handed.
     fn asked(&self, run: usize) -> String {
-        self.ran(run, "asked").unwrap()
+        let line = self.ran(run, "asked").unwrap();
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        message["message"]["content"].as_str().unwrap().to_owned()
     }
 
     /// The instructions and the message it was handed.
     fn handed(&self, run: usize) -> String {
-        self.ran(run, "handed").unwrap()
+        format!(
+            "{}{}",
+            self.ran(run, "instructions").unwrap_or_default(),
+            self.asked(run)
+        )
     }
 }
 
@@ -1335,11 +1341,10 @@ async fn a_program_goes_on_through_another_assembly_that_keeps_what_it_was_told_
     }
 }
 
-/// Where a plugin writes the summaries, each turn over the threshold is
-/// summarised again. A program goes on through that while what it was sent
-/// ahead of the conversation stands, an upgrade behind it or not.
+/// A program owns the conversation it resumes. Crossing the native
+/// threshold must not run even a configured summary plugin.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
+async fn a_program_resumes_without_running_the_native_summary_plugin() {
     // The conversation's own store holds no plugins.
     let plugins_root = tempfile::tempdir().unwrap();
     let store = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1412,7 +1417,7 @@ async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
 
         let db = conversation.storage.db.lock().await;
         let report = &db.snapshots[&db.turns_written[3]].0;
-        assert!(report.contains("The gist."), "{report}");
+        assert!(!report.contains("The gist."), "{report}");
         drop(db);
         for run in 2..=5 {
             assert_eq!(
@@ -1838,4 +1843,223 @@ async fn a_workflows_worker_is_not_sent_what_was_taken_away() {
     .await
     .unwrap();
     assert_taken_away(&conversation);
+}
+
+fn discovery_tools(conversation: &Conversation, denied: &[&str]) {
+    let mut config = sandboxed_turn_config();
+    config.runtime.tools.permissions.allow = vec!["*".into()];
+    config.runtime.tools.permissions.deny = denied.iter().map(|name| (*name).to_owned()).collect();
+    config.runtime.tools.browser.binary_path =
+        Some(std::env::current_exe().unwrap().display().to_string());
+    let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
+        &config,
+        conversation.state.storage.clone(),
+        true,
+    );
+    conversation
+        .state
+        .replace_runtime(config, conversation.state.active_provider(), dispatcher);
+}
+
+#[tokio::test]
+async fn a_reference_restored_for_the_cache_cannot_reintroduce_a_secret() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    discovery_tools(&conversation, &[]);
+    conversation.turn("First").await;
+
+    // The still available search tool would refer to the withdrawn skill
+    // loader only if the earlier list were kept.
+    let value = swage_context::tool_discovery::SEARCH_LOADS_SKILLS.trim();
+    conversation.store_secret(value).await;
+    discovery_tools(&conversation, &["skill_activate"]);
+    conversation.turn("Second").await;
+
+    let requests = conversation.requests();
+    let references_value = |request: &CompletionRequest| {
+        request.tool_definitions.iter().any(|tool| {
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(value))
+        })
+    };
+    assert!(references_value(&requests[0]));
+    assert!(!references_value(&requests[1]));
+    assert_eq!(conversation.accounts().await[1]["opened_for"], "secret");
+}
+
+#[tokio::test]
+async fn discovery_keeps_the_opening_but_loses_access_to_a_withdrawn_tool() {
+    let mut changed = Vec::new();
+    for name in [
+        "file_edit",
+        "file_write",
+        "file_read",
+        "skill_activate",
+        "shell",
+        "browser_navigate",
+    ] {
+        let conversation = Conversation::new(vec![
+            says("Ready."),
+            calls("help", "tool_help", serde_json::json!({"tool": name})),
+            says("Done."),
+        ])
+        .await;
+        discovery_tools(&conversation, &[]);
+        conversation.turn("Hello.").await;
+        discovery_tools(&conversation, &[name]);
+        conversation.turn("Is it still available?").await;
+        let requests = conversation.requests();
+        assert!(holds(&requests[0], name), "{name}");
+        assert!(
+            requests[0]
+                .tool_definitions
+                .iter()
+                .any(|t| t["name"] == "tool_search")
+        );
+        let refused = requests[2].messages.iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, is_error: true, .. } if call_id == "help"));
+        assert!(refused, "help still available for {name}");
+        if !goes_on_from(&requests[1], &requests[0]) {
+            changed.push(name);
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "Lost the original opening on withdrawal of {changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_specialists_skill_list_stays_bounded_with_or_without_the_discovery_tools() {
+    for (denied, full) in [
+        (&["skill_activate"][..], false),
+        (&["tool_help", "skill"], false),
+        (&["tool_search", "skill"], false),
+        (&["tool_search", "tool_help", "skill"], false),
+        (&["tool_search", "skill_activate"], false),
+        (&[][..], false),
+        (&["skill_activate"], true),
+        (&["tool_help"], true),
+    ] {
+        let can_load = !denied.contains(&"skill_activate");
+        let search = !full && can_load && !denied.contains(&"tool_search");
+        let last = "filing-in-department-319";
+        let mut rounds = Vec::new();
+        if can_load && !full {
+            rounds.push(if search {
+                calls(
+                    "find",
+                    "tool_search",
+                    serde_json::json!({"kind":"skill","query":"department 319"}),
+                )
+            } else {
+                calls(
+                    "find",
+                    "skill_activate",
+                    serde_json::json!({"list_from":320,"name":""}),
+                )
+            });
+            rounds.push(calls(
+                "load",
+                "skill_activate",
+                serde_json::json!({"name":last, "list_from":0}),
+            ));
+        }
+        rounds.push(says("Done."));
+        let conversation = Conversation::new(rounds).await;
+        conversation.configure(|config| {
+            config.runtime.tools.permissions.allow = vec!["*".into()];
+            config.runtime.tools.permissions.deny =
+                denied.iter().map(|name| (*name).into()).collect();
+            if full {
+                config.experimentation.locations.insert(
+                    crate::experimentation::LOCATION_TOOL_OFFER.into(),
+                    swage_config::model::ExperimentLocationConfig {
+                        enabled: true,
+                        forced_variant: Some("in-full".into()),
+                    },
+                );
+            }
+        });
+        let names = (0..320)
+            .map(|i| format!("filing-in-department-{i:03}"))
+            .collect::<Vec<_>>();
+        for name in &names {
+            conversation.write_skill(name, "File it.");
+        }
+        conversation.turn("Hello").await;
+        let requests = conversation.requests();
+        let request = &requests[0];
+        let text = system_text(request);
+        let listed = names.iter().filter(|name| text.contains(*name)).count();
+        assert!(listed > 0, "{denied:?}");
+        assert_eq!(listed == names.len(), full, "{denied:?}: {listed}");
+        let definition = |name| {
+            request
+                .tool_definitions
+                .iter()
+                .find(|tool| tool["name"] == name)
+        };
+        assert_eq!(definition("tool_search").is_some(), search, "{denied:?}");
+        assert_eq!(definition("skill_activate").is_some(), can_load);
+        if can_load && !full {
+            assert!(!text.contains(last));
+            if search {
+                assert!(text.contains("tool_search"));
+                let description = definition("tool_search").unwrap()["description"]
+                    .as_str()
+                    .unwrap();
+                for name in ["tool_help", "tool_call", "skill_activate"] {
+                    assert_eq!(
+                        description.contains(name),
+                        definition(name).is_some(),
+                        "{name}: {description}"
+                    );
+                }
+            } else {
+                assert!(text.contains("list_from"));
+            }
+            let result = result_of(&requests[1], "find");
+            assert!(!result.contains("File it."));
+            let found: serde_json::Value =
+                serde_json::from_str(&result).unwrap_or_else(|_| panic!("{result}"));
+            let group = if search { "matches" } else { "skills" };
+            assert_eq!(found[group][0]["name"], last, "{found}");
+            assert_eq!(found[group][0]["description"], format!("About {last}"));
+            assert!(result_of(&requests[2], "load").contains("File it."));
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_can_find_an_operator_loadable_skill_without_suggesting_a_withheld_loader() {
+    let conversation = Conversation::new(vec![
+        calls(
+            "find",
+            "tool_search",
+            serde_json::json!({"query":"filing","kind":"skill"}),
+        ),
+        says("Done."),
+    ])
+    .await;
+    discovery_tools(&conversation, &["skill_activate"]);
+    conversation.write_skill("filing", "Private instructions.");
+    conversation.turn("What skills are there for filing?").await;
+    let requests = conversation.requests();
+    let search = requests[0]
+        .tool_definitions
+        .iter()
+        .find(|tool| tool["name"] == "tool_search")
+        .unwrap();
+    assert!(
+        !search["description"]
+            .as_str()
+            .unwrap()
+            .contains("skill_activate")
+    );
+    let result = result_of(&requests[1], "find");
+    assert!(result.contains("About filing"), "{result}");
+    assert!(!result.contains("Private instructions."));
 }

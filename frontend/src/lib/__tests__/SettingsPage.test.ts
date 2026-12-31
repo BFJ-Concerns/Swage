@@ -18,6 +18,7 @@ import {
   closeInstallation,
   configuredProvider,
   descriptionOf,
+  editingAcrossReadings,
   finder,
   flushUi,
   keyIn,
@@ -215,6 +216,35 @@ describe("SettingsPage", () => {
     expect(workflowApi.downloadRecoveryExport).toHaveBeenCalledWith("export-2");
     expect(createObjectUrl).toHaveBeenCalled();
     expect(revokeObjectUrl).toHaveBeenCalledWith("blob:swage-recovery");
+  });
+
+  it("defaults to Steer on an older reading and saves either choice for Send and Enter", async () => {
+    const refresh = await editingAcrossReadings("messages", emptySettings());
+    expect(buttonNamed("Steer").getAttribute("aria-pressed")).toBe("true");
+    flushSync(() => buttonNamed("Queue").click());
+    await waitForSaveCall();
+    expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      busy_send: "queue", runtime_baseline: { busy_send: "steer" },
+    }));
+    expect(buttonNamed("Queue").getAttribute("aria-pressed")).toBe("true");
+
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    await refresh({ ...emptySettings(), busy_send: "queue" });
+    flushSync(() => buttonNamed("Steer").click());
+    await waitForSaveCall();
+    expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      busy_send: "steer", runtime_baseline: { busy_send: "queue" },
+    }));
+    expect(buttonNamed("Steer").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("shows a change made by an agent without saving the previous choice back", async () => {
+    const refresh = await editingAcrossReadings("messages", { ...emptySettings(), busy_send: "queue" });
+    expect(buttonNamed("Queue").getAttribute("aria-pressed")).toBe("true");
+    await refresh({ ...emptySettings(), busy_send: "steer" });
+    expect(buttonNamed("Steer").getAttribute("aria-pressed")).toBe("true");
+    expect(saveState()).toBe("All changes saved");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
   it("persists display preferences locally", async () => {

@@ -55,6 +55,7 @@ impl StreamingProvider {
 }
 
 struct CompactionStreamingProvider {
+    writing_limits: Mutex<Vec<Option<u32>>>,
     stream_rounds: Mutex<Vec<Vec<StreamChunk>>>,
     last_stream_messages: Mutex<Vec<ChatMessage>>,
 }
@@ -62,6 +63,7 @@ struct CompactionStreamingProvider {
 impl CompactionStreamingProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
+            writing_limits: Mutex::default(),
             stream_rounds: Mutex::new(rounds.into_iter().rev().collect()),
             last_stream_messages: Mutex::new(Vec::new()),
         }
@@ -88,10 +90,18 @@ impl LlmProvider for CompactionStreamingProvider {
         "compaction-streaming-mock"
     }
 
+    fn output_limit(&self, model: &str) -> Option<u32> {
+        (model == "adapter-limited").then_some(300)
+    }
+
     async fn complete(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.writing_limits
+            .lock()
+            .expect("summary output limits")
+            .push(request.max_tokens);
         Ok(CompletionResponse {
             content: "summary from compacted history".to_string(),
             usage: Some(swage_core::TokenUsage::new(10, 5)),
@@ -1174,6 +1184,9 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
         .config(config)
         .provider(provider.clone())
         .storage(storage)
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+        ]))
         .build()
         .expect("agent");
 
@@ -1199,7 +1212,17 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
     assert_eq!(count_requests[0].model.as_deref(), Some("selected-model"));
     assert_eq!(count_requests[1].model.as_deref(), Some("selected-model"));
     assert_eq!(count_requests[0].messages.len(), 4);
-    assert_eq!(count_requests[1].messages.len(), 3);
+    for counted in &count_requests {
+        assert!(
+            counted
+                .tool_definitions
+                .iter()
+                .any(|tool| tool["name"] == "counting")
+        );
+    }
+    let shortened = swage_core::transcript_for_model_context(&count_requests[1].messages);
+    assert!(shortened.contains("brief") && shortened.contains("third history message"));
+    assert!(!shortened.contains("first history message"));
 
     assert!(
         provider.stream_requests().is_empty(),
@@ -4393,17 +4416,102 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert_eq!(carried(&requests[1]), [(shot(0), true)]);
     assert_eq!(carried(&requests[2]), [(shot(0), false), (shot(1), true)]);
     // The text of each result still names where its image is saved.
-    let results: Vec<String> = requests[2]
+    let results = rendered(&requests[2]);
+    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+    assert!(!results.iter().any(|text| text.contains(NOT_SHOWN)));
+}
+
+/// Calls made at once can return more images between them than a request
+/// carries. The result whose image is left out has more to it than its tool
+/// returned, whatever that said of the image; the one whose image is there is
+/// as it was returned. No test judges the added words: how a model takes them
+/// is seen only by asking one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("workspace path");
+    let directory = root.join(swage_tool::context::TOOL_OUTPUT_ROOT);
+    std::fs::create_dir_all(&directory).expect("tool output");
+    let call = |id: &str| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: "screenshot".into(),
+        arguments: json!({}),
+    };
+    let done = |reason| StreamChunk::Done {
+        finish_reason: Some(reason),
+    };
+    let provider = Arc::new(StreamingProvider::new(vec![
+        vec![call("call-1"), call("call-2"), done(FinishReason::ToolUse)],
+        vec![
+            StreamChunk::Delta {
+                content: "Seen.".into(),
+            },
+            done(FinishReason::Stop),
+        ],
+    ]));
+    let mut config = AgentConfig::new("agent-a").with_workspace(&root, vec![]);
+    config.recent_result_images = 1;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(ScreenshotTool {
+            directory,
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn Tool>]))
+        .build()
+        .expect("agent");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Look twice", None),
+            event_tx,
+        )
+        .await
+        .expect("turn completes");
+
+    let request = &provider.requests()[1];
+    let sent: Vec<_> = carried(request).iter().map(|(_, sent)| *sent).collect();
+    assert_eq!(sent, [false, true]);
+    let returned: Vec<_> = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls")
+        .into_iter()
+        .map(|call| call.result.expect("result"))
+        .collect();
+    let given: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((returned.len(), given.len()), (2, 2));
+    let added = given[0].strip_prefix(returned[0].as_str());
+    assert!(added.is_some_and(|added| !added.is_empty()), "{}", given[0]);
+    assert_eq!(given[1], returned[1]);
+}
+
+const NOT_SHOWN: &str = swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD;
+
+/// Each message of `request` as its text.
+fn rendered(request: &CompletionRequest) -> Vec<String> {
+    request
         .messages
         .iter()
         .map(swage_core::render_message_for_model_context)
-        .collect();
-    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+        .collect()
 }
 
 /// A turn that carries no tool-result images sends each result as its
 /// text: one configured to carry none, and one on a model that reads none,
-/// whatever count it is configured to carry.
+/// whatever count it is configured to carry. Each result says its image was
+/// not shown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
     for (recent, reads_images) in [(0, true), (1, false)] {
@@ -4412,6 +4520,11 @@ async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
             assert!(carried(request).iter().all(|(_, carried)| !carried));
         }
         assert_eq!(carried(&requests[2]).len(), 2);
+        let told = rendered(&requests[2])
+            .iter()
+            .filter(|text| text.contains(NOT_SHOWN))
+            .count();
+        assert_eq!(told, 2);
     }
 }
 
@@ -4786,4 +4899,2156 @@ async fn no_limits_allows_a_running_tools_change_without_a_question() {
         .await
         .expect("store read");
     assert_eq!(calls[0].status.as_deref(), Some("success"), "{calls:?}");
+}
+
+mod concurrent_calls {
+    use super::*;
+    use std::time::Duration;
+    use swage_tool::session_policy::CallEffect;
+    use tokio::sync::oneshot;
+
+    struct Page {
+        number: u64,
+        release: oneshot::Sender<()>,
+    }
+
+    struct Fetch(&'static str, mpsc::UnboundedSender<Page>);
+
+    #[async_trait]
+    impl Tool for Fetch {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "Fetch a page."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        fn fixed_effect(&self) -> CallEffect {
+            CallEffect::Observe
+        }
+
+        fn requires_call_order(&self) -> bool {
+            self.0 == "open_page"
+        }
+
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let mut stop = ctx.call_stop().expect("stop handle").attend();
+            let (release, released) = oneshot::channel();
+            let number = params["page"].as_u64().expect("page number");
+            self.1
+                .send(Page { number, release })
+                .expect("fetch observer");
+            tokio::select! {
+                result = released => result.expect("page released"),
+                _ = stop.raised() => return Ok(json!({"stopped": number})),
+            }
+            Ok(json!({"page":number}))
+        }
+    }
+
+    struct LabelResults;
+
+    #[async_trait]
+    impl swage_tool::dispatch::ToolCallHook for LabelResults {
+        fn may_rewrite(&self, _: Option<&str>, _: &str) -> bool {
+            false
+        }
+
+        async fn before_dispatch(
+            &self,
+            _: &str,
+            params: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> swage_tool::dispatch::CallHookDecision {
+            swage_tool::dispatch::CallHookDecision::Continue(params)
+        }
+
+        async fn after_dispatch(
+            &self,
+            _: &str,
+            mut output: swage_tool::output::ToolOutput,
+            ctx: &dyn swage_tool::context::ToolContext,
+            _: Option<&dyn swage_tool::dispatch::ToolExecutionStrategy>,
+        ) -> swage_tool::output::ToolOutput {
+            output.result["source"] = json!(ctx.call_id());
+            output
+        }
+    }
+
+    fn fetch(number: u64) -> StreamChunk {
+        StreamChunk::ToolUse {
+            call_id: format!("page-{number}"),
+            name: "fetch".into(),
+            arguments: json!({"page":number}),
+        }
+    }
+
+    fn change() -> StreamChunk {
+        StreamChunk::ToolUse {
+            call_id: "change".into(),
+            name: "counting".into(),
+            arguments: json!({}),
+        }
+    }
+
+    async fn next_page(pages: &mut mpsc::UnboundedReceiver<Page>) -> Page {
+        tokio::time::timeout(Duration::from_secs(5), pages.recv())
+            .await
+            .expect("a page fetch was blocked by another call")
+            .expect("turn ended without fetching")
+    }
+
+    async fn ended(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::ToolEnd { call_id, .. } =
+                    events.recv().await.expect("turn ended without a result")
+                {
+                    return call_id;
+                }
+            }
+        })
+        .await
+        .expect("tool did not settle")
+    }
+
+    fn ahead(earlier: &[&str], chunk: StreamChunk) -> StreamChunk {
+        let StreamChunk::ToolUse {
+            call_id,
+            name,
+            arguments,
+        } = chunk
+        else {
+            unreachable!()
+        };
+        StreamChunk::ToolUseAt {
+            index: earlier.len() as u64,
+            earlier: earlier
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (i as u64, (*name).into()))
+                .collect(),
+            call: swage_core::ToolCall {
+                call_id,
+                name,
+                arguments,
+            },
+        }
+    }
+
+    /// The first call never finishes. Keep the HTTP reply open for the
+    /// second fetch if the first name reveals it can safely go ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_tool_name_can_release_a_search_before_the_reply_is_cut_short() {
+        use swage_provider::{
+            ProviderConfig, openai::OpenAiProvider, responses::ResponsesProvider,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (responses, first) in [
+            (false, "fetch"),
+            (true, "fetch"),
+            (false, "counting"),
+            (true, "counting"),
+            (false, "open_page"),
+            (true, "open_page"),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = ProviderConfig::keyless(
+                "test",
+                format!("http://{}", listener.local_addr().unwrap()),
+            );
+            let provider: Arc<dyn LlmProvider> = if responses {
+                Arc::new(ResponsesProvider::from_config(config))
+            } else {
+                Arc::new(OpenAiProvider::from_config(config))
+            };
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider)
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("open_page", opened.clone())) as Arc<dyn Tool>,
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    Arc::new(CountingTool::new()),
+                ]))
+                .build()
+                .unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            // Wait for the request and keep the socket until the turn ends.
+            socket.read_u8().await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            let (frames, end) = if responses {
+                (
+                    [
+                        json!({"type":"response.function_call_arguments.delta","output_index":3,"item_id":"a","delta":"{"}),
+                        json!({"type":"response.output_item.done","output_index":4,"item":{"type":"function_call","id":"b","call_id":"second","name":"fetch","arguments":"{\"page\":2}"}}),
+                        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"a","call_id":"first","name":first}}),
+                    ],
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+                )
+            } else {
+                (
+                    [
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"arguments":"{"}}]}}]}),
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"fetch","arguments":"{\"page\":2}"}}]}}]}),
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":first}}]}}]}),
+                    ],
+                    json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+                )
+            };
+            for frame in frames {
+                socket
+                    .write_all(format!("data: {frame}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            if first == "fetch" {
+                let page = next_page(&mut pages).await;
+                assert_eq!(page.number, 2);
+                page.release.send(()).unwrap();
+                assert_eq!(ended(&mut events).await, "second");
+            }
+            socket
+                .write_all(format!("data: {end}\n\n").as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .expect("a fetch ran past an unfinished change")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.incomplete_reason.as_deref(), Some("length"));
+            let calls = storage
+                .list_tool_calls_by_turn(result.turn_id)
+                .await
+                .unwrap();
+            if first == "fetch" {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].call_id, "second");
+                assert_eq!(calls[0].status.as_deref(), Some("success"));
+            } else {
+                assert!(calls.is_empty(), "{calls:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_fetch_can_finish_while_the_first_is_still_being_written() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![
+                    ahead(&["fetch"], fetch(2)),
+                    ahead(&["fetch", "fetch"], change()),
+                    ahead(&["fetch", "fetch", "counting"], fetch(3)),
+                    ahead(&["fetch", "fetch", "counting", "fetch"], change()),
+                ],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                changes.clone(),
+            ]))
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let page = next_page(&mut pages).await;
+        assert_eq!(page.number, 2);
+        page.release.send(()).unwrap();
+        assert_eq!(ended(&mut events).await, "page-2");
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id, "page-2");
+        assert_eq!(changes.call_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_fetches_with_one_provider_id_keep_their_own_results() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let same = |page| StreamChunk::ToolUse {
+            call_id: "same".into(),
+            name: "fetch".into(),
+            arguments: json!({"page":page}),
+        };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                same(1),
+                same(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(
+                ToolDispatcher::allow_all([Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>])
+                    .with_call_hook(Arc::new(LabelResults)),
+            )
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let mut waiting = vec![next_page(&mut pages).await, next_page(&mut pages).await];
+        let mut starts = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::ToolStart {
+                call_id, arguments, ..
+            } = event
+            {
+                starts.push((arguments["page"].as_u64().unwrap(), call_id));
+            }
+        }
+        assert_eq!(starts.len(), 2);
+        assert_ne!(starts[0].1, starts[1].1);
+        // End in start order. Matching by the most recent start would swap results.
+        for (page, id) in &starts {
+            let index = waiting.iter().position(|p| p.number == *page).unwrap();
+            waiting.remove(index).release.send(()).unwrap();
+            assert_eq!(&ended(&mut events).await, id);
+        }
+        let result = turn.await.unwrap().unwrap();
+        let recorded = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        starts.sort_by_key(|(page, _)| *page);
+        let ids = starts.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>();
+        let requests = provider.requests();
+        let messages = &requests[1].messages;
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(ChatMessage::raised_call_ids)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(ChatMessage::answered_call_ids)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(recorded.len(), 2);
+        for (i, (page, id)) in starts.iter().enumerate() {
+            let expected = json!({"page":page,"source":id});
+            assert_eq!(&recorded[i].call_id, id);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(recorded[i].result.as_ref().unwrap())
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(replayed_results(messages)[i]).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pages_overlap_but_a_change_and_the_read_after_it_keep_their_places() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                ahead(&["fetch", "fetch"], fetch(3)),
+                ahead(&["fetch", "fetch", "fetch", "counting"], fetch(4)),
+                ahead(&["fetch", "fetch", "fetch"], change()),
+                ahead(&["fetch"], fetch(2)),
+                fetch(1),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(
+                ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone(),
+                ])
+                .with_call_hook(Arc::new(LabelResults)),
+            )
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        // All three must start before any can finish. Force the reverse
+        // completion order and observe each settlement as it happens.
+        let mut first = Vec::new();
+        for _ in 0..3 {
+            first.push(next_page(&mut pages).await);
+        }
+        first.sort_by_key(|page| page.number);
+        for (n, page) in (1..=3).rev().zip(first.into_iter().rev()) {
+            assert_eq!(page.number, n);
+            assert_eq!(changes.call_count(), 0);
+            page.release.send(()).unwrap();
+            assert_eq!(ended(&mut events).await, format!("page-{n}"));
+        }
+        let last = next_page(&mut pages).await;
+        assert_eq!(last.number, 4);
+        assert_eq!(changes.call_count(), 1);
+        last.release.send(()).unwrap();
+        let result = turn.await.unwrap().unwrap();
+        let recorded = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|r| r.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["page-1", "page-2", "page-3", "change", "page-4"]
+        );
+        let requests = provider.requests();
+        let results = replayed_results(&requests[1].messages)
+            .into_iter()
+            .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [
+                json!({"page":1,"source":"page-1"}),
+                json!({"page":2,"source":"page-2"}),
+                json!({"page":3,"source":"page-3"}),
+                json!({"call":1,"source":"change"}),
+                json!({"page":4,"source":"page-4"})
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_result_is_recorded_during_generation_and_stop_reaches_all_other_fetches() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![fetch(1), fetch(2), fetch(3), change()],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                Arc::new(CountingTool::new()),
+            ]))
+            .build()
+            .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let first = next_page(&mut pages).await;
+        let _second = next_page(&mut pages).await;
+        let _third = next_page(&mut pages).await;
+        first.release.send(()).unwrap();
+        assert_eq!(ended(&mut events).await, format!("page-{}", first.number));
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(calls.iter().filter(|c| c.status.is_some()).count(), 1);
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r
+                    .result
+                    .as_deref()
+                    .is_some_and(|text| text.contains("stopped")))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfinished_reply_keeps_the_call_that_ran_once() {
+        for terminal in [
+            StreamChunk::Error {
+                message: "connection closed".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Length),
+            },
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let changes = Arc::new(CountingTool::new());
+            let provider = Arc::new(StreamingProvider::new(vec![vec![
+                change(),
+                terminal.clone(),
+            ]]));
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all(
+                    [changes.clone() as Arc<dyn Tool>],
+                ))
+                .build()
+                .unwrap();
+            let (tx, _events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Make a change", None);
+            let result = agent.process_turn_streaming(request, tx).await;
+            if matches!(terminal, StreamChunk::Error { .. }) {
+                assert!(matches!(result, Err(AgentError::ProviderFailed(_))));
+            } else {
+                assert_eq!(result.unwrap().incomplete_reason.as_deref(), Some("length"));
+            }
+            assert_eq!(provider.call_count(), 1);
+            assert_eq!(changes.call_count(), 1);
+            let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+            let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+            assert_eq!(calls.len(), 1);
+            let replay: serde_json::Value =
+                serde_json::from_str(calls[0].model_result.as_deref().unwrap()).unwrap();
+            assert_eq!(replay["preview"], r#"{"call":1}"#);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_to_correct_the_answer_keeps_the_result_without_repeating_the_change() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let changes = Arc::new(CountingTool::new());
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                change(),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+            vec![
+                change(),
+                StreamChunk::Delta {
+                    content: r#"{"done":true}"#.into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let schema = json!({"type":"object", "required":["done"]});
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a").with_output_schema(schema, 1))
+            .provider(provider.clone())
+            .storage(storage)
+            .tool_dispatcher(ToolDispatcher::allow_all(
+                [changes.clone() as Arc<dyn Tool>],
+            ))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Make a change", None);
+        let result = agent.process_turn_streaming(request, tx).await.unwrap();
+        assert_eq!(result.structured_output, Some(json!({"done":true})));
+        assert_eq!(changes.call_count(), 1);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert_eq!(replayed_results(&request.messages), [r#"{"call":1}"#]);
+        }
+    }
+
+    fn dispatcher_requiring_approval(
+        tools: swage_tool::registry::ToolRegistry,
+        restricted: &str,
+    ) -> ToolDispatcher {
+        use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+        ToolDispatcher::new(
+            Arc::new(tools),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: restricted.into(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_read_waits_for_a_page_to_open_even_when_opening_needs_approval() {
+        use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let mut tools = swage_tool::registry::ToolRegistry::new();
+        tools
+            .register(Arc::new(Fetch("open_page", opened.clone())))
+            .unwrap();
+        tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let dispatcher = dispatcher_requiring_approval(tools, "open_page");
+        let (register, mut questions) = mpsc::unbounded_channel();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![
+                    StreamChunk::ToolUse {
+                        call_id: "open".into(),
+                        name: "open_page".into(),
+                        arguments: json!({"page":1}),
+                    },
+                    fetch(2),
+                ],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(dispatcher)
+            .approval_registrar(Arc::new(move |_, sender| {
+                register.send(sender).unwrap();
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Open then read", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let answer = tokio::time::timeout(Duration::from_secs(5), questions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        answer
+            .send(ApprovalDecision {
+                alternative: None,
+                decision: ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Once,
+                reason: None,
+            })
+            .unwrap();
+        let open = next_page(&mut pages).await;
+        assert_eq!(open.number, 1);
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the later read started before the page opened"
+        );
+        open.release.send(()).unwrap();
+        let read = next_page(&mut pages).await;
+        assert_eq!(read.number, 2);
+        read.release.send(()).unwrap();
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_restricted_searches_ask_one_at_a_time_while_a_free_search_runs() {
+        use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
+        for scope in [AnswerScope::Once, AnswerScope::Session] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let mut tools = swage_tool::registry::ToolRegistry::new();
+            tools
+                .register(Arc::new(Fetch("private_page", opened.clone())))
+                .unwrap();
+            tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+            tools
+                .set_call_route(swage_tool::registry::CallRoute {
+                    definition: swage_core::ToolDefinition {
+                        name: "indirect".into(),
+                        description: String::new(),
+                        input_schema: json!({"type":"object"}),
+                    },
+                    decode: |args| {
+                        Ok(swage_protocol::client::conversation::ToolInvocation {
+                            tool: "private_page".into(),
+                            arguments: args.clone(),
+                        })
+                    },
+                })
+                .unwrap();
+            let dispatcher = dispatcher_requiring_approval(tools, "private_page");
+            let restricted = |n| StreamChunk::ToolUse {
+                call_id: "private".into(),
+                name: "indirect".into(),
+                arguments: json!({"page":n}),
+            };
+            let (register, mut questions) = mpsc::unbounded_channel();
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(HeldOpenProvider {
+                    chunks: vec![restricted(1), restricted(2), fetch(3)],
+                }))
+                .storage(storage.clone())
+                .tool_dispatcher(dispatcher)
+                .approval_registrar(Arc::new(move |_, sender| {
+                    register.send(sender).unwrap();
+                    Default::default()
+                }))
+                .build()
+                .unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Fetch pages", None);
+            let stop = request.cancellation_token.clone();
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            let answer = tokio::time::timeout(Duration::from_secs(5), questions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let free = next_page(&mut pages).await;
+            assert_eq!(free.number, 3);
+            free.release.send(()).unwrap();
+            assert_eq!(ended(&mut events).await, "page-3");
+            assert!(questions.try_recv().is_err());
+            answer
+                .send(ApprovalDecision {
+                    alternative: None,
+                    decision: ApprovalDecisionValue::Approved,
+                    scope,
+                    reason: None,
+                })
+                .unwrap();
+            let _second = if scope.is_once() {
+                Some(
+                    tokio::time::timeout(Duration::from_secs(5), questions.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let mut results = Vec::new();
+            for _ in 0..if scope.is_once() { 1 } else { 2 } {
+                let allowed = next_page(&mut pages).await;
+                assert!(matches!(allowed.number, 1 | 2));
+                allowed.release.send(()).unwrap();
+                results.push((allowed.number, ended(&mut events).await));
+            }
+            assert!(questions.try_recv().is_err());
+            stop.cancel();
+            assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+            assert!(pages.try_recv().is_err());
+            let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+            let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.tool == "private_page")
+                    .count(),
+                2
+            );
+            let id_for = |args: &serde_json::Value| {
+                calls
+                    .iter()
+                    .find(|call| {
+                        serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap() == *args
+                    })
+                    .unwrap()
+                    .call_id
+                    .as_str()
+            };
+            assert_ne!(id_for(&json!({"page":1})), id_for(&json!({"page":2})));
+            for (page, id) in results {
+                assert_eq!(id, id_for(&json!({"page":page})));
+            }
+            use swage_storage::ApprovalStore;
+            let asked = storage.list_approvals().await.unwrap();
+            assert_eq!(asked.len(), if scope.is_once() { 2 } else { 1 });
+            for question in asked {
+                assert_eq!(
+                    question.tool_call_id(),
+                    Some(id_for(question.tool_arguments.as_ref().unwrap()))
+                );
+            }
+        }
+    }
+
+    /// A channel-driven provider so tests can step stream chunks precisely.
+    struct ChannelProvider(Mutex<Vec<mpsc::UnboundedReceiver<StreamChunk>>>);
+
+    #[async_trait]
+    impl LlmProvider for ChannelProvider {
+        fn model_id(&self) -> &str {
+            "channel-test"
+        }
+        async fn complete(
+            &self,
+            _: swage_core::CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            unimplemented!()
+        }
+        fn stream(
+            &self,
+            _: swage_core::CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            let mut rx = self.0.lock().expect("channel provider").remove(0);
+            Box::pin(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)))
+        }
+    }
+
+    /// Item 1 repro: holding the SQLite connection lock while a call queues for
+    /// it and the reply ends with dirty tokens must not hang the turn or store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn holding_the_storage_lock_as_a_reply_ends_with_a_call_waiting_does_not_hang() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+        let (r2_tx, r2_rx) = mpsc::unbounded_channel();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let provider = Arc::new(ChannelProvider(Mutex::new(vec![r1_rx, r2_rx])));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        // First usage flushes immediately, arming the 500ms coalesce window so
+        // the next usage sets `tokens_dirty = true` for the end-of-loop flush.
+        r1_tx
+            .send(StreamChunk::Usage(swage_core::TokenUsage::new(10, 1)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Hold SQLite's fair mutex on a blocking task.
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_storage = storage.clone();
+        let holder = tokio::spawn(async move {
+            lock_storage
+                .with_conn(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+
+        // Deliver a call (queues FIRST on SQLite's mutex in create_tool_call).
+        r1_tx.send(fetch(1)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Dirty tokens and close the reply (queues SECOND on SQLite's mutex in
+        // update_reported_tokens).
+        r1_tx
+            .send(StreamChunk::Usage(swage_core::TokenUsage::new(0, 2)))
+            .unwrap();
+        r1_tx
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Release the SQLite lock: both the call and the token flush must move on.
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        let page = tokio::time::timeout(Duration::from_secs(3), pages.recv())
+            .await
+            .expect("turn hung waiting behind an undriven call on the storage lock")
+            .expect("turn ended before running fetch");
+        assert_eq!(page.number, 1);
+        page.release.send(()).unwrap();
+
+        r2_tx
+            .send(StreamChunk::Delta {
+                content: "Done".into(),
+            })
+            .unwrap();
+        r2_tx
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            })
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+            .await
+            .expect("turn did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.response, "Done");
+    }
+
+    /// Item 2 repro: on a provider error, refusal or anomaly, already-started
+    /// calls finish and stay kept, while queued changes neither start nor ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_refused_or_anomalous_reply_starts_no_queued_changes() {
+        for terminal in [
+            StreamChunk::Error {
+                message: "stream dropped".into(),
+            },
+            StreamChunk::ProviderAnomaly {
+                message: "cut off".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal),
+            },
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let mut tools = swage_tool::registry::ToolRegistry::new();
+            tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+            tools.register(changes.clone()).unwrap();
+            let dispatcher = dispatcher_requiring_approval(tools, "counting");
+            let (register, mut questions) = mpsc::unbounded_channel();
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(ChannelProvider(Mutex::new(vec![r1_rx]))))
+                .storage(storage.clone())
+                .tool_dispatcher(dispatcher)
+                .approval_registrar(Arc::new(move |_, sender| {
+                    let _ = register.send(sender);
+                    Default::default()
+                }))
+                .build()
+                .unwrap();
+            let (tx, _events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Search then change", None);
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+            r1_tx.send(fetch(1)).unwrap();
+            let page = next_page(&mut pages).await;
+            // Queue a change behind the running fetch, then fail the reply.
+            r1_tx.send(change()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            r1_tx.send(terminal.clone()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Let the already-started fetch finish.
+            page.release.send(()).unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+                .await
+                .expect("failed reply hung waiting on a queued approval")
+                .unwrap();
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert!(
+                questions.try_recv().is_err(),
+                "queued change asked for approval after {terminal:?}"
+            );
+            assert_eq!(changes.call_count(), 0);
+            let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+            let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "only the started fetch should be recorded: {calls:?}"
+            );
+            assert_eq!(calls[0].call_id, "page-1");
+            assert_eq!(calls[0].status.as_deref(), Some("success"));
+        }
+    }
+
+    /// Releasing a running fetch in the exact poll that delivers a terminal
+    /// error, refusal, anomaly or cut-off must still never launch an
+    /// authorised queued change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_change_never_starts_when_fetch_finishes_in_same_poll_as_terminal_frame() {
+        type SamePollItem = (StreamChunk, Option<tokio::sync::oneshot::Sender<()>>);
+        struct SamePollReleaseStream {
+            rx: mpsc::UnboundedReceiver<SamePollItem>,
+        }
+        impl futures::Stream for SamePollReleaseStream {
+            type Item = StreamChunk;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                match self.rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some((chunk, release))) => {
+                        if let Some(release) = release {
+                            let _ = release.send(());
+                        }
+                        std::task::Poll::Ready(Some(chunk))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }
+        }
+        struct SamePollProvider(Mutex<Option<mpsc::UnboundedReceiver<SamePollItem>>>);
+        #[async_trait]
+        impl LlmProvider for SamePollProvider {
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+            async fn complete(
+                &self,
+                _: swage_core::CompletionRequest,
+            ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+                unreachable!()
+            }
+            async fn complete_with_tools(
+                &self,
+                _: swage_core::ToolCompletionRequest,
+            ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+                unreachable!()
+            }
+            fn stream(
+                &self,
+                _: swage_core::CompletionRequest,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+                let rx = self
+                    .0
+                    .lock()
+                    .expect("same-poll provider")
+                    .take()
+                    .expect("single round receiver");
+                Box::pin(SamePollReleaseStream { rx })
+            }
+        }
+
+        for settled_before_terminal in [false, true] {
+            for terminal in [
+                StreamChunk::Error {
+                    message: "stream dropped".into(),
+                },
+                StreamChunk::ProviderAnomaly {
+                    message: "cut off".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ContentFilter),
+                },
+            ] {
+                let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+                let (opened, mut pages) = mpsc::unbounded_channel();
+                let changes = Arc::new(CountingTool::new());
+                let dispatcher = ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone() as Arc<dyn Tool>,
+                ]);
+                let agent = AgentBuilder::new()
+                    .config(resolved_config("agent-a"))
+                    .provider(Arc::new(SamePollProvider(Mutex::new(Some(r1_rx)))))
+                    .storage(storage.clone())
+                    .tool_dispatcher(dispatcher)
+                    .build()
+                    .unwrap();
+                let (tx, _events) = mpsc::unbounded_channel();
+                let request =
+                    test_request(topic.id, session.id, thread.id, "Search then change", None);
+                let turn =
+                    tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+                r1_tx.send((fetch(1), None)).unwrap();
+                let page = next_page(&mut pages).await;
+                // Queue an authorised change behind the running fetch, then release
+                // the fetch inside the very poll that delivers the terminal frame.
+                r1_tx.send((change(), None)).unwrap();
+                if settled_before_terminal {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                r1_tx.send((terminal.clone(), Some(page.release))).unwrap();
+
+                let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+                    .await
+                    .expect("turn must settle")
+                    .unwrap();
+                match &terminal {
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Length | FinishReason::ContentFilter),
+                    } => assert!(outcome.unwrap().incomplete_reason.is_some(), "{terminal:?}"),
+                    _ => assert!(outcome.is_err(), "{terminal:?} -> {outcome:?}"),
+                }
+                assert_eq!(
+                    changes.call_count(),
+                    0,
+                    "queued authorised change ran after {terminal:?} (settled={settled_before_terminal})"
+                );
+                let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+                let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "only the started fetch should be recorded for {terminal:?}: {calls:?}"
+                );
+                assert_eq!(calls[0].call_id, "page-1");
+            }
+        }
+    }
+
+    /// Item 3a repro: with 0 unfinished, calls arriving at 2 then 1 must both
+    /// run and keep their distinct provider positions in record and replay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn out_of_order_calls_behind_an_unfinished_one_keep_distinct_positions() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let make =
+            |index: u64, earlier: Vec<(u64, String)>, id: &str, page: u64| StreamChunk::ToolUseAt {
+                index,
+                earlier,
+                call: swage_core::ToolCall {
+                    call_id: id.into(),
+                    name: "fetch".into(),
+                    arguments: json!({"page": page}),
+                },
+            };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                make(2, vec![(0, "fetch".into())], "at-2", 2),
+                make(1, vec![(0, "fetch".into())], "at-1", 1),
+                make(0, vec![], "at-0", 0),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Fetch three", None);
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        for _ in 0..3 {
+            let p = next_page(&mut pages).await;
+            p.release.send(()).unwrap();
+        }
+        let result = turn.await.unwrap().unwrap();
+        let recorded = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|c| c.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["at-0", "at-1", "at-2"]
+        );
+        let requests = provider.requests();
+        assert_eq!(
+            requests[1]
+                .messages
+                .iter()
+                .flat_map(ChatMessage::raised_call_ids)
+                .collect::<Vec<_>>(),
+            ["at-0", "at-1", "at-2"]
+        );
+    }
+
+    /// Item 3b repro: accepting Stop (withdrawal cancelled before cancel_token)
+    /// closes the queue so a queued change cannot start while Stop settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepting_stop_closes_the_queue_before_turn_cancellation() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (r1_tx, r1_rx) = mpsc::unbounded_channel();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(ChannelProvider(Mutex::new(vec![r1_rx]))))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                changes.clone(),
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let mut request = test_request(topic.id, session.id, thread.id, "Fetch then change", None);
+        let withdrawal = tokio_util::sync::CancellationToken::new();
+        let stop = request.cancellation_token.clone();
+        request.provider_withdrawal = Some(withdrawal.clone());
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        r1_tx.send(fetch(1)).unwrap();
+        let page = next_page(&mut pages).await;
+        r1_tx.send(change()).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Simulate turn/ownership.rs: withdrawal cancels before cancel_token.
+        withdrawal.cancel();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // First fetch ends during Stop's recording window: queued change must NOT start.
+        page.release.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            changes.call_count(),
+            0,
+            "queued change started after Stop was accepted"
+        );
+
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        assert_eq!(changes.call_count(), 0);
+    }
+
+    /// Item 3b repro: an interrupting approval timeout must not let a sibling
+    /// call open a second approval question before sibling calls stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupting_timeout_opens_no_second_question() {
+        use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, _pages) = mpsc::unbounded_channel();
+        let mut tools = swage_tool::registry::ToolRegistry::new();
+        tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(tools),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: "fetch".into(),
+                    timeout_secs: Some(1),
+                    timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        );
+        let asked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = asked_count.clone();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let hold_ref = held.clone();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                fetch(1),
+                fetch(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(dispatcher)
+            .approval_registrar(Arc::new(move |_, sender| {
+                count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold_ref.lock().unwrap().push(sender);
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Two gated fetches", None);
+        let outcome = agent.process_turn_streaming(request, tx).await;
+        assert!(
+            matches!(outcome, Err(AgentError::ApprovalTimedOut)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            asked_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second call opened a question after the first timed out"
+        );
+    }
+
+    /// Item 3b repro (tool question timeout): when a tool's own question times
+    /// out with Interrupt, the call unwinds (`stop_call`) before returning to
+    /// the round; a sibling waiting on the question slot must not open another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupting_tool_question_timeout_opens_no_second_question() {
+        struct SlowTimeoutAsk;
+
+        #[async_trait]
+        impl Tool for SlowTimeoutAsk {
+            fn name(&self) -> &str {
+                "slow_ask"
+            }
+            fn description(&self) -> &str {
+                "Asks a question that times out, then takes a moment to unwind."
+            }
+            fn parameters(&self) -> serde_json::Value {
+                json!({"type":"object"})
+            }
+            fn fixed_effect(&self) -> CallEffect {
+                CallEffect::Observe
+            }
+            async fn execute(
+                &self,
+                params: serde_json::Value,
+                ctx: &dyn swage_tool::context::ToolContext,
+            ) -> Result<serde_json::Value, ToolError> {
+                let mut stop = ctx.call_stop().expect("stop").attend();
+                let _ = ctx
+                    .ask(swage_tool::question::ToolQuestion {
+                        subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                            tool: format!("slow_ask_{}", params["n"]),
+                            action: None,
+                        },
+                        tool_name: "slow_ask".into(),
+                        arguments: params,
+                        prompt: "Allow?".into(),
+                        context: None,
+                        timeout_secs: Some(1),
+                        timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                        hook_name: None,
+                        under_way: None,
+                        gone: None,
+                    })
+                    .await;
+                // Take a brief moment to clean up after expiry, while the
+                // sibling call is waiting on the turn's question slot.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                    _ = stop.raised() => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
+                Ok(json!("done"))
+            }
+        }
+
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let asked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = asked_count.clone();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let hold_ref = held.clone();
+        let call = |n| StreamChunk::ToolUse {
+            call_id: format!("ask-{n}"),
+            name: "slow_ask".into(),
+            arguments: json!({"n": n}),
+        };
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                call(1),
+                call(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(SlowTimeoutAsk) as Arc<dyn Tool>
+            ]))
+            .approval_registrar(Arc::new(move |_, sender| {
+                count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold_ref.lock().unwrap().push(sender);
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Two asks", None);
+        let outcome = agent.process_turn_streaming(request, tx).await;
+        assert!(
+            matches!(outcome, Err(AgentError::ToolQuestionTimedOut { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            asked_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second call opened a question after the first timed out"
+        );
+    }
+
+    /// Item 3c repro: interrupting a turn after a tool round's stream ended
+    /// must keep that round's recorded text so replay and reload preserve it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_after_stream_end_keeps_completed_round_text() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let provider = Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "Checking page one.".into(),
+            },
+            fetch(1),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let request = test_request(topic.id, session.id, thread.id, "Check", None);
+        let stop = request.cancellation_token.clone();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let _page = next_page(&mut pages).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        use swage_storage::ProviderRoundStore;
+        let turn_id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let rounds = storage.list_provider_round_text(turn_id).await.unwrap();
+        assert!(
+            rounds
+                .iter()
+                .any(|r| r.round == 1 && r.text == "Checking page one."),
+            "completed round text was lost on stop: {rounds:?}"
+        );
+    }
+}
+
+mod conversation_compaction {
+    use super::*;
+    use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+    use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
+    use swage_storage::ContextSnapshotStore;
+
+    #[derive(Default)]
+    struct Notes(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl CompactionSummariser for Notes {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let body = swage_core::transcript_for_model_context(&request.messages);
+            let mut requests = self.0.lock().expect("summary requests");
+            requests.push(body);
+            Ok(SummaryAnswer {
+                summary: Ok(format!("Progress {}", requests.len())),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Correction {
+        polled: AtomicUsize,
+        offers: Mutex<Vec<InputOffer>>,
+    }
+
+    #[async_trait]
+    impl RequestInputs for Correction {
+        async fn pending(
+            &self,
+            _: &TurnExecutionContext,
+            _: usize,
+            _: &[ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            if self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok(vec![]);
+            }
+            Ok(vec![Arrival::new(
+                InputOrigin::Person {
+                    queued_id: Uuid::new_v4(),
+                },
+                chrono::Utc::now(),
+                vec![swage_core::ContentPart::Text {
+                    text: "Use violet.".into(),
+                }],
+            )])
+        }
+        async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+            self.offers.lock().expect("input offers").extend(offers);
+            Ok(())
+        }
+    }
+
+    fn done() -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::Delta {
+                content: "Finished.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_known_window_can_rule_out_the_current_request() {
+        let message = " sample".repeat(34_000);
+        for window in [None, Some(32_768)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(StreamingProvider::new(vec![done()]));
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .build()
+                .unwrap();
+            let result = agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, &message, None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await;
+            if window.is_some() {
+                assert!(matches!(result, Err(AgentError::ContextTooLong)));
+                assert!(provider.requests().is_empty());
+            } else {
+                assert_eq!(result.unwrap().response, "Finished.");
+                let sent = provider.requests();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].messages[0].text_content(), message);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_refusal_compacts_once_without_receiving_the_correction_twice() {
+        for refused_again in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let refusal = || {
+                vec![StreamChunk::Error {
+                    message: "maximum context length exceeded".into(),
+                }]
+            };
+            let provider = Arc::new(StreamingProvider::new(vec![
+                refusal(),
+                if refused_again { refusal() } else { done() },
+            ]));
+            let correction = Arc::new(Correction::default());
+            let notes = Arc::new(Notes::default());
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .request_inputs(correction.clone())
+                .compaction_summariser(notes.clone())
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "Paint the room", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(
+                    Role::User,
+                    "First get a sample from the shop and check the lighting.",
+                ),
+            );
+            request.assembled_context.insert(
+                1,
+                ChatMessage::new(Role::Assistant, "The sample looks good."),
+            );
+            let result = agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await;
+            if refused_again {
+                assert!(matches!(result, Err(AgentError::ContextTooLong)));
+            } else {
+                assert_eq!(result.unwrap().response, "Finished.");
+            }
+            let sent = provider.requests();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(correction.polled.load(Ordering::SeqCst), 1);
+            assert_eq!(notes.0.lock().unwrap().len(), 1);
+            let offers = correction.offers.lock().unwrap();
+            assert_eq!(offers.len(), 2);
+            for (request, offer) in sent.iter().zip(offers.iter()) {
+                assert_eq!(
+                    request.messages[offer.position].text_content(),
+                    "Use violet."
+                );
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| m.text_content() == "Use violet.")
+                        .count(),
+                    1
+                );
+            }
+            let retry = swage_core::transcript_for_model_context(&sent[1].messages);
+            assert!(!retry.contains("sample from the shop"));
+            assert!(retry.contains("Progress 1") && retry.contains("Paint the room"));
+        }
+    }
+
+    fn counting_rounds(count: usize) -> Vec<Vec<StreamChunk>> {
+        let mut steps = (1..=count)
+            .map(|i| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: format!("count-{i}"),
+                        name: "counting".into(),
+                        arguments: json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        steps.push(done());
+        steps
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summaries_and_accounts_fit_the_selected_models_output_limit() {
+        for (model, configured, limit) in [
+            ("catalogue-limited", Some(500), 500),
+            ("adapter-limited", None, 300),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(CompactionStreamingProvider::new(counting_rounds(5)));
+            let mut config = resolved_config("agent-a");
+            config.model_id = Some(model.into());
+            config.context_window = Some(10_000);
+            config.max_tokens = configured;
+            config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(4);
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .build()
+                .unwrap();
+            agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, "Count five times", None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            assert!(history.iter().any(|entry| entry.account.is_some()));
+            let limits = provider
+                .writing_limits
+                .lock()
+                .expect("summary output limits");
+            assert!(
+                limits
+                    .iter()
+                    .all(|n| n.is_some_and(|n| n > 0 && n <= limit)),
+                "{model}: {limits:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_turn_compacts_repeatedly_without_repeating_or_separating_calls() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let steps = counting_rounds(16);
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let counting = Arc::new(CountingTool::new());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(8);
+        config.context_window = Some(4096);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                counting.clone() as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let result = agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Count sixteen times", None),
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.response, "Finished.");
+        assert_eq!(counting.call_count(), 16);
+        let history = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(history.len() >= 3);
+        assert!(history[0].account.is_none());
+        assert!(history[1..].iter().all(|s| s.account.is_some()));
+        let calls = storage
+            .list_tool_calls_by_turn(result.turn_id)
+            .await
+            .unwrap();
+        let covered = history
+            .iter()
+            .flat_map(|s| s.covered.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            covered,
+            calls
+                .iter()
+                .take(covered.len())
+                .map(|call| call.id)
+                .collect::<Vec<_>>()
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 17);
+        for (index, request) in requests.iter().enumerate().skip(1) {
+            assert!(request.messages.len() <= 8);
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|m| m.text_content() == "Count sixteen times")
+            );
+            let transcript = swage_core::transcript_for_model_context(&request.messages);
+            assert!(
+                transcript.contains(&format!("count-{index}")),
+                "{transcript}"
+            );
+            for (pos, message) in request.messages.iter().enumerate() {
+                if message.carries_tool_result() {
+                    assert!(pos > 0 && request.messages[pos - 1].role() == Role::Assistant);
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn temporary_history_leaves_the_first_saved_stretch_for_tool_rounds() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut steps = counting_rounds(5);
+        steps.push(done());
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let writer = Arc::new(Notes::default());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(4);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count five times", None);
+        // History supplied by the caller has no corresponding message rows.
+        for i in 1..=4 {
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(
+                    Role::Assistant,
+                    format!("Temporary working notes for this turn, part {i}."),
+                ),
+            );
+        }
+        let response = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(response.response, "Finished.");
+        let history = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(history.len() >= 2);
+        assert_eq!(history[0].sequence, 1);
+        assert!(history[0].account.is_none());
+        assert_eq!(history[1].sequence, 2);
+        assert!(history[1].account.is_some());
+        let sent = provider.requests();
+        for request in &sent {
+            let body = swage_core::transcript_for_model_context(&request.messages);
+            assert!(body.contains("Progress 1") && !body.contains("Temporary working notes"));
+        }
+        // The temporary material is available to this turn alone, including
+        // when a later account is made from saved tool rounds.
+        assert!(
+            writer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .all(|r| !r.contains("Progress 1"))
+        );
+        agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "What happened?", None),
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        let next = swage_core::transcript_for_model_context(&requests.last().unwrap().messages);
+        assert!(next.contains(history.last().unwrap().account.as_ref().unwrap()));
+        assert!(!next.contains("Progress 1"));
+    }
+
+    struct ConversationReader;
+
+    #[async_trait]
+    impl Tool for ConversationReader {
+        fn name(&self) -> &str {
+            "conversation"
+        }
+
+        fn description(&self) -> &str {
+            "Reads conversations."
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {} })
+        }
+
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            Ok(json!({}))
+        }
+    }
+
+    struct Journal {
+        requests: Mutex<Vec<String>>,
+        fail_update: bool,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for Journal {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let mut requests = self.requests.lock().expect("journal requests");
+            requests.push(swage_core::transcript_for_model_context(&request.messages));
+            let summary = match requests.len() {
+                1 => Ok("No glue. Chose oak. Offcuts in bin 17."),
+                2 => Ok("The legs were turned and are ready to fit."),
+                3 => Ok("No glue. Chose oak. Fit legs next."),
+                4 => Ok("All four legs are on the table. Still needs oil."),
+                5 if self.fail_update => Err("account unavailable"),
+                5 | 6 => Ok("No glue. Chose oak. Legs fitted. Oil next."),
+                _ => panic!("rewrote a saved stretch"),
+            };
+            Ok(SummaryAnswer {
+                summary: summary.map(str::to_owned).map_err(str::to_owned),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_account_uses_the_original_stretches_and_a_later_turn_reuses_it() {
+        for fail_update in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let writer = Arc::new(Journal {
+                requests: Mutex::default(),
+                fail_update,
+            });
+            let provider = Arc::new(StreamingProvider::new(vec![done(); 5]));
+            for (index, task) in [
+                "Do not use glue. We decided to use oak. Put the offcuts in bin 17.",
+                "Turn the legs.",
+                "Fit all four legs.",
+                "What remains to do?",
+                "Remind me of the rules.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut config = resolved_config("agent-a");
+                config.context_window = Some(4096);
+                config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
+                let mut agent = AgentBuilder::new()
+                    .config(config)
+                    .provider(provider.clone())
+                    .storage(storage.clone())
+                    .compaction_summariser(writer.clone());
+                if index == 4 {
+                    agent = agent
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(ConversationReader) as Arc<dyn Tool>
+                        ]));
+                }
+                let agent = agent.build().unwrap();
+                storage
+                    .append_message(swage_storage::fixtures::append_message(
+                        thread.id,
+                        Role::User,
+                        *task,
+                    ))
+                    .await
+                    .unwrap();
+                let mut request = test_request(topic.id, session.id, thread.id, task, None);
+                request.assembled_context = storage
+                    .list_messages_by_thread(thread.id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| ChatMessage::new(m.role, m.content).with_record_id(m.id))
+                    .collect();
+                agent
+                    .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap();
+                if index < 3 {
+                    storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id,
+                            Role::Assistant,
+                            format!("workshop log {index} {}", " board".repeat(1100)),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                let history = storage.conversation_stretches(thread.id).await.unwrap();
+                assert_eq!(history.len(), index.min(3));
+                if index == 3 && fail_update {
+                    assert!(history[2].account.is_none());
+                    let fallback = swage_core::transcript_for_model_context(
+                        &provider.requests()[index].messages,
+                    );
+                    assert!(
+                        fallback.contains("Fit legs next") && fallback.contains("Still needs oil")
+                    );
+                }
+            }
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            assert!(history[0].account.is_none());
+            assert!(history[0].summary.contains("bin 17"));
+            assert!(history[1].account.is_some() && history[2].account.is_some());
+            let sent = provider.requests();
+            let last = swage_core::transcript_for_model_context(&sent[4].messages);
+            assert!(last.contains("No glue. Chose oak.") && last.contains("Oil next."));
+            assert!(!last.contains("bin 17") && !last.contains("workshop log"));
+            // Only an agent that can open the thread is told where the rest is.
+            assert!(last.contains(&thread.id.to_string()));
+            let without = swage_core::transcript_for_model_context(&sent[3].messages);
+            assert!(!without.contains(&thread.id.to_string()));
+            let requests = writer.requests.lock().unwrap();
+            assert_eq!(requests.len(), if fail_update { 6 } else { 5 });
+            for (index, part) in [0, 1, 3].into_iter().enumerate() {
+                assert!(requests[part].contains(&format!("workshop log {index}")));
+                assert_eq!(requests[part].matches("workshop log").count(), 1);
+            }
+            for update in &requests[4..] {
+                for stretch in &history {
+                    assert!(update.contains(&stretch.summary));
+                }
+                assert!(!update.contains("Fit legs next"));
+            }
+        }
+    }
+
+    struct StopDuringUpdate(CancellationToken, AtomicUsize);
+
+    #[async_trait]
+    impl CompactionSummariser for StopDuringUpdate {
+        async fn summarise(&self, _: CompletionRequest) -> Result<SummaryAnswer, ProviderError> {
+            let call = self.1.fetch_add(1, Ordering::SeqCst);
+            if call == 2 {
+                self.0.cancel();
+                return std::future::pending().await;
+            }
+            Ok(SummaryAnswer {
+                summary: Ok(format!("Recorded step {call}.")),
+                calls: vec![],
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_during_a_mid_turn_account_write_keeps_both_completed_stretches() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let steps = (1..=8)
+            .map(|i| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: format!("step-{i}"),
+                        name: "counting".into(),
+                        arguments: json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect();
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let counting = Arc::new(CountingTool::new());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let request = test_request(topic.id, session.id, thread.id, "Take eight steps", None);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                counting.clone() as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(StopDuringUpdate(
+                request.cancellation_token.clone(),
+                AtomicUsize::new(0),
+            )))
+            .build()
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            agent.process_turn_streaming(request, mpsc::unbounded_channel().0),
+        )
+        .await
+        .expect("Stop must drop the outstanding call");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|s| s.account.is_none()));
+        assert_eq!(provider.call_count(), counting.call_count());
+        assert!(counting.call_count() < 8);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_to_a_small_window_combines_every_part_of_an_interrupted_account() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let prior = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Organise the archive".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        for sequence in 1..=20 {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id,
+                    Role::Assistant,
+                    format!("Volume {sequence}"),
+                ))
+                .await
+                .unwrap();
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    turn_id: prior.id,
+                    thread_id: thread.id,
+                    sequence,
+                    round: sequence,
+                    covered: vec![row.id],
+                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(70)),
+                    account: (sequence > 1 && sequence < 20)
+                        .then(|| "Previously catalogued".to_owned()),
+                    reason: "Low space".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+        let writer = Arc::new(Notes::default());
+        let provider = Arc::new(StreamingProvider::new(vec![done()]));
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(1024);
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(1024, None);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Where were we?", None);
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        let last = saved.last().unwrap().account.as_deref().unwrap();
+        assert!(
+            provider.requests()[0]
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains(last))
+        );
+        let requests = writer.0.lock().unwrap();
+        assert!(requests.len() > 2);
+        let combined = requests.join(
+            "
+",
+        );
+        for sequence in 1..=20 {
+            assert_eq!(combined.matches(&format!("Volume #{sequence}:")).count(), 1);
+        }
+        for index in 1..requests.len() {
+            assert!(
+                requests
+                    .last()
+                    .unwrap()
+                    .contains(&format!("Progress {index}"))
+            );
+        }
+    }
 }

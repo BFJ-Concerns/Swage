@@ -125,7 +125,7 @@ impl Gateway {
             Arc::new(swage_tool::delegate::DelegateTool),
             Arc::new(crate::tool::schedule::ScheduleTool),
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-            Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+            Arc::new(crate::tool::workflows::SCRIPTS),
         ]
         .into_iter()
         .chain(
@@ -1219,4 +1219,154 @@ async fn a_saved_workflows_worker_is_refused_after_forget() {
     let refused = gateway.refused().await;
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].1);
+}
+
+/// A linked chat's turn leaves the question with the person and finishes.
+/// Hold the conversation while they answer so the gateway can restart
+/// between the answer and the turn that takes it up.
+async fn folder_answer_waiting() -> (Gateway, Uuid, Value) {
+    let gateway = Gateway::answering(|_| vec![]).await;
+    let original = json!({"path": gateway.notes.path().join("first"), "content": "written"});
+    let gateway = gateway.restarted(vec![call("file_write", original.clone()), done()]);
+    let state = &gateway.state;
+    let session = gateway.strict;
+    crate::turn::process_turn_with_existing_turn(
+        state,
+        session,
+        None,
+        "Write the notes",
+        None,
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        crate::turn::TurnAttendance::Unattended,
+    )
+    .await
+    .unwrap();
+    assert!(!gateway.wrote("first"));
+    let [question] = state
+        .storage
+        .list_all_pending()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        question.subject,
+        QuestionSubject::Location {
+            path: gateway.notes.path().display().to_string(),
+            access: LocationAccess::Write,
+        }
+    );
+    state
+        .occupy_session(session, CancellationToken::new())
+        .await;
+    crate::question::in_words::answer(
+        state,
+        session,
+        None,
+        "yes, just this once",
+        Some(question.id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        state
+            .storage
+            .list_queued_turn_inputs(session)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    state.vacate_session(session).await;
+    (gateway, question.id, original)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_folder_answer_opens_the_folder_for_the_resumed_turn_only() {
+    let (gateway, id, original) = folder_answer_waiting().await;
+    let mut changed = original.clone();
+    changed["needs"] = json!([format!("folder:{}", gateway.notes.path().display())]);
+    let other = json!({"path": gateway.notes.path().join("second"), "content": "also written"});
+    let gateway = gateway.restarted(vec![
+        call("file_write", other),
+        call("file_write", changed),
+        done(),
+        call("file_write", original),
+        done(),
+    ]);
+    let session = gateway.strict;
+    crate::turn_queue::drain_queue(&gateway.state, session)
+        .await
+        .unwrap();
+    let turns = gateway.settled(session).await;
+    assert!(gateway.wrote("second"), "the first call may be different");
+    assert!(
+        gateway.wrote("first"),
+        "the original write may name its needs"
+    );
+    assert!(
+        gateway
+            .state
+            .storage
+            .list_all_pending()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let uses = gateway
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.entity_id == id.to_string() && event.event_kind == "answer_used")
+        .collect::<Vec<_>>();
+    assert_eq!(uses.len(), 1);
+    assert_eq!(uses[0].metadata["turn_id"], json!(turns.last().unwrap().id));
+    std::fs::remove_file(gateway.notes.path().join("first")).unwrap();
+    gateway.person_writes_in(session).await;
+    assert!(!gateway.wrote("first"), "a new turn needs its own yes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_folder_answer_cannot_be_spent_while_the_resumption_is_queued() {
+    let (gateway, id, _) = folder_answer_waiting().await;
+    let storage = &gateway.state.storage;
+    let question = storage.get_approval(id).await.unwrap().unwrap();
+    let other = Uuid::new_v4();
+    assert!(
+        storage
+            .use_answer(
+                vec![gateway.strict],
+                Some(other),
+                None,
+                question.subject,
+                question.tool_name.zip(question.tool_arguments),
+                vec![],
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "even an identical call is other work"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_folder_answer_expires_even_if_the_agent_skips_the_write() {
+    let (gateway, _, original) = folder_answer_waiting().await;
+    let gateway = gateway.restarted(vec![done(), call("file_write", original), done()]);
+    let session = gateway.strict;
+    crate::turn_queue::drain_queue(&gateway.state, session)
+        .await
+        .unwrap();
+    assert_eq!(gateway.settled(session).await.len(), 2);
+    gateway.person_writes_in(session).await;
+    assert!(
+        !gateway.wrote("first"),
+        "unused permission escaped to another turn"
+    );
 }

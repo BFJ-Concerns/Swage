@@ -60,6 +60,7 @@ mod delegated_model;
 mod delegation;
 mod detached_delivery;
 pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
+pub(crate) mod discovery;
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
@@ -77,9 +78,11 @@ mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
 mod sandbox_policy;
+pub(crate) mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
+mod turn_report;
 mod unattended_command;
 pub(crate) use unattended_command::{
     CommandEnding, CommandPlace, UnattendedCommand, access_at, run_unattended_command,
@@ -130,6 +133,7 @@ use turn_release::{
     record_agent_call_attempt_before_execution, record_failed_state, record_failed_turn_on_error,
     record_inbound_refusal, record_terminal_state,
 };
+pub(crate) use turn_report::TurnReport;
 pub(crate) use workspace::*;
 
 pub(crate) use swage_core::DispatchContextComposition;
@@ -1789,6 +1793,7 @@ async fn coordinate_turn(
             }
         }
     }
+    let mut resumed = None;
     // A drained batch runs as the inputs admission let through: attended
     // when one of them is, whatever a neighbour refused at admission was.
     if reuse_persisted_input
@@ -1803,6 +1808,15 @@ async fn coordinate_turn(
             TurnAttendance::Unattended
         };
         validate_attendance_root(attendance)?;
+        let at = std::time::Instant::now();
+        resumed = crate::question::validity::for_resumed_turn(
+            state,
+            session_id,
+            prepared_turn_id,
+            &sources,
+        )
+        .await?
+        .map(|resource| access::Taken::resumed(resource, at));
     }
     if !reuse_persisted_input {
         let recorded = inbound_hooks::admission_write(
@@ -2034,7 +2048,7 @@ async fn coordinate_turn(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
-    let tool_surface = heap_future::build(|| {
+    let mut tool_surface = heap_future::build(|| {
         dispatcher::session_tool_surface(
             state,
             &config,
@@ -2053,6 +2067,7 @@ async fn coordinate_turn(
         )
     })
     .await;
+    tool_surface.resumed = resumed;
     tool_surface.skill_files.set_active(&active_skills);
     let skill_files = tool_surface.skill_files.clone();
     let offered_tools = dispatcher::turn_offered_tools(
@@ -2064,7 +2079,7 @@ async fn coordinate_turn(
         &remembered_answers,
     );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
-        offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
+        offered_tools.offers_grant("reference_read", "tool_result_read"),
     );
     let standing_opening = match context_choices.opening {
         opening::OpeningPolicy::KeptAsFirstSent => {
@@ -2080,7 +2095,7 @@ async fn coordinate_turn(
         }
         opening::OpeningPolicy::BuiltEachTurn => None,
     };
-    let history = record_failed_turn_on_error(
+    let mut history = record_failed_turn_on_error(
         state,
         session_id,
         prepared_turn_id,
@@ -2114,7 +2129,7 @@ async fn coordinate_turn(
         session_id,
         &topic,
         swage_context::materials::MaterialReach::for_tools(
-            offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+            offered_tools.offers_grant("reference_read", "material_read"),
         ),
         context_choices.material_quoting,
     )
@@ -2150,11 +2165,47 @@ async fn coordinate_turn(
     if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
         state.plugins.stop_kept(session_id);
     }
-    let dispatcher_build = match settled? {
+    let mut dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };
+    let offered_tools = if runtime_launch::tools_withheld(&config).is_some() {
+        offered_tools
+    } else {
+        dispatcher_build.dispatcher.offered()
+    };
     let sandbox_guard = dispatcher_build.sandbox_guard;
+    // An admitted workflow call may retry the same task on a different
+    // model. Attach waiting posts to the request it will send, once its
+    // own tool offer is known. Keep them out of the stored task so a
+    // failed attempt cannot replay a stale delivery or stale tool hints.
+    let mut user_message = before_inbound.canonical_content.clone();
+    if workflow_run_id.is_some() && agent_call_scope.is_some() {
+        let tools = runtime_launch::tools_withheld(&config)
+            .is_none()
+            .then_some(&dispatcher_build.dispatcher);
+        match Box::pin(crate::workflow::board_posts(state, session_id, tools)).await {
+            Ok(posts) => {
+                for (turn, prefix) in posts.earlier {
+                    if let Some(&index) = history.inputs.get(&turn) {
+                        history.prefix_request(index, &prefix);
+                    }
+                }
+                if let Some(prefix) = posts.waiting {
+                    if let Some(index) = history.tell_on {
+                        history.prefix_request(index, &prefix);
+                    }
+                    user_message.insert_str(0, &prefix);
+                }
+            }
+            Err(error) => {
+                shutdown_sandbox_guard(&sandbox_guard, "board delivery failed").await;
+                record_failed_state(state, session_id, prepared_turn_id, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        }
+    }
     let reach = dispatcher_build.reach;
     let access = dispatcher_build.access;
     let mut environment =
@@ -2171,6 +2222,17 @@ async fn coordinate_turn(
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
 
+    let tokeniser = assembly_tokeniser(&config);
+    let listing;
+    (dispatcher_build.dispatcher, listing) = discovery::prepare(
+        dispatcher_build.dispatcher,
+        context_choices.offer,
+        &config,
+        standing_opening.as_ref(),
+        &available_skills,
+        &tokeniser,
+    )
+    .await;
     let lent = opening::lent(&workspace_policy, reference_materials.as_ref());
     let elements = build_assembly_elements(
         &config.instructions,
@@ -2181,6 +2243,7 @@ async fn coordinate_turn(
         reference_materials,
         environment,
         available_skills,
+        listing,
         offered_tools,
         config.tools_without_effect.clone(),
         config.default_model_id(),
@@ -2212,7 +2275,6 @@ async fn coordinate_turn(
             return Err(error.into());
         }
     };
-    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
         ContextProgram::select(
@@ -2415,10 +2477,23 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
+    // A new task for a worker, a channel or a schedule must not inherit a
+    // person's correction. A plugin that admits messages at turn opening
+    // also needs that boundary for vetoes, rewrites and their audit.
+    let corrections = if attendance == TurnAttendance::Attended
+        && origin == swage_storage::MessageOrigin::User
+        && workflow_run_id.is_none()
+        && inbound_plugin_hooks.is_empty()
+    {
+        steering::Corrections::for_turn(state, &config, &ws_tx)
+    } else {
+        None
+    };
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
             RuntimeLaunch {
+                corrections: corrections.clone(),
                 config: &config,
                 session_id,
                 thread_id,
@@ -2433,7 +2508,7 @@ async fn coordinate_turn(
                 access,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
-                user_message: before_inbound.canonical_content.clone(),
+                user_message,
                 assembled_messages,
                 compaction_summariser,
                 standing_changes: opened.standing_changes,
@@ -2462,10 +2537,11 @@ async fn coordinate_turn(
         project_agent_events(
             state,
             TurnProjection {
+                corrections,
                 session_id,
                 workflow_run_id,
                 prepared_turn_id,
-                report_json: &mut report_json,
+                report: TurnReport::new(report_json),
                 assembly_report: &assembly_report,
                 ws_tx: &ws_tx,
                 activity_tracker: &activity_tracker,
@@ -2981,20 +3057,6 @@ mod turn_end_hook_tests;
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-/// Whether the succession step's summariser served this turn: a compaction
-/// the step requested as its own that built a successor. A degradation
-/// diagnosis answers the same successor shape without the summariser, a
-/// turn under the threshold ran no summariser at all, and a succession that
-/// failed left the agent runtime to compact the turn; none of them is the
-/// summariser serving.
-fn succession_ran(records: &[swage_protocol::client::context::CompactionRecord]) -> bool {
-    use swage_context::succession::THRESHOLD_STRATEGY;
-    records.iter().any(|record| {
-        record.requested_strategy == THRESHOLD_STRATEGY
-            && record.actual_strategy == THRESHOLD_STRATEGY
-    })
-}
 
 /// Whether a summary took the place of the earlier conversation in the
 /// context, whatever the successor was made for.

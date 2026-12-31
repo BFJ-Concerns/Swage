@@ -299,8 +299,9 @@ impl MessageStore for SqliteStorage {
                       ))
                  )
                  SELECT (SELECT COUNT(*) FROM prior WHERE role = 'assistant' AND NOT delivered),
-                        (SELECT COUNT(*) FROM turns WHERE history_compacted
-                         AND id IN (SELECT turn_id FROM prior))",
+                        (SELECT COUNT(*) FROM turns WHERE id IN (SELECT turn_id FROM prior)
+                         AND (history_compacted OR EXISTS
+                             (SELECT 1 FROM conversation_stretches WHERE turn_id = turns.id)))",
                 params![thread_id.to_string(), current_turn_id.map(|id| id.to_string()), reply_position],
                 |row| {
                     Ok(swage_protocol::plugin::ConversationPosition {
@@ -369,8 +370,22 @@ impl MessageStore for SqliteStorage {
         history: MessageHistory,
     ) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
-        self.with_conn(|conn| append_message_row(conn, message, history))
-            .await
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let saved = append_message_row(&tx, message, history)?;
+            if saved.role == Role::Assistant
+                && let Some(turn_id) = saved.turn_id
+            {
+                super::workflow::record_deliveries(
+                    &tx,
+                    turn_id,
+                    super::context_snapshot::Requests::OfTurn,
+                )?;
+            }
+            tx.commit()?;
+            Ok(saved)
+        })
+        .await
     }
 
     async fn settle_queued_input(

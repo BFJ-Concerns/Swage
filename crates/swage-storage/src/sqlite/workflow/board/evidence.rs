@@ -1,0 +1,178 @@
+//! Keep proof of a delivery with the request that carried it. A provider
+//! preview alone is insufficient. An adapter can refuse the request or a
+//! wrapper can remove the material before the call leaves.
+//!
+//! One rule decides whether a post reached a worker's model:
+//! - The attempt must have completed (`succeeded`), or failed/interrupted
+//!   after producing surviving turn output (an assistant message or a tool
+//!   call, never reasoning alone).
+//! - Inside a confirmed attempt's request, a structured `workflow_inspect`
+//!   result (object or JSON string) is matched solely by its structured post
+//!   fields, never as delivery prose; delivery prose is split at top-level
+//!   `<post id>` boundaries so quoted headings or marks inside another post's
+//!   body cannot forge delivery of an unrelated post.
+use super::WORKER_CALL;
+use crate::sqlite::context_snapshot::Requests;
+use rusqlite::{Connection, params};
+use serde_json::Value;
+
+use swage_core::board_post::{heading, scan_delivery};
+
+#[derive(Default)]
+struct Receipt<'a> {
+    whole: bool,
+    // None for a tool read alone; Some("") for a withheld notice; Some(slice)
+    // for the exact beginning shown in the task delivery block.
+    prefix_body: Option<&'a str>,
+}
+
+struct Post<'a> {
+    run: &'a str,
+    discussion: Option<&'a str>,
+    id: &'a str,
+    seq: u64,
+    body: &'a str,
+}
+
+impl Post<'_> {
+    // workflow_inspect returns one post or a page of them, from one
+    // discussion or from the reader's private messages. A listing, an
+    // excerpt, a reply_to or a read whose result never went out is no proof.
+    fn read_whole(&self, result: &Value) -> bool {
+        let matches = |post: &Value| post["post_id"] == self.id && post["body"] == self.body;
+        result["run_id"] == self.run
+            && result["discussion_id"].as_str() == self.discussion
+            && (matches(&result["post"])
+                || result["posts"]
+                    .as_array()
+                    .is_some_and(|posts| posts.iter().any(matches)))
+    }
+
+    fn evidence<'a>(&self, value: &'a Value, receipt: &mut Receipt<'a>) {
+        match value {
+            Value::String(text)
+                if text.contains(self.id)
+                    && text.contains(self.run)
+                    && self
+                        .discussion
+                        .is_none_or(|discussion| text.contains(discussion)) =>
+            {
+                if text.trim_start().starts_with('{')
+                    && let Ok(result @ Value::Object(_)) = serde_json::from_str::<Value>(text)
+                {
+                    receipt.whole |= self.read_whole(&result);
+                    return;
+                }
+                let (frame, bodies) = scan_delivery(text);
+                if frame.contains(&heading(self.id, self.seq)) {
+                    let shown = bodies
+                        .into_iter()
+                        .find_map(|(id, body)| (id == self.id).then_some(body))
+                        .filter(|shown| self.body.starts_with(shown))
+                        .unwrap_or_default();
+                    let replace = receipt
+                        .prefix_body
+                        .is_none_or(|prev| shown.len() > prev.len());
+                    if replace {
+                        receipt.prefix_body = Some(shown);
+                    }
+                    receipt.whole |= shown == self.body;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.evidence(item, receipt);
+                }
+            }
+            Value::Object(_) if self.read_whole(value) => receipt.whole = true,
+            Value::Object(obj) => {
+                for item in obj.values() {
+                    self.evidence(item, receipt);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(in crate::sqlite) fn record_deliveries(
+    conn: &Connection,
+    turn_id: uuid::Uuid,
+    requests: Requests<'_>,
+) -> rusqlite::Result<()> {
+    let id = turn_id.to_string();
+    let turn = id.as_str();
+    let mut query = conn.prepare_cached(&format!(
+        "WITH recipient AS (SELECT m.run_id,m.id {WORKER_CALL}
+            AND s.id=(SELECT th.session_id FROM turns t JOIN threads th ON th.id=t.thread_id WHERE t.id=?1))
+         SELECT d.run_id,d.member_id,d.post_id,p.discussion_id,swage_mask(p.body),p.seq
+         FROM recipient m JOIN workflow_board_deliveries d ON d.run_id=m.run_id AND d.member_id=m.id
+         JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
+         WHERE (d.state='waiting' OR d.notice_only=1)
+           AND d.reason IN ('following', 'mention', 'direct', 'question')"
+    ))?;
+    let pending = query
+        .query_map([turn], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? as u64,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(report) = requests.report(conn, turn)? else {
+        return Ok(());
+    };
+    let mut requests =
+        crate::request_input::answered_requests(turn_id, &report, requests.answered());
+    // A request that broke off counts only when the turn kept something it
+    // produced (a reply or a tool call). A model that streamed only reasoning
+    // before it failed must not take the post from the one tried next.
+    let turn_has_output: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant')
+             OR EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1)",
+        [turn],
+        |row| row.get(0),
+    )?;
+    requests.retain(|answer| turn_has_output || !answer.broke_off());
+    for (run, member, id, discussion, body, seq) in pending {
+        let post = Post {
+            run: &run,
+            discussion: discussion.as_deref(),
+            id: &id,
+            seq,
+            body: &body,
+        };
+        let mut receipt = Receipt::default();
+        for answer in &requests {
+            post.evidence(answer.request, &mut receipt);
+        }
+        if receipt.whole || receipt.prefix_body.is_some() {
+            let prefix_whole = receipt.prefix_body.map(|shown| shown == body.as_str());
+            conn.execute(
+                "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,
+                 prefix_turn_id=CASE WHEN state='waiting' AND ?6 IS NOT NULL THEN ?4 ELSE prefix_turn_id END,
+                 prefix_body=CASE WHEN state='waiting' THEN ?6 ELSE prefix_body END,
+                 prefix_whole=CASE WHEN state='waiting' THEN ?7 ELSE prefix_whole END
+                WHERE run_id=?1 AND member_id=?2 AND post_id=?3
+                  AND (state='waiting' OR (notice_only=1 AND NOT ?5))",
+                params![
+                    run,
+                    member,
+                    id,
+                    turn,
+                    !receipt.whole,
+                    receipt.prefix_body,
+                    prefix_whole
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}

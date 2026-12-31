@@ -580,3 +580,202 @@ async fn a_run_that_could_be_resumed_after_all_no_longer_reads_as_ended() {
         .unwrap();
     assert!(read().await.terminal_account.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_run_without_source_stops_taking_answers_before_its_wake() {
+    Box::pin(missing_source_refuses_answers("parked")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_run_without_source_refuses_even_a_known_hold_id() {
+    Box::pin(missing_source_refuses_answers("interrupted")).await;
+}
+
+async fn missing_source_refuses_answers(status: &str) {
+    use swage_storage::{
+        MessageStore, NewThread, NewTurn, NewWorkflowRunEvent, NewWorkflowRunHold,
+        WorkflowRunHoldAnswer,
+    };
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id,
+            state: TurnState::Processing,
+            user_input: Some("Run the report".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run_for_turn(
+            NewWorkflowRun {
+                source: None,
+                dispatching_session_id: Some(session.id),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+            Some(turn.id),
+        )
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let entry = storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 0,
+            kind: "hold".into(),
+            args_hash: "hash".into(),
+            request: serde_json::json!({"action":"raise"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let hold = storage
+        .create_workflow_run_hold(NewWorkflowRunHold {
+            run_id: run.id,
+            journal_entry_id: entry.id,
+            content: "Go ahead?".into(),
+            verdicts: vec!["yes".into(), "no".into()],
+        })
+        .await
+        .unwrap();
+    if status == "parked" {
+        storage
+            .set_workflow_run_parked(run.id, chrono::Utc::now() + chrono::Duration::days(1))
+            .await
+            .unwrap();
+    } else {
+        storage
+            .update_workflow_run_state(run.id, status, None, None, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        storage.open_workflow_questions(run.id).await.unwrap().len(),
+        1
+    );
+    let standing = async || {
+        crate::workflow::get_run_standing(State(state.clone()), Path(run.id))
+            .await
+            .unwrap()
+            .0
+    };
+    assert!(!standing().await.cannot_resume);
+    crate::turn::deliver_workflow_arrivals(&state, None).await;
+    assert!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+    let card = standing().await;
+    assert!(card.cannot_resume);
+    assert_eq!(card.open_decisions, 0);
+    let notices = storage.list_messages_by_thread(thread.id).await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].workflow_run_id, Some(run.id));
+    assert!(notices[0].turn_id.is_none());
+    assert!(notices[0].content.contains("could not be resumed"));
+    crate::turn::deliver_workflow_arrivals(&state, None).await;
+    assert_eq!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, status);
+    assert!(crate::tool::workflow_run_status::never_goes_on(&ended));
+    assert!(
+        crate::operator::operator_overview(&state)
+            .await
+            .unwrap()
+            .workflow_runs
+            .iter()
+            .all(|r| r.id != run.id)
+    );
+    let refused = Box::pin(crate::workflow::answer_run_hold(
+        &state,
+        swage_protocol::client::workflow::AnswerWorkflowRunHoldRequest {
+            hold_id: hold.id,
+            verdict: "yes".into(),
+            note: None,
+        },
+        Some(topic.id),
+        crate::workflow::RunEventSource::of(&Default::default()),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        swage_protocol::client::error::ErrorCode::Conflict
+    );
+    assert!(
+        storage
+            .open_workflow_questions(run.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !storage
+            .answer_workflow_run_hold(
+                hold.id,
+                WorkflowRunHoldAnswer {
+                    verdict: "yes".into(),
+                    note: None,
+                    surface: "operator".into(),
+                    agent_id: None,
+                    session_id: None,
+                    turn_id: None,
+                }
+            )
+            .await
+            .unwrap()
+            .settled
+    );
+    assert!(
+        storage
+            .post_external_workflow_run_event(
+                NewWorkflowRunEvent {
+                    run_id: run.id,
+                    journal_entry_id: Uuid::new_v4(),
+                    kind: "operator.decision".into(),
+                    source_surface: "operator".into(),
+                    payload: Value::Null,
+                    source_agent_id: None,
+                    source_session_id: None,
+                    source_turn_id: None,
+                },
+                None
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

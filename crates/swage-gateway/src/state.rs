@@ -189,7 +189,24 @@ impl RunningTurn {
                 }
                 return;
             }
-            ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            ServerEvent::ToolPreparationEnded { index } => {
+                match index {
+                    Some(index) => {
+                        self.argument_previews.remove(index);
+                    }
+                    None => self.argument_previews.clear(),
+                }
+                // A joining view needs only proposals still being written.
+                for i in (0..self.frames.len()).rev() {
+                    if matches!(&self.frames[i], ServerEvent::ToolPreparing { index: at, .. }
+                        if index.is_none_or(|index| index == *at))
+                    {
+                        self.frames.remove(i);
+                        self.kept_at.remove(i);
+                    }
+                }
+                return;
+            }
             // A call's latest word stands in place of what it said before,
             // and its end in place of them all.
             ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
@@ -634,9 +651,6 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
-/// How long shutdown waits for messages on their way out of Swage.
-const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
@@ -668,10 +682,13 @@ impl AppState {
     /// to a destination may take.
     pub(crate) async fn drain_sends(&self) {
         self.sends.close();
-        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
-            .await
-            .is_err()
-        {
+        let wait = crate::channel_gateway::WEBHOOK_REQUEST_TIMEOUT.max(
+            self.telegram
+                .as_ref()
+                .map(|client| client.request_timeout)
+                .unwrap_or_default(),
+        );
+        if tokio::time::timeout(wait, self.sends.wait()).await.is_err() {
             tracing::warn!("something was still being sent out of Swage at shutdown");
         }
     }
@@ -1241,13 +1258,14 @@ impl AppState {
             .clone()
     }
 
-    /// The names of the tools installed here, those plugins provide among
-    /// them, which no dispatcher holds until a turn's own is built.
+    /// Names rules can use here, including grants whose work now belongs
+    /// to several tools and plugin tools installed only for a turn.
     pub(crate) fn tool_names(&self) -> std::collections::BTreeSet<String> {
         self.active_tool_dispatcher()
             .registry()
             .list()
             .into_iter()
+            .flat_map(|name| std::iter::once(name).chain(swage_tool::operation::of_tool(name)))
             .map(str::to_owned)
             .chain(self.plugins.serving_tool_names())
             .collect()
@@ -1625,7 +1643,10 @@ mod tests {
         assert_eq!(turn.frames.len(), 2);
         assert_eq!(turn.previews().count(), 2);
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
-        turn.keep(&ServerEvent::ToolPreparationEnded);
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: Some(1) });
+        assert_eq!(turn.previews().count(), 1);
+        assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
+        turn.keep(&ServerEvent::ToolPreparationEnded { index: None });
         assert_eq!(turn.previews().count(), 0);
     }
 

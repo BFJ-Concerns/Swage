@@ -133,7 +133,7 @@ fn parse_delay(tool: &str, text: &str) -> Result<Duration, ToolError> {
 
 pub struct ScheduleTool;
 
-const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
+pub(crate) const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
 
 const ADMINISTRATOR_COMMANDS_DESCRIPTION: &str = "For create and update, give one `administrator_command` argument object per command \
      and destination, with that machine's `login` where needed. Swage asks about all \
@@ -610,7 +610,7 @@ async fn resolve_stop_script_plan(
     params: &Value,
 ) -> Result<StopScriptPlan, ToolError> {
     let schedule_id = schedule_id(params)?;
-    let existing = state
+    let _existing = state
         .storage
         .get_schedule(schedule_id)
         .await
@@ -622,30 +622,25 @@ async fn resolve_stop_script_plan(
             "This schedule is running no script now. It may have just ended.",
         )
     })?;
-    let run_script = state
-        .storage
-        .get_schedule_run(run_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|run| run.script)
-        .map(|script| script.script);
+    let run = state.storage.get_schedule_run(run_id).await.ok().flatten();
+    let run_instructions = run.as_ref().and_then(|run| run.instructions.as_deref());
+    let run_script = run
+        .as_ref()
+        .and_then(|run| run.script.as_ref())
+        .map(|script| &script.script);
     let identity = json!({
         "action": "stop_script",
         "schedule_id": schedule_id,
         "run_id": run_id,
+        "run_instructions": run_instructions,
+        "run_script": run_script,
     });
+    let instructions_text = run_instructions
+        .unwrap_or("Not recorded for this run (the schedule's current instructions may differ).");
     let mut note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}",
-        existing.message
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{instructions_text}"
     );
-    append_resolved_work(
-        &mut note,
-        run_script.as_ref().or(existing.script.as_ref()),
-        false,
-        None,
-        false,
-    );
+    append_resolved_work(&mut note, run_script, false, None, false);
     Ok(StopScriptPlan {
         run_id,
         identity,
@@ -683,11 +678,14 @@ async fn resolve_send_again_plan(
     state: &AppState,
     params: &Value,
 ) -> Result<SendAgainPlan, ToolError> {
+    const PREVIEW_CHARS: usize = 2_000;
+
     let (schedule_id, run_id, destination) = parse_send_again_params(params)?;
-    let (schedule, _run, again) =
+    let (_schedule, run, again) =
         crate::schedule::resolve_send_again_targets(state, schedule_id, run_id, destination)
             .await
             .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    let run_instructions = run.instructions.as_deref();
     let expected: Vec<wire::ExpectedDelivery> = again
         .iter()
         .map(|delivery| wire::ExpectedDelivery {
@@ -703,6 +701,8 @@ async fn resolve_send_again_plan(
                 "at": delivery.updated_at,
                 "status": delivery.status,
                 "target": delivery.target,
+                "received_bytes": delivery.received_bytes,
+                "content": delivery.content,
             })
         })
         .collect();
@@ -710,35 +710,102 @@ async fn resolve_send_again_plan(
         "action": "send_again",
         "schedule_id": schedule_id,
         "run_id": run_id,
+        "run_instructions": run_instructions,
+        "sending_notice": run.sending_notice,
         "destination": destination,
         "expected": expected_identity,
     });
-    let lines: Vec<String> = again
-        .iter()
-        .map(|delivery| {
-            let label = serde_json::from_value::<DeliveryTarget>(delivery.target.clone())
-                .map(|target| describe_delivery_target(&target))
-                .unwrap_or_else(|_| format!("Destination {}", delivery.position));
-            let state_words = match delivery.status {
-                wire::RunDeliveryStatus::Uncertain => "uncertain — may already have arrived",
-                wire::RunDeliveryStatus::Waiting if delivery.received_bytes > 0 => {
-                    "partly received"
-                }
-                wire::RunDeliveryStatus::Waiting => "not sent yet",
-                wire::RunDeliveryStatus::Failed if delivery.received_bytes > 0 => {
-                    "failed after partial delivery"
-                }
-                wire::RunDeliveryStatus::Failed => "failed",
-                wire::RunDeliveryStatus::Sending => "sending",
-                wire::RunDeliveryStatus::Sent => "sent",
-                wire::RunDeliveryStatus::NotSent => "not sent",
+    let (lines, previews): (Vec<String>, Vec<(String, bool, String)>) = state
+        .storage
+        .registered_secret_values()
+        .with_current(|secrets| {
+            let mut lines = Vec::with_capacity(again.len());
+            let mut previews = Vec::with_capacity(again.len());
+            for delivery in &again {
+                let label = serde_json::from_value::<DeliveryTarget>(delivery.target.clone())
+                    .map(|target| describe_delivery_target(&target))
+                    .unwrap_or_else(|_| format!("Destination {}", delivery.position));
+                let state_words = match delivery.status {
+                    wire::RunDeliveryStatus::Uncertain => "uncertain — may already have arrived",
+                    wire::RunDeliveryStatus::Waiting if delivery.received_bytes > 0 => {
+                        "partly received"
+                    }
+                    wire::RunDeliveryStatus::Waiting => "not sent yet",
+                    wire::RunDeliveryStatus::Failed if delivery.received_bytes > 0 => {
+                        "failed after partial delivery"
+                    }
+                    wire::RunDeliveryStatus::Failed => "failed",
+                    wire::RunDeliveryStatus::Sending => "sending",
+                    wire::RunDeliveryStatus::Sent => "sent",
+                    wire::RunDeliveryStatus::NotSent => "not sent",
+                };
+                let reason = delivery.error.as_deref().map(|error| {
+                    let mut masked = error.to_owned();
+                    swage_core::secret_masking::mask_record_text(&mut masked, secrets);
+                    masked
+                });
+                let line = match reason.as_deref().filter(|text| !text.trim().is_empty()) {
+                    Some(reason) => format!("- {label} ({state_words}: {reason})"),
+                    None => format!("- {label} ({state_words})"),
+                };
+                lines.push(line);
+
+                let partial =
+                    delivery.received_bytes > 0 && delivery.received_bytes < delivery.content.len();
+                let mut text = if partial {
+                    delivery
+                        .content
+                        .get(delivery.received_bytes..)
+                        .unwrap_or(&delivery.content)
+                        .to_owned()
+                } else {
+                    delivery.content.clone()
+                };
+                swage_core::secret_masking::mask_record_text(&mut text, secrets);
+                let shown = if text.chars().count() > PREVIEW_CHARS {
+                    let cut: String = text.chars().take(PREVIEW_CHARS).collect();
+                    format!("{cut}…")
+                } else {
+                    text
+                };
+                previews.push((label, partial, shown));
+            }
+            (lines, previews)
+        });
+    let what_label = if run.sending_notice {
+        "Failure notice to send"
+    } else {
+        "Message to send"
+    };
+    let same_content = previews.first().is_some_and(|first| {
+        previews
+            .iter()
+            .all(|one| one.1 == first.1 && one.2 == first.2)
+    });
+    let content_section = if same_content {
+        let (_, partial, text) = &previews[0];
+        let heading = if *partial {
+            format!("{what_label} (remaining unsent part)")
+        } else {
+            what_label.to_owned()
+        };
+        format!("\n\n{heading}:\n\n{text}")
+    } else {
+        let mut section = format!("\n\n{what_label}:");
+        for (label, partial, text) in &previews {
+            let suffix = if *partial {
+                " (remaining unsent part)"
+            } else {
+                ""
             };
-            format!("- {label} ({state_words})")
-        })
-        .collect();
+            section.push_str(&format!("\n\n{label}{suffix}:\n{text}"));
+        }
+        section
+    };
+    let instructions_text = run_instructions
+        .unwrap_or("Not recorded for this run (the schedule's current instructions may differ).");
     let note = format!(
-        "Schedule: {schedule_id}\nRun: {run_id}\n\nInstructions:\n\n{}\n\nWill send again to:\n\n{}",
-        schedule.message,
+        "Schedule: {schedule_id}\nRun: {run_id}\n\nRun instructions:\n\n{instructions_text}\n\nWill send again to:\n\n{}{content_section}",
         lines.join("\n")
     );
     Ok(SendAgainPlan {
@@ -1072,6 +1139,7 @@ impl Tool for ScheduleTool {
         json!({
             "type": "object",
             "properties": {
+                "page": super::record_read::schema(),
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "send_again", "runs"],
@@ -1297,6 +1365,45 @@ impl Tool for ScheduleTool {
                     "additionalProperties": false
                 }
             },
+            "oneOf": [
+                { "properties": { "action": { "const": "list" } } },
+                {
+                    "properties": {
+                        "action": { "enum": ["pause", "resume", "remove", "run_now", "stop_script"] }
+                    },
+                    "required": ["schedule_id"]
+                },
+                {
+                    "properties": { "action": { "const": "runs" }, "page": true },
+                    "required": ["schedule_id"]
+                },
+                {
+                    "properties": { "action": { "const": "send_again" }, "destination": true },
+                    "required": ["schedule_id", "run_id"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "create" },
+                        "topic_id": true, "agent_id": true, "continuation_session_id": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["message", "timing", "session"]
+                },
+                {
+                    "properties": {
+                        "action": { "const": "update" },
+                        "message": true, "timing": true, "gate_action": true, "remove_script": true,
+                        "at": true, "cron": true, "every": true, "routing": true,
+                        "administrator_commands": true, "runs_need": true,
+                        "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
+                        "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
+                    },
+                    "required": ["schedule_id"]
+                }
+            ],
             "required": ["action"]
         })
     }
@@ -1386,7 +1493,19 @@ impl Tool for ScheduleTool {
                 self.send_again(state, &params, caller, reviewed.as_deref())
                     .await
             }
-            "runs" => self.runs(state, &params).await,
+            "runs" => {
+                let mut args = json!({"action":"runs","schedule_id":schedule_id(&params)?});
+                if let Some(page) = params.get("page") {
+                    args["page"] = page.clone();
+                }
+                let read = super::record_read::Read::new(SCHEDULE_TOOL, args, "page", ctx).await?;
+                let mut value = self.runs(state, &params).await?;
+                swage_core::secret_masking::mask_json_strings(
+                    &mut value,
+                    &state.storage.registered_secret_values().current(),
+                );
+                read.page(value, Some("runs"))
+            }
             other => Err(invalid(
                 SCHEDULE_TOOL,
                 format!(
@@ -1698,7 +1817,7 @@ impl ScheduleTool {
             wire::ScheduleRunState::Stopped => "stopped",
             wire::ScheduleRunState::Skipped => "skipped",
         };
-        Ok(json!({ "status": status, "schedule_id": schedule_id, "run": run }))
+        Ok(run_receipt(status, &run))
     }
 
     /// Stop the script a schedule is running, as the Schedules page does, and
@@ -1771,7 +1890,7 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "status": "sent", "schedule_id": schedule_id, "run": run }))
+        Ok(run_receipt("sent", &run))
     }
 
     /// The schedule's recorded runs in the order they ran, as the Schedules
@@ -1783,6 +1902,21 @@ impl ScheduleTool {
             .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!(runs))
     }
+}
+
+// Starting or sending a run can return a full recorded reply. A large
+// receipt should lead to the read, never to another start or delivery.
+fn run_receipt(status: &str, run: &wire::ScheduleRun) -> Value {
+    let mut value = json!({ "status": status, "schedule_id": run.schedule_id, "run": run });
+    let bytes = value["run"].to_string().len();
+    if bytes > super::record_read::PAGE_BYTES {
+        value["run"] = json!({"id":run.id,"state":run.state});
+        value["total_bytes"] = json!(bytes);
+        value["truncated"] = json!(true);
+        value["follow_up"] = json!({"tool":SCHEDULE_TOOL,
+            "arguments":{"action":"runs","schedule_id":run.schedule_id}});
+    }
+    value
 }
 
 fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
@@ -2525,6 +2659,102 @@ mod tests {
         assert_eq!(record.metadata["agent_session_id"], json!(session_id));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schedule_history_reads_long_replies_without_repeating_the_action() {
+        use swage_storage::{
+            NewSchedule, NewScheduleRun, ScheduleKind, ScheduleRunState, ScheduleRunTrigger,
+            ScheduleRunUpdate, ScheduleStatus,
+        };
+
+        let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+        let storage = &state.storage;
+        let schedule_id = Uuid::new_v4();
+        storage
+            .create_schedule(NewSchedule {
+                id: schedule_id,
+                message: "Work".into(),
+                status: ScheduleStatus::Paused,
+                kind: ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: wire::SessionPolicy::Continuation { session_id },
+                creator: ScheduleCreator::User,
+                delivery_routing: json!({}),
+                gate: None,
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+                limits_handed_on: None,
+            })
+            .await
+            .unwrap();
+        let run_id = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule_id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap()
+            .id;
+        storage
+            .update_schedule_run(
+                run_id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    output_text: Some("螺 nail private-stock-value ".repeat(500)),
+                    error_message: Some("It was not sent.".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .registered_secret_values()
+            .replace(vec!["private-stock-value".into()]);
+        let base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            storage.clone(),
+        )
+        .with_app_state(Some(state.clone()));
+        let runs = crate::schedule::list_schedule_runs(&state, schedule_id)
+            .await
+            .unwrap();
+        let receipt = run_receipt("sent", &runs.runs[0]);
+        assert_eq!(receipt["run"]["id"], json!(run_id));
+        assert!(!receipt.to_string().contains("nail"));
+        let mut args = receipt["follow_up"]["arguments"].clone();
+        args["page"] = json!({"max_output_bytes":600});
+        let mut parts = String::new();
+        let frame = swage_core::DeliveredMaterialFrame::authored();
+        for _ in 0..60 {
+            assert_eq!(args["action"], "runs");
+            swage_tool::validation::validate_tool_schema(
+                SCHEDULE_TOOL,
+                &ScheduleTool.parameters(),
+                &args,
+            )
+            .unwrap();
+            let result = ScheduleTool.execute(args, &ctx).await.unwrap();
+            let text = result["output"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{}\n\n", frame.opening))
+                .unwrap()
+                .strip_suffix(&format!("\n\n{}", frame.closing))
+                .unwrap();
+            assert!(text.len() <= 600);
+            parts.push_str(text);
+            let Some(next) = result["follow_up"].get("arguments") else {
+                break;
+            };
+            args = next.clone();
+        }
+        assert!(!parts.contains("private-stock"));
+        assert_eq!(parts.matches("nail").count(), 500);
+    }
+
     /// What a run could not send is sent from its record, for the run named.
     #[tokio::test(flavor = "multi_thread")]
     async fn send_again_sends_what_the_named_run_could_not() {
@@ -2598,6 +2828,7 @@ mod tests {
                     json!({ "kind": "webhook", "url": "http://127.0.0.1:1/" }),
                     json!({ "kind": "local_storage" }),
                 ],
+                withdrawn: Vec::new(),
                 content: "All done.".into(),
                 is_output: true,
             })

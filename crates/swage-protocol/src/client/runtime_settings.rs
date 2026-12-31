@@ -35,6 +35,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
 
+super::settings_section::settings_choice! {
+    /// When Send or Enter gives a message to an agent already at work.
+    #[derive(Copy, Default)]
+    pub enum BusySend {
+        #[default]
+        Steer => "steer",
+        Queue => "queue",
+    }
+}
+
 macro_rules! runtime_settings {
     ($(
         $(#[$attr:meta])*
@@ -60,24 +70,33 @@ macro_rules! runtime_settings {
         // Flattened into both the running configuration and the Settings response.
         #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
         pub struct RuntimeSettings {
+            #[serde(default)]
+            #[ts(optional, as = "Option<_>")]
+            #[schemars(extend("x-settings-panel" = "none", "x-settings-save-route" = "general"))]
+            pub busy_send: BusySend,
             $(pub $table: $section,)+
         }
 
-        /// The declared tables supplied by one configuration file.
+        /// The settings supplied by one configuration file.
         #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
         pub struct PartialRuntimeSettings {
+            pub busy_send: Option<BusySend>,
             $(pub $table: Option<$partial>,)+
         }
 
         impl From<RuntimeSettings> for PartialRuntimeSettings {
             fn from(settings: RuntimeSettings) -> Self {
-                Self { $($table: Some(settings.$table.into()),)+ }
+                Self {
+                    busy_send: Some(settings.busy_send),
+                    $($table: Some(settings.$table.into()),)+
+                }
             }
         }
 
         impl PartialRuntimeSettings {
             pub fn overlay(self, child: Self) -> Self {
                 Self {
+                    busy_send: child.busy_send.or(self.busy_send),
                     $($table: match (self.$table, child.$table) {
                         (Some(base), Some(child)) => Some(base.overlay(child)),
                         (base, child) => child.or(base),
@@ -86,7 +105,10 @@ macro_rules! runtime_settings {
             }
 
             pub fn resolve(self) -> RuntimeSettings {
-                RuntimeSettings { $($table: self.$table.unwrap_or_default().resolve(),)+ }
+                RuntimeSettings {
+                    busy_send: self.busy_send.unwrap_or_default(),
+                    $($table: self.$table.unwrap_or_default().resolve(),)+
+                }
             }
 
             /// Write into this file's tables the change of the running
@@ -95,6 +117,9 @@ macro_rules! runtime_settings {
             /// setting stays as it is, a value written there by hand and
             /// not yet loaded included.
             pub fn write_changes(&mut self, before: &RuntimeSettings, after: &RuntimeSettings) {
+                if before.busy_send != after.busy_send {
+                    self.busy_send = Some(after.busy_send);
+                }
                 $(if before.$table != after.$table {
                     self.$table
                         .get_or_insert_with(Default::default)
@@ -146,6 +171,8 @@ macro_rules! runtime_settings {
         #[serde(deny_unknown_fields)]
         #[ts(optional_fields = nullable)]
         pub struct RuntimeSettingsUpdate {
+            #[schemars(default)]
+            pub busy_send: Option<BusySend>,
             $(
                 #[schemars(default)]
                 pub $table: Option<$accepted>,
@@ -163,12 +190,31 @@ macro_rules! runtime_settings {
             }
 
             pub fn apply(self, running: &mut RuntimeSettings) {
+                if let Some(value) = self.busy_send {
+                    running.busy_send = value;
+                }
                 $(if let Some(value) = self.$table {
                     value.apply(&mut running.$table);
                 })*
             }
         }
     };
+}
+
+/// The running value a general Settings save can carry. A top-level choice
+/// is taken whole. Tables leave out the fields saved through Security.
+pub fn general_save_value(running: &serde_json::Value, name: &str) -> Option<serde_json::Value> {
+    let fields = general_save_fields().get(name)?;
+    let value = running.get(name)?;
+    Some(match value {
+        serde_json::Value::Object(table) => serde_json::Value::Object(
+            fields
+                .iter()
+                .filter_map(|key| table.get(key).map(|v| (key.clone(), v.clone())))
+                .collect(),
+        ),
+        choice => choice.clone(),
+    })
 }
 
 /// The fields of each runtime section that a general Settings save
@@ -331,7 +377,7 @@ impl SettingsField for CompactionThresholdConfig {
     }
 }
 
-/// The runtime's own threshold when none is configured: 100 messages.
+/// A starting value for an explicit override. The unset setting follows the model.
 impl Default for CompactionThresholdConfig {
     fn default() -> Self {
         Self::Messages(100)
@@ -818,10 +864,16 @@ runtime_settings! {
             at_least: 1,
             input_label: "Context token budget",
         },
-        /// When a turn's context is too large and the turn continues on a
-        /// successor: a message count or a token count. Unset, a turn compacts
-        /// once its thread holds more than 100 messages.
+        /// Compact after a chosen number of messages or tokens. Unset,
+        /// use 80% of the model's input capacity after allowing for a reply.
+        /// An unknown context window is taken to be 32,768 tokens.
         compaction_threshold: Option<CompactionThresholdConfig> = None,
+        /// When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.
+        diagnose_failures: bool = true => {
+            label: "Repeated failures",
+            levels: [Global, Topic, Agent],
+            input_label: "Diagnose repeated failures",
+        },
         /// The model entry (a catalogue name or alias) that reads the history
         /// for where things went wrong when a session keeps hitting walls.
         /// Unset, the session's own model reads it.
@@ -933,7 +985,7 @@ runtime_settings! {
     /// fields without a label have no Settings control, and a general save
     /// carries them unchanged.
     section tools in "automation" as ToolConfig / PartialToolConfig {
-        /// Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
+        /// End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.
         max_identical_failures: u32 = 3,
         /// Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
         #[ts(type = "number")]
@@ -1035,18 +1087,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn older_readings_default_to_steer_and_only_the_two_send_actions_are_accepted() {
+        use super::{BusySend, RuntimeSettings, RuntimeSettingsUpdate};
+
+        let mut read = json!(RuntimeSettings::default());
+        read.as_object_mut().unwrap().remove("busy_send");
+        let settings: RuntimeSettings = serde_json::from_value(read).unwrap();
+        assert_eq!(settings.busy_send, BusySend::Steer);
+        for invalid in [json!("interrupt"), json!({"queue": null})] {
+            let change = json!({"busy_send": invalid});
+            assert!(serde_json::from_value::<RuntimeSettingsUpdate>(change).is_err());
+        }
+    }
+
+    #[test]
     fn the_general_save_fields_are_what_a_general_save_accepts() {
         let fields = super::general_save_fields();
         let running = serde_json::to_value(super::RuntimeSettings::default()).unwrap();
         let mut body = json!({
             "providers": {}, "default_provider": "", "models": {}, "default_model": "",
         });
-        for (section, names) in fields {
-            let values: serde_json::Map<_, _> = names
-                .iter()
-                .map(|name| (name.clone(), running[section][name].clone()))
-                .collect();
-            body[section] = values.into();
+        for section in fields.keys() {
+            body[section] = super::general_save_value(&running, section).unwrap();
         }
         serde_json::from_value::<SaveSettingsRequest>(body)
             .expect("every general field of every general section is accepted");

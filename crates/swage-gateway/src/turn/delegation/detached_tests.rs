@@ -827,7 +827,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
                 "cancelled delegation must retain its worktree until shutdown"
             );
             assert!(delegated_worktree.exists());
-            state.worktree_host.shutdown().await;
+            state.worktree_host.shutdown(state.storage.as_ref()).await;
             assert!(!delegated_worktree.exists());
             return;
         }

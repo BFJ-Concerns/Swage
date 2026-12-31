@@ -1,16 +1,19 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
+use swage_tool::tool::AboutOtherTools;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is \
      configured with and the models under each, or change one model's settings. Use it \
      when the person asks which providers or models are configured, or wants a model's \
      settings changed: its reasoning control and default effort, how its reasoning is sent \
      back, whether it reads images or takes tools, or whether it is the default model or \
-     the Light work model. For the model ids and effort levels an agent definition or a \
-     workflow call may name, use `model_list`; to give one agent its own model or mark its \
-     work as light, `agent_definition`; for this session's effort, `session_effort`. \
-     Providers and models are not added, removed or switched on or off here, nor endpoints \
-     or credentials changed: that is done in Settings.\n\n\
+     the Light work model. The model ids and effort levels an agent definition or a \
+     workflow call may name are `model_list`'s. Giving one agent its own model, or marking \
+     its work as light, is `agent_definition`'s. This session's effort is \
+     `session_effort`'s. Providers and models are not added, removed or switched on or off \
+     here, nor endpoints or credentials changed: that is done in Settings. `settings` \
+     makes those changes, and changes to several models in one call; for one configured \
+     model, use this tool.\n\n\
      `list` gives each provider under its id, with its `protocol`, its endpoint and \
      whether a credential is stored, and under it the models the person set up and those \
      its own listing names, less any that cannot hold a conversation. Each model is under \
@@ -27,7 +30,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      limit until it next sets up its connections, as any saved change makes it do, and \
      then learns it again.\n\n\
      A provider whose `protocol` is `codex`, `antigravity`, `claude-subscription` or \
-     `plugin` carries no images and takes no reasoning back, and no setting changes that.\n\n\
+     `plugin` takes no reasoning back. Of these, `codex` and `plugin` carry no images. \
+     No setting changes those limits.\n\n\
      `default_model` is the model a new conversation opens on, unless the person or its \
      agent picks another, and that work outside any conversation runs on. No provider is a \
      default by itself: asked to make one the default, make one of its models the default, \
@@ -40,6 +44,33 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      the whole installation. They apply to turns that start afterwards. A conversation \
      keeps the model it is on and an effort chosen for it. The result gives the answers as \
      `list` does.";
+
+/// The stretches of [`DESCRIPTION`] that are only about other tools.
+pub(super) const ABOUT_OTHER_TOOLS: &[AboutOtherTools] = &[
+    AboutOtherTools {
+        tools: &["model_list"],
+        text: " The model ids and effort levels an agent definition or a workflow call may \
+            name are `model_list`'s.",
+    },
+    AboutOtherTools {
+        tools: &["agent_definition"],
+        text: " Giving one agent its own model, or marking its work as light, is \
+            `agent_definition`'s.",
+    },
+    AboutOtherTools {
+        tools: &["session_effort"],
+        text: " This session's effort is `session_effort`'s.",
+    },
+    AboutOtherTools {
+        tools: &["settings"],
+        text: " `settings` makes those changes, and changes to several models in one call; \
+            for one configured model, use this tool.",
+    },
+    AboutOtherTools {
+        tools: &["topic"],
+        text: ": `topic`'s `list_topics` gives the model each topic opens on",
+    },
+];
 
 pub(super) const SEVERAL_TOOL_CALLS_DESCRIPTION: &str = "Whether the model can make several \
      tool calls in one reply. This records what it can do, and changes neither \
@@ -148,18 +179,18 @@ pub(super) fn parameters() -> Value {
                 "type": ["boolean", "null"],
                 "description": "Whether a change of effort loses the provider's prompt cache, so \
                     that the next request pays for the whole conversation again. This changes \
-                    nothing that is sent: where it is true, the person is asked before a session's \
-                    effort is changed part-way through, and `session_effort` says so. The default \
-                    is true for a Claude model on any provider and false for others. Set it where \
-                    the person says the listed answer is wrong."
+                    nothing that is sent: where it is true, Swage asks the person before they \
+                    change a session's effort part-way through. An agent's change of one is not \
+                    held for that question, so the agent asks them first. The default is true for \
+                    a Claude model on any provider and false for others. Set it where the person \
+                    says the listed answer is wrong."
             },
             "reads_images": {
                 "type": ["boolean", "null"],
                 "description": "Whether the model reads images. False refuses an image the person \
                     attaches, and gives the model a tool's images only as the paths they are saved \
                     at. Set it where the person says the listed answer is wrong. True is refused \
-                    where the provider's `protocol` is `codex`, `antigravity`, \
-                    `claude-subscription` or `plugin`."
+                    where the provider's `protocol` is `codex` or `plugin`."
             },
             "supports_tools": {
                 "type": ["boolean", "null"],

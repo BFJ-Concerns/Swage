@@ -127,9 +127,11 @@ impl OutputWindow {
             note_cut(
                 &mut result,
                 TextCut::Page {
+                    stdout_bytes: None,
                     before: self.before,
                     after: self.after,
                     goes_on,
+                    replacement_widths: Vec::new(),
                 },
             );
         }

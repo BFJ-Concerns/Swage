@@ -332,6 +332,17 @@
           },
           "type": "array"
         },
+        "once_duration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnceDuration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long a one-time answer lasts, where it covers more than one use."
+        },
         "prompt": {
           "type": "string"
         },
@@ -2287,6 +2298,16 @@
         "sent"
       ],
       "type": "object"
+    },
+    "OnceDuration": {
+      "description": "What a one-time permission lasts for when it extends beyond one use.",
+      "enum": [
+        "command",
+        "action",
+        "turn",
+        "resumed_turn"
+      ],
+      "type": "string"
     },
     "OperatorDeviceSummary": {
       "properties": {
@@ -5322,7 +5343,7 @@
           "type": "array"
         },
         "max_identical_failures": {
-          "description": "Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.",
+          "description": "End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

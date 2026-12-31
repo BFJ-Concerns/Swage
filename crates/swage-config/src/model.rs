@@ -774,7 +774,7 @@ impl Protocol {
             ),
             Self::Codex => (false, "Swage's Codex integration sends text only"),
             Self::Antigravity | Self::ClaudeSubscription => {
-                (false, "Swage hands the installed program text only")
+                (true, "Swage sends the installed program inline images")
             }
             Self::Plugin => (
                 false,
@@ -1796,6 +1796,11 @@ pub struct ResolvedConfig {
     /// joins lists and expands bundles. A tool can join the registry later.
     #[serde(skip)]
     pub original_denials: Vec<(String, Vec<String>)>,
+    /// The names on each side of a narrowed grant that can give a tool
+    /// indirectly, or name that tool itself. A later denial can remove
+    /// the last source on one side. Runtime only, like original_denials.
+    #[serde(skip)]
+    pub tool_grant_bounds: Vec<Vec<String>>,
     /// Which of the tool lists this configuration carries come from a topic's
     /// or an agent's file and not from the installation. Runtime-only, set as
     /// the layers are merged.
@@ -2602,8 +2607,8 @@ mod tests {
             (Protocol::Google, true),
             (Protocol::OpenRouter, true),
             (Protocol::Codex, false),
-            (Protocol::Antigravity, false),
-            (Protocol::ClaudeSubscription, false),
+            (Protocol::Antigravity, true),
+            (Protocol::ClaudeSubscription, true),
             (Protocol::Plugin, false),
         ] {
             assert_eq!(protocol.carries_images(), reads, "{protocol:?}");
@@ -3233,6 +3238,7 @@ mod tests {
             compaction_threshold: Some(
                 swage_protocol::client::settings::CompactionThresholdConfig::Messages(12),
             ),
+            diagnose_failures: true,
             diagnosis_reader_model: Some("reader".to_string()),
             diagnosis_synthesis_model: Some("synthesis".to_string()),
         };

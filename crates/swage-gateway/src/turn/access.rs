@@ -58,6 +58,8 @@ use swage_protocol::client::resource::{
 };
 use swage_storage::{DecidedFor, Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
+use swage_tool::operation;
+use swage_tool::permission::PermissionCheckResult;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{
     ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
@@ -110,8 +112,8 @@ pub(super) struct SinceItBegan {
     /// The tools the person reviews whose calls went without a question as
     /// the turn began, by an answer they can take back.
     unreviewed: Vec<String>,
-    /// The tools a call named that the turn already had, which its model may
-    /// not have been told of.
+    /// Tools named or used by the turn. A name makes a tool visible to
+    /// the model without giving permission for another call.
     named_tools: Mutex<Vec<String>>,
 }
 
@@ -155,6 +157,14 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// Count a withdrawal during turn setup, including a retry of sandbox setup.
+    pub(super) fn resumed(resource: Resource, at: Instant) -> Self {
+        Self {
+            at,
+            ..Self::new(resource, &Decision::Allowed(AnswerScope::Once), None)
+        }
+    }
+
     fn new(resource: Resource, decision: &Decision, times_marked: Option<u32>) -> Self {
         Self {
             resource,
@@ -186,6 +196,10 @@ pub(crate) struct NamingCall<'a> {
 }
 
 impl NamingCall<'_> {
+    pub(crate) fn grant(&self) -> Result<&str, ToolError> {
+        operation::permission_name(self.tool.name(), self.arguments)
+    }
+
     /// Whose record a decision about this call belongs to.
     pub(crate) fn recorded(&self) -> RecordedCall {
         RecordedCall::new(self.tool.name(), self.ctx)
@@ -828,7 +842,7 @@ impl TurnAccess {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
                     if let ResourceItem::Tool { name } = &resource.item {
-                        self.named_tools().push(name.clone());
+                        self.note_tool_named(name);
                     }
                 }
                 Standing::CanTake | Standing::MustAsk => {
@@ -944,7 +958,7 @@ impl TurnAccess {
         self.take(Taken::new(resource, decision, None)).await;
     }
 
-    async fn take(&self, mut had: Taken) {
+    pub(super) async fn take(&self, mut had: Taken) {
         had.by_an_answer = self.now().await.standing(&had.resource) == Standing::Has;
         if !had.by_an_answer || matches!(had.resource.item, ResourceItem::Tool { .. }) {
             // Two calls made at once may each have named it.
@@ -1014,6 +1028,40 @@ impl TurnAccess {
         self.now().await.standing(&tool_named(name))
     }
 
+    /// A late question about an action or a particular version must go
+    /// through the call review too. Asking for the named resource would
+    /// give the turn every action, or every version, on one yes.
+    pub(crate) async fn review_for_dispatch(
+        &self,
+        reviewed: bool,
+        call: NamingCall<'_>,
+    ) -> Result<PermissionCheckResult, ToolError> {
+        let key = call.grant()?;
+        if !reviewed
+            && !self.skips_questions()
+            && (matches!(
+                swage_tool::approval_subject::approval_subject(call.tool, call.arguments),
+                QuestionSubject::ToolCall {
+                    action: Some(_),
+                    ..
+                }
+            ) || (call.tool.version_review().is_some() && call.ctx.call_admission().is_some()))
+            && self.tool_standing(key).await == Standing::MustAsk
+        {
+            let timer = self
+                .tool_rules()
+                .require_approval
+                .into_iter()
+                .find(|entry| entry.tool_name == key);
+            return Ok(PermissionCheckResult::RequiresApproval {
+                timeout_secs: timer.as_ref().and_then(|entry| entry.timeout_secs),
+                timeout_policy: timer.and_then(|entry| entry.timeout_policy),
+            });
+        }
+        self.have_tool(reviewed, call).await?;
+        Ok(PermissionCheckResult::Allowed)
+    }
+
     /// Have `tool`, which the turn's grants do not reach, for the call that
     /// was just made of it. `reviewed` says that the call goes on to a
     /// question of its own. Where there is somebody to put that one to, it
@@ -1024,7 +1072,7 @@ impl TurnAccess {
         reviewed: bool,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        let resource = tool_named(call.tool.name());
+        let resource = tool_named(call.grant()?);
         let standing = self.now().await.standing(&resource);
         if reviewed && standing == Standing::MustAsk && call.ctx.questions().is_some() {
             return Ok(());
@@ -1039,7 +1087,7 @@ impl TurnAccess {
         reviewed: bool,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        if self.granted_tool_waits(call.tool.name()).await {
+        if self.granted_tool_waits(call.grant()?).await {
             self.have_tool(reviewed, call).await?;
         }
         Ok(())
@@ -1059,6 +1107,13 @@ impl TurnAccess {
                 && self.now().await.standing(&tool_named(name)) != Standing::Has)
     }
 
+    fn installed_grant(&self, name: &str) -> bool {
+        self.state
+            .tool_names()
+            .iter()
+            .any(|tool| operation::of_tool(tool).any(|key| key == name))
+    }
+
     fn waited_for_it_where_handed_on(&self, name: &str) -> bool {
         let Some(handed_on) = &self.handed_on else {
             return false;
@@ -1067,7 +1122,7 @@ impl TurnAccess {
         // A tool made for this turn alone was nobody's to hand on. One that
         // run was given and the person reviews has the review of the call
         // itself, which these limits put it to.
-        self.state.tool_names().contains(name)
+        self.installed_grant(name)
             && handed_on.access.standing(&tool) > Standing::CanTake
             && !handed_on.access.reviews(&tool)
             && !(self.taken().iter()).any(|taken| taken.resource == tool && !taken.by_an_answer)
@@ -1078,6 +1133,13 @@ impl TurnAccess {
             .named_tools
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn note_tool_named(&self, grant: &str) {
+        let mut names = self.named_tools();
+        if !names.iter().any(|name| name == grant) {
+            names.push(grant.to_owned());
+        }
     }
 
     /// The tools the turn took since it began, or had and named.
@@ -1220,7 +1282,7 @@ impl TurnAccess {
                 Ok(Resource::folder(path, *access))
             }
             ResourceItem::Tool { name } => {
-                if name == call.tool.name() || self.state.tool_names().contains(name) {
+                if call.grant().is_ok_and(|key| key == name) || self.installed_grant(name) {
                     Ok(named.clone())
                 } else {
                     Err(RefusedBecause::NotFound)
@@ -1341,7 +1403,7 @@ impl TurnAccess {
         // A question whether the call may have its tool stands for the call,
         // so it says what else the call would ask for.
         let admission = call.ctx.call_admission().filter(|_| {
-            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == call.tool.name())
+            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if call.grant().is_ok_and(|key| key == tool))
         });
         let also_opens = admission
             .map(|admission| admission.to_tell())
@@ -1652,15 +1714,15 @@ impl TurnAccess {
     /// What the turn's calls of tools are checked against, before a remembered
     /// answer or how freely the agent runs is counted.
     fn tool_rules(&self) -> swage_tool::permission::PermissionConfig {
-        super::expanded_permissions(
-            &self.config.runtime.tools.permissions,
+        super::turn_permissions(
+            &self.config,
             &self.state.active_config().runtime.tools.permissions,
             &self.state.tool_names(),
         )
     }
 
     fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
-        use swage_tool::permission::{denies_name, permits, withholds};
+        use swage_tool::permission::permits;
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1706,12 +1768,16 @@ impl TurnAccess {
         let asks = self.asks();
         let rules = self.tool_rules();
         // One the person asked to be asked about waits, granted or not.
-        let (reviewed, granted_tools): (Vec<_>, Vec<_>) = self
-            .state
-            .tool_names()
-            .into_iter()
+        let installed = self.state.tool_names();
+        let keys: std::collections::BTreeSet<_> = installed
+            .iter()
+            .flat_map(|tool| operation::of_tool(tool))
+            .collect();
+        let (reviewed, granted_tools): (Vec<_>, Vec<_>) = keys
+            .iter()
+            .copied()
             .filter(|name| permits(&rules.allow, &rules.deny, name, |_, _| false))
-            .map(|name| tool_named(&name))
+            .map(tool_named)
             .partition(|tool| asks.contains(tool));
         let listed_sites = self
             .config
@@ -1768,35 +1834,18 @@ impl TurnAccess {
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
             .collect();
-        // A denied bundle refuses each tool in it.
-        let refused_by = |rules: &swage_config::ToolPermissionConfig| {
-            rules
-                .deny
-                .iter()
-                .chain(
-                    rules
-                        .deny
-                        .iter()
-                        .filter_map(|entry| rules.bundles.get(entry))
-                        .flatten(),
-                )
-                .map(|name| tool_named(name))
-                .collect::<Vec<_>>()
-        };
-        let mut refused = refused_by(&self.config.runtime.tools.permissions);
-        refused.extend(refused_by(
-            &self.state.active_config().runtime.tools.permissions,
-        ));
-        // One that no denial names is withheld with a tool whose work it does.
+        // Dispatch has already combined both scopes and escaped literal
+        // bundle members. Keep those same rules when handing work on.
+        let mut refused: Vec<_> = rules.deny.iter().map(|name| tool_named(name)).collect();
+        // An operation that requires an explicit grant cannot be
+        // obtained later through a wildcard.
         refused.extend(
-            self.state
-                .tool_names()
-                .iter()
+            keys.into_iter()
                 .filter(|name| {
-                    withholds(&rules.allow, &rules.deny, name, |_, _| false)
-                        && !denies_name(&rules.deny, name, |_, _| false)
+                    operation::named_only(name)
+                        && !permits(&rules.allow, &rules.deny, name, |_, _| false)
                 })
-                .map(|name| tool_named(name)),
+                .map(tool_named),
         );
         let confined = super::session_policy(&self.config).requests_sandbox();
         RunAccess {
@@ -2135,14 +2184,13 @@ fn prompt(
         ResourceItem::Folder { path, access } => {
             let question =
                 crate::tool::workspace::location_question_in(state, Path::new(path), *access);
-            let until = if reply_action {
+            let scope = if reply_action {
                 "for this action"
             } else {
-                "until the agent finishes this turn"
+                "for one turn. If the agent has stopped waiting, that’s the turn your answer starts"
             };
             format!(
-                "{question}\n\nAllow once opens this location {until}, \
-                 even if this command never runs."
+                "{question}\n\nAllow once opens this location {scope}. The agent can use it even if this command never runs."
             )
         }
         ResourceItem::Login { name, .. } => format!(

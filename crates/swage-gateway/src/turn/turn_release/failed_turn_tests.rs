@@ -1119,18 +1119,21 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     );
 }
 
-/// A tool that runs and fails every time, as a test command does while the
-/// work it checks is still wrong.
-struct AlwaysFailingTool;
+/// The same test command can pass after a repair and fail again on later work.
+#[derive(Default)]
+struct Check {
+    attempts: std::sync::atomic::AtomicUsize,
+    passes: &'static [usize],
+}
 
 #[async_trait]
-impl Tool for AlwaysFailingTool {
+impl Tool for Check {
     fn name(&self) -> &str {
         "failing_check"
     }
 
     fn description(&self) -> &str {
-        "Runs a check that fails."
+        "Runs a check."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1142,6 +1145,13 @@ impl Tool for AlwaysFailingTool {
         _params: serde_json::Value,
         _ctx: &dyn swage_tool::context::ToolContext,
     ) -> Result<serde_json::Value, swage_core::ToolError> {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if self.passes.contains(&attempt) {
+            return Ok(serde_json::json!({"passed":true}));
+        }
         Err(swage_core::ToolError::ExecutionFailed {
             name: self.name().into(),
             message: "the check failed".into(),
@@ -1318,12 +1328,41 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
 }
 
 #[tokio::test]
+async fn a_passing_check_gives_an_unattended_agent_fresh_attempts() {
+    let outcome = repeat_the_same_call(
+        "failing_check",
+        TurnAttendance::Unattended,
+        3,
+        vec![Arc::new(Check {
+            passes: &[3],
+            ..Default::default()
+        })],
+    )
+    .await;
+    assert_eq!(outcome.state, TurnState::Completed);
+    assert_eq!(outcome.provider_rounds, 5);
+}
+
+#[tokio::test]
+async fn alternating_broken_commands_still_ends_an_unattended_turn() {
+    let outcome = repeat_a_call(
+        "failing_check",
+        TurnAttendance::Unattended,
+        2,
+        vec![Arc::new(Check::default())],
+        |n| serde_json::json!({"same": if n % 2 == 0 { "first" } else { "second" }}),
+    )
+    .await;
+    assert_ended_at_bound(&outcome, 3, "failed twice");
+}
+
+#[tokio::test]
 async fn an_unattended_turn_ends_when_a_call_that_ran_keeps_failing() {
     let outcome = repeat_the_same_call(
         "failing_check",
         TurnAttendance::Unattended,
         2,
-        vec![Arc::new(AlwaysFailingTool)],
+        vec![Arc::new(Check::default())],
     )
     .await;
     assert_ended_at_bound(
@@ -1390,7 +1429,7 @@ async fn an_attended_turn_goes_on_when_a_call_that_ran_keeps_failing() {
         "failing_check",
         TurnAttendance::Attended,
         2,
-        vec![Arc::new(AlwaysFailingTool)],
+        vec![Arc::new(Check::default())],
     )
     .await;
     assert_eq!(outcome.state, TurnState::Completed);

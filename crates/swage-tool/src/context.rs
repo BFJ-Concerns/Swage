@@ -287,6 +287,13 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// How many images of its tools' results the model that made the call is
+    /// sent, the newest first. Absent where the context was not built for a
+    /// model's call.
+    fn result_images_carried(&self) -> Option<usize> {
+        None
+    }
+
     /// The LLM's call_id for the current tool invocation.
     ///
     /// Available when the tool is dispatched as part of an LLM tool-use round.
@@ -481,6 +488,7 @@ fn normalise_lexically(path: &Path) -> PathBuf {
 /// Snapshot an opaque context into the serialisable wire representation.
 pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext {
     SerializableToolContext {
+        file_reader: None,
         agent_id: ctx.agent_id().to_owned(),
         session_id: ctx.session_id().to_owned(),
         working_directory: ctx.working_directory().to_owned(),
@@ -494,6 +502,7 @@ pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext 
         call_id: ctx.call_id().map(ToOwned::to_owned),
         tool_call_record_id: ctx.tool_call_record_id(),
         turn_id: ctx.turn_id(),
+        result_images_carried: ctx.result_images_carried(),
     }
 }
 
@@ -538,6 +547,10 @@ impl ToolContext for SerializableToolContext {
 
     fn turn_id(&self) -> Option<uuid::Uuid> {
         self.turn_id
+    }
+
+    fn result_images_carried(&self) -> Option<usize> {
+        self.result_images_carried
     }
 }
 

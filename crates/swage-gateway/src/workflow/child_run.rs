@@ -47,6 +47,21 @@ pub(super) async fn complete_workflow_call_entry(
         .find_child_workflow_run(parent_run_id, parent_seq)
         .await
         .map_err(|error| error.to_string())?;
+    let generation = state
+        .active_workflow_runs
+        .lock()
+        .await
+        .get(&parent_run_id)
+        .cloned();
+    let halted = || {
+        cancellation.is_cancelled()
+            || generation
+                .as_ref()
+                .is_some_and(ActiveWorkflowRun::dispatch_closed)
+    };
+    if halted() {
+        return Err("WorkflowCancelledError: parent run halted".into());
+    }
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
@@ -129,6 +144,17 @@ pub(super) async fn complete_workflow_call_entry(
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
+            #[cfg(test)]
+            super::staged_pauses::workflow_pause_test_hook::pause(
+                super::staged_pauses::PAUSE_BEFORE_CHILD_CREATION,
+                parent_run_id,
+            )
+            .await;
+            // Resolving the script and its permissions can outlast the
+            // parent. Its intent can be retried on a gateway restart.
+            if halted() {
+                return Err("WorkflowCancelledError: parent run halted".into());
+            }
             let record = state
                 .storage
                 .record_workflow_run(
@@ -201,15 +227,8 @@ pub(super) async fn complete_workflow_call_entry(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "child workflow run disappeared".to_string())?;
-        // A parked child, or one interrupted and owed a resume, has not
-        // ended: the parent waits for it as for a running one. An interrupted
-        // child with an account of its ending can never resume.
-        let goes_on = match record.state.as_str() {
-            "running" | "parked" => true,
-            "interrupted" => record.terminal_account.is_none(),
-            _ => false,
-        };
-        if !goes_on {
+        // A child waiting for a wake can have lost its script too.
+        if crate::tool::workflow_run_status::never_goes_on(&record) {
             break record;
         }
         tokio::select! {
@@ -298,9 +317,9 @@ pub(super) fn parent_stop(requested_at: chrono::DateTime<chrono::Utc>) -> Workfl
     }
 }
 
-/// Stop the children of a run that was stopped with no engine of its own to
-/// stop them: the wake pass may have taken one up before its parent. Boxed,
-/// since stopping a child comes back here for the child's own.
+/// Each pass has one attempt per child. A parked child that cannot
+/// be written must not delay a different run's wake. The next pass finds
+/// parked and interrupted runs by state, and working ones by generation.
 pub(super) fn stop_children(
     state: &AppState,
     run_id: Uuid,
@@ -309,14 +328,41 @@ pub(super) fn stop_children(
         match unfinished_children(state, run_id).await {
             Ok(children) => {
                 for child_id in children {
-                    stop_child_of_stopped_parent(state, child_id).await;
+                    try_stop_child(state, child_id, &parent_stop(chrono::Utc::now())).await;
                 }
             }
             Err(error) => {
-                tracing::warn!(%run_id, %error, "could not read a stopped run's children; the wake pass ends those with no engine");
+                tracing::warn!(%run_id, %error, "could not read a stopped run's children; the wake pass will try again");
             }
         }
     })
+}
+
+pub(super) async fn stop_orphaned_generations(state: &AppState) {
+    let ids: Vec<_> = state
+        .active_workflow_runs
+        .lock()
+        .await
+        .keys()
+        .copied()
+        .collect();
+    for id in ids {
+        let child = match state.storage.get_workflow_run(id).await {
+            Ok(Some(child)) if child.state == "running" && child.parent_run_id.is_some() => child,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%id, %error, "could not check a running workflow's parent");
+                continue;
+            }
+        };
+        match stop_of_its_parent(state, &child).await {
+            Ok(Some(stop)) => {
+                try_stop_child(state, id, &stop).await;
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%id, %error, "could not check whether a parent stopped"),
+        }
+    }
 }
 
 async fn unfinished_children(
@@ -330,7 +376,7 @@ async fn unfinished_children(
                 .storage
                 .find_child_workflow_run(run_id, call.seq)
                 .await?
-            && !crate::tool::workflow_run_status::is_terminal_run_state(&child.state)
+            && !crate::tool::workflow_run_status::never_goes_on(&child)
         {
             children.push(child.id);
         }
@@ -407,6 +453,26 @@ pub(super) fn missing_composed_workflow(name: &str) -> String {
     format!("WorkflowReferenceError: workflow script {name:?} was not found")
 }
 
+async fn try_stop_child(
+    state: &AppState,
+    child_id: Uuid,
+    request: &WorkflowRunCancellation,
+) -> bool {
+    let error =
+        match super::cancellation::cancel_workflow_run(state, child_id, request.clone()).await {
+            Ok(_) => return true,
+            Err(error) => error,
+        };
+    tracing::warn!(%child_id, error = error.message(), "could not write the Stop of a child run");
+    if let Some(generation) = state.active_workflow_runs.lock().await.get(&child_id) {
+        if !generation.is_stopped() {
+            generation.request_stop(request.clone(), false);
+        }
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -427,17 +493,7 @@ async fn stop_child_of_stopped_parent(state: &AppState, child_id: Uuid) {
     let request = parent_stop(chrono::Utc::now());
     let mut pause = CHILD_STOP_RETRY_FIRST;
     loop {
-        let error = match super::cancellation::cancel_workflow_run(state, child_id, request.clone())
-            .await
-        {
-            Ok(_) => return,
-            Err(error) => error,
-        };
-        tracing::warn!(%child_id, error = error.message(), "could not stop a cancelled parent's child run; trying again");
-        if let Some(generation) = state.active_workflow_runs.lock().await.get(&child_id) {
-            if !generation.is_stopped() {
-                generation.request_stop(request.clone(), false);
-            }
+        if try_stop_child(state, child_id, &request).await {
             return;
         }
         tokio::select! {

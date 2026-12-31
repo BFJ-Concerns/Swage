@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use swage_agent::AgentEvent;
 use swage_core::secret_masking::StreamMasking;
+use swage_protocol::client::question::QuestionOwner;
 use swage_protocol::client::websocket::ServerEvent;
 use swage_storage::Storage;
 use tokio::sync::mpsc;
@@ -27,6 +28,8 @@ pub(crate) struct LiveTurn {
     reply: StreamMasking,
     reasoning: StreamMasking,
     previews: HashMap<u32, StreamMasking>,
+    /// Only complete proposals can be matched to execution events.
+    prepared: HashMap<String, u32>,
     preview_bytes_left: usize,
 }
 
@@ -45,6 +48,7 @@ impl LiveTurn {
             reply: StreamMasking::default(),
             reasoning: StreamMasking::default(),
             previews: HashMap::new(),
+            prepared: HashMap::new(),
             preview_bytes_left: DEFAULT_MAX_REPLAY_TOOL_BYTES,
         }
     }
@@ -52,7 +56,7 @@ impl LiveTurn {
     /// Show what `event` says of `turn_id`'s work, or hand it back where it
     /// is something to record or settle rather than to show.
     pub(crate) fn show(&mut self, turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
-        self.end_discarded_previews(&event);
+        self.end_previews(&event);
         if matches!(
             event,
             AgentEvent::ProviderRoundSettled { .. }
@@ -70,6 +74,12 @@ impl LiveTurn {
                 arguments,
             } => {
                 self.show_preparation(index, name, &arguments);
+                return None;
+            }
+            AgentEvent::ToolPrepared { index, call_id } => {
+                if self.previews.contains_key(&index) {
+                    self.prepared.insert(call_id, index);
+                }
                 return None;
             }
             AgentEvent::Reasoning { content } => {
@@ -195,25 +205,33 @@ impl LiveTurn {
                 offered,
                 tool_name,
                 tool_arguments,
-                hook_name: _, // hook identity is internal — the approval UI doesn't need it
+                hook_name,
                 prompt,
                 context,
                 timeout_at,
                 timeout_policy,
-            } => ServerEvent::ApprovalRequired {
-                approval_id,
-                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-                agent_id,
-                subject,
-                alternatives,
-                offered,
-                tool_name,
-                tool_arguments,
-                prompt,
-                context,
-                timeout_at,
-                timeout_policy: timeout_policy.to_string(),
-            },
+            } => {
+                let owner = QuestionOwner::Turn(turn_id);
+                ServerEvent::ApprovalRequired {
+                    approval_id,
+                    owner,
+                    once_duration: subject.once_duration(
+                        Some(owner),
+                        Some(turn_id),
+                        hook_name.as_deref(),
+                    ),
+                    agent_id,
+                    subject,
+                    alternatives,
+                    offered,
+                    tool_name,
+                    tool_arguments,
+                    prompt,
+                    context,
+                    timeout_at,
+                    timeout_policy: timeout_policy.to_string(),
+                }
+            }
             AgentEvent::ApprovalConfirmed {
                 approval_id,
                 decision,
@@ -250,8 +268,18 @@ impl LiveTurn {
         }
     }
 
-    /// A discarded attempt must never leave a call showing as in progress.
-    fn end_discarded_previews(&mut self, event: &AgentEvent) {
+    /// Finish one preview before showing its execution. A gate can end
+    /// a call without a start. Discard everything on an attempt boundary.
+    fn end_previews(&mut self, event: &AgentEvent) {
+        if let AgentEvent::ToolStart { call_id, .. } | AgentEvent::ToolEnd { call_id, .. } = event {
+            if let Some(index) = self.prepared.remove(call_id) {
+                self.previews.remove(&index);
+                let _ = self
+                    .events
+                    .send(ServerEvent::ToolPreparationEnded { index: Some(index) });
+            }
+            return;
+        }
         let discards = match event {
             AgentEvent::ProviderRoundSettled { .. } | AgentEvent::ProviderRetryStarted { .. } => {
                 true
@@ -259,10 +287,15 @@ impl LiveTurn {
             AgentEvent::ProviderAttempt { record, .. } => record.ended_at_ms.is_some(),
             _ => false,
         };
-        if discards && !self.previews.is_empty() {
-            let _ = self.events.send(ServerEvent::ToolPreparationEnded);
-            self.previews.clear();
+        if discards {
             self.preview_bytes_left = DEFAULT_MAX_REPLAY_TOOL_BYTES;
+            self.prepared.clear();
+            if !self.previews.is_empty() {
+                self.previews.clear();
+                let _ = self
+                    .events
+                    .send(ServerEvent::ToolPreparationEnded { index: None });
+            }
         }
     }
 

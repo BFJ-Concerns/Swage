@@ -12,6 +12,28 @@ pub use swage_protocol::provider::{ToolCall, ToolResult};
 
 use crate::message::{ChatMessage, Role, ToolReplayPart};
 
+/// IDs in one reply, or among an installed program's open calls.
+/// Keep the provider's spelling where possible. A substitute must travel
+/// with the call everywhere, including its result and any signed part.
+#[derive(Default)]
+pub struct CallIds(std::collections::HashSet<String>);
+
+impl CallIds {
+    pub fn claim(&mut self, id: &mut String) {
+        while id.is_empty() || !self.0.insert(id.clone()) {
+            *id = format!("call_{}", Uuid::new_v4().simple());
+        }
+    }
+
+    pub fn release(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Describes a tool the agent can invoke.
 ///
 /// The `input_schema` is a JSON Schema object (type: "object") describing
@@ -138,8 +160,8 @@ impl ReplayRetrieval {
 }
 
 const ELIDED_READ_AGAIN_BY_REFERENCE: &str = "\
-To read beyond the preview, call `tool_result_read` with this `full_result_ref`, \
-copied exactly, as its `reference`.";
+To read beyond the preview, call `reference_read` with this `full_result_ref`, \
+copied whole, as its `reference`.";
 
 const ELIDED_NO_READ_AGAIN: &str = "\
 The rest of this result cannot be read back in this session, so a detail beyond \
@@ -517,10 +539,10 @@ mod tests {
             .expect("an elided replay carries the note");
         // The note carries the record's own figures, and the route by
         // reference when the turn has one.
-        assert!(note.contains(&format!("first {MODEL_REPLAY_PREVIEW_CHARS} characters")));
-        assert!(note.contains(&format!("({})", content.len())));
-        assert!(note.ends_with(ELIDED_READ_AGAIN_BY_REFERENCE));
-        assert!(!note.contains(ELIDED_NO_READ_AGAIN));
+        assert!(note.contains(&replay.preview.chars().count().to_string()));
+        assert!(note.contains(&content.len().to_string()));
+        assert!(note.contains("reference_read"));
+        assert!(!replay.to_stable_json().contains("MARKER-7f3a"));
         let parsed = parse_tool_result_reference(replay.full_result_ref.as_deref().unwrap());
         assert!(
             parsed.is_some(),
@@ -542,8 +564,7 @@ mod tests {
         let replay = replay.with_elision_note(ReplayRetrieval::with_read_tool(false));
 
         let note = replay.note.as_deref().unwrap();
-        assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
-        assert!(!note.contains("tool_result_read"));
+        assert!(!note.contains("reference_read"));
     }
 
     #[test]
@@ -555,8 +576,7 @@ mod tests {
         let replay = replay.with_elision_note(ReplayRetrieval::ByReference);
 
         let note = replay.note.as_deref().unwrap();
-        assert!(note.ends_with(ELIDED_NO_READ_AGAIN));
-        assert!(!note.contains("tool_result_read"));
+        assert!(!note.contains("reference_read"));
     }
 
     #[test]

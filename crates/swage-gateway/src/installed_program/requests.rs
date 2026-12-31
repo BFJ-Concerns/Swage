@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
 use swage_core::{ToolCall, ToolError};
@@ -179,12 +180,41 @@ pub(super) struct TakenUp {
     pub(super) any: AtomicBool,
     /// How many were calls of the session's tools.
     pub(super) calls: AtomicU32,
+    /// Tool results that were delivered back to the running program during
+    /// this round, recorded on the attempt so the audit trail and board
+    /// delivery evidence see what reached the program's model.
+    pub(super) tool_results: std::sync::Mutex<Vec<Value>>,
 }
 
-/// Serve the turn's requests one at a time in the order they were made,
-/// until `closing`. One being served by then is seen to its end where the
-/// program still waits on it, and stopped where it does not; any left after
-/// it was asked by a program that has gone. An error ends the turn.
+impl TakenUp {
+    /// Hand a finished call back, and keep what was handed once the program
+    /// has it. One that stopped waiting was given nothing.
+    fn deliver(
+        &self,
+        call_id: String,
+        tool: String,
+        answer: oneshot::Sender<HostedToolResult>,
+        result: HostedToolResult,
+    ) {
+        let delivered = (!result.is_error).then(|| {
+            let output = serde_json::from_str::<Value>(&result.content)
+                .unwrap_or_else(|_| Value::String(result.content.clone()));
+            json!({"call_id": call_id, "tool": tool, "output": output})
+        });
+        if answer.send(result).is_ok()
+            && let Some(entry) = delivered
+        {
+            self.tool_results
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(entry);
+        }
+    }
+}
+
+/// Keep taking requests while calls run. HostedTurn orders calls by
+/// effect. A request for leave to act is a barrier, including the parts
+/// of its review outside HostedTurn. See every accepted call to its end.
 pub(super) async fn serve(
     state: &AppState,
     turn: &HostedTurn,
@@ -194,35 +224,95 @@ pub(super) async fn serve(
     closing: &CancellationToken,
     asked: &mut mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
+    struct FinishedCall {
+        call_id: String,
+        tool: String,
+        answer: oneshot::Sender<HostedToolResult>,
+        result: Result<HostedToolResult, AgentError>,
+    }
+    let mut running = FuturesOrdered::new();
+    let mut waiting = None;
+    let mut closed = false;
+    let mut failure = None;
     loop {
-        let next = tokio::select! {
-            biased;
-            () = closing.cancelled() => None,
-            next = asked.recv() => next,
+        // Poll calls together and deliver their replies in request order.
+        // On a fatal error, stop siblings immediately, including an earlier
+        // call whose answer would otherwise hold the error back.
+        let next = if running.is_empty() && waiting.is_some() {
+            waiting.take()
+        } else if closed && running.is_empty() {
+            return failure.map_or(Ok(()), Err);
+        } else {
+            tokio::select! {
+                biased;
+                Some(FinishedCall { call_id, tool, answer, result }) = running.next(), if !running.is_empty() => {
+                    match result {
+                        Ok(result) => {
+                            if result.executed {
+                                taken_up.calls.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !turn.is_stopped() {
+                                taken_up.deliver(call_id, tool, answer, result);
+                            }
+                        }
+                        Err(error) => {
+                            if failure.is_none() || matches!(failure, Some(AgentError::Cancelled)) {
+                                failure = Some(error);
+                            }
+                            closed = true;
+                            waiting = None;
+                        }
+                    }
+                    continue;
+                }
+                () = closing.cancelled(), if !closed => None,
+                () = turn.closing(), if !closed => None,
+                next = asked.recv(), if !closed && waiting.is_none() => next,
+            }
         };
         let Some(next) = next else {
-            return Ok(());
+            closed = true;
+            waiting = None;
+            continue;
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
             Asked::Call { call, mut answer } => {
-                taken_up.calls.fetch_add(1, Ordering::Relaxed);
-                let result = turn.call_tool(&call, round, answer.closed()).await?;
-                let _ = answer.send(result);
+                running.push_back(Box::pin(async move {
+                    let result = turn.call_tool(&call, round, answer.closed()).await;
+                    if result.is_err() {
+                        turn.stop();
+                    }
+                    FinishedCall {
+                        call_id: call.call_id,
+                        tool: call.name,
+                        answer,
+                        result,
+                    }
+                }));
             }
+            action @ Asked::Action { .. } if !running.is_empty() => waiting = Some(action),
             Asked::Action { action, mut answer } => {
                 let gone = CancellationToken::new();
                 let mut judging = std::pin::pin!(judge(state, turn, reach, action, &gone));
                 let judged = tokio::select! {
                     biased;
-                    judged = &mut judging => judged?,
+                    judged = &mut judging => judged,
                     () = answer.closed() => {
                         gone.cancel();
                         // Seen to its end, so its record says how it went.
-                        judging.await?
+                        judging.await
                     }
                 };
-                let _ = answer.send(judged);
+                match judged {
+                    Ok(judged) => {
+                        let _ = answer.send(judged);
+                    }
+                    Err(error) => {
+                        turn.stop();
+                        return Err(error);
+                    }
+                }
             }
         }
     }
@@ -339,7 +429,7 @@ async fn judge_as_the_session_s(
     if let [ActionKind::More { shown, named }] = parts {
         let shown = shown.clone();
         let action = ProgramAction::new(turn, reach, COMMAND_TOOL, id, shown, gone, &admission);
-        return have_more(action, named.as_ref()).await;
+        return Box::pin(have_more(action, named.as_ref())).await;
     }
     let Some(proposed) = parts
         .iter()

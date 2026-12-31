@@ -1,4 +1,4 @@
-//! Stop at each provider wait during context preparation.
+//! Stop during diagnosis, runtime compaction and background comparisons.
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
@@ -10,7 +10,8 @@ use tokio::{sync::mpsc, time::timeout};
 
 use super::degradation_tests::seed_three_failed_reads;
 use super::test_support::{
-    SummarisingCapturingProvider, only_snapshot_records, run_continue_turn, seed_history,
+    SUCCESSOR_SUMMARY, SummarisingCapturingProvider, only_snapshot_records, run_continue_turn,
+    seed_history,
 };
 use crate::test_support::{MockStorage, make_state_with_provider_and_root};
 
@@ -32,23 +33,102 @@ async fn stop_drops_pending_diagnosis_requests_without_starting_fallback() {
 }
 
 #[tokio::test]
-async fn stop_drops_token_counts_in_succession_and_runtime_compaction() {
-    // The provider says the prompt fits. Answer the gateway count
-    // to reach the agent's independent count before the first round.
-    for answered in [0, 1] {
-        stop_during_preparation(Preparation::TokenCount, answered).await;
-    }
+async fn stop_drops_the_runtime_token_count() {
+    stop_during_preparation(Preparation::TokenCount, 0).await;
 }
 
 #[tokio::test]
-async fn stop_drops_a_shadow_summary_and_a_runtime_summary_without_a_graph_step() {
-    stop_during_preparation(Preparation::Shadow, 1).await;
+async fn stop_drops_a_runtime_summary_without_a_graph_step() {
     stop_during_preparation(Preparation::RuntimeSummary, 0).await;
+}
+
+#[tokio::test]
+async fn the_turn_can_finish_or_stop_while_a_shadow_is_still_writing() {
+    for stop in [false, true] {
+        let storage = Arc::new(MockStorage::new());
+        let (requests, mut pending) = mpsc::unbounded_channel();
+        let provider = Arc::new(SummarisingCapturingProvider {
+            hold: Some(requests),
+            hold_stream: stop,
+            ..Default::default()
+        });
+        let (state, session_id) =
+            make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+        configure_summaries(&state, Preparation::Shadow).await;
+        seed_history(&storage, session_id, 32).await;
+        let running = state.clone();
+        let turn = tokio::spawn(async move { run_continue_turn(&running, session_id).await });
+        let live = timeout(Duration::from_secs(10), pending.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        live.send(()).await.unwrap();
+        let shadow = timeout(Duration::from_secs(10), pending.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while provider.streamed.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reply starts while the trial is pending");
+        if stop {
+            crate::turn::cancel_turn(&state, session_id).await.unwrap();
+            timeout(Duration::from_secs(5), shadow.closed())
+                .await
+                .expect("Stop drops the trial");
+        }
+        timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("the reply does not wait for the trial")
+            .unwrap();
+        if !stop {
+            shadow.send(()).await.unwrap();
+        }
+        let comparison = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(event) = storage
+                    .db
+                    .lock()
+                    .await
+                    .audit_events
+                    .iter()
+                    .find(|event| event.event_kind == "turn_graph_shadow")
+                    .cloned()
+                {
+                    break event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the comparison is recorded");
+        assert_eq!(comparison.session_id, Some(session_id));
+        assert_eq!(comparison.entity_id, "trial");
+        assert_eq!(comparison.metadata["live_summary"], SUCCESSOR_SUMMARY);
+        if stop {
+            assert!(comparison.metadata["shadow_failure"].is_string());
+        } else {
+            assert_eq!(comparison.metadata["shadow_summary"], SUCCESSOR_SUMMARY);
+        }
+        let db = storage.db.lock().await;
+        let records = only_snapshot_records(&db);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["calls"].as_array().unwrap().len(), 1);
+        let asked = provider.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&asked[0]).unwrap(),
+            serde_json::to_value(&asked[1]).unwrap()
+        );
+    }
 }
 
 async fn configure_summaries(state: &crate::state::AppState, preparation: Preparation) {
     let mut config = state.active_config();
-    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Messages(4));
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Messages(16));
     let mut graph = TurnGraph::shipped();
     for step in &mut graph.steps {
         step.filler = StepFiller::Builtin;
@@ -89,18 +169,16 @@ async fn stop_during_preparation(preparation: Preparation, answered: usize) {
     let (requests, mut pending) = mpsc::unbounded_channel();
     let provider = Arc::new(SummarisingCapturingProvider {
         hold: Some(requests),
+        hold_counts: preparation == Preparation::TokenCount,
         ..Default::default()
     });
     let (state, session_id) =
         make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
-    let thread_id = seed_history(&storage, session_id, 8).await;
+    let thread_id = seed_history(&storage, session_id, 32).await;
     if preparation == Preparation::Diagnosis {
         seed_three_failed_reads(&storage, thread_id).await;
     }
-    if matches!(
-        preparation,
-        Preparation::Shadow | Preparation::RuntimeSummary
-    ) {
+    if preparation == Preparation::RuntimeSummary {
         configure_summaries(&state, preparation).await;
     } else {
         let mut config = state.active_config();
@@ -184,7 +262,7 @@ async fn stop_during_preparation(preparation: Preparation, answered: usize) {
             .iter()
             .any(|round| round.turn_id == turn_id)
     );
-    if matches!(preparation, Preparation::Diagnosis | Preparation::Shadow) {
+    if preparation == Preparation::Diagnosis {
         let records = only_snapshot_records(&db);
         assert_eq!(records.len(), 1);
         assert!(

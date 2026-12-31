@@ -163,9 +163,9 @@ pub async fn cancel_run(
         actor,
         requested_at: chrono::Utc::now(),
     };
-    cancel_workflow_run(&state, id, cancellation)
-        .await
-        .map(Json)
+    let mut run = cancel_workflow_run(&state, id, cancellation).await?;
+    super::run_projection::for_run_reader(&state, &caller, std::slice::from_mut(&mut run)).await;
+    Ok(Json(run))
 }
 
 /// How many times a Stop reads a run again that is recorded as running with
@@ -208,38 +208,29 @@ async fn cancel_detached(
             .await
             .map_err(internal)?
             .ok_or_else(|| ApiError::not_found("workflow run", id))?;
-        if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+        if crate::tool::workflow_run_status::never_goes_on(&run) {
             return run_wire(run);
         }
-        let dispatched_from = super::dispatching_session(state, &run)
-            .await
-            .map_err(internal)?;
-        let expected_state = match run.state.as_str() {
-            "parked" => Some("parked"),
-            "interrupted" => Some("interrupted"),
-            _ => None,
-        };
-        match expected_state {
-            Some(expected_state) => {
+        match run.state.as_str() {
+            "parked" | "interrupted" => {
                 #[cfg(test)]
                 workflow_test_hook::pause_once(id).await;
                 #[cfg(test)]
                 workflow_pause_test_hook::pause(PAUSE_BEFORE_CANCELLATION_CLAIM, id).await;
-                match cancel_without_engine(state, &run, expected_state, &cancellation, true)
+                // A Stop competes for the same record as a wake. Both
+                // honour any ending already reached, including the first
+                // Stop, before deciding what to write.
+                let ending = super::resumption::owed_ending(state, &run)
                     .await?
-                {
-                    Some(cancelled) => return Ok(cancelled),
-                    // The run was woken or resumed first. This Stop was not
-                    // accepted, and says so; the resumed run is not stopped
-                    // behind its caller's back.
-                    None => {
-                        return Err(ApiError::conflict(format!(
-                            "workflow run {id} is no longer {expected_state}; not cancelling"
-                        )));
-                    }
-                }
+                    .unwrap_or_else(|| {
+                        super::resumption::OwedEnding::Cancellation(cancellation, true)
+                    });
+                return super::resumption::end_owed_ending(state, &run, ending).await;
             }
-            None => {
+            _ => {
+                let dispatched_from = super::dispatching_session(state, &run)
+                    .await
+                    .map_err(internal)?;
                 let active = state.active_workflow_runs.lock().await;
                 if let Some(generation) = active.get(&id) {
                     // A generation already stopping takes no second request.
@@ -257,6 +248,7 @@ async fn cancel_detached(
                         let asked_by = asking_conversation(&cancellation);
                         generation.request_stop(cancellation, true);
                         drop(active);
+                        super::child_run::stop_children(state, id).await;
                         crate::resumption::stop_what_follows(state, id, asked_by).await;
                     }
                     #[cfg(test)]
@@ -320,7 +312,6 @@ pub(super) async fn cancel_without_engine(
         workflow_pause_test_hook::pause(PAUSE_AFTER_PARKED_CANCELLATION, run.id).await;
     }
     if let Some(ended) = &ended {
-        super::child_run::stop_children(state, ended.id).await;
         announce_ending(state, ended.id).await;
         crate::resumption::stop_what_follows(state, ended.id, asking_conversation(cancellation))
             .await;

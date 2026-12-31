@@ -659,10 +659,8 @@ mod tests {
         let tool = crate::tool::workflow_save::WorkflowSaveTool;
 
         let mut reg = swage_tool::registry::ToolRegistry::new();
-        reg.register(std::sync::Arc::new(
-            crate::tool::workflow_save::WorkflowSaveTool,
-        ))
-        .unwrap();
+        reg.register_builtin(std::sync::Arc::new(crate::tool::workflows::SCRIPTS))
+            .unwrap();
         let dispatcher = crate::tool::ToolDispatcher::new(
             std::sync::Arc::new(reg),
             swage_tool::permission::PermissionConfig {
@@ -694,14 +692,19 @@ mod tests {
         let admission_a = Admission::default();
         let ctx_a = ctx.clone().with_call_admission(admission_a.clone());
         let paused_a = dispatcher
-            .dispatch("workflow_save", save_a.clone(), &ctx_a, &gateway.agent_id)
+            .dispatch(
+                "workflow_scripts",
+                save_a.clone(),
+                &ctx_a,
+                &gateway.agent_id,
+            )
             .await
             .unwrap_err();
         let swage_core::ToolError::RequiresApproval { call: call_a } = paused_a else {
             panic!("expected RequiresApproval");
         };
         let prompt_a = dispatcher
-            .approval_prompt("workflow_save", None, &save_a, &ctx_a)
+            .approval_prompt("workflow_scripts", None, &save_a, &ctx_a)
             .await;
         assert!(prompt_a.contains("actual-flow"), "{prompt_a}");
         assert!(prompt_a.contains("script-one"), "{prompt_a}");
@@ -709,15 +712,15 @@ mod tests {
         let admission_b = Admission::default();
         let ctx_b = ctx.clone().with_call_admission(admission_b.clone());
         let paused_b = dispatcher
-            .dispatch("workflow_save", save_b, &ctx_b, &gateway.agent_id)
+            .dispatch("workflow_scripts", save_b, &ctx_b, &gateway.agent_id)
             .await
             .unwrap_err();
         let swage_core::ToolError::RequiresApproval { call: call_b } = paused_b else {
             panic!("expected RequiresApproval");
         };
         assert!(matches!(
-            call_a.subject,
-            QuestionSubject::ToolVersion { .. }
+            &call_a.subject,
+            QuestionSubject::ToolVersion { tool, .. } if tool == "workflow_save"
         ));
         assert!(
             !call_a.subject.covers(&call_b.subject),
@@ -736,8 +739,8 @@ mod tests {
         .await
         .unwrap();
 
-        let err = tool
-            .execute(save_a, &ctx_a)
+        let err = dispatcher
+            .dispatch_approved(&call_a.name, call_a.arguments, &ctx_a, &gateway.agent_id)
             .await
             .expect_err("concurrent save must invalidate earlier version review");
         assert!(err.to_string().contains("changed while waiting"), "{err}");
@@ -2118,6 +2121,7 @@ mod tests {
                 session_id: None,
                 turn_id: None,
                 targets: vec![chat_target, webhook_target],
+                withdrawn: Vec::new(),
                 content: "digest body".into(),
                 is_output: true,
             })
@@ -2419,6 +2423,257 @@ mod tests {
         .await
         .unwrap();
         let _ = firing_b.begun(&gateway.state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_again_and_stop_script_show_the_actual_run_after_the_schedule_is_edited() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::channel_gateway::{DeliveryTarget, ExternalChannelIntegration};
+        use crate::tool::schedule::ScheduleTool;
+        use swage_protocol::client::schedule::{
+            CreateScheduleRequest, ScheduleRunState, ScheduleRunTrigger, ScheduleScript,
+            ScheduleScriptUpdate, ScheduleSpec, ScriptFollowUp, SessionPolicy,
+            UpdateScheduleRequest,
+        };
+        use swage_storage::{
+            DeliveryStore, NewScheduleDeliveries, NewScheduleRun, ScheduleCreator,
+            ScheduleRunUpdate, ScheduleStore, SecretStore,
+        };
+        use swage_tool::admission::Admission;
+
+        let gateway = started().await;
+        let ctx = gateway.context();
+        let created = crate::schedule::create_schedule(
+            &gateway.state,
+            CreateScheduleRequest {
+                message: "Original digest work".into(),
+                spec: ScheduleSpec::Interval {
+                    every: "every 1 hours".into(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: gateway.agent_id.clone(),
+                },
+                routing: None,
+                gate: None,
+                script: Some(ScheduleScript {
+                    command: "sleep 30".into(),
+                    then: ScriptFollowUp::DeliverOutput,
+                    timeout_secs: Some(60),
+                    needs: Vec::new(),
+                }),
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+
+        let mut reg = swage_tool::registry::ToolRegistry::new();
+        reg.register_builtin(Arc::new(ScheduleTool)).unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(reg),
+            swage_tool::permission::PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                    tool_name: "schedule".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+
+        // Start a script run, then edit the schedule to completely different work.
+        let firing = crate::schedule::fire_now(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let run_a = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run_id) =
+                    crate::schedule::running_script_run_id(&gateway.state, created.id)
+                {
+                    return run_id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("script enters running_scripts");
+
+        crate::schedule::update_schedule(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                message: Some("Completely unrelated later instructions".into()),
+                script: Some(ScheduleScriptUpdate::Set(ScheduleScript {
+                    command: "echo replacement".into(),
+                    then: ScriptFollowUp::DeliverOutput,
+                    timeout_secs: Some(60),
+                    needs: Vec::new(),
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let stop_params = json!({"action": "stop_script", "schedule_id": created.id.to_string()});
+        let stop_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                stop_params.clone(),
+                &stop_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("stop_script: expected RequiresApproval");
+        };
+        let stop_asked = dispatcher
+            .approval_prompt("schedule", None, &stop_params, &stop_ctx)
+            .await;
+        let stop_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &call.subject,
+            Some(&("schedule".into(), stop_params.clone())),
+            stop_asked,
+        )
+        .await;
+        assert!(
+            stop_worded.contains(&run_a.to_string())
+                && stop_worded.contains("Original digest work")
+                && stop_worded.contains("sleep 30")
+                && !stop_worded.contains("Completely unrelated later instructions")
+                && !stop_worded.contains("echo replacement"),
+            "stop_script must show the actual running run rather than edited instructions: {stop_worded}"
+        );
+
+        crate::schedule::stop_script(
+            &gateway.state,
+            created.id,
+            crate::config_change::RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
+        let _ = firing.begun(&gateway.state).await;
+
+        // Now create a run with its own authorised instructions and a withheld
+        // delivery, then edit the schedule again before asking to send_again.
+        let run = gateway
+            .storage
+            .create_schedule_run(
+                NewScheduleRun::pending(created.id, ScheduleRunTrigger::Manual, None)
+                    .with_authorised(
+                        "Quarterly finance summary".into(),
+                        serde_json::json!({"store_local_output": true}),
+                    ),
+            )
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let target = serde_json::to_value(DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: "bot-7".into(),
+            conversation: "chat-99".into(),
+        })
+        .unwrap();
+        gateway
+            .storage
+            .begin_schedule_deliveries(NewScheduleDeliveries {
+                run_id: run.id,
+                session_id: None,
+                turn_id: None,
+                targets: vec![target],
+                withdrawn: vec![(
+                    0,
+                    "This destination was removed from the schedule before this run finished."
+                        .into(),
+                )],
+                content: "Actual output with newly-secret-4711 inside".into(),
+                is_output: true,
+            })
+            .await
+            .unwrap();
+        gateway
+            .storage
+            .registered_secret_values()
+            .replace(vec!["newly-secret-4711".into()]);
+
+        crate::schedule::update_schedule(
+            &gateway.state,
+            created.id,
+            UpdateScheduleRequest {
+                message: Some("Brand new schedule work".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let retry_params = json!({
+            "action": "send_again",
+            "schedule_id": created.id.to_string(),
+            "run_id": run.id.to_string(),
+        });
+        let retry_ctx = ctx.clone().with_call_admission(Admission::default());
+        let paused = dispatcher
+            .dispatch(
+                "schedule",
+                retry_params.clone(),
+                &retry_ctx,
+                &gateway.agent_id,
+            )
+            .await
+            .unwrap_err();
+        let swage_core::ToolError::RequiresApproval { call } = paused else {
+            panic!("send_again: expected RequiresApproval");
+        };
+        let retry_asked = dispatcher
+            .approval_prompt("schedule", None, &retry_params, &retry_ctx)
+            .await;
+        let retry_worded = crate::question::wording::in_words_for_schedule(
+            &gateway.state,
+            gateway.session_id,
+            &gateway.agent_id,
+            None,
+            &call.subject,
+            Some(&("schedule".into(), retry_params)),
+            retry_asked,
+        )
+        .await;
+        assert!(
+            retry_worded.contains(&run.id.to_string())
+                && retry_worded.contains("Quarterly finance summary")
+                && retry_worded.contains("Actual output with")
+                && !retry_worded.contains("newly-secret-4711")
+                && retry_worded.contains("removed from the schedule")
+                && !retry_worded.contains("Brand new schedule work"),
+            "send_again must show the actual run, masked message, and withdrawal reason: {retry_worded}"
+        );
     }
 
     /// Both named and inline `workflow_run` questions show `args` and `budget`
@@ -3350,6 +3605,7 @@ mod tests {
                         })
                         .unwrap(),
                     ],
+                    withdrawn: Vec::new(),
                     content: "out".into(),
                     is_output: true,
                 })
@@ -3370,7 +3626,7 @@ mod tests {
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(crate::tool::schedule::ScheduleTool),
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-            Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+            Arc::new(crate::tool::workflows::SCRIPTS),
             Arc::new(crate::tool::agent_definition::AgentDefinitionTool),
             Arc::new(crate::tool::task_definition::TaskDefinitionTool),
         ];
@@ -3384,8 +3640,11 @@ mod tests {
                 allow: vec!["*".into()],
                 require_approval: tools
                     .iter()
-                    .map(|t| swage_tool::permission::RequireApprovalEntry {
-                        tool_name: t.name().into(),
+                    .flat_map(|tool| swage_tool::operation::of_tool(tool.name()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| swage_tool::permission::RequireApprovalEntry {
+                        tool_name: name.into(),
                         ..Default::default()
                     })
                     .collect(),
@@ -3452,8 +3711,8 @@ mod tests {
             }
         };
 
-        let schema_keys = |tool: &dyn Tool| -> BTreeSet<String> {
-            tool.parameters()["properties"]
+        let schema_keys = |parameters: &Value| -> BTreeSet<String> {
+            parameters["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
@@ -3462,7 +3721,7 @@ mod tests {
         };
 
         // --- 1. `schedule` (create + update + send_again cover every schema property) ---
-        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool);
+        let sched_schema = schema_keys(&crate::tool::schedule::ScheduleTool.parameters());
         let sched_base_create = json!({
             "action": "create",
             "message": "Base job",
@@ -3619,13 +3878,16 @@ mod tests {
                 v
             }),
         ];
-        let sched_tested: BTreeSet<String> = sched_pairs
+        // `page` only sizes and continues what `runs` reads, which asks nobody.
+        let sched_ignored = ["page"];
+        let mut sched_covered: BTreeSet<String> = sched_pairs
             .iter()
             .map(|(k, _, _)| (*k).to_owned())
             .collect();
+        sched_covered.extend(sched_ignored.iter().map(|k| (*k).to_owned()));
         assert_eq!(
-            sched_tested, sched_schema,
-            "every schedule schema parameter must be tested"
+            sched_covered, sched_schema,
+            "every schedule schema parameter must be tested or excluded by name"
         );
         for (arg, a, b) in sched_pairs {
             let text_a = chat_text("schedule", a).await;
@@ -3663,7 +3925,7 @@ mod tests {
         }
 
         // --- 2. `workflow_run` ---
-        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool);
+        let wf_run_schema = schema_keys(&crate::tool::workflow_run::WorkflowRunTool.parameters());
         // `wait` only controls whether the tool call waits for completion and
         // changes nothing about what runs.
         let wf_run_ignored = ["wait"];
@@ -3703,7 +3965,8 @@ mod tests {
         }
 
         // --- 3. `workflow_save` ---
-        let wf_save_schema = schema_keys(&crate::tool::workflow_save::WorkflowSaveTool);
+        let wf_save_schema =
+            schema_keys(&crate::tool::workflow_save::WorkflowSaveTool.parameters());
         let wf_save_pairs: Vec<(&str, Value, Value)> = vec![
             (
                 "action",
@@ -3743,7 +4006,14 @@ mod tests {
         }
 
         // --- 4. `agent_definition` ---
-        let agent_schema = schema_keys(&crate::tool::agent_definition::AgentDefinitionTool);
+        // Only arguments offered to the caller can vary between requests.
+        // Dispatch adds its own grant binding when validating the call.
+        let offered = dispatcher.tool_definitions();
+        let agent = offered
+            .iter()
+            .find(|tool| tool["name"] == "agent_definition")
+            .unwrap();
+        let agent_schema = schema_keys(&agent["parameters"]);
         let agent_base = json!({
             "action": "create",
             "id": "custom-a",
@@ -3769,6 +4039,11 @@ mod tests {
                 v["id"] = json!("custom-b");
                 v
             }),
+            (
+                "topic",
+                json!({"action": "set_default", "id": "assistant", "topic": general_id}),
+                json!({"action": "set_default", "id": "assistant", "topic": topic_b.id}),
+            ),
             ("scope", agent_base.clone(), {
                 let mut v = agent_base.clone();
                 v["scope"] = json!("topic");
@@ -3837,7 +4112,8 @@ mod tests {
         }
 
         // --- 5. `task_definition` ---
-        let task_schema = schema_keys(&crate::tool::task_definition::TaskDefinitionTool);
+        let task_schema =
+            schema_keys(&crate::tool::task_definition::TaskDefinitionTool.parameters());
         let task_base = json!({
             "action": "upsert",
             "id": "task-a",
@@ -4264,6 +4540,7 @@ mod tests {
                     serde_json::to_value(DeliveryTarget::Webhook { url: url_a.into() }).unwrap(),
                     serde_json::to_value(DeliveryTarget::Webhook { url: url_b.into() }).unwrap(),
                 ],
+                withdrawn: Vec::new(),
                 content: "payload".into(),
                 is_output: true,
             })
@@ -4736,7 +5013,7 @@ mod tests {
         let topic_id = gateway.storage.general_scope().await.unwrap().id;
 
         let mut reg = swage_tool::registry::ToolRegistry::new();
-        reg.register_builtin(Arc::new(crate::tool::workflow_save::WorkflowSaveTool))
+        reg.register_builtin(Arc::new(crate::tool::workflows::SCRIPTS))
             .unwrap();
         reg.register_builtin(Arc::new(crate::tool::schedule::ScheduleTool))
             .unwrap();
@@ -4813,7 +5090,7 @@ mod tests {
             .await
             .unwrap();
         let edit_captured = ask_prompt(
-            "workflow_save",
+            "workflow_scripts",
             json!({
                 "action": "update",
                 "name": "captured-reader",

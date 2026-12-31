@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use super::keep_change::{Change, PutBack, Way};
 use crate::state::AppState;
-use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
+use crate::tool::{
+    agent_definition::changed_tools, tools_question::DefinedTools, workflows::save_parameters,
+};
 
 /// How much of a name or a message a question quotes.
 const QUOTED: usize = 80;
@@ -140,7 +142,7 @@ pub(crate) async fn in_words_for_schedule(
                     None => call_words(state, session_id, name, arguments).await,
                 }
             }
-            Some((name, arguments)) if name == "workflow_save" => {
+            Some((name, params)) if let Some(arguments) = save_parameters(name, params) => {
                 match arguments["action"].as_str() {
                     Some("update") => "update a saved workflow".to_owned(),
                     _ => "save a workflow".to_owned(),
@@ -268,10 +270,8 @@ async fn stored_call_names_act(
         "schedule" => schedule_words(state, arguments).await.is_some(),
         "wake_me_later" => has_text("delay") && has_text("message"),
         "workflow_run" => has_text("name") || has_text("source"),
-        "workflow_save" => matches!(
-            arguments.get("action").and_then(Value::as_str),
-            Some("save" | "update")
-        ),
+        "workflow_save" | "workflow_scripts" => save_parameters(tool, arguments)
+            .is_some_and(|save| matches!(save["action"].as_str(), Some("save" | "update"))),
         "agent_definition" => agent_words(state, session_id, arguments).await.is_some(),
         "task_definition" => task_words(state, arguments).await.is_some(),
         "plugin_package" => has_text("action"),
@@ -921,7 +921,7 @@ pub(crate) async fn call_words(
         _ => {}
     }
     if let Some(operation) = text("operation")
-        && let Some(summary) = crate::tool::resource::operation_summary(tool, operation)
+        && let Some(summary) = crate::tool::resource::approval_summary(tool, operation)
     {
         return operation_words(state, session_id, operation, summary, arguments).await;
     }
@@ -1415,6 +1415,25 @@ fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
 
 async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
+    if let Some(name) = arguments["topic"].as_str() {
+        let topic = crate::tool::agent_definition::named_topic(state, name)
+            .await
+            .ok()?;
+        let place = format!(
+            "new conversations in the topic {}",
+            quoted(topic.display_name())
+        );
+        return match action {
+            "set_default" => {
+                let agent = agent_name_in(state, arguments["id"].as_str()?, topic.id).await;
+                Some(format!("start {place} with {agent}"))
+            }
+            "clear_default" => Some(format!(
+                "start {place} with the installation’s starting agent"
+            )),
+            _ => None,
+        };
+    }
     let place = if arguments["scope"] == "topic" {
         "new conversations in this topic"
     } else {
@@ -1583,19 +1602,51 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
         .await
         .ok()
         .flatten()?;
+    let run = match action {
+        "stop_script" => match crate::schedule::running_script_run_id(state, schedule.id) {
+            Some(run_id) => state.storage.get_schedule_run(run_id).await.ok().flatten(),
+            None => None,
+        },
+        "send_again" => match id_of(&arguments["run_id"]) {
+            Some(run_id) => state.storage.get_schedule_run(run_id).await.ok().flatten(),
+            None => None,
+        },
+        _ => None,
+    };
     let act = match action {
         "update" => "change",
         "remove" => "delete",
         "run_now" => "run",
         "stop_script" => "stop the running script of",
+        "send_again" if run.as_ref().is_some_and(|run| run.sending_notice) => {
+            "send the failure notice again for"
+        }
         "send_again" => "send the output again for",
         action => action,
     };
-    let mut text = format!(
-        "{act} the schedule {} ({})",
-        quoted(&schedule.message),
-        short_uuid(schedule.id)
-    );
+    let mut text = if matches!(action, "stop_script" | "send_again") {
+        match run.as_ref().and_then(|run| run.instructions.as_deref()) {
+            Some(instructions) => format!(
+                "{act} the schedule {} ({})",
+                quoted(instructions),
+                short_uuid(schedule.id)
+            ),
+            None => match &run {
+                Some(run) => format!(
+                    "{act} run {} of schedule {}",
+                    short_uuid(run.id),
+                    short_uuid(schedule.id)
+                ),
+                None => format!("{act} the schedule ({})", short_uuid(schedule.id)),
+            },
+        }
+    } else {
+        format!(
+            "{act} the schedule {} ({})",
+            quoted(&schedule.message),
+            short_uuid(schedule.id)
+        )
+    };
     if action == "update" {
         if let Some(message) = arguments["message"].as_str()
             && message != schedule.message
@@ -1786,7 +1837,26 @@ pub(crate) async fn conversation_name(state: &AppState, id: Uuid) -> Option<Stri
 /// The agent as the person knows it.
 pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uuid) -> String {
     let topic_id = match state.storage.get_session(session_id).await {
-        Ok(Some(session)) => session.topic_id,
+        Ok(Some(session)) => {
+            if let swage_storage::SessionOrigin::WorkflowWorker { run_id } = session.origin {
+                let name = crate::workflow::session_agent_display_name(
+                    state.storage.as_ref(),
+                    agent_id,
+                    session.topic_id,
+                )
+                .await
+                .unwrap_or_else(|_| "Workflow worker".into());
+                if let Ok(Some(run)) = state.storage.get_workflow_run(run_id).await {
+                    return format!(
+                        "{name} on {} ({})",
+                        crate::workflow::RunName::of(state, &run),
+                        short_uuid(run_id)
+                    );
+                }
+                return name;
+            }
+            session.topic_id
+        }
         _ => Uuid::nil(),
     };
     agent_name_in(state, agent_id, topic_id).await

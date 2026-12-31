@@ -83,6 +83,17 @@ pub struct HeldWorkerOpen {
     pub label: Option<String>,
 }
 
+/// A script opens a public discussion by address. The host supplies the
+/// run, author and retry key from the journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionOpen {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub followers: Vec<String>,
+}
+
 /// A journal-stable workflow child dispatch request. This is host-journal
 /// state, not a client wire type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -424,6 +435,24 @@ pub trait WorkflowHost: Send + Sync {
     /// journal entry stays `started` and the journal names the real wake.
     /// Fire-and-forget from the script's point of view.
     fn abandon_timer(&self, _timer_id: u64) {}
+
+    /// Create this run's board with the workers the script selected.
+    async fn open_board(
+        &self,
+        _setup: swage_protocol::client::workflow::board::BoardSetup,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Open a discussion and enrol its initial followers once.
+    async fn open_discussion(
+        &self,
+        _discussion: DiscussionOpen,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
 
     /// Append an event to the run's durable pending queue (journalled;
     /// exactly-once under replay). Resolves to the stored event

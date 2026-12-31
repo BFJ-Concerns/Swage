@@ -81,7 +81,7 @@ async fn seed_finished_turn(
         serde_json::json!({"outcome": "responded", "tool_calls": calls.len()})
     };
     storage
-        .open_provider_round(turn.id, 1, outcome)
+        .open_provider_round(turn.id, 1, chrono::Utc::now(), outcome)
         .await
         .expect("seed a provider round");
     (turn.id, call_ids)
@@ -142,6 +142,99 @@ async fn rejected_and_interrupted_calls_are_not_walls() {
         }),
         "failed executions of the same call are"
     );
+}
+
+#[tokio::test]
+async fn repairing_tests_keeps_history_until_a_new_loop_starts() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread = seed_history(&storage, session_id, 8).await;
+    let check = (
+        "shell",
+        serde_json::json!({"command": "make test"}),
+        "error",
+    );
+    for n in 0..3 {
+        seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Failed,
+            &[
+                check.clone(),
+                (
+                    "file_edit",
+                    serde_json::json!({"path": format!("test-{n}")}),
+                    "success",
+                ),
+                check.clone(),
+            ],
+            false,
+        )
+        .await;
+    }
+    run_continue_turn(&state, session_id).await;
+    assert_eq!(provider.completions.load(Ordering::Relaxed), 0);
+    assert!(streamed_text(&provider).contains("history message 0"));
+
+    let (_, ids) = seed_finished_turn(
+        &storage,
+        thread,
+        TurnState::Completed,
+        &[
+            ("shell", check.1.clone(), "success"),
+            check.clone(),
+            check.clone(),
+            check,
+        ],
+        false,
+    )
+    .await;
+    let diagnosis = recent_degradation(storage.as_ref(), thread)
+        .await
+        .expect("a new loop");
+    let mut expected: Vec<_> = ids[1..]
+        .iter()
+        .map(|id| format!("tool_call:{id}"))
+        .collect();
+    expected.sort();
+    assert_eq!(diagnosis.walls, expected);
+    assert_eq!(
+        diagnosis.signal,
+        WallSignal::RepeatedFailingCall {
+            tool: "shell".into(),
+            failures: 3
+        }
+    );
+}
+
+#[tokio::test]
+async fn switching_off_diagnosis_keeps_history_even_for_a_loop() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let mut config = state.active_config();
+    config.runtime.context.diagnose_failures = false;
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let thread = seed_history(&storage, session_id, 8).await;
+    seed_three_failed_reads(&storage, thread).await;
+    run_continue_turn(&state, session_id).await;
+    assert_eq!(provider.completions.load(Ordering::Relaxed), 0);
+    assert!(streamed_text(&provider).contains("history message 0"));
 }
 
 /// Three turns that each failed the same read, so the detector fires;
@@ -750,6 +843,9 @@ async fn a_thread_that_keeps_failing_the_same_call_continues_on_a_diagnosed_succ
     .expect("the turn runs on its successor");
 
     let db = storage.db.lock().await;
+    let (report, _) = db.snapshots.values().next().unwrap();
+    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+    assert!(report["turn_graph"]["succession"]["served"].is_null());
     let records = only_snapshot_records(&db);
     assert_eq!(records.len(), 1, "one degradation pass: {records:?}");
     assert_eq!(records[0]["requested_strategy"], "succession-degradation");
@@ -992,13 +1088,12 @@ async fn a_stalled_935_call_session_is_sent_once_and_shared_by_size() {
 }
 
 /// The same session over an ordinary message-count threshold is sent once
-/// as well: each stored message reaches either the one summary or the
-/// turn's own request, never both.
+/// as well. The writer may need several portions to read the history.
+/// Every original message goes to the writer or the turn once.
 #[tokio::test]
 async fn a_935_call_session_over_its_threshold_is_sent_once() {
     let (asked, streamed, markers, records) = sent_for_a_935_call_session(false).await;
 
-    assert_eq!(asked.len(), 1, "one summary");
     let summarised = super::test_support::times_sent(&asked, &markers);
     let kept = super::test_support::times_sent(std::slice::from_ref(&streamed), &markers);
     assert!(
@@ -1008,7 +1103,14 @@ async fn a_935_call_session_over_its_threshold_is_sent_once() {
             .all(|(summary, turn)| summary + turn == 1),
         "each stored message is sent once, to the summary or the turn: {summarised:?} {kept:?}"
     );
-    assert!(summarised.contains(&1) && kept.contains(&1));
+    assert!(summarised.contains(&1));
+    assert!(
+        streamed
+            .messages
+            .iter()
+            .any(|message| message.is_from_person()
+                && message.text_content().lines().next() == Some("continue"))
+    );
     assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
     assert!(records[0]["duration_ms"].is_u64());
 }

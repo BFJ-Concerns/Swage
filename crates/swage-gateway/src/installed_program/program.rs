@@ -155,6 +155,9 @@ pub(super) trait Worker: Send + Sync {
 
 /// One prompt for a program to work on.
 pub(super) struct Task<'a> {
+    pub(super) round: usize,
+    pub(super) turn: &'a swage_agent::HostedTurn,
+    pub(super) previous: &'a std::collections::HashSet<uuid::Uuid>,
     pub(super) launcher: &'a dyn Launcher,
     pub(super) command: &'a str,
     pub(super) directory: &'a Path,
@@ -165,6 +168,7 @@ pub(super) struct Task<'a> {
     /// What the model is told beyond the program's own instructions.
     pub(super) instructions: &'a str,
     pub(super) prompt: &'a str,
+    pub(super) images: &'a [String],
     /// The program's own conversation to go on with; a new one without.
     pub(super) conversation: Option<&'a str>,
     /// The session's tools, as the turn's dispatcher defines them.
@@ -176,6 +180,23 @@ pub(super) struct Task<'a> {
 }
 
 impl Task<'_> {
+    pub(super) fn opening(&self) -> Vec<swage_core::ContentPart> {
+        use swage_core::ContentPart;
+        let mut parts = vec![ContentPart::Text {
+            text: self.prompt.to_owned(),
+        }];
+        parts.extend(
+            self.images
+                .iter()
+                .map(|url| ContentPart::ImageUrl { url: url.clone() }),
+        );
+        parts
+    }
+
+    pub(super) fn offers(&self) -> impl futures::Stream<Item = super::inputs::Candidate> + '_ {
+        super::inputs::offers(self.turn, self.round, self.previous.clone())
+    }
+
     /// Tell the turn what the program said. A turn that has stopped
     /// listening is dropping this task.
     pub(super) fn hear(&self, heard: Heard) {
@@ -194,6 +215,17 @@ pub(super) enum Heard {
     /// The program has taken the prompt up, so that asking again would
     /// repeat it.
     TookUp,
+    /// The program may have kept this message even if we never hear back.
+    InputSent(uuid::Uuid),
+    /// The program owns this prompt but reports no model receipt.
+    InputSubmitted(swage_agent::request_input::InputOffer),
+    /// The program recorded this input for its next model request.
+    InputTaken(swage_agent::request_input::InputOffer),
+    /// The program has a response to that request.
+    InputsAnswered {
+        request_id: String,
+        sequence: usize,
+    },
     /// The model that answers from here on, and who it is reached through
     /// where the program says.
     Model {

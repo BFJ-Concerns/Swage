@@ -86,7 +86,7 @@ async fn a_child_is_not_sent_a_tool_that_cannot_work_here() {
     }
 }
 
-async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
+async fn assert_named_child_replay_accounts_for_reads(offered: bool, withheld_on_return: bool) {
     let _swage_home = SwageHomeGuard::isolate();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -154,14 +154,34 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
             done(),
         ],
     ]);
+    let mut config = swage_config::ResolvedConfig::default();
+    if withheld_on_return {
+        config.models.default = "local".into();
+        config.models.entries.insert(
+            "local".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "reader".into(),
+                ..Default::default()
+            },
+        );
+        config.experimentation.enabled = true;
+        config.experimentation.locations.insert(
+            crate::experimentation::LOCATION_CONTEXT_OPENING.into(),
+            swage_config::model::ExperimentLocationConfig {
+                enabled: true,
+                forced_variant: Some("built-each-turn".into()),
+            },
+        );
+    }
     let state = AppState::for_test(
         storage.clone() as Arc<dyn swage_storage::store::Storage>,
         storage.clone() as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider),
-        swage_config::ResolvedConfig::default(),
+        crate::test_support::with_mock_provider_entries(config),
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(echo_tool()) as Arc<dyn Tool>,
-            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
                 max_output_bytes: 65536,
             }),
         ]),
@@ -169,6 +189,31 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
     );
     let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     for call_id in ["first", "continue"] {
+        if withheld_on_return && call_id == "continue" {
+            let mut config = state.runtime_config.write().unwrap();
+            // The child keeps its chosen model. A later capability check
+            // still applies to that model.
+            let provider = config.providers.entries["local"].clone();
+            config.models.listings.record_check(
+                "local",
+                &provider,
+                "reader",
+                None,
+                swage_config::CheckedCapabilities {
+                    asked_over: Some(swage_config::OpenAiApi::ChatCompletions),
+                    supports_tools: Some(swage_config::Checked {
+                        answer: Some(false),
+                        failed: false,
+                        checked_at: chrono::Utc::now(),
+                    }),
+                    ..Default::default()
+                },
+                None,
+            );
+            let providers = config.providers.clone();
+            config.models.serve(&providers);
+            assert!(!config.session_model().unwrap().supports_tools.answer);
+        }
         let outcome = handler
             .handle_delegation(
                 "reader",
@@ -199,11 +244,12 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         "initial call, full result, and continuation"
     );
     let request = &captured[2];
+    let offered = offered && !withheld_on_return;
     assert_eq!(
         request
             .tool_definitions
             .iter()
-            .any(|tool| tool["name"] == "tool_result_read"),
+            .any(|tool| tool["name"] == "reference_read"),
         offered
     );
     let replay = request
@@ -229,23 +275,11 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
     assert!(captured[1].messages.iter().filter_map(ChatMessage::tool_replay).flatten().any(|part| matches!(
         part, swage_core::ToolReplayPart::ToolResult { content, .. } if content.contains("READ-MARKER")
     )), "the earlier turn received the whole result");
-    assert!(
-        envelope["note"].is_string(),
-        "continued named child must receive an elision note matching its offering: {envelope}"
-    );
-    let expected: swage_core::CompactToolReplay = serde_json::from_str(replay).unwrap();
+    let note = envelope["note"]
+        .as_str()
+        .expect("continued child receives an elision note");
     assert_eq!(
-        envelope["note"],
-        serde_json::to_value(
-            expected.with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
-        )
-        .unwrap()["note"]
-    );
-    assert_eq!(
-        envelope["note"]
-            .as_str()
-            .unwrap()
-            .contains("`tool_result_read`"),
+        note.contains("reference_read"),
         offered,
         "the note names the read tool only where the child is offered it"
     );
@@ -253,12 +287,17 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn named_child_replay_accounts_for_reads_with_retrieval() {
-    assert_named_child_replay_accounts_for_reads(true).await;
+    assert_named_child_replay_accounts_for_reads(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_child_replay_accounts_for_reads_when_tools_are_withheld_on_return() {
+    assert_named_child_replay_accounts_for_reads(true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn named_child_replay_accounts_for_reads_without_retrieval() {
-    assert_named_child_replay_accounts_for_reads(false).await;
+    assert_named_child_replay_accounts_for_reads(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -103,6 +103,10 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
 /// agent reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
+    // These routes act as the signed-in person. Agents go through
+    // workflow_control with a board grant and their own attribution.
+    "post_workflow_board",
+    "follow_workflow_discussion",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
@@ -188,6 +192,22 @@ mod tests {
         }
     }
 
+    // A misspelt or shadowed reading could silently return the full document.
+    #[test]
+    fn each_reading_belongs_to_one_offered_operation() {
+        let mut seen = std::collections::BTreeSet::new();
+        for reading in super::super::reading::READINGS {
+            let id = reading.operation;
+            assert!(seen.insert(id), "two readings for {id}");
+            assert!(
+                RESOURCES
+                    .iter()
+                    .any(|resource| resource.operations.contains(&id)),
+                "no resource offers {id}"
+            );
+        }
+    }
+
     #[test]
     fn every_sibling_is_an_operation_of_a_resource() {
         for (route, sibling) in SERVED_BY_A_SIBLING {
@@ -225,7 +245,12 @@ mod tests {
                 continue;
             }
             let tool = ResourceTool::new(resource, &manifest);
-            for route in tool.operations.iter().filter(|route| !reads(route)) {
+            for route in tool
+                .operations
+                .iter()
+                .map(|op| &op.route)
+                .filter(|route| !reads(route))
+            {
                 assert_eq!(
                     tool.effect(&serde_json::json!({ "operation": route.operation_id })),
                     swage_tool::session_policy::CallEffect::Admit,
@@ -264,7 +289,8 @@ mod tests {
         let manifest = routes();
         for resource in RESOURCES {
             let tool = ResourceTool::new(resource, &manifest);
-            for route in &tool.operations {
+            for op in &tool.operations {
+                let route = &op.route;
                 let start = format!("- `{}`", route.operation_id);
                 let line = tool
                     .description()

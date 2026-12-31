@@ -131,6 +131,106 @@ describe("queued input display", () => {
     expect(calls?.[0]?.textContent).toContain("shell");
   });
 
+  it("shows the completed call once before a correction while the reply continues", async () => {
+    const { streaming } = await openConversation();
+    const turn = { turn_id: "working", thread_id: "root-1" };
+    const start = { call_id: "read", tool: "file_read", arguments: { path: "README.md" } };
+    const call = { ...start, status: "success", result: "contents", duration_ms: 4, truncated: false, total_bytes: 8 };
+    const first: MessageView = {
+      ...turn, id: "initial", role: "user", origin: "user", turn_state: "processing",
+      position: 0, content: "Read it", timestamp: "2026-10-04T20:24:00Z", parts: [{ type: "text", text: "Read it" }],
+    };
+    const correction: MessageView = {
+      ...first, position: 1, id: "correction", content: "Summarise it", parts: [{ type: "text", text: "Summarise it" }],
+    };
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "turn_started", ...turn });
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: first });
+      streaming.handleServerEvent({ type: "tool_start", ...start });
+      streaming.handleServerEvent({ type: "tool_end", ...call });
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1",
+        message: { ...first, parts: [...first.parts, { type: "tool_call", call }] } });
+      streaming.handleServerEvent({ type: "queued_message_sent", session_id: "conv-1",
+        queued_id: correction.id, message: correction });
+      streaming.handleServerEvent({ type: "token", content: "The file says" });
+    });
+    const [original, next] = messageRows("Your message");
+    const group = 'button[aria-label^="Tool calls."]';
+    expect(original.querySelector(group)).not.toBeNull();
+    expect(next.textContent).toContain("Summarise it");
+    expect(document.querySelectorAll(group)).toHaveLength(1);
+    expect(messageRows("Assistant message")[0].textContent).toContain("The file says");
+
+    // A refreshed record can reach the page before the turn's last frame.
+    flushSync(() => streaming.handleServerEvent({
+      type: "message_appended", session_id: "conv-1", message: {
+        ...correction, id: "saved", role: "assistant", origin: "assistant", position: 2,
+        content: "The file says", parts: [{ type: "text", text: "The file says" }],
+      },
+    }));
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(messageRows("Assistant message")[0].textContent).toContain("The file says");
+    expect(document.querySelectorAll(group)).toHaveLength(1);
+  });
+
+  it.each(["steered", "sent unconfirmed", "drained first", "recorded first"])("reports where a correction arrived once, including replay (%s)", async (order) => {
+    const { streaming } = await openConversation();
+    const turn = { turn_id: "working", thread_id: "root-1" };
+    const queued = {
+      id: "correction", steer_turn_id: turn.turn_id, thread_id: turn.thread_id,
+      content: "Check the other folder", origin: "user" as const, queued_at: "2026-10-04T20:25:00Z",
+    };
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "turn_started", ...turn });
+      streaming.handleServerEvent({ type: "token", content: "Looking now" });
+      streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued });
+    });
+    expect(messageRows("Queued message")[0].textContent).toContain("waiting to steer");
+    const unconfirmed = order === "sent unconfirmed";
+    const steered = unconfirmed || order === "steered";
+    const row: MessageView = {
+      id: steered ? queued.id : "later-message", thread_id: turn.thread_id,
+      turn_id: steered ? turn.turn_id : "next", position: 1, role: "user", origin: "user",
+      content: queued.content, timestamp: queued.queued_at, turn_state: "processing",
+      parts: [{ type: "text", text: queued.content }],
+      steer_turn_id: turn.turn_id, ...(unconfirmed ? { steering_sent_to: "Antigravity" } : {}),
+    };
+    const drain = () => streaming.handleServerEvent({
+      type: "queue_drained", session_id: "conv-1", turn_id: "next", thread_id: turn.thread_id, queued_ids: [queued.id],
+    });
+    const receipt = () => streaming.handleServerEvent({
+      type: "queued_message_sent", session_id: "conv-1", queued_id: queued.id, message: row,
+    });
+    if (!steered) flushSync(() => streaming.handleServerEvent({ type: "turn_complete", turn_id: turn.turn_id }));
+    if (order === "drained first") flushSync(drain);
+    flushSync(receipt);
+    if (order === "recorded first") flushSync(drain);
+    flushSync(() => {
+      receipt();
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: row });
+    });
+    expect(messageRows("Queued message")).toHaveLength(0);
+    expect(messageRows("Your message")).toHaveLength(1);
+    const shown = messageRows("Your message")[0].textContent;
+    expect(shown).toContain(queued.content);
+    expect(shown).toContain(unconfirmed ? "Sent to Antigravity" : steered ? "Steered this turn" : "Sent from the queue");
+    if (unconfirmed) expect(shown).not.toContain("Steered this turn");
+    expect(streaming.streamFor("conv-1").turnId).toBe(row.turn_id);
+    if (steered) expect(streaming.streamedContent).toBe("Looking now");
+  });
+
+  it("shows a sent correction without claiming the model read it after reload", async () => {
+    await openConversation([{
+      id: "once", thread_id: "root-1", turn_id: "stopped", position: 1, role: "user", origin: "user",
+      content: "Try the other file", timestamp: "2026-10-04T20:25:00Z", turn_state: "cancelled",
+      parts: [{ type: "text", text: "Try the other file" }], steering_sent_to: "Antigravity", steer_turn_id: "stopped",
+    }]);
+    const shown = messageRows("Your message")[0].textContent;
+    expect(shown).toContain("Sent to Antigravity");
+    expect(shown).toContain("doesn’t confirm");
+    expect(shown).not.toContain("Steered this turn");
+  });
+
   it("keeps the first ping visible when the second identical send queues", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("ping");

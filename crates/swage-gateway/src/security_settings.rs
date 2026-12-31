@@ -1165,7 +1165,7 @@ impl ResolvedScope {
 
 /// The approval picker also takes bundles, including those inherited at this scope.
 fn available_tools(state: &AppState, config: &swage_config::ResolvedConfig) -> Vec<String> {
-    let mut names = state.tool_names();
+    let mut names = crate::settings::choices::available_tool_names(state);
     names.extend(config.runtime.tools.permissions.bundles.keys().cloned());
     names.into_iter().collect()
 }
@@ -3028,6 +3028,84 @@ mod tests {
                 .any(|name| name == "file_read")
         );
         assert!(reading.available_tools.iter().any(|name| name == "review"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_picker_keeps_the_separate_workflow_permissions() {
+        use crate::tool::{workflow_run::WorkflowRunTool, workflows};
+        use swage_protocol::client::settings_choices::SettingsCatalogue;
+
+        let (state, _, _root) = fixture_with_tools(vec![
+            Arc::new(WorkflowRunTool),
+            Arc::new(workflows::SCRIPTS),
+            Arc::new(workflows::INSPECT),
+            Arc::new(workflows::CONTROL),
+        ])
+        .await;
+        let choices = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!choices.offers(SettingsCatalogue::Tool, "workflow_save"));
+        assert!(choices.offers(SettingsCatalogue::Tool, "workflow_scripts"));
+        let tools = choices
+            .catalogues
+            .into_iter()
+            .find(|entry| entry.catalogue == SettingsCatalogue::Tool)
+            .unwrap()
+            .choices
+            .into_iter()
+            .chain(choices.tool_grants)
+            .map(|choice| choice.value)
+            .collect::<Vec<_>>();
+        let security = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        for name in [
+            "workflow_run",
+            "workflow_scripts",
+            "workflow_inspect",
+            "workflow_control",
+            "workflow_list",
+            "workflow_save",
+            "workflow_run_status",
+            "workflow_run_account",
+            "workflow_hold",
+            "run_event_post",
+            "workflow",
+            "workflow_question",
+        ] {
+            for offered in [&tools, &security.available_tools] {
+                assert_eq!(
+                    offered
+                        .iter()
+                        .filter(|value| value.as_str() == name)
+                        .count(),
+                    1,
+                    "{name}"
+                );
+            }
+        }
+
+        for (choice, lists) in [("workflow_save", false), ("workflow_scripts", true)] {
+            let saved = save_security_settings(
+                &state,
+                SettingsScope::Install,
+                save(SecurityOverrides {
+                    require_approval: Some(vec![RequireApprovalEntry::Simple(choice.into())]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let asked = tool_names(&saved.tools_asked_about.unwrap());
+            assert!(
+                asked.iter().any(|name| name == "workflow_save"),
+                "{asked:?}"
+            );
+            assert_eq!(
+                asked.iter().any(|name| name == "workflow_list"),
+                lists,
+                "{asked:?}"
+            );
+        }
     }
 
     fn save(overrides: SecurityOverrides) -> SaveSecuritySettingsRequest {

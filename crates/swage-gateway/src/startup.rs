@@ -505,6 +505,20 @@ async fn run_admitted(
         }
     }
 
+    let outstanding_replies = crate::channel_gateway::OutstandingReplies::read(&state)
+        .await
+        .map_err(|error| format!("Could not read outstanding chat replies: {error}"))?;
+
+    match crate::telegram::recover_interrupted_link_commands(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Accounted for {n} Telegram link reply(ies) interrupted by shutdown"),
+        Err(error) => {
+            return Err(format!(
+                "Telegram link command startup recovery failed: {error}"
+            ));
+        }
+    }
+
     match crate::plugin::reply_control::end_unfinished(&state).await {
         Ok(0) => {}
         Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
@@ -763,6 +777,8 @@ async fn run_admitted(
         let stopping = background_shutdown.clone();
         tokio::spawn(async move {
             if !stopping.is_cancelled() {
+                crate::telegram::drain_pending_link_commands(&state).await;
+                outstanding_replies.deliver(&state).await;
                 match crate::turn_queue::drain_queues_at_startup(&state).await {
                     Ok(0) => {}
                     Ok(count) => info!(count, "draining turn queues left by the previous process"),
@@ -923,7 +939,7 @@ async fn run_admitted(
     }
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     // A completion that ended as the gateway stopped keeps its record.
     crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
 
@@ -1680,18 +1696,13 @@ pub fn workspace_tools(
 }
 
 pub(crate) fn gateway_readers(max_output_bytes: usize) -> Vec<Arc<dyn crate::tool::Tool>> {
-    use crate::tool::{
-        docs_read::DocsReadTool, material::MaterialReadTool, tool_result_read::ToolResultReadTool,
-        url_fetch::UrlFetchTool,
-    };
+    use crate::tool::{reference_read::ReferenceReadTool, url_fetch::UrlFetchTool};
     vec![
         Arc::new(UrlFetchTool {
             max_output_bytes,
             ..UrlFetchTool::default()
         }),
-        Arc::new(ToolResultReadTool { max_output_bytes }),
-        Arc::new(DocsReadTool { max_output_bytes }),
-        Arc::new(MaterialReadTool { max_output_bytes }),
+        Arc::new(ReferenceReadTool { max_output_bytes }),
     ]
 }
 
@@ -1710,15 +1721,13 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
-        hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
-        knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
-        knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
+        knowledge::KnowledgeCiteTool, knowledge::KnowledgeCurateOrientationTool,
+        knowledge::KnowledgeCurateTool, knowledge::KnowledgeRecordTool,
         knowledge::KnowledgeSearchTool, memory::MemoryDeleteTool, memory::MemoryEditTool,
         memory::MemoryReadTool, memory::MemorySaveTool, memory::MemoryWriteTool,
-        run_event::RunEventPostTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
-        session_variable::SessionVariableTool, surface::SurfaceLibraryTool,
-        surface::SurfaceReadTool, surface::SurfaceWriteTool, task_definition::TaskDefinitionTool,
-        web_search::WebSearchTool,
+        schedule::ScheduleTool, schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
+        surface::SurfaceLibraryTool, surface::SurfaceReadTool, surface::SurfaceWriteTool,
+        task_definition::TaskDefinitionTool, web_search::WebSearchTool,
     };
 
     let max_output = config.runtime.tools.max_output_bytes;
@@ -1734,11 +1743,10 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(SurfaceLibraryTool),
         Arc::new(crate::tool::model_list::ModelListTool),
         Arc::new(crate::tool::skill_activate::SkillActivateTool),
-        Arc::new(crate::tool::workflow_list::WorkflowListTool),
+        Arc::new(crate::tool::workflows::SCRIPTS),
         Arc::new(crate::tool::workflow_run::WorkflowRunTool),
-        Arc::new(crate::tool::workflow_run_account::WorkflowRunAccountTool),
-        Arc::new(crate::tool::workflow_run_status::WorkflowRunStatusTool),
-        Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
+        Arc::new(crate::tool::workflows::INSPECT),
+        Arc::new(crate::tool::workflows::CONTROL),
         // The operator's memory follows the calling session's scope on the
         // gateway host: every session may read; the curator alone holds the
         // whole-entry write (`Tool::platform_holder`); the agent a person is
@@ -1762,8 +1770,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::plugin_settings::PluginSettingsTool),
         Arc::new(TaskDefinitionTool),
         Arc::new(WakeMeLaterTool),
-        Arc::new(RunEventPostTool),
-        Arc::new(WorkflowHoldTool),
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
         Arc::new(crate::tool::login::LoginTool),
@@ -1777,12 +1783,15 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(KnowledgeRecordTool),
         Arc::new(KnowledgeCurateTool),
         Arc::new(KnowledgeCiteTool),
-        Arc::new(KnowledgeOrientTool),
         Arc::new(KnowledgeCurateOrientationTool),
     ]);
 
     // The resources whose tools are made from the routes their screens call.
-    base_tools.extend(crate::tool::resource::resource_tools());
+    base_tools.extend(
+        crate::tool::resource::resource_tools()
+            .into_iter()
+            .filter(|tool| !matches!(tool.name(), "workflow" | "workflow_question")),
+    );
 
     let base_tools = if include_browser {
         let mut tools = base_tools;
@@ -3344,7 +3353,7 @@ mod tests {
             "completed-run registration must survive startup recovery"
         );
 
-        state.worktree_host.shutdown().await;
+        state.worktree_host.shutdown(state.storage.as_ref()).await;
     }
 
     #[test]
@@ -5663,7 +5672,7 @@ mod tests {
             storage as Arc<dyn swage_storage::store::Storage>,
         );
         let registry = dispatcher.registry();
-        let offered = registry.offered(registry.list().into_iter().map(str::to_string).collect());
+        let offered = registry.offered(|_, _| true, |_| true);
         assert!(
             !offered.secret_reference_parameters.is_empty(),
             "the gateway ships at least one tool that resolves a secret reference"
@@ -5725,7 +5734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_tool_dispatcher_registers_workflow_list_tool() {
+    async fn build_tool_dispatcher_registers_workflow_scripts() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let dispatcher = build_tool_dispatcher(
@@ -5733,12 +5742,7 @@ mod tests {
             storage as Arc<dyn swage_storage::store::Storage>,
         );
 
-        assert!(
-            dispatcher
-                .registry()
-                .get(crate::tool::workflow_list::WORKFLOW_LIST_TOOL)
-                .is_some()
-        );
+        assert!(dispatcher.registry().get("workflow_scripts").is_some());
     }
 
     #[tokio::test]
@@ -5811,8 +5815,8 @@ mod tests {
         );
 
         assert!(
-            dispatcher.registry().get("knowledge_orient").is_some(),
-            "orientation tool should be registered with the built-in dispatcher",
+            dispatcher.offers_key("knowledge_orient"),
+            "orientation should be available with the built-in dispatcher",
         );
         assert!(
             dispatcher

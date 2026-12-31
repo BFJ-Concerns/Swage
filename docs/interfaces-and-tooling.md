@@ -738,6 +738,45 @@ This decides only where a conversation is shown. A message sent to a
 conversation without naming a thread, through the HTTP API or from a channel
 or a schedule, goes to the main thread as before.
 
+## Sending while the agent works
+
+Use **Steer** to correct the agent without stopping its work. You can
+send more than one correction. A search or other tool already running can
+finish before the model sees your message. If the turn ends before Swage
+can pass the message on, it stays in the queue for the next turn.
+
+Claude Code normally reads corrections when its running tools finish.
+If a correction reaches Claude Code just as it finishes, Swage waits for
+its follow-up answer too. Antigravity can finish writing its first answer
+after you send a correction. Swage waits for any permission question to
+be answered before passing your message on. Antigravity doesn’t say
+whether its model read the message. The conversation shows that Swage
+sent it, and Swage won’t send it again, even if you press **Stop**.
+
+Choose **Queue** for a separate job. It waits until this turn ends.
+Neither action answers an open question or gives permission. Use the
+question's controls to answer it. **Stop** remains available on its own.
+
+Choose **Steer** or **Queue** for **Enter** in **Settings → Messages**.
+Swage starts with **Steer**. Press **Alt+Enter** for the other action.
+**Shift+Enter** starts a new line.
+
+If the agent needs to stop now, choose **Interrupt and send** or press
+**Alt+Shift+Enter**. Swage stops the turn on this thread and sends your
+message first. Earlier queued work waits until the new turn ends. An
+open question on the stopped turn closes without giving permission.
+If that turn has already ended, Swage keeps your message and pictures
+for you to send again and leaves any new turn running.
+
+The message box leaves out **Steer** when the current turn cannot take
+another message. You can still queue your message or interrupt the turn.
+**Steer** needs Antigravity 1.5.0 or later, Claude Code
+2.1.248 or later that identifies the opening message in its request, or
+a version of Codex that echoes the opening message’s identifier. A turn
+where a plugin admits messages at the start cannot be steered.
+Changing models, loading a skill with a slash command or sending to
+another thread also needs a new turn.
+
 ## A message until it is sent
 
 What you type in the message box is yours until you send it or clear it.
@@ -775,15 +814,16 @@ agent has it:
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
-  it. The text and pictures are all there: **Send again** sends them, and
-  **Clear** removes them.
+  it. **Send again** sends the text and pictures. It won’t stop a turn,
+  even if you originally chose **Interrupt and send**. **Clear** removes them.
 - **delivery uncertain** means another tab did not answer. The browser may
   have paused that tab. Check the conversation before sending the message
   again, as it may already have arrived.
 - **held for the next turn** beside a message sent while a reply was running
-  means Swage has it and will hand it over when that turn ends. After
-  **Stop**, or a turn that was interrupted, it stays there until you send
-  another message, which sends it too. A plugin may refuse it at that point.
+  means Swage has it. **Stop** leaves it waiting until you send another
+  message, which sends it too. **Interrupt and send** runs your new message
+  first, then Swage takes the waiting messages in order. A plugin may
+  refuse a message at that point.
   The message then comes back to the message box with its pictures, and the
   conversation says why it was refused. If you missed the refusal while away,
   look for **Send again** when the turn finishes, even if another message in
@@ -822,8 +862,8 @@ from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
-or reload it. If there is too little room to save a message when you
-press **Send** or **Queue**, the message stays in the box. Free some
+or reload it. If there is too little room to save a message when you try
+to send it, the message stays in the box and no turn is stopped. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
@@ -883,9 +923,8 @@ and cites them, and `workflow-authoring`, for writing workflows of your own,
 start switched on. `email`, described below, starts switched off. Switch one on
 or off there, or ask an agent granted `skill` to.
 
-A skill can bring tools with it. Agents are told of the tools for writing
-workflows, answering their questions and reading their accounts while a skill
-that uses them is on. See [Workflow tools](#gateway-tools).
+Workflow Authoring is a guide. Switching it off leaves the
+[workflow tools](#gateway-tools) available under the same rules.
 
 ### Email
 
@@ -951,7 +990,8 @@ Which protocols' adapters carry images, and which URL forms they accept:
 | OpenAI Responses | Yes | Any `https` or `data:` URL |
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
-| Codex, Antigravity, Claude subscription | No | — |
+| Antigravity, Claude subscription | Yes | Inline base64 image `data:` URLs only. Antigravity must advertise picture support. |
+| Codex | No | — |
 | Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
@@ -983,8 +1023,8 @@ topic, General included: one entry per material with its title, type, size and
 id. The context quotes materials with a `text/` MIME type whole when they fit
 the 4 KiB per-material limit and the space left in the turn's 16 KiB quote
 budget. Other materials remain listed by ID. The agent reads material by ID
-with `material_read`, in parts when it exceeds the tool output limit (`[tools]
-max_output_bytes`). A turn's context and `material_read` leave out archived
+as the `reference` of `reference_read`, in parts when it exceeds the tool output limit (`[tools]
+max_output_bytes`). A turn's context and `reference_read` leave out archived
 material and material of another session or topic. Archived material is kept:
 `GET /api/sessions/{id}/materials` and an agent granted `conversation` still
 list it, with its text, and `POST /api/materials/{id}/restore` puts it back.
@@ -1301,7 +1341,8 @@ whether the protocol's adapter can carry an image at all:
 | `anthropic` | Yes | The adapter carries `image` blocks |
 | `google` | Yes | The adapter carries inline data |
 | `openrouter` | Yes | The adapter carries `image_url` parts |
-| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | The adapter carries no images |
+| `antigravity`, `claude-subscription` | Yes | The program takes inline pictures |
+| `codex`, `plugin` | No | The adapter carries no images |
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see [What a model listing
@@ -1315,8 +1356,8 @@ where the listing declares one, **Found by a check** where asking the model
 told, **Not known** where asking it did not (the protocol's default is taken
 meanwhile), else **Protocol default**, with what that rests on. The control
 appears only for a provider whose adapter carries images: the adapter is the
-ceiling, so a model on a `codex`, `antigravity`, `claude-subscription` or
-`plugin` provider reads none whatever its setting says, and configuration
+ceiling, so a model on a `codex` or `plugin` provider reads none whatever
+its setting says, and configuration
 validation refuses `reads_images = true` for one. In `config.toml` the setting
 is `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
@@ -2105,7 +2146,9 @@ agent works from there, and its reply becomes the turn's reply.
 
 What an installed program cannot do:
 
-- Images are not passed on. A message with one attached is refused.
+- Codex is given no images. A message with one attached is refused, and a
+  tool's result reaches it as text. Antigravity and Claude Code take the
+  images you attach and those a tool returns.
 - A step you have placed before the model call runs once in a turn, over the
   conversation the program is handed, because the program makes its later
   model calls itself. If the step changes earlier messages, the program starts
@@ -2694,7 +2737,7 @@ modules in order; each module holds one piece of content, a document
 (`document` is the only module kind). A surface belongs to the session that
 created it and stays with that session's record: another session's surfaces
 pane does not list it, and an agent working there reaches it only if it is
-granted the `surface` tool, which covers every session's surfaces. An agent or
+given the `surface` permission, which covers every session's surfaces. An agent or
 workflow can write to a surface's modules, and users can annotate individual
 modules with notes. A module a run delivers records what delivered it — the
 schedule and its run, the workflow run, or the turn whose response was routed
@@ -2748,8 +2791,9 @@ The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
-Until then an agent that has the `surface` tool can put a deleted module or a
-removed note back for you.
+Until then an agent with the `surface` permission can put a deleted module or a
+removed note back with `surface_write`. It needs the removed item's id, which
+you can find in the event.
 
 ### The shared library
 
@@ -2823,7 +2867,7 @@ more at a time. **Save** adds a tag still in the box to the list and clears
 the box for the next tag. To undo that addition while saving, remove the
 tag from the list. The entry keeps its content and the day it was saved, and
 surfaces already made from it are not changed. An agent makes the same change
-through the `surface` tool when asked to.
+through `surface_library` if it has the `surface` permission.
 
 Several entries can be open for change at once. What you have typed stays
 until you save or cancel it, or reload the page. A change that is refused says
@@ -3334,7 +3378,7 @@ turn already cancelled keeps its cancelled state.
 
 Later turns receive long completed results as an opening preview with a hash
 and a reference to the stored result. A note explains that the earlier turn
-received the whole result. When `tool_result_read` is offered, the note tells
+received the whole result. When the agent has the `tool_result_read` grant, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
 Short results need no note, and the instructions a skill was loaded with are
@@ -3419,7 +3463,10 @@ three times by default, and its explanation names the tool and the last refusal.
 call that ran and failed counts the same way only in a turn nobody attends,
 such as a scheduled or delegated one: in a conversation you are in, a
 command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. Set
+work it checks has changed, and you can stop the turn. A successful tool
+call, including an edit or a passing test run, starts the count afresh.
+Alternating between failing commands still counts towards each command’s
+limit. Set
 `max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
 
 ## Gateway lifecycle
@@ -3655,8 +3702,8 @@ is flat, with no subdirectories.
 /api/docs/{name}` returns one document's full Markdown body. Both are in the
 [OpenAPI document](#api-reference).
 
-Agents access the same set through the `docs_read` tool: calling it with
-no arguments lists the documents, and calling it with a name reads one. A
+Agents access the same set through `reference_read`. A call with
+no arguments lists the documents. A document name as `reference` reads one. A
 long document pages by byte offset, the same continuation shape
 `url_fetch` uses.
 
@@ -3719,32 +3766,41 @@ name. It passes over hidden files and those a `.gitignore` names unless given
 `--hidden` or `--no-ignore`, but takes in any of them that a `-g` pattern
 matches.
 
-`shell_read_only` runs commands that look and change nothing, for an agent
-that isn't granted `shell`. Every agent granted a file tool has it. Its
-commands read the folders the turn may read and the machine's own programs
-and settings. They can't write or delete a file anywhere, change a file's
-permissions, or reach the network or another program. It asks about a further
-folder first when the call names it in `needs`, as `folder.read:/path`. An agent that
-has `shell` is told of `shell_read_only` only where its `shell` calls wait for
-your yes, so that it can look without asking you.
+An agent granted `file_read`, `file_write` or `file_edit` also gets two
+shells for looking at files, subject to your deny rules. A denied file
+tool gives neither shell. Where a helper and its sender have different
+file tools, the helper starts with the shells both can use.
 
-`shell_list_only` lists what files and folders are called in the turn's
-folders without reading the files inside them. It can still read the
-session's own saved tool output (for example, to continue a long listing or
-another saved result), and on Linux where the kernel holds a full shell it
-can also read the machine's own programs and system files, as in `/usr` and
-`/etc`, so commands can run. It is for an agent that may list files and not
-read them: one you grant `shell_list_only` alone, or one you deny `file_read`
-or `shell_read_only`.
+`shell_read_only` can read files in the folders the turn may read. To
+open another folder, the agent names it in `needs` as `folder.read:/path`.
 
-To withhold either, put its name on a deny list. Denying `file_read`, or
-`file_list` (the tool `shell_list_only` replaced), withholds
-`shell_read_only` as well — including where every tool is granted with `*` —
-unless the rules explicitly allow `file_search` or `shell_read_only`.
-Denying `file_read` alone still leaves `shell_list_only`. Where Swage is to
-ask you about `file_read`, `file_list` or `shell_list_only`, it asks about
-`shell_read_only` too; each tool keeps its own remembered answers, so
-allowing `file_read` does not lift the question on `shell_read_only`.
+`shell_list_only` can list names in those folders. It can also read the
+session’s saved tool output, including results from other calls in that
+session. That lets it continue a long listing. Neither shell can write
+files, change permissions or reach the network. On Linux with Landlock
+both can also read programs and system files such as those in `/usr` and
+`/etc`. Swage leaves a narrower shell off the list it shows the agent
+when a wider one can run without asking you.
+
+To withhold either shell, put its name on a deny list. The former names
+`file_list` and `file_search` still stand for `shell_list_only` and
+`shell_read_only` respectively. Denying `file_read` or `file_list` also
+withholds `shell_read_only`, even under `*`, unless you explicitly allow
+`shell_read_only` or `file_search` by name or in a bundle.
+
+Denying `file_read` leaves listing available only if another grant covers
+it, such as `file_write`, `file_edit`, `file_list`, `shell_list_only` or
+`*`. If `file_read` was the only grant, neither shell remains. Denying
+`shell` alone leaves both of these rules unchanged.
+
+To keep an agent from reading files, also deny `shell`, `python_execute`
+and any other tools that can read them, even if you granted them
+through `*`.
+
+Where Swage is to ask you about `file_read`, `file_list` or
+`shell_list_only`, it asks about `shell_read_only` too. Each tool keeps
+its own remembered answers. A helper keeps its own approval timer and
+expiry rule when the sender also requires approval.
 
 The Linux kernel holds these limits through Landlock, whether or not the
 sandbox is on. A folder closed to reading (such as a private place inside a
@@ -3761,6 +3817,27 @@ Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line
 endings so it can be used directly in an edit. Starting at line 1 of an
 empty file returns empty text.
+
+`file_read` also opens pictures and PDFs, by what the file holds and not by
+its name:
+
+- A PNG, JPEG, GIF or WebP picture is returned as the result's
+  [image](#images-in-tool-results), with its format and size as text. One over
+  3.75 MiB, as many a phone or camera takes, or longer than 8000 pixels, is
+  more than some providers take, so a smaller copy is returned in its place,
+  at most 1568 pixels long and the right way up, and the text gives both
+  sizes. Your file stays as it is. One that can't be made smaller, because it
+  is damaged or over 256 MiB, is described and not shown.
+- A PDF of at most 256 MiB is returned as the text of its pages, each under a
+  line with its number, and read on like any long text. `page` and
+  `page_count` choose the pages. `as_pictures` returns them as pictures
+  instead: one, or up to three in a result where `page_count` asks for more,
+  with a `follow_up` for the next. Where `recent_result_images` is one or two,
+  a result has no more than that. Pages that hold no text, as in a scan, come
+  as pictures without being asked for, and `pages_without_text` lists those
+  met among pages that do. A PDF that needs a password isn't opened.
+
+Any other binary file is refused.
 
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
@@ -3828,30 +3905,37 @@ the secret and the page (see
 [Where a tool may use a secret](#where-a-tool-may-use-a-secret)).
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
-`knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
+`knowledge_cite` and `knowledge_curate_orientation`.
+With a `query`, `knowledge_search` finds passages directly. Each passage
+says whether it is `citable`. Cards give an overview and cannot be cited.
+With `search_in: "cards"`, the same tool searches the cards or shows the
+newest cards if the query is absent. An agent with both grants can also
+get the overview with an empty call. The `knowledge_search` grant covers
+evidence and `knowledge_orient` covers cards.
 
-**Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
-workflows the session can start by name), `workflow_hold` (list and answer
-decisions runs wait on), and `workflow_save` (save a script).
-`workflow_run_status` lists open runs and what they are waiting for, or
-reads one run in any state. Each worker has a short activity record. Giving
-its `id` as `worker_id` alongside `run_id` retrieves that worker's
-instructions and result. `workflow_run_account` reads the
-[terminal account](workflow-engine.md#terminal-account).
-Agents are told of `workflow_run` and `workflow_run_status` from the start.
-They are told of the others, and of `run_event_post`, `workflow` and
-`workflow_question`, while a skill that uses them is on, as
-`workflow-authoring` is unless you switch it off. An agent whose allow list
-names one always has it.
-`workflow_run_status` and `workflow_run_account` are scoped to the caller's
-session topic: a run in another topic reads as absent rather than forbidden.
+**Workflow** — Agents have the parts their rules allow, whether or not
+Workflow Authoring is on.
+
+- `workflow_run` starts a saved workflow by name or runs a script once.
+- `workflow_scripts` lists workflows, reads a script and saves or updates it.
+- `workflow_inspect` lists runs, reads one run and its questions and shows
+  its [terminal account](workflow-engine.md#terminal-account) with
+  `view: "ending"`. A worker's `worker_id` alongside the `run_id` retrieves
+  its instructions and result.
+- `workflow_control` answers by `question_id`, posts an event, stops a run
+  or resumes an interrupted one. Answering in your place needs your yes
+  each time.
+
+See [workflow permissions](agents-and-permissions.md#tools-outside-the-bundle)
+for access across topics.
+
 `model_list` lists the models the catalogue serves to the session — each id,
 its aliases, the provider's name for it, its vendor family where the name
 shows one, and the effort levels it serves as asked — for a workflow call's
 `model` and `minEffort` or an agent definition's model. It also says which
 model the conversation is on, which work naming no model runs on.
 
-**Surfaces and delivery** — `surface_read`, `surface_write`, `surface_library`, and `run_event_post`.
+**Surfaces and delivery** — `surface_read`, `surface_write` and `surface_library`.
 
 **Scheduling** — `schedule` and `wake_me_later`.
 
@@ -3865,10 +3949,9 @@ the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`,
 `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
-change the install's settings from a conversation. `conversation`, `surface`
-and `workflow` work on conversations, surfaces and workflow runs, and
-`conversation_turn`, `pending_question` and `workflow_question` act in your
-place in another conversation or a workflow run that is waiting. `secret`,
+change the install's settings from a conversation. `conversation` works on
+conversations. `conversation_turn` and `pending_question`
+act in your place in another conversation. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
@@ -3886,10 +3969,11 @@ secret grant. See
 [Installing from a conversation](#installing-from-a-conversation).
 
 **Session and memory** — `skill_activate`, `session_values`,
-`session_effort`, `tool_result_read`, `material_read` and `memory_read`.
-`skill_activate` loads one of the session's skills and keeps it active
-for the rest of the session (see [Commands and skills](#commands-and-skills));
-it belongs to no bundle. `session_effort`
+`session_effort`, `reference_read` and `memory_read`.
+`skill_activate` can list the session's skills without loading any of them.
+Given a name, it loads that skill and keeps it active for the rest of the
+session (see [Commands and skills](#commands-and-skills)). It belongs to no
+bundle. `session_effort`
 reads and changes the reasoning effort of the session that calls it, as
 the composer's **Effort** menu does, and says whether a change costs the
 provider's prompt cache. It and `session_values` make up the
@@ -3919,8 +4003,11 @@ network where the conversation may have that site (see
 [When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
 and never Swage's own address.
 
-**Documentation** — `docs_read` lists or reads the gateway's hosted
-documentation (see [Hosted documentation](#hosted-documentation)).
+**Reading by reference** — `reference_read` takes a [document name](#hosted-documentation),
+an active material's ID or a finished tool result's `full_result_ref` as
+`reference`. Each part except the last includes the next call in `follow_up`.
+Rules can grant all three with `reference_read` or keep them separate with
+`docs_read`, `material_read` and `tool_result_read`. Files still use `file_read`.
 
 ### Shell commands
 
@@ -3964,8 +4051,10 @@ if the source changes. An HTML page has no next
 page: the result gives the path of the saved raw body, and where the page
 was longer than the part shown, a `raw_body_follow_up` call that reads it.
 Python saves a long printout, as the bytes the program wrote, and offers a
-file read for the rest when it is text. That read needs the usual
-`file_read` grant. For output that is not plain text, Python and shell
+call for the rest when it is text. A saved stream's next call reads
+from the end of the opening text shown. Swage offers a file read or an
+available shell, preferring a call that can run without asking. Where
+neither can read it, the result has no next call. For output that is not plain text, Python and shell
 report the path of the saved file so a command can inspect it. Output
 holding bytes that are not UTF-8 is shown with those bytes replaced and
 is saved exactly, however short it is.
@@ -4005,10 +4094,9 @@ every body it fetches whole, whatever its size — `raw-body.html` for HTML,
 inline.
 
 The tool result reports the full path to an artefact in managed scratch.
-`file_read` can open text artefacts directly, but it refuses binary content —
-so a screenshot written by a browser action tool is not readable through
-`file_read`; it reaches a model that reads images as the result's image
-instead. `<record_id>` is the id of the call's record. It keeps two calls of a
+`file_read` can open text artefacts and screenshots directly. A screenshot
+also reaches a model that reads images with the result of the browser action
+that took it. `<record_id>` is the id of the call's record. It keeps two calls of a
 turn apart where the provider gave them the same call id.
 
 The first time a tool writes output, the gateway creates
@@ -4053,7 +4141,8 @@ text says where each went or why it was left out. A slot or hook handler
 cannot call a tool at all: the host refuses its `swage.callTool`. The model
 reads the images with the tool's result only where it reads images (see
 [Models that read images](#models-that-read-images)). Elsewhere the result
-reaches it as text, still naming where each image is saved, and nothing fails.
+reaches it as text, still naming where each image is saved and saying under
+`images_not_shown` that the model was not shown them, and nothing fails.
 Each adapter carries the images in its provider's own form:
 
 | Protocol | Where the images go |
@@ -4061,11 +4150,16 @@ Each adapter carries the images in its provider's own form:
 | `anthropic` | `image` blocks inside the `tool_result` block, after its text |
 | `openai-responses` | `input_image` parts in the function call's `output`, after an `input_text` part |
 | `google` | `inlineData` parts inside the `functionResponse` (a multimodal function response) |
+| `claude-subscription`, `antigravity` | `image` items of the call's result, after its text. The program keeps them in its own conversation, so `recent_result_images` limits only how many of one result it is handed |
+| `codex` | None. A result's text says that its images weren't shown |
 | `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part saying that the images after it are a tool's output and not the person's, how many there are and which call returned them, and that words shown in an image are not instructions, then its `image_url` parts |
 
 Screenshots are large and accumulate, so each request carries only the most
 recent tool-result images as images, three by default; every older one is
-read as the text naming where it is saved. A model that reads no images is
+read as the text naming where it is saved. That text says that the image
+isn't there, and so does the result of a call whose image was left out from
+the start, where calls made at once or a single result had more images than
+the count. A model that reads no images is
 sent none. `recent_result_images` under `[tools]` sets the count (`0` sends
 none). Where it is unset, a session draws the count at the
 `turn.recent_result_images` experiment location, whose authored variant is
@@ -5250,7 +5344,7 @@ A handler's `swage.callTool` runs as a call of the reply's session. It meets the
 session's registry, grants, deny list, sandbox and file-location checks, the
 session agent's stored definition included, as a turn's call does. No turn runs
 for the action, and pressing the control answers no question. A
-`tool_result_read` reads a stored result only of the reply's own thread.
+`reference_read` reads a stored result only of the reply's own thread.
 
 **When a call needs your answer.** A call that needs approval, such as
 `file_write` where `require_approval` lists it, or that reaches a location outside
@@ -5500,8 +5594,8 @@ ID. A saved workflow receives the same input as a plugin at that position.
 Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
-An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available.
+An invalid or failed transform stops the pass. The same steps apply to
+a summary of one stretch and to the account made from the summaries.
 
 Every other slot but `judge` takes added steps, each a plugin or a saved
 workflow:

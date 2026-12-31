@@ -52,7 +52,9 @@ pub(super) fn await_ending<T>(
 /// chosen here: a runtime that records its own ending (the native agent,
 /// Codex) never passes through `conclude`, so a Stop acknowledged while it
 /// wrote that ending still keeps the queue standing, whatever the record
-/// says. A settlement the store cannot confirm keeps its owner until the
+/// says. Interrupt and send reserves a new first message and explicitly
+/// releases the queue even on cancellation.
+/// A settlement the store cannot confirm keeps its owner until the
 /// store can read back an ending.
 pub(crate) async fn hand_off(
     state: &AppState,
@@ -845,7 +847,14 @@ async fn announce_ending_rows(
         .iter()
         .any(|message| message.role == swage_core::Role::Assistant);
     let stopped = matches!(turn.state, TurnState::Cancelled | TurnState::Interrupted);
-    let announce_request = !replied || stopped || announce_request_with_reply;
+    let announce_request = !replied
+        || stopped
+        || announce_request_with_reply
+        || !state
+            .storage
+            .steering_receipts(&[turn_id])
+            .await?
+            .is_empty();
     for message in
         crate::service::recorded_turn_message_views(state.storage.as_ref(), turn, messages).await?
     {

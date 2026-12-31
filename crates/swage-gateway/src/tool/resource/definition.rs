@@ -7,9 +7,9 @@
 //! `path` and `query` values take.
 
 use serde_json::{Value, json};
-use swage_protocol::client::routes::{ParameterType, Route};
+use swage_protocol::client::routes::ParameterType;
 
-use super::{OPERATION, reads};
+use super::{OPERATION, Operation, reads};
 
 /// How any resource's tool is called, and what a call does.
 const CALLING: &str = "Each call runs one `operation` from the list below. A reading \
@@ -22,13 +22,14 @@ const CALLING: &str = "Each call runs one `operation` from the list below. A rea
 
 /// A resource tool's description: its own account, how it is called, and
 /// its operations.
-pub(super) fn description(about: &str, operations: &[Route]) -> String {
+pub(super) fn description(about: &str, operations: &[Operation]) -> String {
     let mut text = format!("{about}\n\n{CALLING}\n\nOperations:");
-    for route in operations {
+    for op in operations {
+        let route = &op.route;
         text.push_str("\n- `");
         text.push_str(route.operation_id);
         text.push_str(if reads(route) { "` (reading): " } else { "`: " });
-        text.push_str(route.summary);
+        text.push_str(op.summary());
         push_names(
             &mut text,
             "Path",
@@ -42,6 +43,16 @@ pub(super) fn description(about: &str, operations: &[Route]) -> String {
                 .iter()
                 .map(|given| given.name.as_str()),
         );
+        if let Some(view) = op.view() {
+            push_names(
+                &mut text,
+                "View",
+                view["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|fields| fields.keys().map(String::as_str)),
+            );
+        }
         if route.request.is_some() {
             text.push_str(" Takes a body.");
         }
@@ -60,9 +71,9 @@ fn push_names<'a>(text: &mut String, part: &str, names: impl Iterator<Item = &'a
 
 /// The parameters every resource's tool takes, with this resource's
 /// operations as the values of `operation`.
-pub(super) fn parameters(operations: &[Route]) -> Value {
-    let names: Vec<&str> = operations.iter().map(|route| route.operation_id).collect();
-    json!({
+pub(super) fn parameters(operations: &[Operation]) -> Value {
+    let names: Vec<&str> = operations.iter().map(|op| op.route.operation_id).collect();
+    let mut schema = json!({
         "type": "object",
         "properties": {
             OPERATION: {
@@ -91,11 +102,102 @@ pub(super) fn parameters(operations: &[Route]) -> Value {
         },
         "required": [OPERATION],
         "additionalProperties": false
-    })
+    });
+    // The fields of every view, once each. An operation's line names the
+    // ones it takes, and a call is held to them before it runs.
+    let mut views = operations.iter().filter_map(Operation::view);
+    if let Some(mut view) = views.next() {
+        for other in views {
+            for (name, field) in other["properties"].as_object().into_iter().flatten() {
+                view["properties"][name] = field.clone();
+            }
+        }
+        schema["properties"]["view"] = view;
+    }
+    schema
+}
+
+/// The schema for running just this route. In particular a body's local
+/// references must still resolve from the root of the tool arguments.
+pub(super) fn operation_parameters(op: &Operation) -> Value {
+    let route = &op.route;
+    let mut schema = parameters(std::slice::from_ref(op));
+    // Inspection returns before the route reads any of these values.
+    // Keep the ordinary argument types for inspection and apply the
+    // route's own constraints only when the caller wants it to run.
+    let mut execution = serde_json::Map::new();
+    let mut required = Vec::new();
+    let mut describe = |key: &'static str, fields: Vec<(&str, ParameterType, bool)>| {
+        if fields.is_empty() {
+            schema["properties"]
+                .as_object_mut()
+                .expect("declared fields")
+                .remove(key);
+            return;
+        }
+        let mut properties = json!({});
+        let mut needed = Vec::new();
+        for (name, kind, mandatory) in fields {
+            let mut property = json!({"type": kind.openapi_type()});
+            if let Some(format) = kind.openapi_format() {
+                property["format"] = json!(format);
+            }
+            properties[name] = property;
+            if mandatory {
+                needed.push(name);
+            }
+        }
+        if !needed.is_empty() {
+            required.push(key);
+        }
+        execution.insert(key.into(), json!({
+            "type":"object", "properties":properties, "required":needed, "additionalProperties":false
+        }));
+    };
+    describe(
+        "path",
+        route
+            .path_parameters
+            .iter()
+            .map(|p| (p.name, p.kind, true))
+            .collect(),
+    );
+    describe(
+        "query",
+        route
+            .query_parameters
+            .iter()
+            .map(|p| (p.name.as_str(), p.kind, p.required))
+            .collect(),
+    );
+    if let Some(mut body) = route.request_schema() {
+        schema["$defs"] = body
+            .as_object_mut()
+            .expect("request schema")
+            .remove("$defs")
+            .expect("schema definitions");
+        execution.insert("body".into(), body);
+        if !route.request_optional {
+            required.push("body");
+        }
+    } else {
+        schema["properties"]
+            .as_object_mut()
+            .expect("declared fields")
+            .remove("body");
+    }
+    if !execution.is_empty() {
+        schema["if"] = json!({
+            "properties": {"explain": {"const": true}}, "required": ["explain"]
+        });
+        schema["else"] = json!({"properties": execution, "required": required});
+    }
+    schema
 }
 
 /// What `explain` returns for an operation: everything a call of it takes.
-pub(super) fn explanation(route: &Route) -> Value {
+pub(super) fn explanation(op: &Operation) -> Value {
+    let route = &op.route;
     let path: Vec<Value> = route
         .path_parameters
         .iter()
@@ -112,15 +214,19 @@ pub(super) fn explanation(route: &Route) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut answer = json!({
         "operation": route.operation_id,
-        "does": route.summary,
+        "does": op.summary(),
         "reading": reads(route),
         "path": path,
         "query": query,
         "body": route.request_schema(),
         "body_required": route.request.is_some() && !route.request_optional,
-    })
+    });
+    if let Some(view) = op.view() {
+        answer["view"] = view;
+    }
+    answer
 }
 
 /// A path or query value's type, in the words `explain` uses for it.

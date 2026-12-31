@@ -13,7 +13,6 @@ use swage_protocol::client::resource::{
 };
 use swage_storage::Decision;
 use swage_tool::context::ToolContext;
-use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
 use swage_tool::session_policy::{CallEffect, TurnAttendance, TurnCallPolicy};
 use swage_tool::tool::{AboutOtherTools, SecretDestination};
@@ -40,6 +39,9 @@ use audit::{BrowserAudit, finish_audit};
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
+/// All four tools share one current page. Even a snapshot replaces the
+/// references that the next action uses. Keep them in order from the
+/// point of dispatch, before a question can delay access to the page.
 pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(BrowserNavigateTool::new(browser.clone())),
@@ -82,8 +84,12 @@ impl BrowserNavigateTool {
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     /// Browsing is reading: the site itself is decided by its allowance.
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -503,7 +509,11 @@ impl BrowserSnapshotTool {
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -551,6 +561,10 @@ struct BrowserActTool {
 
 #[async_trait]
 impl Tool for BrowserActTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         act_definition::NAME
     }
@@ -567,8 +581,8 @@ impl Tool for BrowserActTool {
         act_definition::parameters()
     }
 
-    fn normalise_call(&self, params: Value) -> Value {
-        without_ignored_arguments(params, "action", act_definition::IGNORED)
+    fn ignored_arguments(&self) -> &[swage_tool::normalisation::IgnoredArguments] {
+        act_definition::IGNORED
     }
 
     fn approval_action_argument(&self) -> Option<&str> {
@@ -714,8 +728,12 @@ struct BrowserHandOverTool {
 
 #[async_trait]
 impl Tool for BrowserHandOverTool {
+    fn requires_call_order(&self) -> bool {
+        true
+    }
+
     /// The agent reads the page. What is done on it is done by the person.
-    fn effect(&self, _params: &Value) -> CallEffect {
+    fn fixed_effect(&self) -> CallEffect {
         CallEffect::Observe
     }
 
@@ -1046,6 +1064,27 @@ mod tests {
             none.get(swage_tool::result_images::RESULT_IMAGES_FIELD)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn browser_reads_keep_page_order_even_before_their_arguments_arrive() {
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        for (name, arguments) in [
+            ("browser_navigate", json!({"url":"https://example.org/"})),
+            ("browser_snapshot", json!({})),
+            ("browser_act", json!({"action":"scroll","direction":"down"})),
+            ("browser_hand_over", json!({"reason":"Sign in"})),
+        ] {
+            let tool = dispatcher.registry().get(name).unwrap();
+            assert_eq!(tool.effect(&arguments), CallEffect::Observe, "{name}");
+            assert!(!dispatcher.always_observes(name), "{name}");
+            let call = swage_core::ToolCall {
+                call_id: "page".into(),
+                name: name.into(),
+                arguments,
+            };
+            assert!(!dispatcher.only_observes(&call), "{name}");
+        }
     }
 
     #[test]

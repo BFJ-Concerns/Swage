@@ -30,6 +30,7 @@ use super::replay_order::{Answering, ReplayOrder};
 use crate::state::AppState;
 
 mod agent;
+mod board;
 mod budget;
 mod child;
 mod delivery;
@@ -516,7 +517,24 @@ impl CommandLoop {
 /// watch. Stop reaches operations through their own cancellation tokens.
 /// Never race an accepted journal write against Stop or a park.
 async fn serve(mut driver: CommandLoop, mut run: Run) {
+    // A shutdown may cut a dispatch off before it writes any intent.
+    // Leave the untouched suffix for replay: never let another command
+    // write past that point. Already admitted writers still settle below.
+    let closed = run
+        .admission
+        .lock()
+        .expect("host command admission")
+        .closed
+        .clone();
     while let Some(command) = driver.next(&run).await {
+        // A terminal run can still keep the script's log and phase
+        // messages. A run left for restart must stop at the first gap.
+        if run.state.workflow_shutdown.is_cancelled()
+            || (closed.is_cancelled() && !matches!(command, HostCommand::Record { .. }))
+        {
+            command.reject("WorkflowCancelledError: workflow stopped");
+            continue;
+        }
         let (command, heard) = command.attended();
         driver.parking.track_reply(&heard);
 
@@ -541,8 +559,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
-                // Stop reaches the worker after the wait for a slot. The
-                // worker owns every attempt, including its fallback.
+                // Stop covers the wait for a slot as well as each attempt.
                 let outcome =
                     agent::admit(&mut run, request, resolved_working_directory, cancellation).await;
                 driver.alongside(
@@ -588,7 +605,23 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 let outcome = events::await_event(&run, request).await;
                 driver.question(heard, reply, outcome).await;
             }
-            HostCommand::PostEvent { event, reply } => {
+            HostCommand::Board {
+                action,
+                cancellation,
+                reply,
+            } => {
+                let command = Box::pin(board::execute(&run, action, cancellation));
+                driver.inline(heard, reply, command).await;
+            }
+            HostCommand::PostEvent {
+                event,
+                cancellation,
+                reply,
+            } => {
+                if cancellation.is_cancelled() {
+                    let _ = reply.send(Err("WorkflowCancelledError: workflow stopped".into()));
+                    continue;
+                }
                 driver.inline(heard, reply, events::post(&run, event)).await;
             }
             HostCommand::DeliverEvents { selection, reply } => {
@@ -613,12 +646,17 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
             }
             HostCommand::AbandonTimer { timer_id } => timer::abandon(&mut driver.parking, timer_id),
             HostCommand::ProvisionWorker {
+                cancellation,
                 cwd,
                 isolation,
                 reply,
             } => {
                 driver
-                    .inline(heard, reply, placement::provision(&run, cwd, isolation))
+                    .inline(
+                        heard,
+                        reply,
+                        placement::provision(&run, cwd, isolation, &cancellation),
+                    )
                     .await;
             }
             HostCommand::ResolveWorkerDirectory { cwd, reply } => {

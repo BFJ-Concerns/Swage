@@ -4,6 +4,8 @@
   put again as it was, and the agent is told once it is allowed.
 -->
 <script lang="ts">
+  import { reachWords } from "../question-words";
+  import type { AnswerScope } from "../protocol/AnswerScope";
   import ApprovalCard from "./ApprovalCard.svelte";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
 
@@ -15,22 +17,28 @@
   let { question, onAllowed }: Props = $props();
 
   let open = $state(false);
-  let allowed = $state(false);
-  const forSchedule = $derived(
-    question != null && (question.schedule_id != null || question.subject.kind === "schedule_needs"),
-  );
+  let confirmation = $state("");
+
+  function confirmed(scope?: AnswerScope): void {
+    const forSchedule = question?.schedule_id != null || question?.subject.kind === "schedule_needs";
+    if (scope === "once") {
+      confirmation = `Allowed ${reachWords(scope, question?.once_duration)}.`;
+      if (question?.asked_in_turn) confirmation += " The agent has been told and can go on.";
+    } else {
+      confirmation = forSchedule ? "Allowed for later runs of this schedule." : "Allowed. The agent has been told and can go on.";
+    }
+    onAllowed();
+  }
 </script>
 
-{#if allowed}
-  <p class="allowed" role="status">
-    {forSchedule ? "Allowed for later runs of this schedule." : "Allowed. The agent has been told and can go on."}
-  </p>
+{#if confirmation}
+  <p class="allowed" role="status">{confirmation}</p>
 {:else if question && open}
   <div class="again">
     <ApprovalCard
       approval={{ ...question, approval_id: question.id }}
       refused
-      onAnswered={() => { allowed = true; onAllowed(); }}
+      onAnswered={confirmed}
     />
     <button type="button" class="text-btn" onclick={() => { open = false; }}>Leave it refused</button>
   </div>

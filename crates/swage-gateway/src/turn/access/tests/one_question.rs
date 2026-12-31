@@ -129,6 +129,12 @@ impl Working {
             .unwrap()
     }
 
+    async fn value(&self, tool: &str, arguments: Value) -> Value {
+        let output = self.call(tool, arguments).await;
+        assert!(!output.is_error, "{}", output.content);
+        serde_json::from_str(&output.content).unwrap()
+    }
+
     /// What each question said, in order.
     fn asked(&self) -> Vec<String> {
         let asked = self.asked.lock().unwrap();
@@ -1281,5 +1287,188 @@ async fn listed_tool_question_says_allow_once_is_for_one_call_only() {
         "expected listed tool prompt to say one call only, got: {}",
         questions[0]
     );
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_surface_during_a_turn_keeps_a_remembered_yes_to_one_action() {
+    let Some(turn) = turn_with(
+        PermissionPreset::TakesWhatItNeeds,
+        ATTENDED,
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["surface".into()];
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let working = turn
+        .at_work([
+            (Approved, AnswerScope::Session),
+            (Rejected, AnswerScope::Once),
+        ])
+        .await;
+    listed::save(&working.turn.state, json!({"require_approval":["surface"]})).await;
+    for _ in 0..2 {
+        let result = working.call("surface_read", json!({})).await;
+        assert!(!result.is_error, "{}", result.content);
+    }
+    let result = working
+        .call("surface_write", json!({"action":"create","title":"Plan"}))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    let asked: Vec<_> = working
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| q.subject.clone())
+        .collect();
+    assert_eq!(
+        asked,
+        ["list_surfaces", "create_surface"].map(|action| QuestionSubject::ToolCall {
+            tool: "surface".into(),
+            action: Some(action.into())
+        })
+    );
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_sees_the_workflow_answers_its_session_can_give() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = [
+            "program",
+            "workflow_run",
+            "workflow_run_status",
+            "workflow_hold",
+        ]
+        .map(String::from)
+        .into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    let source = r#"await hold({content:"Publish?",verdicts:["yes","no"]});"#;
+    let run = working
+        .value("workflow_run", json!({"source":source,"wait":true}))
+        .await;
+    assert_eq!(run["questions"][0]["may_answer"], "yourself", "{run}");
+    for python in [false, true] {
+        let read = working
+            .value(
+                "program",
+                json!({"python":python,"tool":"workflow_inspect","args":{"run_id":run["id"]}}),
+            )
+            .await;
+        assert_eq!(
+            read["runs"][0]["questions"][0]["may_answer"], "yourself",
+            "{read}"
+        );
+    }
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_gets_full_surface_changes_without_closed_notes() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow =
+            ["program", "surface_write"].map(String::from).into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    let call = async |args: Value| {
+        working
+            .value("program", json!({"tool":"surface_write","args":args}))
+            .await
+    };
+    let created = call(json!({"action":"create","title":"Plan"})).await;
+    let page = &created["id"];
+    let added = call(json!({"action":"append","surface_id":page,"source":"Draft"})).await;
+    assert_eq!(added["module"]["source"], "Draft");
+    let module = &added["module"]["id"];
+    let note =
+        call(json!({"action":"add_note","surface_id":page,"module_id":module,"note":"Settled"}))
+            .await;
+    call(json!({"action":"resolve_note","surface_id":page,"note_id":note["id"]})).await;
+    let changed = call(json!({"action":"rename","surface_id":page,"title":"Changed"})).await;
+    assert_eq!(changed["modules"][0]["source"], "Draft");
+    assert_eq!(changed["modules"][0]["annotations"], json!([]));
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_a_workflow_read_during_the_turn_withholds_it_from_the_start() {
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = ["workflow_run", "workflow_run_status"]
+            .map(String::from)
+            .into();
+    })
+    .await
+    else {
+        return;
+    };
+    let working = turn.at_work([]).await;
+    listed::save(
+        &working.turn.state,
+        json!({"require_approval":["workflow_run_status"]}),
+    )
+    .await;
+    let source = r#"await hold({content:"Sensitive question",verdicts:["yes","no"]});"#;
+    let run = working
+        .value("workflow_run", json!({"source":source,"wait":true}))
+        .await;
+    assert_eq!(run["state"], "parked", "{run}");
+    assert!(run.get("questions").is_none(), "{run}");
+    working.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_reader_keeps_the_next_page_but_asks_again_after_one_yes() {
+    let Some(turn) = turn_with(
+        PermissionPreset::TakesWhatItNeeds,
+        ATTENDED,
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["material_read".into()];
+            config.runtime.tools.permissions.require_approval =
+                vec![serde_json::from_value(json!("docs_read")).unwrap()];
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let working = turn
+        .at_work([(Approved, AnswerScope::Once), (Rejected, AnswerScope::Once)])
+        .await;
+    let first = working
+        .call(
+            "reference_read",
+            json!({"reference":"first-session","max_output_bytes":32}),
+        )
+        .await;
+    assert!(!first.is_error, "{}", first.content);
+    // The answer about the call precedes the result.
+    let first: Value = first
+        .content
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{}", first.content));
+    let next = &first["follow_up"];
+    assert_eq!(next["tool"], "reference_read", "{first}");
+    assert_eq!(next["arguments"]["offset_bytes"], 32);
+    let refused = working
+        .call("reference_read", next["arguments"].clone())
+        .await;
+    assert!(refused.is_error);
+    assert_eq!(working.asked().len(), 2);
     working.end().await;
 }

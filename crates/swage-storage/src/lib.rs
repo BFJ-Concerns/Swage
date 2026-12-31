@@ -2,14 +2,17 @@
 
 pub mod branch_copy;
 mod context_report;
-pub(crate) use context_report::mask_context_report_changed;
 pub use context_report::{mask_context_report, mask_succession};
+pub(crate) use context_report::{mask_context_report_changed, mask_report_entry};
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+mod report_update;
+pub mod request_input;
+pub use report_update::{ReportEntry, ReportList, ReportUpdate};
 mod resource_decision;
 pub use resource_decision::{DecidedFor, Decision, ResourceDecision};
 mod session_selection;
@@ -28,26 +31,29 @@ pub use model::{
     AGENT_SUPPLIED_EXTRACTOR, ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage,
     ApprovalRequest, ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind,
     AttachmentStatus, AuditCursor, AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind,
-    BackgroundJobState, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
-    ChatDeliveryStatus, ChatQuestionDelivery, ContextSnapshotRecord, CurationAssertion,
-    CurationAssertionKind, DeliveryRecord, DrainedTurnQueue, ExtractionDerivation, GateConfig,
-    GateDecision, GateObservation, GateVerdict, InboundAudit, KeptUntil, KnowledgeCitation,
-    KnowledgeSearchHit, LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate,
-    LibrarySeeding, LimitsChange, LoginDetails, LoginRequest, LoginRequestState, Material,
-    MaterialSourceKind, MaterialStatus, MaterialTitle, Message, MessageHistory, MessageOrigin,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry,
-    NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage, NewOrientationCard,
+    BackgroundJobState, BoardPrefix, BoardPublication, BoardRefusal, BoardResult,
+    BoardWorkerSettings, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
+    ChatDeliveryStatus, ChatQuestionDelivery, ContextSnapshotRecord, ConversationStretch,
+    CurationAssertion, CurationAssertionKind, DeliveryRecord, DrainedTurnQueue,
+    ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict, InboundAudit,
+    KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
+    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LimitsChange, LoginDetails,
+    LoginRequest, LoginRequestState, Material, MaterialSourceKind, MaterialStatus, MaterialTitle,
+    Message, MessageHistory, MessageOrigin, ModuleSourceReplacement, NewAgentDefinition,
+    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
+    NewBoardPost, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
+    NewLoginRequest, NewMaterial, NewMessage, NewOrientationCard, NewPendingChannelLinkCommand,
     NewPluginRevision, NewSchedule, NewScheduleDeliveries, NewScheduleRun, NewSecretRecord,
     NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule,
     NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision,
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold,
     NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment, ObservationOrigin,
     OpenWorkflowQuestion, OrientationCard, OrientationCardLifecycle, OrientationCardLifecycleKind,
-    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
-    ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
-    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleDelivery,
+    PendingChannelLinkCommand, PendingChannelOrigin, PendingLinkCommandOutcome,
+    PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord, ProviderRoundReasoning,
+    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, ResumedScheduleRouting, Schedule, ScheduleCreator, ScheduleDelivery,
     ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate,
     ScheduleScript, ScheduleStatus, ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun,
     SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,

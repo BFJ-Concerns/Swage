@@ -17,6 +17,7 @@ use super::hold::run_hold_projections;
 use super::internal;
 use super::journal::journal_with_live_workers;
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -122,7 +123,7 @@ pub async fn get_run_standing(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRunStanding>, ApiError> {
-    let (state, open_decisions) = state
+    let (state, open_decisions, cannot_resume) = state
         .storage
         .workflow_run_standing(id)
         .await
@@ -131,7 +132,89 @@ pub async fn get_run_standing(
     Ok(Json(WorkflowRunStanding {
         state: run_state(&state)?,
         open_decisions,
+        cannot_resume,
     }))
+}
+
+// A workflow grant covers the run, not its board. Inline source and
+// arguments can contain the very text and addresses the script posted.
+// Keep the person's own run page intact. Even a member reads board data
+// through the separately authorised discussions view.
+fn hide_board_inputs(run: &mut WorkflowRun) {
+    run.source = None;
+    run.args = Value::Null;
+}
+
+pub(super) async fn for_run_reader(
+    state: &AppState,
+    caller: &RouteCaller,
+    runs: &mut [WorkflowRun],
+) {
+    if caller.agent().is_none() || runs.is_empty() {
+        return;
+    }
+    let ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+    // A stop or resume may have committed already. Keep its outcome
+    // even if we cannot establish which inputs may be shared.
+    match state.storage.workflow_board_inputs(&ids).await {
+        Ok(private) => {
+            for run in runs.iter_mut().filter(|run| private.contains_key(&run.id)) {
+                hide_board_inputs(run);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "withholding run inputs without a board lookup");
+            runs.iter_mut().for_each(hide_board_inputs);
+        }
+    }
+}
+
+pub(crate) async fn get_run_for_caller(
+    state: State<AppState>,
+    caller: RouteCaller,
+    path: Path<Uuid>,
+) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
+    use swage_protocol::client::workflow::WorkflowJournalEntryKind;
+    let Json(mut detail) = get_run(state.clone(), path).await?;
+    if caller.agent().is_some() {
+        let private = state
+            .storage
+            .workflow_board_inputs(&[detail.run.id])
+            .await
+            .map_err(internal)?;
+        let calls = private.get(&detail.run.id);
+        let mut board = detail.has_board || calls.is_some();
+        for entry in &mut detail.journal {
+            if entry.kind == WorkflowJournalEntryKind::Board {
+                // A result links to the post. An error can name an address
+                // even if the script caught it and went on without a board.
+                entry.result = None;
+                entry.error_message = None;
+                board = true;
+            } else if entry.kind == WorkflowJournalEntryKind::WorkflowCall
+                && calls.is_some_and(|seqs| seqs.contains(&entry.seq))
+            {
+                // The same input is stored twice, on the child and on
+                // the call that launched it. Keep the name and output.
+                entry.request = serde_json::json!({"name":entry.request["name"]});
+            }
+        }
+        if board {
+            hide_board_inputs(&mut detail.run);
+        }
+    }
+    Ok(Json(detail))
+}
+
+pub(crate) async fn list_runs_for_caller(
+    state: State<AppState>,
+    caller: RouteCaller,
+    path: Path<Uuid>,
+    query: Query<WorkflowRunListQuery>,
+) -> Result<Json<WorkflowRunListResponse>, ApiError> {
+    let Json(mut list) = list_runs(state.clone(), path, query).await?;
+    for_run_reader(&state, &caller, &mut list.runs).await;
+    Ok(Json(list))
 }
 
 pub async fn get_run(
@@ -219,6 +302,12 @@ pub async fn get_run(
     };
     let timer_wake_at = run.timer_wake_at;
     Ok(Json(WorkflowRunDetailResponse {
+        has_board: state
+            .storage
+            .workflow_board(id)
+            .await
+            .map_err(internal)?
+            .is_some(),
         run: run_wire(run)?,
         timer_wake_at,
         journal,

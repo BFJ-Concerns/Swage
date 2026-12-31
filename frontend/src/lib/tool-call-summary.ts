@@ -14,8 +14,10 @@ export interface ToolRunSummary {
   ran: { tool: string; count: number }[];
   /** How many calls have settled. */
   settled: number;
-  /** The call running now, where one is. */
+  /** The latest call running now, where one is. */
   running: ToolCallView | null;
+  /** All calls running now when more than one is active concurrently. */
+  runningCalls?: ToolCallView[];
   /** The tools of the calls that went wrong, one entry a fault. */
   problems: string[];
   /** The run is one call, and the one fault is that call's own. */
@@ -47,13 +49,44 @@ export function runningTool(calls: readonly ToolCallView[]): ToolCallView | null
   return active?.sub_calls?.length ? runningTool(active.sub_calls) ?? active : active ?? null;
 }
 
+/** Every active call in order, descending into any active nested call. */
+export function runningTools(calls: readonly ToolCallView[]): ToolCallView[] {
+  const active: ToolCallView[] = [];
+  for (const call of calls) {
+    if (call.status != null) continue;
+    const nested = call.sub_calls?.length ? runningTools(call.sub_calls) : [];
+    if (nested.length > 0) {
+      active.push(...nested);
+    } else {
+      active.push(call);
+    }
+  }
+  return active;
+}
+
+/** Distinct running tools in first-seen order, with how many of each are active. */
+export function groupedRunningTools(calls: readonly ToolCallView[]): { tool: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    const tool = displayedTool(call);
+    counts.set(tool, (counts.get(tool) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([tool, count]) => ({ tool, count }));
+}
+
+/** All currently active calls from a summary, in order. */
+export function activeRunningCalls(summary: ToolRunSummary): ToolCallView[] {
+  return summary.runningCalls ?? (summary.running ? [summary.running] : []);
+}
+
 export function summariseToolRun(calls: readonly ToolCallView[], live: boolean): ToolRunSummary {
   const ran = new Map<string, number>();
   const problems: string[] = [];
   const didNotRun: string[] = [];
   const stoppedCalls: string[] = [];
   const stopDetails = new Set<string>();
-  const running = live ? runningTool(calls) : null;
+  const runningCalls = live ? runningTools(calls) : [];
+  const running = runningCalls.length > 0 ? runningCalls[runningCalls.length - 1] : null;
   let settled = 0;
   let stopped = 0;
   let faultsAtTop = 0;
@@ -114,6 +147,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
     ran: [...ran.entries()].map(([tool, count]) => ({ tool, count })),
     settled,
     running,
+    runningCalls: runningCalls.length > 1 ? runningCalls : undefined,
     problems,
     soleCallFailed: calls.length === 1 && problems.length === 1 && faultsAtTop === 1,
     stopped,
@@ -148,9 +182,15 @@ export function toolRunWords(summary: ToolRunSummary): string {
   if (summary.ran.length > 0) {
     parts.push(`Ran ${summary.ran.map(({ tool, count }) => `${tool} ${timesWords(count)}`).join(", ")}`);
   }
-  if (summary.running) {
-    const { progress } = summary.running;
-    parts.unshift(`Running ${displayedTool(summary.running)}${progress ? `: ${progress}` : ""}`);
+  const active = activeRunningCalls(summary);
+  if (active.length === 1) {
+    const { progress } = active[0];
+    parts.unshift(`Running ${displayedTool(active[0])}${progress ? `: ${progress}` : ""}`);
+  } else if (active.length > 1) {
+    const grouped = groupedRunningTools(active)
+      .map(({ tool, count }) => (count === 1 ? tool : `${count} ${tool}`))
+      .join(", ");
+    parts.unshift(`Running ${grouped}`);
   }
   if (summary.stoppedCalls.length > 0) parts.push(`Stopped ${stoppedTools(summary).join(", ")}`);
   if (summary.stopDetails) parts.push(...summary.stopDetails);

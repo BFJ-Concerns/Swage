@@ -30,14 +30,27 @@ pub enum TextCut {
     /// The beginning of a text, or all of one that was broken off. A
     /// `follow_up` that carries on from its end does so from the start of a
     /// value the end was inside.
-    Leading {},
+    Leading {
+        /// Source bytes per U+FFFD in the output, omitted for valid UTF-8.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        replacement_widths: Vec<u8>,
+    },
     /// A page from anywhere in a text. A value its edges are inside is part
     /// of it as the marker, and the next page begins behind that value.
     Page {
+        /// For a shell read, where the page ends in output, before any
+        /// newline and labelled stderr appended by the shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_bytes: Option<usize>,
         before: String,
         after: String,
         /// Whether the text goes on behind `after`.
         goes_on: bool,
+        /// Source bytes per U+FFFD in the page followed by `after`, omitted for valid UTF-8.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        replacement_widths: Vec<u8>,
     },
     /// One of a command's streams.
     Stream {
@@ -55,6 +68,10 @@ pub struct LeftOutMiddle {
     pub note: Range<usize>,
     /// The end of what was left out.
     pub before_rest: String,
+    /// Source bytes per U+FFFD in the two shown parts, omitted for valid UTF-8.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub replacement_widths: Vec<u8>,
     pub bytes: usize,
     pub of: usize,
 }

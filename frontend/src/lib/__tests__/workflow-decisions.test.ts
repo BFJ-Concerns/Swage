@@ -16,7 +16,7 @@ function detail(state: WorkflowRunState, journal: unknown[] = [], holds: unknown
 
 function hold(state: "open" | "answered" | "closed", more: Record<string, unknown> = {}) {
   return {
-    id: "hold-1", run_id: "run-1", seq: 1, content: "Ship?", verdicts: ["ship", "hold"], state,
+    id: "hold-1", run_id: "run-1", journal_entry_id: "raise-1", seq: 1, content: "Ship?", verdicts: ["ship", "hold"], state,
     raised_at: "2026-09-02T10:00:00Z", rejections: [], ...more,
   };
 }
@@ -112,9 +112,10 @@ describe("runDecisions", () => {
     expect(runDecisions(detail("parked", journal))).toEqual([]);
   });
 
-  it("lists holds before what was posted as events", () => {
-    const keys = runDecisions(detail("parked", [asked("verify-1")], [hold("open")])).map((decision) => decision.key);
-    expect(keys).toEqual(["hold:hold-1", "event:verify-1"]);
+  it("shows questions in the order asked across events and holds", () => {
+    const journal = [asked("first"), { id: "raise-1", kind: "hold" }, asked("last")];
+    const keys = runDecisions(detail("parked", journal, [hold("open")])).map((decision) => decision.key);
+    expect(keys).toEqual(["event:first", "hold:hold-1", "event:last"]);
   });
 });
 
@@ -129,6 +130,7 @@ describe("runTakesAnswers", () => {
   it("takes none for an interrupted run that cannot go on", () => {
     const terminal_account = { ending: { ending: "interrupted_without_resume" } } as unknown as WorkflowRun["terminal_account"];
     expect(runTakesAnswers({ state: "interrupted", terminal_account })).toBe(false);
+    expect(runTakesAnswers({ state: "parked", terminal_account })).toBe(false);
   });
 });
 

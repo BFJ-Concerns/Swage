@@ -17,8 +17,9 @@ use uuid::Uuid;
 use super::{Outcome, Run};
 use crate::state::AppState;
 use crate::workflow::agent_call::{
-    AgentCallRouteError, WorkerBudget, choose_worker_model, classify_agent_call_failure,
-    complete_agent_entry, resolve_agent_admission, validate_agent_call,
+    AgentCallRouteError, WorkerBudget, WorkerPlace, choose_worker_model,
+    classify_agent_call_failure, complete_agent_entry, resolve_agent_admission,
+    validate_agent_call,
 };
 use crate::workflow::budget::{
     AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
@@ -39,6 +40,45 @@ type CallResult = Result<AgentCallResult, WorkflowHostError>;
 
 pub(super) async fn dispatch(
     run: &mut Run,
+    request: AgentCallRequest,
+    cancellation: CancellationToken,
+) -> Outcome<CallResult, impl Future<Output = CallResult> + Send + 'static + use<>> {
+    let worker_id = request.worker.or_else(|| worker_of_session(run, &request));
+    let outcome = Box::pin(place(run, request, cancellation)).await;
+    // A turn refused here has carried nothing, and the script may have been
+    // told of the worker's mail and catch this. A turn that does start sees
+    // to the same as it ends.
+    if let Some(worker_id) = worker_id
+        && matches!(
+            outcome,
+            Outcome::Direct(Err(_)) | Outcome::Ordered(_, Err(_))
+        )
+        && let Err(error) = run
+            .state
+            .storage
+            .reconsider_board_wakes(Some(run.run_id), Some(worker_id))
+            .await
+    {
+        tracing::warn!(run_id = %run.run_id, %worker_id, %error, "failed to reconsider board wakes after a refused turn");
+    }
+    outcome
+}
+
+/// The open worker whose session a call continues, where it names one.
+fn worker_of_session(run: &Run, request: &AgentCallRequest) -> Option<Uuid> {
+    let session = request.session.as_ref()?;
+    run.held_workers.iter().find_map(|(worker_id, worker)| {
+        let held_session = worker
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (held_session.as_ref() == Some(session)).then_some(*worker_id)
+    })
+}
+
+/// Check a call and settle where it works, then admit it.
+async fn place(
+    run: &mut Run,
     mut request: AgentCallRequest,
     cancellation: CancellationToken,
 ) -> Outcome<CallResult, impl Future<Output = CallResult> + Send + 'static + use<>> {
@@ -50,15 +90,7 @@ pub(super) async fn dispatch(
     // opened with. Refusing here rather than in the shim means a
     // direct agent() call carrying a session token cannot walk
     // around it.
-    let session_worker = request.session.as_ref().and_then(|session| {
-        run.held_workers.iter().find_map(|(worker_id, worker)| {
-            let held_session = worker
-                .session
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            (held_session.as_ref() == Some(session)).then_some(*worker_id)
-        })
-    });
+    let session_worker = worker_of_session(run, &request);
     if let (Some(explicit), Some(resolved)) = (request.worker, session_worker)
         && explicit != resolved
     {
@@ -106,6 +138,7 @@ pub(super) async fn dispatch(
         &run.seq,
         run.inherited_worker_placement.as_ref(),
         &request,
+        &cancellation,
     )
     .await
     {
@@ -682,15 +715,14 @@ pub(super) async fn admit(
     let semaphore = Arc::clone(&run.semaphore);
     let failed_agent_calls = Arc::clone(&run.failed_agent_calls);
     let recovered_spend = Arc::clone(&run.recovered_spend);
+    let held_worker_id = request.worker;
 
     Outcome::Pending(current_seq, async move {
-        let permit = match semaphore.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => {
+        let mut place = match WorkerPlace::take(semaphore, &cancellation).await {
+            Ok(place) => place,
+            Err(error) => {
                 reservations.release(&mut token_budget.lock().await.default);
-                return Err(WorkflowHostError::Message(
-                    "workflow concurrency gate closed".into(),
-                ));
+                return Err(error);
             }
         };
         let hash = request_hash;
@@ -705,6 +737,7 @@ pub(super) async fn admit(
         );
         let already_charged = existing.and_then(|entry| recovered_spend.get(&entry.id));
         let worker_budget = WorkerBudget {
+            place: &mut place,
             routes: &route_admission,
             primary: &primary_admission,
             legacy: &legacy_admission,
@@ -787,6 +820,21 @@ pub(super) async fn admit(
         if let (Some(worker), Ok(completed)) = (&held_worker_turn, &result) {
             keep_held_worker_turn(worker, completed, chrono::Utc::now());
         }
+        if let Some(worker_id) = held_worker_id {
+            match state
+                .storage
+                .reconsider_board_wakes(Some(run_id), Some(worker_id))
+                .await
+            {
+                Ok(woken) if !woken.is_empty() => {
+                    crate::workflow::resumption::resume_owed_workflow_runs(&state).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%run_id, %worker_id, %error, "failed to reconsider board wakes after worker turn");
+                }
+            }
+        }
         let mut accounting = token_budget.lock().await;
         reservations.release(&mut accounting);
         spend.charge(
@@ -799,7 +847,7 @@ pub(super) async fn admit(
             accounting.live_reading(&admission_budget);
         // A prior answer may need the same ledger or worker slot.
         drop(accounting);
-        drop(permit);
+        drop(place);
         result
     })
 }

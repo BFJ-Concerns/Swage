@@ -205,6 +205,7 @@ pub(crate) async fn run_unattended_command(
         let call_stop = CallStop::default();
         let context = GatewayToolContext::new(
             &SerializableToolContext {
+                file_reader: None,
                 agent_id: agent_config.agent_id.clone(),
                 session_id: folder.to_string(),
                 working_directory: agent_config.working_directory.clone(),
@@ -217,6 +218,7 @@ pub(crate) async fn run_unattended_command(
                 call_id: None,
                 tool_call_record_id: None,
                 turn_id: None,
+                result_images_carried: None,
             },
             ws_tx,
             Arc::clone(&state.storage),

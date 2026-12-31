@@ -316,6 +316,7 @@ fn a_replay_withholds_images_a_secret_would_expose() {
             None,
             secret_values,
             &swage_core::DeliveredMaterialFrame::authored(),
+            Vec::new(),
             RoundReplies {
                 reasoning: &std::collections::BTreeMap::new(),
                 text: &std::collections::BTreeMap::new(),
@@ -1453,14 +1454,14 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
     config.runtime.tools.permissions.allow = if offered {
         vec!["*".into()]
     } else {
-        vec!["echo".into()]
+        vec!["echo".into(), "docs_read".into()]
     };
     state.replace_runtime(
         config,
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>,
-            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
                 max_output_bytes: 65536,
             }),
         ]),
@@ -1540,25 +1541,15 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
     let note = envelope["note"]
         .as_str()
         .expect("later replay must account for the full earlier read");
-    let recorded: swage_core::CompactToolReplay =
-        serde_json::from_value(envelope.clone()).expect("the replay envelope");
-    assert_eq!(
-        Some(note),
-        swage_core::CompactToolReplay {
-            note: None,
-            ..recorded
-        }
-        .with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
-        .note
-        .as_deref(),
-        "the note is the one written for this turn's own tools"
-    );
-    assert_eq!(note.contains("`tool_result_read`"), offered);
+    assert_eq!(note.contains("reference_read"), offered);
     let offered_in_request = captured
         .tool_definitions
         .iter()
-        .any(|tool| tool["name"] == "tool_result_read");
-    assert_eq!(offered_in_request, offered);
+        .any(|tool| tool["name"] == "reference_read");
+    assert!(
+        offered_in_request,
+        "a document grant alone still offers the reader"
+    );
     let reference = envelope["full_result_ref"].as_str().unwrap();
     let parsed = swage_core::parse_tool_result_reference(reference).unwrap();
     let row = state
@@ -1616,7 +1607,7 @@ async fn later_replay_keeps_recovered_content() {
         state.active_config(),
         Arc::new(read_provider),
         crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
-            crate::tool::tool_result_read::ToolResultReadTool {
+            crate::tool::reference_read::ReferenceReadTool {
                 max_output_bytes: 65536,
             },
         ) as Arc<dyn crate::tool::Tool>]),

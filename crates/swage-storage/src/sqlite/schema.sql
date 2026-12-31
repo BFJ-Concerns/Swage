@@ -150,6 +150,22 @@ CREATE INDEX idx_channel_links_topic_id
 CREATE INDEX idx_channel_links_session_id
         ON channel_links(session_id);
 
+-- Inbound link commands committed alongside the poll cursor so a shutdown
+-- cannot lose an acknowledged command. Stores only the SHA-384 hex digest of
+-- the link code until the command is decided, never the code itself.
+CREATE TABLE pending_channel_link_commands (
+    id           TEXT NOT NULL PRIMARY KEY,
+    integration  TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    code_digest  TEXT,
+    outcome      TEXT CHECK (outcome IN ('linked', 'invalid')),
+    sending      INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
+    received_at  TEXT NOT NULL,
+    UNIQUE (integration, account, external_id)
+);
+
 CREATE TABLE schedules (
     id             TEXT NOT NULL PRIMARY KEY,
     message        TEXT NOT NULL,
@@ -188,7 +204,7 @@ CREATE INDEX idx_schedules_session_id
 -- Independent of run retention and of other unresolved problems.
 CREATE TABLE schedule_notices_sent (
     schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
-    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing', 'agent_failed')),
     PRIMARY KEY (schedule_id, trouble)
 );
 
@@ -206,10 +222,15 @@ CREATE TABLE schedule_runs (
     gate_reasoning TEXT,
     -- Which unresolved problem this run tried to report. Cleared when
     -- it ends, so retrying an old notice cannot silence a new incident.
-    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing', 'agent_failed')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
+    -- The schedule's instructions and destinations as authorised when this run began.
+    instructions   TEXT,
+    delivery_json  TEXT,
     output_text    TEXT,
+    sending_notice INTEGER NOT NULL DEFAULT 0 CHECK (sending_notice IN (0, 1)),
+    delivery_interruption TEXT,
     error_message  TEXT,
     created_at     TEXT NOT NULL,
     started_at     TEXT,
@@ -255,6 +276,8 @@ CREATE TABLE turns (
     completed_at       TEXT,
     attended           INTEGER NOT NULL DEFAULT 0,
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
+    -- From accepting chat input until its replies have destinations.
+    reply_pending      TEXT CHECK (reply_pending IN ('all', 'refused')),
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
@@ -287,6 +310,8 @@ CREATE INDEX idx_turns_thread_id ON turns(thread_id);
 
 CREATE INDEX idx_turns_agent_id  ON turns(agent_id);
 
+CREATE INDEX idx_turns_reply_pending ON turns(reply_pending) WHERE reply_pending IS NOT NULL;
+
 CREATE INDEX idx_turns_state     ON turns(state);
 
 CREATE UNIQUE INDEX idx_turns_one_in_flight_per_thread
@@ -308,6 +333,7 @@ CREATE TABLE channel_inbound_messages (
     presented_at   TEXT,
     sent_at        TEXT,
     external_message_id INTEGER,
+    reply_to_message_id INTEGER,
     UNIQUE (integration, account, external_id)
 );
 
@@ -344,10 +370,33 @@ CREATE TABLE schedule_deliveries (
     PRIMARY KEY (run_id, position)
 );
 
+-- Keep only the return addresses of a message deleted while queued.
+CREATE TABLE discarded_chat_inputs (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    message_ids TEXT NOT NULL
+);
+
+-- A reply leaves here in the same transaction that logs the receipt.
+-- Outlives its conversation or turn so a prepared reply still finishes
+-- sending once, while settling with empty text once detached.
+CREATE TABLE pending_chat_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    schedule_id TEXT,
+    target_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     run_id       TEXT REFERENCES schedule_runs(id) ON DELETE SET NULL,
+    -- A schedule's receipts can outlive its run.
+    scheduled    INTEGER NOT NULL DEFAULT 0 CHECK (scheduled IN (0, 1)),
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,
@@ -587,6 +636,40 @@ CREATE TABLE workflow_script_versions (
     UNIQUE (script_id, version)
 );
 
+-- A summary stays as written. Its account may finish later, so a cut
+-- through the conversation must be able to keep just the summary.
+CREATE TABLE conversation_stretches (
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    sequence           INTEGER NOT NULL CHECK (sequence > 0),
+    turn_id            TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round              INTEGER NOT NULL CHECK (round >= 0),
+    summary            TEXT NOT NULL CHECK (trim(summary) <> ''),
+    reason             TEXT NOT NULL,
+    written_at         TEXT NOT NULL,
+    account            TEXT,
+    account_written_at TEXT,
+    CHECK ((account IS NULL) = (account_written_at IS NULL)),
+    CHECK (account IS NULL OR (sequence > 1 AND trim(account) <> '')),
+    PRIMARY KEY (thread_id, sequence)
+);
+
+CREATE INDEX idx_conversation_stretches_turn ON conversation_stretches(turn_id);
+
+-- A message or tool round can belong to only one stretch in a thread.
+CREATE TABLE conversation_stretch_records (
+    thread_id TEXT NOT NULL,
+    sequence  INTEGER NOT NULL,
+    position  INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY (thread_id, sequence, position),
+    UNIQUE (thread_id, record_id),
+    FOREIGN KEY (thread_id, sequence)
+        REFERENCES conversation_stretches(thread_id, sequence) ON DELETE CASCADE
+);
+
+-- A turn's context report as it was assembled. The entries its lists have
+-- gained since, or that have changed, are in context_report_entries, and
+-- a reader puts them in their place. An older release kept them all here.
 CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,
@@ -594,13 +677,29 @@ CREATE TABLE context_snapshots (
     shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND report_json = ''))
 );
 
--- A document belongs to one event or snapshot. Its short integer key
--- keeps each occurrence of an unchanged stretch of conversation cheap.
+-- One entry of a list that grows while the turn runs, such as a request its
+-- model was sent. Each is written by itself, so that recording a request
+-- costs what that request does however long the turn has been.
+CREATE TABLE context_report_entries (
+    id         INTEGER PRIMARY KEY,
+    turn_id    TEXT NOT NULL REFERENCES context_snapshots(turn_id) ON DELETE CASCADE,
+    list       TEXT NOT NULL CHECK (list IN ('provider_attempts', 'requests', 'responses',
+                                             'reasoning', 'compaction_applied')),
+    position   INTEGER NOT NULL CHECK (position >= 0),
+    round      INTEGER,
+    entry_json TEXT NOT NULL,
+    shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND entry_json = '')),
+    UNIQUE (turn_id, list, position)
+);
+
+-- A document belongs to one event, snapshot or report entry. Its short
+-- integer key keeps each occurrence of an unchanged stretch of conversation cheap.
 CREATE TABLE record_documents (
     id       INTEGER PRIMARY KEY,
     event_id TEXT UNIQUE REFERENCES audit_events(id) ON DELETE CASCADE,
     turn_id  TEXT UNIQUE REFERENCES context_snapshots(turn_id) ON DELETE CASCADE,
-    CHECK ((event_id IS NULL) != (turn_id IS NULL))
+    entry_id INTEGER UNIQUE REFERENCES context_report_entries(id) ON DELETE CASCADE,
+    CHECK ((event_id IS NOT NULL) + (turn_id IS NOT NULL) + (entry_id IS NOT NULL) = 1)
 );
 
 CREATE TABLE record_chunks (
@@ -750,11 +849,17 @@ CREATE TABLE approval_chat_deliveries (
     started_at   TEXT,
     sent_at      TEXT NOT NULL,
     delivery_status TEXT NOT NULL DEFAULT 'delivered' CHECK (delivery_status IN ('delivered', 'uncertain')),
-    first_external_message_id INTEGER,
-    external_message_id INTEGER,
+    external_message_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(external_message_ids)),
+    -- The part awaiting a receipt. A native reply can supply that receipt.
+    pending_part BLOB,
+    pending_part_is_last INTEGER NOT NULL DEFAULT 0,
     answered_here INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, integration, account, conversation)
 );
+
+CREATE UNIQUE INDEX idx_approval_chat_pending_part
+    ON approval_chat_deliveries(integration, account, conversation, pending_part)
+    WHERE pending_part IS NOT NULL;
 
 CREATE INDEX idx_approval_chat_deliveries_chat
     ON approval_chat_deliveries(integration, account, conversation, sent_at);
@@ -1118,6 +1223,43 @@ CREATE TRIGGER trg_delivery_record_audit
         );
     END;
 
+-- When a turn or thread is deleted on its own, scrub any chat reply text that
+-- was already logged in delivery_records and its delivery_recorded audit event
+-- before ON DELETE SET NULL clears delivery_records.turn_id.
+CREATE TRIGGER trg_turn_delete_clear_chat_delivery_text
+    BEFORE DELETE ON turns
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT id FROM delivery_records
+              WHERE turn_id = OLD.id AND run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE turn_id = OLD.id AND run_id IS NULL;
+    END;
+
+CREATE TRIGGER trg_thread_delete_clear_chat_delivery_text
+    BEFORE DELETE ON threads
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT dr.id FROM delivery_records dr
+              JOIN turns t ON t.id = dr.turn_id
+              WHERE t.thread_id = OLD.id AND dr.run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE run_id IS NULL
+          AND turn_id IN (SELECT id FROM turns WHERE thread_id = OLD.id);
+    END;
+
 CREATE TRIGGER trg_channel_inbound_state_audit
     AFTER UPDATE OF state ON channel_inbound_messages
     WHEN OLD.state <> NEW.state
@@ -1240,6 +1382,9 @@ CREATE TABLE login_requests (
     -- The schedules whose run asked, as a JSON list of ids, so that the reply
     -- still goes where theirs do once their history is cleared.
     schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+    -- The authorised delivery routing captured for each schedule when the
+    -- request was made. NULL only for rows carried from an earlier release.
+    schedule_routing_json TEXT,
     state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
     secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
     created_at    TEXT NOT NULL,
@@ -1720,7 +1865,7 @@ CREATE TABLE "workflow_journal" (
     run_id            TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
     seq               INTEGER NOT NULL,
     completed_order   INTEGER,
-    kind              TEXT NOT NULL CHECK (kind IN ('agent_call', 'worker_placement', 'effect', 'log', 'phase', 'workflow_call', 'timer', 'event', 'await_event', 'gate', 'hold', 'budget', 'terminal_budget', 'captured_sources', 'wind_down', 'worker')),
+    kind              TEXT NOT NULL CHECK (kind IN ('agent_call', 'worker_placement', 'effect', 'log', 'phase', 'workflow_call', 'timer', 'event', 'await_event', 'gate', 'hold', 'budget', 'terminal_budget', 'captured_sources', 'wind_down', 'worker', 'board')),
     status            TEXT NOT NULL CHECK (status IN ('started', 'completed', 'failed')),
     args_hash         TEXT NOT NULL,
     request_json      TEXT NOT NULL,
@@ -1739,6 +1884,113 @@ CREATE TABLE "workflow_journal" (
 CREATE INDEX idx_workflow_journal_run_seq
         ON workflow_journal(run_id, seq);
 
+-- The run owns the board. Only an explicit script command creates one.
+CREATE UNIQUE INDEX idx_workflow_journal_run_id ON workflow_journal(run_id, id);
+
+CREATE TABLE workflow_boards (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    opening_id TEXT NOT NULL,
+    addressed_turns TEXT NOT NULL CHECK (addressed_turns IN ('next_turn', 'when_idle')),
+    FOREIGN KEY (run_id, opening_id) REFERENCES workflow_journal(run_id, id)
+);
+
+CREATE TABLE workflow_board_members (
+    run_id TEXT NOT NULL REFERENCES workflow_boards(run_id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    address TEXT NOT NULL COLLATE NOCASE,
+    responsibility TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('operator', 'workflow', 'worker', 'specialist')),
+    worker_id TEXT,
+    PRIMARY KEY (run_id, id),
+    UNIQUE (run_id, address),
+    UNIQUE (run_id, worker_id),
+    CHECK ((role = 'worker') = (worker_id IS NOT NULL)),
+    FOREIGN KEY (run_id, worker_id) REFERENCES workflow_journal(run_id, id)
+);
+
+-- A discussion is rooted at its opening post. Direct messages have no
+-- discussion. A retry must also match the original request's contents.
+CREATE TABLE workflow_board_posts (
+    run_id TEXT NOT NULL REFERENCES workflow_boards(run_id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    author_id TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    intent_hash BLOB NOT NULL,
+    discussion_id TEXT,
+    reply_to_id TEXT,
+    title TEXT,
+    body TEXT NOT NULL,
+    posted_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, id),
+    UNIQUE (run_id, seq),
+    UNIQUE (run_id, author_id, request_id),
+    CHECK ((title IS NOT NULL) = (discussion_id IS id)),
+    FOREIGN KEY (run_id, author_id) REFERENCES workflow_board_members(run_id, id),
+    FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id),
+    FOREIGN KEY (run_id, reply_to_id) REFERENCES workflow_board_posts(run_id, id)
+);
+
+-- Keep who changed a subscription, including an agent acting for the
+-- person. The last choice for a discussion and member is the current one.
+CREATE TABLE workflow_board_subscriptions (
+    seq INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    discussion_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    following INTEGER NOT NULL CHECK (following IN (0, 1)),
+    source_json TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id)
+);
+CREATE INDEX idx_board_subscription ON workflow_board_subscriptions(run_id, discussion_id, member_id, seq);
+
+-- Insert with the post, from the followers and explicit targets at send
+-- time. The same key identifies work due after a restart. Keep evidence
+-- even when a turn fails or its temporary session has been cleared.
+CREATE TABLE workflow_board_deliveries (
+    run_id TEXT NOT NULL,
+    post_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('following', 'mention', 'direct', 'question', 'specialist')),
+    task TEXT,
+    -- How many board.worker_due events this post has raised while waiting.
+    -- A turn that fails before its model is reached leaves the post waiting,
+    -- so without a last one a script that goes on would be told for ever.
+    wakes INTEGER NOT NULL DEFAULT 0 CHECK (wakes BETWEEN 0 AND 2),
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'inbox', 'sent', 'missed')),
+    inbox_at TEXT,
+    turn_id TEXT,
+    notice_only INTEGER CHECK (notice_only IN (0, 1)),
+    -- What accompanied the original task. A later tool read may upgrade
+    -- the receipt without changing what belongs in that earlier turn.
+    prefix_turn_id TEXT,
+    prefix_body TEXT,
+    prefix_whole INTEGER CHECK (prefix_whole IN (0, 1)),
+    missed_reason TEXT,
+    -- The sole answer link. Read in reverse for BoardPostRequest.answers.
+    answer_post_id TEXT,
+    PRIMARY KEY (run_id, post_id, member_id),
+    UNIQUE (run_id, answer_post_id),
+    CHECK (answer_post_id IS NULL OR reason IN ('question', 'specialist')),
+    CHECK ((reason = 'specialist') = (task IS NOT NULL)),
+    CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
+    CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
+    CHECK ((state = 'sent') = (notice_only IS NOT NULL)),
+    CHECK ((prefix_turn_id IS NULL) = (prefix_body IS NULL)),
+    CHECK ((prefix_turn_id IS NULL) = (prefix_whole IS NULL)),
+    CHECK (prefix_turn_id IS NULL OR state = 'sent'),
+    CHECK ((state = 'missed') = (missed_reason IS NOT NULL)),
+    FOREIGN KEY (run_id, post_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id),
+    FOREIGN KEY (run_id, answer_post_id) REFERENCES workflow_board_posts(run_id, id)
+);
+
+CREATE INDEX idx_workflow_board_waiting ON workflow_board_deliveries(run_id, member_id)
+    WHERE state = 'waiting';
+
 CREATE TABLE provider_rounds (
     id TEXT NOT NULL PRIMARY KEY,
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -1750,6 +2002,27 @@ CREATE TABLE provider_rounds (
 );
 
 CREATE INDEX idx_provider_rounds_turn ON provider_rounds(turn_id, round);
+
+-- A retry shares its offer. A later round may offer the same pending
+-- message again. Both settlement and ordinary drain remove all its offers.
+CREATE TABLE steering_offers (
+    queued_id TEXT NOT NULL REFERENCES turn_queue(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    preview_count INTEGER,
+    PRIMARY KEY (queued_id, turn_id, round)
+);
+CREATE INDEX idx_steering_offers_turn ON steering_offers(turn_id, round, position);
+
+CREATE TABLE steering_receipts (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    request TEXT NOT NULL CHECK (json_valid(request))
+);
+CREATE INDEX idx_steering_receipts_turn ON steering_receipts(turn_id, round, position);
 
 -- The reasoning each provider round returned, in the provider's own form, so
 -- that later requests can send it back to the model that produced it. Kept
