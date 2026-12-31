@@ -796,10 +796,10 @@ pub(crate) fn specialist_takes_only_work(address: &str) -> String {
     format!(
         "Nothing was posted. `{address}` is a specialist: it does nothing until it is asked \
          for a piece of work, and it reads no post, answers no question and takes no private \
-         message. To have it do a piece of work, name it in `request_work` on \
-         `discussion_open` or `discussion_reply`, with the `task` it is to carry out. A post \
-         meant for the others goes without it in `mention` and `ask`, and its name in the \
-         words of a post starts nothing."
+         message. A post meant for the others goes without it in `mention` and `ask`, and its \
+         name in the words of a post starts nothing. To have it do a piece of work, which \
+         starts a job of its own out of this run's budget, name it in `request_work` on \
+         `discussion_open` or `discussion_reply`, with the `task` it is to carry out."
     )
 }
 
@@ -884,8 +884,8 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          `kind` (`person`, `worker`, `script` or `specialist`) and `available`. This is where \
          to find whom a point concerns and the address that names them: the person and the \
          workers can be sent a post by name, the script takes none, and a worker with \
-         `available` false has left and can be sent nothing more. A `specialist` is no \
-         colleague in the discussions: it is there to do one kind of work for the whole team, \
+         `available` false has left and can be sent nothing more. A `specialist` takes no \
+         part in the discussions: it is there to do one kind of work for the whole team, \
          which its `responsibility` names, it reads no post, and it does nothing until a \
          member asks it for a piece of that work. A worker with `cannot_post` true can still be \
          sent a post, and reads it, but as it is set up at the time of the listing it has no \
@@ -1521,7 +1521,7 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          `request_work`, on `discussion_open` and `discussion_reply`, asks a specialist for a \
          piece of work. A specialist is a member that the workflow's author put on the board \
          to do one kind of work for the whole team, which its `responsibility` names. It is \
-         no colleague to talk a point over with: it reads no post and does nothing until \
+         not there to talk a point over with: it reads no post and does nothing until \
          work is asked of it, and each request then starts a job of its own, done by another \
          agent out of the budget and the limits this run has for all its work. \
          `request_work` is a list, each entry with `to`, the specialist's address, and \
