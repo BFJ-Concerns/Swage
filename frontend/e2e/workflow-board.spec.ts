@@ -257,6 +257,11 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   // with the keyboard alone.
   const reply = board.getByRole("textbox", { name: "Reply" });
   await reply.focus();
+  // A name in somebody else's words offers and addresses nobody.
+  await page.keyboard.type("The note said “ask @editor first”. ");
+  await expect(board.getByRole("option")).toHaveCount(0);
+  await expect(button("Remove")).toHaveCount(0);
+  await reply.fill("");
   await page.keyboard.type("@prepares");
   await expect(board.getByRole("option", { name: /@editor/ })).toBeVisible();
   await page.keyboard.press("Enter");

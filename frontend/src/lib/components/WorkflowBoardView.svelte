@@ -12,7 +12,7 @@
   import { formatRunTime } from "../run-times";
   import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
   import {
-    deliveryStatus, didNotArrive, discussionId, findMembers, mentionAt, readBoard, reasonLabel,
+    deliveryStatus, didNotArrive, discussionId, findMembers, inQuotation, mentionAt, readBoard, reasonLabel,
     type Discussion,
   } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
@@ -83,22 +83,26 @@
   });
 
   // Typing @ offers the members to address. Only choosing one addresses
-  // them, so a name in quoted or pasted text reaches nobody.
+  // them, and only a name typed as the person's own words can be chosen by
+  // typing on, so a name in quoted or pasted text reaches nobody.
   let caret = $state(0);
   let choosing = $state(false);
-  // Where the name stands whose offers were put away.
-  let dismissed = $state(-1);
+  // Where the @ stands that the person typed, until its offers are put away.
+  let started = $state(-1);
   let highlighted = $state(0);
   const typing = $derived(partner ? null : mentionAt(writing.body, caret));
-  const mention = $derived(typing?.start === dismissed ? null : typing);
+  const mention = $derived(typing?.start === started ? typing : null);
   const offered = $derived(findMembers(view?.recipients ?? [], mention?.query ?? ""));
   const picking = $derived(!partner && (choosing || (!!mention && offered.length > 0)));
   $effect(() => {
     void slot;
     caret = 0;
     choosing = false;
-    dismissed = -1;
+    started = -1;
   });
+
+  // A member can finish after a draft has addressed them.
+  const reachable = (id: string) => !!view?.recipients.some(member => member.id === id);
 
   let posting = $state<string | null>(null);
   let changing = $state<string | null>(null);
@@ -212,6 +216,7 @@
     address(member, { body: before + body.slice(mention ? mention.end : start) });
     caret = before.length;
     choosing = false;
+    started = -1;
     void tick().then(() => {
       replyField?.focus();
       replyField?.setSelectionRange(before.length, before.length);
@@ -226,7 +231,9 @@
     if (typed) address(typed, { body: field.value });
     else edit({ body: field.value });
     caret = field.selectionStart;
-    if (!mentionAt(field.value, caret)) dismissed = -1;
+    if (event instanceof InputEvent && event.data === "@" && !inQuotation(field.value, caret - 1)) started = caret - 1;
+    const pasted = !(event instanceof InputEvent) || /Paste|Drop|Yank|Replacement/.test(event.inputType);
+    if (pasted || mentionAt(field.value, caret)?.start !== started) started = -1;
     highlighted = 0;
   }
 
@@ -235,7 +242,7 @@
     const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? offered.length - 1 : 0;
     if (step) highlighted = (highlighted + step) % offered.length;
     else if (event.key === "Enter" || event.key === "Tab") choose(offered[highlighted] ?? offered[0]);
-    else if (event.key === "Escape") { dismissed = mention.start; choosing = false; }
+    else if (event.key === "Escape") { started = -1; choosing = false; }
     else return;
     event.preventDefault();
   }
@@ -261,7 +268,7 @@
   const unanswerable = $derived(
     (partner ? (writing.needsAnswer ? [partner.id] : [])
       : addressed.flatMap(item => item.kind === "question" ? [item.member_id] : []))
-      .filter(id => view?.cannotPost(id)).map(id => view?.name(id)),
+      .filter(id => reachable(id) && view?.cannotPost(id)).map(id => view?.name(id)),
   );
 
   function outcome(receipt: BoardReceipt) {
@@ -572,18 +579,22 @@
           I need an answer
         </label>
         <p class="meta">Only you and {partner.address} can read this. {arrival}</p>
-      {:else if view?.recipients.length}
+      {:else if view && (view.recipients.length || addressed.length)}
         <div class="shortcuts">
-          <button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
-            onclick={() => { choosing = !picking; dismissed = typing?.start ?? -1; highlighted = 0; }}>Address someone</button>
+          {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
+            onclick={() => { choosing = !picking; started = -1; highlighted = 0; }}>Address someone</button>{/if}
           {#each addressed as item (item.member_id)}
             <span class="chosen">
               <strong>@{view.name(item.member_id)}</strong>
-              <label class="choice">
-                <input type="checkbox" checked={item.kind === "question"}
-                  onchange={event => setTarget(item.member_id, event.currentTarget.checked ? "question" : "mention")} />
-                Needs an answer
-              </label>
+              {#if reachable(item.member_id)}
+                <label class="choice">
+                  <input type="checkbox" checked={item.kind === "question"}
+                    onchange={event => setTarget(item.member_id, event.currentTarget.checked ? "question" : "mention")} />
+                  Needs an answer
+                </label>
+              {:else}
+                <span class="missed">has finished. Remove them to post this.</span>
+              {/if}
               <button type="button" class="btn" aria-label="Don’t address {view.name(item.member_id)}"
                 onclick={() => setTarget(item.member_id, null)}>Remove</button>
             </span>
@@ -601,7 +612,7 @@
           </div>
         {/if}
       {/if}
-      {#if !partner && addressed.length}
+      {#if !partner && addressed.some(item => reachable(item.member_id))}
         <p class="meta">{arrival}</p>
       {/if}
       {#if unanswerable.length}

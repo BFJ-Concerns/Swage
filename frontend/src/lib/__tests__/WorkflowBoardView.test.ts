@@ -265,3 +265,64 @@ it("tells whoever asks a member with no way to post that no answer can come", as
   expect(outcomes.find(text => text.includes("writer"))).toContain("Can’t answer");
   expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
 });
+
+it.each([
+  "The note said “ask @printer first”. ",
+  "The note said \"ask @printer first\". ",
+  "It said 'don't wait, ask @printer first'. ",
+  "He wrote «ask @printer first». ",
+  "Run `tell @printer now` first. ",
+  "> @writer please check",
+  "Their words:\n```\nask @printer first\n```\n",
+])("addresses nobody named in quoted text as it is typed: %s", async text => {
+  const requests = await visit("proof");
+  type(text);
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body).toBe(text);
+  expect(requests[0].addressed).toEqual([]);
+});
+
+it("addresses nobody named in pasted text, whatever is typed after it", async () => {
+  const requests = await visit("proof");
+  const pasted = "They said to ask @printer";
+  reply().setRangeText(pasted, 0, 0, "end");
+  flushSync(() => reply().dispatchEvent(
+    new InputEvent("input", { bubbles: true, data: pasted, inputType: "insertFromPaste" }),
+  ));
+  type(" first");
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([]);
+});
+
+it.each([
+  "Don't wait for the writers' room. @writer please check",
+  "They said “ask first”, so @writer please check",
+  "\"Noon\" is what they said. @writer please check",
+  "> Is it noon?\n@writer please check",
+])("addresses a member named in the person's own words beside a quotation: %s", async text => {
+  const requests = await visit("proof");
+  type(text);
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([{ kind: "mention", member_id: "copy" }]);
+});
+
+it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes before they post (%s left)", async (left, choices) => {
+  const requests = await visit("proof");
+  type("@writer hello");
+  const members = team.directory.members.map(member =>
+    member.role.kind === "worker" ? { ...member, available: member.id === left } : member);
+  const stillOpen = fetch;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => init.method === "GET"
+    ? Response.json({ ...team, directory: { ...team.directory, members } }) : stillOpen(url, init));
+  signal();
+  await vi.waitFor(() => expect(document.querySelector("form")!.textContent).toContain("has finished"));
+  expect(all("button").filter(item => item.textContent?.trim() === "Address someone")).toHaveLength(choices);
+  expect(reply().value).toBe("@writer hello");
+  flushSync(() => button("Remove").click());
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([]);
+});
