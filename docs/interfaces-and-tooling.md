@@ -4000,6 +4000,9 @@ conversation says that it was sent. Once the agent has finished its reply, the
 result starts it again, with the permissions it had, and its reply goes to any
 chat the first one went to. A message of yours that is waiting goes first.
 
+Each result says which helper it is from: the agent it runs as, with the name
+it was given or, where it has none, the id of its task.
+
 A scheduled run or a workflow's worker gives one answer, so it waits for the
 helpers it sent before it ends.
 

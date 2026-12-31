@@ -106,7 +106,8 @@ async fn resolve_named_child(
     let turns = state.storage.list_turns_by_thread(thread_id).await?;
     if turns.iter().any(|turn| !turn.state.is_terminal()) {
         return Err(AgentError::InvalidConfig(format!(
-            "child {name:?} is still taking its previous turn; named child turns are sequential"
+            "child {name:?} is still at work on its last task; give it this one once it has \
+             finished, or give this one to a child under another name or none"
         )));
     }
     Ok(Some(ResolvedNamedChild {

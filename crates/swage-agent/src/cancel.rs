@@ -326,6 +326,14 @@ mod tests {
             unimplemented!()
         }
 
+        async fn last_helper_result(
+            &self,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
             unimplemented!()
         }

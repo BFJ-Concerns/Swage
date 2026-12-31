@@ -230,15 +230,10 @@ async fn a_delegated_completion_notice_is_the_delegations_and_only_typed_prompts
     ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
 
     let messages = conversation_messages(&client, address, session_id).await;
-    let notice = projected(&messages, "Delegated agent researcher completed:");
+    let notice = projected(&messages, "Delegated agent researcher");
     assert_eq!(notice["origin"], "delegation");
     assert_eq!(
-        stored_origin(
-            &storage,
-            session_id,
-            "Delegated agent researcher completed:"
-        )
-        .await,
+        stored_origin(&storage, session_id, "Delegated agent researcher").await,
         swage_storage::MessageOrigin::Delegation
     );
     // One prompt typed, so exactly one message is the person's.

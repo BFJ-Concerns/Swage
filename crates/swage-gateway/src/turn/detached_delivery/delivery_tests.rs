@@ -75,7 +75,8 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
     use swage_storage::store::AgentMessageStore;
 
     let storage = MockStorage::new();
-    let result = |payload: serde_json::Value| async {
+    let result = async |mut payload: serde_json::Value| {
+        payload["child_name"] = "gauge".into();
         storage
             .create_agent_message(NewAgentMessage {
                 topic_id: None,
@@ -97,14 +98,18 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
     .await;
     let rendered = render_delegation_result(&refused);
     assert!(
-        rendered.starts_with("Delegated agent worker refused the task:\nI will not do that."),
+        rendered.starts_with(
+            "Delegated agent worker (child \"gauge\") refused the task:\nI will not do that."
+        ),
         "{rendered}"
     );
     let failed =
         result(serde_json::json!({ "error": "the tool broke", "response": "partial" })).await;
     let rendered = render_delegation_result(&failed);
     assert!(
-        rendered.starts_with("Delegated agent worker failed: the tool broke:\npartial"),
+        rendered.starts_with(
+            "Delegated agent worker (child \"gauge\") failed: the tool broke:\npartial"
+        ),
         "{rendered}"
     );
     let stopped =
@@ -112,13 +117,14 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
             .await;
     let rendered = render_delegation_result(&stopped);
     assert!(
-        rendered.starts_with("Delegated agent worker was stopped."),
+        rendered.starts_with("Delegated agent worker (child \"gauge\") was stopped."),
         "{rendered}"
     );
     assert!(!rendered.contains("failed"), "{rendered}");
     let completed = result(serde_json::json!({ "response": "done" })).await;
     assert!(
-        render_delegation_result(&completed).starts_with("Delegated agent worker completed:\ndone")
+        render_delegation_result(&completed)
+            .starts_with("Delegated agent worker (child \"gauge\") completed:\ndone")
     );
 }
 
@@ -372,9 +378,10 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         swage_storage::MessageOrigin::Delegation
     );
     assert!(
-        delivered[0]
-            .content
-            .contains("Delegated agent scout's result was blocked before delivery (results from scouts are quarantined)"),
+        delivered[0].content.contains("scout (task ")
+            && delivered[0]
+                .content
+                .contains("was blocked before delivery (results from scouts are quarantined)"),
         "{}",
         delivered[0].content
     );

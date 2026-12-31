@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use swage_core::ToolError;
+use swage_core::{MessageStatus, ToolError};
 use swage_protocol::client::conversation::ToolExecution;
+use swage_storage::AgentMessage;
 use swage_tool::call_stop::CutOff;
 use swage_tool::context::ToolContext;
 use swage_tool::delegate::{DELEGATE_STOP_TOOL_NAME, DELEGATE_WAIT_TOOL_NAME};
@@ -109,8 +110,7 @@ fn claimed_result_json(claimed: &ClaimedHelperResult) -> Value {
         "delegate_message_id": claimed.delegate_message_id,
         "child_session_id": claimed.child_session_id,
         "target_agent_id": claimed.sender_agent_id,
-        "summary": claimed.rendered,
-        "payload": claimed.payload,
+        "answer": claimed.rendered,
     });
     if let Some(name) = &claimed.child_name {
         entry["child_name"] = json!(name);
@@ -118,27 +118,41 @@ fn claimed_result_json(claimed: &ClaimedHelperResult) -> Value {
     entry
 }
 
-async fn find_delivered_for_session(state: &AppState, session_id: Uuid, id: &str) -> Option<Value> {
-    let parsed = Uuid::parse_str(id).ok()?;
-    let correlated = state.storage.list_by_correlation(parsed).await.ok()?;
-    let here_session = session_id.to_string();
-    let result = correlated.into_iter().find(|message| {
-        message.kind == swage_core::MessageKind::Result
-            && message
-                .payload
-                .get("parent_session_id")
-                .and_then(|v| v.as_str())
-                == Some(here_session.as_str())
-    })?;
+/// The helper of `session_id` that `id` names and has finished, by its last
+/// result.
+async fn finished_helper(
+    state: &AppState,
+    session_id: Uuid,
+    id: &str,
+    tool_name: &str,
+) -> Result<Option<AgentMessage>, ToolError> {
+    state
+        .storage
+        .last_helper_result(session_id, id)
+        .await
+        .map_err(|error| ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: error.to_string(),
+        })
+}
+
+fn finished_helper_json(result: &AgentMessage) -> Value {
     let mut entry = json!({
         "delegate_message_id": result.correlation_id,
+        "child_session_id": result.payload["child_session_id"],
         "target_agent_id": result.sender_agent_id,
-        "status": "already_delivered",
+        "status": if result.payload["stopped"] == true {
+            "stopped"
+        } else if result.status == MessageStatus::Pending {
+            "finished"
+        } else {
+            "already_delivered"
+        },
     });
-    if let Some(name) = result.payload.get("child_name").and_then(|v| v.as_str()) {
-        entry["child_name"] = json!(name);
+    if let Some(name) = result.payload.get("child_name") {
+        entry["child_name"] = name.clone();
     }
-    Some(entry)
+    entry
 }
 
 #[async_trait]
@@ -160,9 +174,7 @@ impl Tool for DelegateWaitTool {
          and `timed_out`. A result given here is not brought to you again. An id you gave \
          that is in neither list matched no child at work and no result waiting. It is in \
          `already_delivered` where its result is found to have reached this conversation \
-         before the call, and otherwise in `not_found`. A child that finished earlier can \
-         be listed in `not_found` too, so look at what has already reached you before \
-         taking its work as lost or starting it again."
+         before the call, and otherwise in `not_found`."
     }
 
     fn fixed_effect(&self) -> CallEffect {
@@ -393,10 +405,13 @@ impl Tool for DelegateWaitTool {
                     .iter()
                     .any(|helper| helper_matches_id(helper, id));
             if !matched {
-                if let Some(delivered) = find_delivered_for_session(&state, session_id, id).await {
-                    already_delivered.push(delivered);
-                } else {
-                    not_found.push(id.clone());
+                match finished_helper(&state, session_id, id, self.name()).await? {
+                    // One that waits still is for another thread of this
+                    // conversation, and has reached nobody.
+                    Some(result) if result.status != MessageStatus::Pending => {
+                        already_delivered.push(finished_helper_json(&result));
+                    }
+                    _ => not_found.push(id.clone()),
                 }
             }
         }
@@ -431,8 +446,7 @@ impl Tool for DelegateStopTool {
          `child_session_id`, `target_agent_id` and, where it has a name, `child_name`. A \
          child that had already finished is not stopped, and its result reaches you as any \
          other does: the answer is then `stopped: false` and `already_finished: true`, with \
-         `helper` saying which child it was, or an error saying that no child at work \
-         matched `id`, which an id that matches no child of yours gives too."
+         `helper` saying which child it was."
     }
 
     fn fixed_effect(&self) -> CallEffect {
@@ -492,11 +506,11 @@ impl Tool for DelegateStopTool {
             return Ok(result);
         }
 
-        if let Some(delivered) = find_delivered_for_session(&state, session_id, id).await {
+        if let Some(result) = finished_helper(&state, session_id, id, self.name()).await? {
             return Ok(json!({
                 "stopped": false,
                 "already_finished": true,
-                "helper": delivered,
+                "helper": finished_helper_json(&result),
             }));
         }
 

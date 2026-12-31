@@ -351,6 +351,32 @@ impl AgentMessageStore for SqliteStorage {
         .await
     }
 
+    async fn last_helper_result(
+        &self,
+        parent_session_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError> {
+        let name = helper.to_owned();
+        let id = Uuid::parse_str(helper).ok().map(|id| id.to_string());
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
+                 FROM agent_messages
+                 WHERE kind = 'result'
+                   AND json_extract(payload, '$.parent_session_id') = ?1
+                   AND (correlation_id = ?2
+                        OR json_extract(payload, '$.child_session_id') = ?2
+                        OR json_extract(payload, '$.child_name') = ?3)
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_session_id.to_string(), id, name],
+                row_to_agent_message,
+            )
+            .optional()
+        })
+        .await
+    }
+
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
         self.with_conn(move |conn| {
             conn.prepare(

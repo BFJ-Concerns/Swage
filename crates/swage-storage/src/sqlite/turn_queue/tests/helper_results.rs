@@ -216,3 +216,35 @@ async fn failures_in_a_row_end_with_a_success_or_the_persons_next_message() {
         .unwrap();
     assert_eq!(count().await, HelperFailures::default());
 }
+
+/// A name that has been given to a second task answers with that one, and a
+/// helper of another conversation is never taken for this one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_is_known_by_its_last_result_in_its_own_conversation() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let (here, elsewhere, child) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let gave = async |parent: Uuid, response: &str| {
+        let payload = json!({
+            "response": response,
+            "parent_session_id": parent,
+            "child_session_id": child,
+            "child_name": "scout",
+        });
+        result(&storage, payload).await
+    };
+    gave(here, "first").await;
+    let last = gave(here, "second").await;
+    let other = gave(elsewhere, "other").await;
+
+    let known = async |parent: Uuid, helper: &str| {
+        storage
+            .last_helper_result(parent, helper)
+            .await
+            .unwrap()
+            .map(|result| result.id)
+    };
+    assert_eq!(known(here, "scout").await, Some(last));
+    assert_eq!(known(here, &child.to_string()).await, Some(last));
+    assert_eq!(known(elsewhere, "scout").await, Some(other));
+    assert_eq!(known(here, "nobody").await, None);
+}

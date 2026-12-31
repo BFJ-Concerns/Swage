@@ -394,8 +394,9 @@ async fn antigravity_waits_for_the_persons_decision_before_forwarding_a_correcti
 /// A helper's result as the program's model is to read it: framed, so its
 /// words are not taken for the person's.
 fn framed(found: &str) -> String {
-    swage_core::DeliveredMaterialFrame::default()
-        .wrap(&format!("Delegated agent agent-b completed:\n{found}"))
+    swage_core::DeliveredMaterialFrame::default().wrap(&format!(
+        "Delegated agent agent-b (child \"gauge\") completed:\n{found}"
+    ))
 }
 
 /// The helper that a turn has sent off.
@@ -422,6 +423,7 @@ impl Helper {
         let task = self.storage.create_agent_message(task).await.unwrap();
         let result = json!({
             "response": found,
+            "child_name": "gauge",
             "parent_session_id": self.session,
             "parent_thread_id": self.thread,
         });

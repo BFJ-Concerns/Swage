@@ -2698,6 +2698,15 @@ pub trait AgentMessageStore: Send + Sync {
     /// first, whichever agent they are for.
     async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError>;
 
+    /// The last result that a helper of the conversation `parent_session_id`
+    /// gave, waiting or not. `helper` is its delegation's id, its session's id
+    /// or the name it was given.
+    async fn last_helper_result(
+        &self,
+        parent_session_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError>;
+
     /// The delegations sent off to work beside their conversation whose child
     /// began and that have no result, oldest first.
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError>;
@@ -5650,6 +5659,14 @@ mod tests {
         }
 
         async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn last_helper_result(
+            &self,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<AgentMessage>, StorageError> {
             unimplemented!()
         }
 

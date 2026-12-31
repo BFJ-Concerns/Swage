@@ -7223,6 +7223,29 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         Ok(waiting)
     }
 
+    async fn last_helper_result(
+        &self,
+        parent_session_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError> {
+        let id = Uuid::parse_str(helper).ok();
+        let db = self.db.lock().await;
+        Ok(db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Result
+                    && message.payload["parent_session_id"] == parent_session_id.to_string()
+                    && (message.payload["child_name"] == helper
+                        || id.is_some_and(|id| {
+                            message.correlation_id == Some(id)
+                                || message.payload["child_session_id"] == id.to_string()
+                        }))
+            })
+            .max_by_key(|message| message.created_at)
+            .cloned())
+    }
+
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
         let db = self.db.lock().await;
         let mut unanswered: Vec<_> = db

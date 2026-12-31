@@ -508,7 +508,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         assert!(
             concurrent
                 .err()
-                .is_some_and(|error| error.to_string().contains("sequential")),
+                .is_some_and(|error| error.to_string().contains("still at work")),
             "a named child cannot begin another turn while {active_state}"
         );
         assert_eq!(

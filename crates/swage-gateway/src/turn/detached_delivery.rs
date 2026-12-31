@@ -508,9 +508,20 @@ pub(super) fn blocked_result_notice(
     reason: &str,
 ) -> String {
     format!(
-        "Delegated agent {}'s result was blocked before delivery ({reason}).",
-        result.sender_agent_id
+        "The result of delegated agent {} was blocked before delivery ({reason}).",
+        which_helper(result)
     )
+}
+
+/// The helper `result` is from, told apart from others of the same agent: by
+/// the name it was given, or by the id the call that sent it returned.
+fn which_helper(result: &swage_storage::model::AgentMessage) -> String {
+    let agent = &result.sender_agent_id;
+    match (result.payload["child_name"].as_str(), result.correlation_id) {
+        (Some(name), _) => format!("{agent} (child {name:?})"),
+        (None, Some(id)) => format!("{agent} (task {id})"),
+        (None, None) => agent.clone(),
+    }
 }
 
 /// When the child that sent `result` ended: the ending of the child turn
@@ -560,7 +571,6 @@ pub(crate) struct ClaimedHelperResult {
     pub(crate) sender_agent_id: String,
     pub(crate) child_name: Option<String>,
     pub(crate) rendered: String,
-    pub(crate) payload: serde_json::Value,
 }
 
 /// Claim pending helper Results addressed to `(session_id, thread_id)` for
@@ -624,14 +634,10 @@ pub(crate) async fn claim_results_for_wait(
                     continue;
                 }
             }
-            let (rendered, payload) = match router.check_delivery(&result).await {
-                Ok(()) => (render_delegation_result(&result), result.payload.clone()),
+            let rendered = match router.check_delivery(&result).await {
+                Ok(()) => render_delegation_result(&result),
                 Err(AgentError::HookBlocked { reason, .. }) => {
-                    let note = blocked_result_notice(&result, &reason);
-                    (
-                        note.clone(),
-                        serde_json::json!({ "blocked": true, "reason": reason, "message": note }),
-                    )
+                    blocked_result_notice(&result, &reason)
                 }
                 Err(error) => return Err(GatewayError::WebSocketError(error.to_string())),
             };
@@ -644,7 +650,6 @@ pub(crate) async fn claim_results_for_wait(
                 sender_agent_id: result.sender_agent_id,
                 child_name,
                 rendered,
-                payload,
             });
         }
         Ok(results)
@@ -661,7 +666,7 @@ pub(crate) async fn claim_results_for_wait(
 /// the raw JSON for any other shape, so an unrecognised payload is still
 /// delivered rather than dropped.
 pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
-    let sender = &result.sender_agent_id;
+    let sender = which_helper(result);
     let text_of = |key: &str| result.payload.get(key).and_then(|v| v.as_str());
     // A fate is read from the payload's error first: a refusal or a
     // failure may carry the text the child produced, and that text does

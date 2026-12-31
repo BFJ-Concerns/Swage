@@ -163,7 +163,7 @@ async fn a_helper_cut_off_by_swage_closing_is_told_of_at_the_next_start() {
         assert_eq!(turns[1].state, TurnState::Completed);
         let told = conversation.told().await;
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("agent-b failed"), "{told:?}");
+        assert!(told[0].contains(" failed: "), "{told:?}");
         let why = if in_good_order {
             "shut down"
         } else {
@@ -406,6 +406,135 @@ async fn helpers_sent_off_together_keep_their_names() {
     })
     .await;
     assert_eq!(known.as_deref(), Some(names.as_slice()));
+}
+
+/// An agent that sent several helpers of one kind can tell whose answer it
+/// has, and can ask after any of them once it has finished, however it names
+/// the one it means.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_tell_its_finished_helpers_apart() {
+    let conversation = Beside::new().await;
+    let sent_by = conversation.turns().await[0].id;
+    let topic = conversation.storage.general_scope().await.unwrap().id;
+    let handler = GatewayDelegationHandler::unlimited_for_tests(conversation.state.clone());
+    let send = async |name: Option<&str>| {
+        let sent = handler
+            .handle_delegation(
+                "agent-b",
+                "Measure the sample",
+                None,
+                None,
+                None,
+                None,
+                None,
+                name,
+                DispatchContextComposition::default(),
+                name.unwrap_or("unnamed"),
+                "gateway",
+                sent_by,
+                topic,
+                CancellationToken::new(),
+                DelegateCompletionMode::Detach,
+                false,
+            )
+            .await
+            .expect("the helper is sent off");
+        let DelegationOutcome::Detached(helper) = sent else {
+            panic!("the helper works beside the agent");
+        };
+        helper
+    };
+    let named = send(Some("left")).await;
+    let unnamed = send(None).await;
+    let unwanted = send(Some("right")).await;
+
+    let base =
+        swage_tool::context::MockToolContext::new("gateway", conversation.session.to_string());
+    let (events, _rest) = mpsc::unbounded_channel();
+    let context =
+        crate::tool_executor::GatewayToolContext::new(&base, events, conversation.storage.clone())
+            .with_app_state(Some(conversation.state.clone()));
+    let wait = async |ids: &[&str]| {
+        crate::tool::Tool::execute(
+            &crate::tool::delegate_control::DelegateWaitTool,
+            serde_json::json!({"ids": ids, "timeout_ms": 60_000}),
+            &context,
+        )
+        .await
+        .expect("the wait answers")
+    };
+    let stop = async |id: &str| {
+        crate::tool::Tool::execute(
+            &crate::tool::delegate_control::DelegateStopTool,
+            serde_json::json!({"id": id}),
+            &context,
+        )
+        .await
+    };
+
+    assert_eq!(stop("right").await.unwrap()["stopped"], true);
+    let work_ended = async || {
+        observe_until(async || {
+            // Each of those at work takes one.
+            conversation.model.helper_may_finish.notify_one();
+            conversation
+                .state
+                .active_helpers
+                .list_for_session(conversation.session)
+                .is_empty()
+                .then_some(())
+        })
+        .await
+        .expect("the helpers end")
+    };
+    work_ended().await;
+    let told = observe_until(async || {
+        let told = conversation.told().await;
+        (told.len() == 3).then_some(told)
+    })
+    .await
+    .expect("the agent is given what each helper found");
+    for which in [
+        "(child \"left\")".to_owned(),
+        format!("(task {})", unnamed.delegate_message_id),
+    ] {
+        assert_eq!(
+            told.iter().filter(|told| told.contains(&which)).count(),
+            1,
+            "{which} in {told:?}"
+        );
+    }
+
+    for id in [
+        "left".to_owned(),
+        named.child_session_id.to_string(),
+        named.delegate_message_id.to_string(),
+    ] {
+        let answer = wait(&[id.as_str()]).await;
+        assert_eq!(
+            answer["not_found"],
+            serde_json::Value::Null,
+            "{id}: {answer}"
+        );
+        let helper = &answer["already_delivered"][0];
+        assert_eq!(helper["child_name"], "left", "{id}: {answer}");
+        assert_eq!(helper["status"], "already_delivered", "{id}: {answer}");
+        let stopped = stop(&id).await.expect("a finished helper is known");
+        assert_eq!(stopped["already_finished"], true, "{id}: {stopped}");
+    }
+    // The agent stopped this one itself, so nothing of it was given to it.
+    let answer = wait(&["right", "nobody"]).await;
+    assert_eq!(
+        answer["already_delivered"][0]["delegate_message_id"],
+        unwanted.delegate_message_id.to_string(),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["already_delivered"][0]["status"], "stopped",
+        "{answer}"
+    );
+    assert_eq!(answer["not_found"], serde_json::json!(["nobody"]));
+    assert!(stop("nobody").await.is_err());
 }
 
 /// A provider that a plugin serves tells nothing of what its model read. The

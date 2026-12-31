@@ -307,6 +307,7 @@ impl RequestInputs for HelperEnds {
             let task = self.storage.create_agent_message(task).await?;
             let result = json!({
                 "response": "32 wide",
+                "child_name": "gauge",
                 "parent_session_id": execution.session_id,
                 "parent_thread_id": execution.thread_id,
             });
@@ -343,7 +344,7 @@ async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
         ended: AtomicBool::new(false),
     });
     let framed = swage_core::DeliveredMaterialFrame::default()
-        .wrap("Delegated agent agent-b completed:\n32 wide");
+        .wrap("Delegated agent agent-b (child \"gauge\") completed:\n32 wide");
     let read = json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
         "id":"result", "type":"userMessage","clientId":"$client_user_message_id",
         "content":[{"type":"text","text":framed,"text_elements":[]}]

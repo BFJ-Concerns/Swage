@@ -4299,7 +4299,10 @@ alone does not establish failure.
 
 How a detached child's result travels (`turn/detached_delivery.rs`). It is an
 `agent_messages` row of kind `result` that names its parent's session and
-thread, has no deadline, and leaves the mailbox in the write that uses it:
+thread. Its heading tells helpers of one agent apart by `child` name, or by
+delegation id where there is none. `last_helper_result` finds a finished helper
+by name, session id or delegation id, which is how both tools answer for it.
+A result has no deadline, and leaves the mailbox in the write that uses it:
 
 - **A turn is running on the thread.** `HelperResults` (`turn/steering.rs`)
   offers it through `RequestInputs` before each model request, or, for an
