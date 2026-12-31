@@ -7372,7 +7372,7 @@ mod conversation_compaction {
                 parent_turn_id: None,
             })
             .await
-            .unwrap();
+            .expect("create the archive turn");
         for sequence in 1..=20 {
             let row = storage
                 .append_message(swage_storage::fixtures::append_message(
@@ -7381,7 +7381,7 @@ mod conversation_compaction {
                     format!("Volume {sequence}"),
                 ))
                 .await
-                .unwrap();
+                .expect("record the volume");
             storage
                 .save_stretch(swage_storage::ConversationStretch {
                     turn_id: prior.id,
@@ -7395,7 +7395,7 @@ mod conversation_compaction {
                     reason: "Low space".to_owned(),
                 })
                 .await
-                .unwrap();
+                .expect("save its summary");
         }
         let writer = Arc::new(ArchiveWriter::default());
         let provider = Arc::new(StreamingProvider::new(vec![done()]));
@@ -7408,14 +7408,22 @@ mod conversation_compaction {
             .storage(storage.clone())
             .compaction_summariser(writer.clone())
             .build()
-            .unwrap();
+            .expect("build the archive agent");
         let request = test_request(topic.id, session.id, thread.id, "Where were we?", None);
         agent
             .process_turn_streaming(request, mpsc::unbounded_channel().0)
             .await
-            .unwrap();
-        let saved = storage.conversation_stretches(thread.id).await.unwrap();
-        let last = saved.last().unwrap().account.as_deref().unwrap();
+            .expect("resume the archive");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("read the updated archive");
+        let last = saved
+            .last()
+            .expect("saved stretches")
+            .account
+            .as_deref()
+            .expect("completed account");
         assert!(
             provider.requests()[0]
                 .messages
@@ -7423,12 +7431,9 @@ mod conversation_compaction {
                 .any(|m| m.text_content().contains(last))
         );
         assert_eq!(writer.refused.load(Ordering::SeqCst) > 0, window.is_none());
-        let requests = writer.accepted.0.lock().unwrap();
+        let requests = writer.accepted.0.lock().expect("accepted archive requests");
         assert!(requests.len() > 2);
-        let combined = requests.join(
-            "
-",
-        );
+        let combined = requests.join("\n");
         for sequence in 1..=20 {
             assert_eq!(combined.matches(&format!("Volume #{sequence}:")).count(), 1);
         }
@@ -7436,7 +7441,7 @@ mod conversation_compaction {
             assert!(
                 requests
                     .last()
-                    .unwrap()
+                    .expect("final join")
                     .contains(&format!("Progress {index}"))
             );
         }
