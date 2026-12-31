@@ -830,9 +830,3 @@
      match run(flags::parse()) {
          Ok(code) => code,
          Err(err) => {
---- /dev/null
-+++ b/vendor/ripgrep/rustfmt.toml
-@@ -0,0 +1,3 @@
-+max_width = 79
-+use_small_heuristics = "max"
-+edition = "2024"
