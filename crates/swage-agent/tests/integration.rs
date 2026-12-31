@@ -4421,6 +4421,65 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert!(!results.iter().any(|text| text.contains(NOT_SHOWN)));
 }
 
+/// Calls made at once can return more images between them than a request
+/// carries. The result whose image is left out names it once more, to say so,
+/// whatever its tool said of it; the one whose image is there does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("workspace path");
+    let directory = root.join(swage_tool::context::TOOL_OUTPUT_ROOT);
+    std::fs::create_dir_all(&directory).expect("tool output");
+    let call = |id: &str| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: "screenshot".into(),
+        arguments: json!({}),
+    };
+    let done = |reason| StreamChunk::Done {
+        finish_reason: Some(reason),
+    };
+    let provider = Arc::new(StreamingProvider::new(vec![
+        vec![call("call-1"), call("call-2"), done(FinishReason::ToolUse)],
+        vec![
+            StreamChunk::Delta {
+                content: "Seen.".into(),
+            },
+            done(FinishReason::Stop),
+        ],
+    ]));
+    let mut config = AgentConfig::new("agent-a").with_workspace(&root, vec![]);
+    config.recent_result_images = 1;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(provider.clone())
+        .storage(storage)
+        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(ScreenshotTool {
+            directory,
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn Tool>]))
+        .build()
+        .expect("agent");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Look twice", None),
+            event_tx,
+        )
+        .await
+        .expect("turn completes");
+
+    let request = &provider.requests()[1];
+    let images = carried(request);
+    assert_eq!(
+        images.iter().map(|(_, sent)| *sent).collect::<Vec<_>>(),
+        [false, true]
+    );
+    let text = rendered(request).join("\n");
+    assert_eq!(text.matches(&images[0].0).count(), 2, "{text}");
+    assert_eq!(text.matches(&images[1].0).count(), 1, "{text}");
+}
+
 const NOT_SHOWN: &str = swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD;
 
 /// Each message of `request` as its text.

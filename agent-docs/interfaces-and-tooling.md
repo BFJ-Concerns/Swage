@@ -4382,7 +4382,8 @@ the `images` of a process's `result` value
   bytes (`HostedToolResult.images`, `load_carried_images`, the last
   `result_images_carried` of them), which the tool link sends as MCP `image`
   items (`installed_program/link.rs`); Codex's models read none, so it has
-  text and `images_not_shown`. Otherwise each image becomes a
+  text and `images_not_shown`. An image left out is named in the text it is
+  handed (`carry_result_images`, below). Otherwise each image becomes a
   `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
   result's place in the round (`ChatMessage::with_images_at_result`), since
@@ -4411,7 +4412,12 @@ the `images` of a process's `result` value
   only where the path, links resolved, lies under the turn's
   `<tool_output_directory or working_directory>/.swage/tool-output`, as a
   regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64 `data`
-  and clears `data` on the rest. The count is `turn_recent_result_images`:
+  and clears `data` on the rest. Each result's text gains a line for every
+  image of it that goes without its bytes, taken out again where a later
+  request carries it (`carry_result_images`); a result with
+  `images_not_shown` gains none while none of its images is carried. The
+  stored record has no such line. `ChatMessage::without_images` and
+  `transcript_for_model_context` add them too. The count is `turn_recent_result_images`:
   zero where the session model reads none, else `[tools]
   recent_result_images`, else the session's draw at
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the

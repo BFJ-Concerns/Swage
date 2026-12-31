@@ -4156,7 +4156,10 @@ Each adapter carries the images in its provider's own form:
 
 Screenshots are large and accumulate, so each request carries only the most
 recent tool-result images as images, three by default; every older one is
-read as the text naming where it is saved. A model that reads no images is
+read as the text naming where it is saved. That text says that the image
+isn't there, and so does the result of a call whose image was left out from
+the start, where calls made at once or a single result had more images than
+the count. A model that reads no images is
 sent none. `recent_result_images` under `[tools]` sets the count (`0` sends
 none). Where it is unset, a session draws the count at the
 `turn.recent_result_images` experiment location, whose authored variant is

@@ -2488,9 +2488,8 @@ impl Agent {
         // The images the first request will carry are loaded before the
         // context is measured, so their size counts towards its budget; a
         // model that reads none is measured with the notes it is sent.
-        if self.config.reads_images {
-            self.carry_recent_result_images(&mut request.assembled_context);
-        } else {
+        self.carry_recent_result_images(&mut request.assembled_context);
+        if !self.config.reads_images {
             request.assembled_context = std::mem::take(&mut request.assembled_context)
                 .into_iter()
                 .map(ChatMessage::without_images)
@@ -5236,15 +5235,20 @@ impl Agent {
         });
     }
 
-    /// Give the last of `images`, one call's, their bytes, as many as this
-    /// turn's model is sent, and leave out the rest.
-    fn load_carried_images(&self, images: &mut Vec<swage_core::ToolResultImage>) {
+    /// Give the last of `images`, those of the one result `content`, their
+    /// bytes, as many as this turn's model is sent, and leave out the rest,
+    /// which `content` then names.
+    fn load_carried_images(
+        &self,
+        content: &mut String,
+        images: &mut Vec<swage_core::ToolResultImage>,
+    ) {
         let tool_output_root = self.tool_output_root();
-        images.retain_mut(|image| {
+        let count = self.result_images_carried();
+        swage_core::carry_result_images(content, images, count, &mut |image| {
             swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
         });
-        let surplus = images.len().saturating_sub(self.result_images_carried());
-        images.drain(..surplus);
+        images.retain(|image| image.data.is_some());
     }
 
     /// Where this turn's tool output, and so the copy of each image a result

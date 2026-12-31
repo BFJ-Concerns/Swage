@@ -388,10 +388,10 @@ impl HostedTurn {
             .await
             .failures
             .note(call, &settled, &self.agent.config)?;
-        let mut images = settled.images;
-        self.agent.load_carried_images(&mut images);
+        let (mut content, mut images) = (settled.content, settled.images);
+        self.agent.load_carried_images(&mut content, &mut images);
         Ok(HostedToolResult {
-            content: settled.content,
+            content,
             images,
             is_error: settled.is_error,
             executed: true,

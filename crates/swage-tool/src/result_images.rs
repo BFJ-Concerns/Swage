@@ -39,8 +39,7 @@ pub const RESULT_IMAGES_FIELD: &str = "images";
 /// takes for one image.
 pub const MOST_RESULT_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
-/// The result field that tells a model it was not shown the result's images.
-pub const IMAGES_NOT_SHOWN_FIELD: &str = "images_not_shown";
+pub use swage_core::model_images::IMAGES_NOT_SHOWN_FIELD;
 
 /// What that field says. It stays with the result in the conversation, where
 /// a model that is shown images may read it later.

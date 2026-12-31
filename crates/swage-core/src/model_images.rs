@@ -27,6 +27,19 @@ pub const IMAGE_NOT_SENT: &str = "[An image was attached here; this model is not
 pub const IMAGE_ADDRESS_NOT_SENT: &str =
     "[An image was attached here by a web address this model cannot open, so it is not sent.]";
 
+/// The tool-result field that says the model that made the call was shown
+/// none of the result's images.
+pub const IMAGES_NOT_SHOWN_FIELD: &str = "images_not_shown";
+
+/// What a tool result says of one of its images that does not go to the
+/// model with it. The result's own text may say that it does: the tool
+/// wrote it before anything was known of the other images there would be.
+fn image_not_included(path: &str) -> String {
+    format!(
+        "\n[The image saved at {path} is not included here, so nothing here shows what is in it.]"
+    )
+}
+
 /// The kind and size of an image, read from its own bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageKind {
@@ -200,9 +213,9 @@ impl ChatMessage {
     /// This message with its tool-result images read as their text
     /// reference alone: each keeps its path, and loses its bytes.
     #[must_use]
-    pub fn without_result_image_data(mut self) -> Self {
-        for image in self.result_images_mut() {
-            image.data = None;
+    pub(crate) fn without_result_image_data(mut self) -> Self {
+        for (content, images) in self.tool_results_mut() {
+            carry_result_images(content, images, 0, &mut |_| false);
         }
         self
     }
@@ -265,7 +278,8 @@ impl ChatMessage {
 /// and the rest as their text reference alone. A kept image whose bytes are
 /// not yet held is given them by `load`, which answers whether it could; one
 /// it cannot load counts for nothing, so the next most recent takes its place.
-/// Returns how many images are carried.
+/// Each result's text says which of its images are not carried. Returns how
+/// many images are.
 pub fn carry_recent_result_images(
     messages: &mut [ChatMessage],
     keep: usize,
@@ -273,12 +287,39 @@ pub fn carry_recent_result_images(
 ) -> usize {
     let mut carried = 0;
     for message in messages.iter_mut().rev() {
-        for image in message.result_images_mut().rev() {
-            if carried < keep && (image.data.is_some() || load(image)) {
-                carried += 1;
-            } else {
-                image.data = None;
-            }
+        for (content, images) in message.tool_results_mut().rev() {
+            carried += carry_result_images(content, images, keep - carried, load);
+        }
+    }
+    carried
+}
+
+/// [`carry_recent_result_images`] for the one result whose text is `content`.
+pub fn carry_result_images(
+    content: &mut String,
+    images: &mut [ToolResultImage],
+    keep: usize,
+    load: &mut dyn FnMut(&mut ToolResultImage) -> bool,
+) -> usize {
+    let mut carried = 0;
+    for image in images.iter_mut().rev() {
+        if carried < keep && (image.data.is_some() || load(image)) {
+            carried += 1;
+        } else {
+            image.data = None;
+        }
+    }
+    // Which images go changes from one request to the next.
+    for image in images.iter() {
+        let note = image_not_included(&image.path);
+        if content.contains(&note) {
+            *content = content.replace(&note, "");
+        }
+    }
+    // A result that says that none was shown says it of each.
+    if carried > 0 || !content.contains(IMAGES_NOT_SHOWN_FIELD) {
+        for image in images.iter().filter(|image| image.data.is_none()) {
+            content.push_str(&image_not_included(&image.path));
         }
     }
     carried
@@ -389,6 +430,27 @@ mod tests {
             .map(|message| message.result_images().all(|image| image.data.is_some()))
             .collect();
         assert_eq!(carrying, [false, true, false, true]);
+        // A result says of its image that it is not there, and only then.
+        let says_so = |messages: &[ChatMessage]| -> Vec<usize> {
+            messages
+                .iter()
+                .map(|message| {
+                    let path = message.result_images().next().unwrap().path.clone();
+                    message
+                        .tool_replay()
+                        .unwrap()
+                        .iter()
+                        .map(|part| match part {
+                            ToolReplayPart::ToolResult { content, .. } => {
+                                content.matches(&image_not_included(&path)).count()
+                            }
+                            _ => 0,
+                        })
+                        .sum()
+                })
+                .collect()
+        };
+        assert_eq!(says_so(&messages), [1, 0, 1, 0]);
         assert_eq!(messages[3].image_token_estimate(), 1000);
         assert_eq!(messages[0].image_token_estimate(), 0);
 
@@ -397,6 +459,14 @@ mod tests {
             panic!("nothing is loaded when no image is kept")
         });
         assert_eq!(carried, 0);
+        assert_eq!(says_so(&messages), [1, 1, 1, 1]);
+        // One that is there again no longer says otherwise.
+        carry_recent_result_images(&mut messages, 1, &mut |image| {
+            image.data = Some("bG9hZGVk".into());
+            true
+        });
+        assert_eq!(says_so(&messages), [1, 1, 1, 0]);
+        carry_recent_result_images(&mut messages, 0, &mut |_| false);
         assert!(
             messages
                 .iter()
