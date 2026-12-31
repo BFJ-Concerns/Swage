@@ -6854,6 +6854,11 @@ it is see-through), or described where none can be made (damaged, > 256 MiB, or
 past the decoder's memory limit). `tool/pdf.rs` reads the PDF
 (≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
 reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
+Text keeps the order it is drawn in, so columns are read one after the other;
+a word or link drawn apart from its line is put back into it
+(`Stretch::take_in`), and a line written from right to left is turned into
+reading order (`as_read`). A page most of whose glyphs name no letter counts
+as one with no text.
 PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from
 the start of the `page` it names, and the result has `total_pages` and
 `pages_without_text` in place of the byte counts. Pages asked for that hold

@@ -16,6 +16,8 @@ use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use icu_normalizer::ComposingNormalizer;
+use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
 use super::picture::{LONGEST_EDGE, MOST_PIXELS};
 
@@ -142,13 +144,52 @@ fn page_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> Option<String
 }
 
 /// The text of a page as its glyphs are drawn.
+///
+/// A page's text comes in the order it is drawn, which is nearly always the
+/// order it is read in, columns included. What is drawn apart from the line
+/// it belongs to, as a link or a word in another style can be, is put back
+/// where it stands ([`Stretch::take_in`]).
 #[derive(Default)]
 struct PageText {
-    text: String,
+    stretches: Vec<Stretch>,
     /// The glyph drawn last.
     last: Option<Placed>,
+    /// Whether white space was drawn since.
+    spaced: bool,
     /// Where the run drawn last began, and what it said.
     last_run: Option<(Point, String)>,
+}
+
+/// The share of a font's height that sets two words apart. A justified line
+/// can draw its words closer than a space is wide, and letters that are only
+/// spaced out stand closer still.
+const WORD_GAP: f64 = 0.13;
+
+/// The widest a space in a line is taken to be, as a share of the same.
+const WIDE_SPACE: f64 = 0.5;
+
+/// How far back a stretch of text is looked for that another belongs in, so
+/// that a page of countless scraps is still read quickly.
+const STRETCHES_SEARCHED: usize = 2000;
+
+/// Words drawn one after the other on one line.
+struct Stretch {
+    /// Which way the line runs, one long.
+    along: Vec2,
+    /// How far from the page's corner the line lies.
+    across: f64,
+    /// The height of its largest font.
+    size: f64,
+    words: Vec<Word>,
+}
+
+struct Word {
+    /// Where it begins and ends along its line.
+    start: f64,
+    end: f64,
+    text: String,
+    /// Whether it is set apart from the word before it.
+    apart: bool,
 }
 
 /// Where a glyph stands on the page.
@@ -179,56 +220,229 @@ impl Placed {
             size: (place * Point::new(0.0, EM) - origin).hypot(),
         }
     }
+
+    /// Which way the line it is on runs.
+    fn along(&self) -> Vec2 {
+        let line = self.end - self.origin;
+        if line.hypot() > 0.0 {
+            line / line.hypot()
+        } else {
+            Vec2::new(1.0, 0.0)
+        }
+    }
+}
+
+impl Stretch {
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for word in &self.words {
+            if word.apart && !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&word.text);
+        }
+        as_read(text)
+    }
+
+    /// Take `other` into this one where each part of it stands in a gap
+    /// between two of its words, or right beside it. Gives it back where one
+    /// does not: text farther off may be another column.
+    fn take_in(&mut self, other: Stretch) -> Option<Stretch> {
+        let size = self.size.max(other.size);
+        if self.along.dot(other.along) < 0.999
+            || (self.across - other.across).abs() > size / 5.0
+            || !other.parts().all(|part| self.has_room_for(part, size))
+        {
+            return Some(other);
+        }
+        for mut word in other.words {
+            let at = self.place_of(&word, size);
+            word.apart = at > 0 && word.start - self.words[at - 1].end > size * WORD_GAP;
+            if let Some(after) = self.words.get_mut(at) {
+                after.apart = after.start - word.end > size * WORD_GAP;
+            }
+            self.words.insert(at, word);
+        }
+        self.size = size;
+        None
+    }
+
+    /// The words, wherever a gap between two is as wide as the font is high
+    /// taken as separate parts.
+    fn parts(&self) -> impl Iterator<Item = &[Word]> {
+        self.words
+            .chunk_by(|word, next| next.start - word.end < self.size)
+    }
+
+    /// Which of the words one that starts where `word` does comes before.
+    fn place_of(&self, word: &Word, size: f64) -> usize {
+        // Letters may lean a little into what stands beside them.
+        self.words
+            .partition_point(|before| before.end <= word.start + size * WORD_GAP)
+    }
+
+    fn has_room_for(&self, part: &[Word], size: f64) -> bool {
+        let (Some(first), Some(last)) = (part.first(), part.last()) else {
+            return false;
+        };
+        let at = self.place_of(first, size);
+        let before = at.checked_sub(1).map(|at| first.start - self.words[at].end);
+        let after = self.words.get(at).map(|word| word.start - last.end);
+        // Columns can stand closer than a line of either is high.
+        let beside = -size * WORD_GAP..size * WIDE_SPACE;
+        match (before, after) {
+            (Some(_), Some(after)) => after >= beside.start,
+            (Some(gap), None) | (None, Some(gap)) => beside.contains(&gap),
+            (None, None) => false,
+        }
+    }
+}
+
+/// A line of a script written from right to left is drawn from the left like
+/// any other, so what it says comes last letter first. This puts it in the
+/// order it is read.
+fn as_read(line: String) -> String {
+    let (mut leftwards, mut rightwards) = (0, 0);
+    for character in line.chars() {
+        match bidi_class(character) {
+            BidiClass::R | BidiClass::AL => leftwards += 1,
+            BidiClass::L => rightwards += 1,
+            _ => {}
+        }
+    }
+    if leftwards == 0 {
+        return line;
+    }
+    let base = if leftwards > rightwards {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    let info = BidiInfo::new(&line, Some(base));
+    info.paragraphs
+        .iter()
+        .map(|paragraph| info.reorder_line(paragraph, paragraph.range.clone()))
+        .collect()
+}
+
+/// What a glyph stands for. The shapes a typesetter joins or bends letters
+/// into, as `ﬁ` and those of Arabic, are given as the letters, which is how
+/// anyone searches for them. A glyph that joins letters written from right to
+/// left gives the last of them first, as the glyphs around it come.
+fn letters(said: BfString) -> String {
+    let text = match said {
+        BfString::Char(character) => character.to_string(),
+        BfString::String(text) => text,
+    };
+    let shaped = |character| matches!(character, '\u{fb00}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}');
+    let letters = if text.contains(shaped) {
+        ComposingNormalizer::new_nfkc()
+            .normalize(&text)
+            .into_owned()
+    } else {
+        text
+    };
+    let leftwards = |character| matches!(bidi_class(character), BidiClass::R | BidiClass::AL);
+    if letters.starts_with(leftwards) {
+        letters.chars().rev().collect()
+    } else {
+        letters
+    }
 }
 
 impl PageText {
     fn write(&mut self, glyph: Placed, said: &str) {
-        if let Some(last) = &self.last {
-            let size = glyph.size.max(last.size);
-            let line = last.end - last.origin;
-            let line = if line.hypot() > 0.0 {
-                line / line.hypot()
-            } else {
-                Vec2::new(1.0, 0.0)
-            };
-            let moved = glyph.origin - last.end;
-            let gap = moved.dot(line);
-            // Half the font's height off the line leaves room for a raised
-            // or lowered figure. Going back by more than a letter starts
-            // something else at the same height, such as another column.
-            if moved.cross(line).abs() > size / 2.0 || gap < -size {
-                self.end_line();
-            } else if gap > size / 5.0
-                && !said.starts_with(char::is_whitespace)
-                && !self.text.ends_with(char::is_whitespace)
-            {
-                self.text.push(' ');
+        let said: String = said
+            .chars()
+            .filter(|character| !character.is_control() || character.is_whitespace())
+            .collect();
+        let text = said.trim();
+        if text.is_empty() {
+            // Its place still counts: a line can go on after a wide space.
+            self.spaced |= !said.is_empty();
+            if !said.is_empty() && self.last.as_ref().is_some_and(|last| goes_on(last, &glyph)) {
+                self.last = Some(glyph);
             }
+            return;
         }
-        for character in said.chars() {
-            if character.is_whitespace() {
-                self.text.push(' ');
-            } else if !character.is_control() {
-                self.text.push(character);
+        let gap = self
+            .last
+            .as_ref()
+            .filter(|last| goes_on(last, &glyph))
+            .map(|last| (glyph.origin - last.end).dot(last.along()));
+        let line = gap.and_then(|gap| Some((gap, self.stretches.last_mut()?)));
+        let Some((gap, stretch)) = line else {
+            let along = glyph.along();
+            self.stretches.push(Stretch {
+                along,
+                across: along.cross(glyph.origin.to_vec2()),
+                size: glyph.size,
+                words: vec![Word {
+                    start: along.dot(glyph.origin.to_vec2()),
+                    end: along.dot(glyph.end.to_vec2()),
+                    text: text.to_owned(),
+                    apart: false,
+                }],
+            });
+            self.spaced = false;
+            self.last = Some(glyph);
+            return;
+        };
+        let start = stretch.along.dot(glyph.origin.to_vec2());
+        let end = stretch.along.dot(glyph.end.to_vec2());
+        stretch.size = stretch.size.max(glyph.size);
+        let apart =
+            self.spaced || said.starts_with(char::is_whitespace) || gap > glyph.size * WORD_GAP;
+        match stretch.words.last_mut().filter(|_| !apart) {
+            Some(word) => {
+                word.text.push_str(text);
+                word.end = word.end.max(end);
             }
+            None => stretch.words.push(Word {
+                start,
+                end,
+                text: text.to_owned(),
+                apart: true,
+            }),
         }
+        self.spaced = said.ends_with(char::is_whitespace);
         self.last = Some(glyph);
     }
 
-    fn end_line(&mut self) {
-        self.text.truncate(self.text.trim_end().len());
-        if !self.text.is_empty() {
-            self.text.push('\n');
-        }
-    }
-
-    /// The page's text, where it has any that can be read. One whose font
-    /// does not say which letters it draws has not.
+    /// The page's text, where it has any that can be read. One whose fonts
+    /// do not say which letters they draw has not, and neither has one where
+    /// only a page number or the like does.
     fn finish(self) -> Option<String> {
-        self.text
-            .contains(char::is_alphanumeric)
-            .then(|| self.text.trim().to_owned())
+        let mut lines: Vec<Stretch> = Vec::new();
+        for stretch in self.stretches {
+            let mut left = Some(stretch);
+            for line in lines.iter_mut().rev().take(STRETCHES_SEARCHED) {
+                match left.take() {
+                    Some(stretch) => left = line.take_in(stretch),
+                    None => break,
+                }
+            }
+            lines.extend(left);
+        }
+        let text = lines
+            .iter()
+            .map(Stretch::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let readable = text.chars().filter(|c| c.is_alphanumeric()).count();
+        let unknown = text.matches(char::REPLACEMENT_CHARACTER).count();
+        (readable > unknown).then_some(text)
     }
+}
+
+/// Whether `glyph` goes on with the line `last` is on. Half the font's height
+/// off the line leaves room for a raised or lowered figure. Going back by
+/// more than a letter starts something else at the same height, such as
+/// another column.
+fn goes_on(last: &Placed, glyph: &Placed) -> bool {
+    let size = glyph.size.max(last.size);
+    let moved = glyph.origin - last.end;
+    moved.cross(last.along()).abs() <= size / 2.0 && moved.dot(last.along()) >= -size
 }
 
 impl Device<'_> for PageText {
@@ -237,11 +451,9 @@ impl Device<'_> for PageText {
             .glyphs()
             .iter()
             .map(|glyph| {
-                let said = match glyph.as_unicode() {
-                    Some(BfString::Char(character)) => character.to_string(),
-                    Some(BfString::String(text)) => text,
-                    None => char::REPLACEMENT_CHARACTER.to_string(),
-                };
+                let said = glyph
+                    .as_unicode()
+                    .map_or_else(|| char::REPLACEMENT_CHARACTER.to_string(), letters);
                 let place = props.transform * glyph.transform();
                 (Placed::new(place, glyph, run.writing_mode()), said)
             })
@@ -367,6 +579,55 @@ pub(super) mod tests {
             text("BT /F1 12 Tf 72 720 Td (Name) Tj 200 0 Td (Total) Tj ET").as_deref(),
             Some("Name Total")
         );
+        // A justified line, its words closer than a space is wide.
+        assert_eq!(
+            text("BT /F1 10 Tf 72 720 Td [(easier) -170 (to) -170 (read)] TJ ET").as_deref(),
+            Some("easier to read")
+        );
+    }
+
+    /// A browser draws a link or a word in another style after everything
+    /// around it. Read in that order, "must not" would read as "may".
+    #[test]
+    fn a_word_drawn_after_its_line_is_read_in_its_place() {
+        let drawn = "BT /F1 10 Tf 1 0 0 1 72 720 Tm (A client) Tj \
+                     1 0 0 1 172 720 Tm (reply. See) Tj 1 0 0 1 254.5 720 Tm (.) Tj \
+                     1 0 0 1 72 700 Tm (The next line) Tj \
+                     1 0 0 1 115 720 Tm (MUST NOT) Tj \
+                     1 0 0 1 225 720 Tm (RFC 1) Tj ET";
+        assert_eq!(
+            text(drawn).as_deref(),
+            Some("A client MUST NOT reply. See RFC 1.\nThe next line")
+        );
+    }
+
+    #[test]
+    fn columns_are_read_one_after_the_other() {
+        let drawn = "BT /F1 10 Tf 12 TL 1 0 0 1 72 720 Tm (Left one) Tj T* (left two) Tj \
+                     1 0 0 1 122 720 Tm (Right one) Tj T* (right two) Tj ET";
+        assert_eq!(
+            text(drawn).as_deref(),
+            Some("Left one\nleft two\nRight one\nright two")
+        );
+    }
+
+    /// The glyphs of a line in Hebrew are drawn from the left, its last
+    /// letter first.
+    #[test]
+    fn a_line_written_from_right_to_left_is_put_in_the_order_it_is_read() {
+        assert_eq!(as_read("םלוע םולש".to_owned()), "שלום עולם");
+        assert_eq!(as_read("2025 תנש".to_owned()), "שנת 2025");
+        assert_eq!(as_read("a word: םולש".to_owned()), "a word: שלום");
+        assert_eq!(as_read("1, 2 and 3".to_owned()), "1, 2 and 3");
+    }
+
+    #[test]
+    fn joined_letters_are_read_as_the_letters_they_join() {
+        assert_eq!(letters(BfString::Char('\u{fb03}')), "ffi");
+        // Lam and khah in one glyph, which the line's turn puts right.
+        let joined = letters(BfString::Char('\u{fccb}'));
+        assert_eq!(as_read(joined), "\u{644}\u{62e}");
+        assert_eq!(letters(BfString::Char('²')), "²");
     }
 
     #[test]
