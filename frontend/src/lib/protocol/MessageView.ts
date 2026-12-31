@@ -41,6 +41,10 @@ content: string,
  */
 submitted_content?: string | null,
 /**
+ * A correction sent to this program without confirmation that its model read it.
+ */
+steering_sent_to?: string | null,
+/**
  * Content parts recorded beside the text when the message was
  * submitted; absent for text-only messages.
  */

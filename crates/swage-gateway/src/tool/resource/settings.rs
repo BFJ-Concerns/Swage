@@ -1,5 +1,5 @@
 //! The install's Settings document, as Settings → Providers, Generation,
-//! Voice, Tools, Appearance and Accessibility read and change it.
+//! Voice, Tools, Messages, Appearance and Accessibility read and change it.
 
 use swage_tool::configuration;
 use swage_tool::tool::AboutOtherTools;

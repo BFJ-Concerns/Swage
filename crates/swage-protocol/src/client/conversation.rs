@@ -642,6 +642,9 @@ pub struct MessageView {
     /// recorded content was rewritten on admission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submitted_content: Option<String>,
+    /// A correction sent to this program without confirmation that its model read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_sent_to: Option<String>,
     /// Content parts recorded beside the text when the message was
     /// submitted; absent for text-only messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

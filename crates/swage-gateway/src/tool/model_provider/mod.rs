@@ -1191,43 +1191,26 @@ mod tests {
         );
     }
 
-    /// The description lists by name the protocols that carry no images and
-    /// send no reasoning back, which has to be all of them.
-    #[test]
-    fn every_protocol_that_carries_no_images_or_reasoning_is_named() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installed_programs_can_read_images_without_replaying_reasoning() {
         use swage_config::Protocol;
 
-        let parameters = definition::parameters();
-        let told = [
-            definition::DESCRIPTION,
-            parameters["properties"]["reasoning_replay"]["description"]
-                .as_str()
-                .unwrap(),
-            parameters["properties"]["reads_images"]["description"]
-                .as_str()
-                .unwrap(),
-        ];
-        for protocol in [
-            Protocol::OpenAi,
-            Protocol::OpenAiResponses,
-            Protocol::Anthropic,
-            Protocol::Google,
-            Protocol::OpenRouter,
-            Protocol::Codex,
-            Protocol::Antigravity,
-            Protocol::ClaudeSubscription,
-            Protocol::Plugin,
+        let (context, state, _session_id, _home) = configured_session().await;
+        for (protocol, images) in [
+            (Protocol::ClaudeSubscription, true),
+            (Protocol::Antigravity, true),
+            (Protocol::Codex, false),
         ] {
-            assert_eq!(
-                protocol.carries_images(),
-                protocol.supports_reasoning_replay(),
-                "{protocol:?}: the description names one list for both"
+            let mut config = state.active_config();
+            config.providers.entries.get_mut("local").unwrap().protocol = protocol;
+            state.replace_runtime(
+                config,
+                state.active_provider(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
             );
-            if !protocol.carries_images() {
-                let name = serde_json::to_value(&protocol).unwrap();
-                let name = format!("`{}`", name.as_str().unwrap());
-                assert!(told.iter().all(|text| text.contains(&name)), "{name}");
-            }
+            let listing = list_plain(&context).await;
+            assert_eq!(listing["reads_images"], images);
+            assert_eq!(listing["reasoning_replay"], "off");
         }
     }
 

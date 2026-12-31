@@ -216,6 +216,18 @@ describe("queued input display", () => {
     if (steered) expect(streaming.streamedContent).toBe("Looking now");
   });
 
+  it("shows a sent correction without claiming the model read it after reload", async () => {
+    await openConversation([{
+      id: "once", thread_id: "root-1", turn_id: "stopped", position: 1, role: "user", origin: "user",
+      content: "Try the other file", timestamp: "2026-10-04T20:25:00Z", turn_state: "cancelled",
+      parts: [{ type: "text", text: "Try the other file" }], steering_sent_to: "Antigravity", steer_turn_id: "stopped",
+    }]);
+    const shown = messageRows("Your message")[0].textContent;
+    expect(shown).toContain("Sent to Antigravity");
+    expect(shown).toContain("doesn’t confirm");
+    expect(shown).not.toContain("Steered this turn");
+  });
+
   it("keeps the first ping visible when the second identical send queues", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("ping");

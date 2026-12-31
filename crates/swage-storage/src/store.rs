@@ -624,7 +624,8 @@ pub trait TurnQueueStore: Send + Sync {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
     }
 
-    /// Settle an offer when a hosted program confirms its inclusion in a request.
+    /// Record either a confirmed request or a hand-off to a program
+    /// that cannot report what its model read.
     async fn confirm_program_steering(
         &self,
         _receipt: crate::request_input::InputReceipt,
