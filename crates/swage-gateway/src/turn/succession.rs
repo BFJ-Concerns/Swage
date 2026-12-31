@@ -584,33 +584,42 @@ pub(crate) enum WallSignal {
 
 impl WallSignal {
     /// The recorded facts, as the synthesis is told them and as the saved
-    /// diagnosis keeps them. The synthesis takes the text as fact, and
-    /// neither variant knows whether a success cleared the counts or what
-    /// came before one, so the text says where counting begins in both
-    /// cases and claims nothing about earlier calls. The figures follow
-    /// their labels in the second text so that it reads the same for none,
-    /// one or many.
+    /// diagnosis keeps them. The synthesis takes the text as fact, so it
+    /// claims only what the replay establishes. Neither variant knows
+    /// whether a success cleared the counts or what came before one, so the
+    /// text says where counting begins in both cases and nothing about
+    /// earlier calls. Nested calls are not replayed, so a success among
+    /// them clears nothing, and the text confines itself to the calls the
+    /// assistant made. The failed-turn figure leaves out every failed turn
+    /// `ended_on_its_own` cannot lay at the agent's door, which it tells
+    /// partly by the error's wording, so the text gives the figure as a
+    /// floor. The figures follow their labels in the second text so that it
+    /// reads the same for none, one or many.
     fn describe(&self) -> String {
         let counted_over = format!(
-            "Counting runs over the conversation's most recent finished turns, \
-             {DEGRADATION_WINDOW_TURNS} at most. It begins after the last successful tool call \
-             in those turns, whichever tool that was, or covers all of them if no call \
-             succeeded."
+            "Counting covers the conversation's most recent finished turns, \
+             {DEGRADATION_WINDOW_TURNS} at most, and in them only the calls the assistant made \
+             itself, not a call that a tool itself made while it ran. It starts after the last \
+             of the assistant's calls to succeed in those turns, or with the first of those \
+             turns if none succeeded, and nothing earlier is counted."
         );
         match self {
             Self::RepeatedFailingCall { tool, failures } => format!(
-                "The `{tool}` tool failed {failures} times on calls with identical arguments. \
-                 Other calls may have come between these failures, but none that succeeded. \
-                 {counted_over} Nothing earlier is counted, so the same call may have succeeded \
-                 before."
+                "The `{tool}` tool failed {failures} times on calls the assistant made with \
+                 identical arguments. Other calls of the assistant's may have come between \
+                 these failures, but none that succeeded. {counted_over} The same call may \
+                 therefore have succeeded before counting starts."
             ),
             Self::RepeatedFailures {
                 failed_calls,
                 failed_turns,
             } => format!(
-                "Tool calls that failed: {failed_calls}. Turns that ended in failure, not \
-                 counting any that failed on a connection, rate-limit or server error: \
-                 {failed_turns}. {counted_over} No earlier failure is counted."
+                "Tool calls that failed: {failed_calls}. Turns counted as ending in failure: \
+                 {failed_turns}. {counted_over} A turn that ended in failure is counted only \
+                 where the record of its last request to the model can be read and does not \
+                 read as an interruption or as trouble reaching the model or with the model's \
+                 service, such as a rate limit, a timeout or a server error. More turns may \
+                 have ended in failure than that figure gives."
             ),
         }
     }
