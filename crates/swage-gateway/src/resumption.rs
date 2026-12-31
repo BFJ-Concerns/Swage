@@ -66,6 +66,7 @@ pub(crate) async fn carried_by(
             carried.add_work(&QueuedTurnOptions {
                 resume_schedules: options.resume_schedules.clone(),
                 resume_schedule_routing: options.resume_schedule_routing.clone(),
+                question_links: options.question_links.clone(),
                 ..Default::default()
             });
         } else {
@@ -273,10 +274,10 @@ pub(crate) async fn queue_answer(
         return Ok(());
     };
     options.person_text = shown;
-    options.question_links = question_links.map(<[_]>::to_vec);
     // An edit can give a question to another turn. That turn's work and
     // limits apply, but it cannot add its own schedules to this exchange.
-    if question_links.is_some() {
+    if let Some(links) = question_links {
+        options.question_links = Some(links.to_vec());
         options.resume_schedules.clear();
         options.resume_schedule_routing.clear();
     }
@@ -315,7 +316,7 @@ pub(crate) async fn queue_answer(
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
-    if question_links.is_some() && !options.resume_schedules.is_empty() {
+    if options.question_links.is_some() && !options.resume_schedules.is_empty() {
         // A scheduled question only resumes delivery through the schedule,
         // even when the run shared its turn with a chat message.
         delivery_targets.clear();

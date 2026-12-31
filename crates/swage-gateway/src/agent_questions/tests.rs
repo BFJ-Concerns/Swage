@@ -1011,21 +1011,7 @@ pub(crate) async fn answer_in_browser(
 pub(crate) async fn finish_answer(gateway: &Fixture, report: &str) {
     let state = &gateway.state;
     let store = state.storage.as_ref();
-    let batch = store
-        .drain_queued_turn_inputs(gateway.session_id, &gateway.agent_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let admitted = batch
-        .messages
-        .into_iter()
-        .map(|m| (m.id, m.content))
-        .collect();
-    let id = batch.turn.id;
-    store
-        .settle_queued_input(id, swage_storage::QueuedInputAdmission::Admitted(admitted))
-        .await
-        .unwrap();
+    let id = admit_answer(gateway).await;
     store.update_response(id, report).await.unwrap();
     store
         .update_turn_state(id, TurnState::Completed)
@@ -1042,6 +1028,138 @@ pub(crate) async fn finish_answer(gateway: &Fixture, report: &str) {
     ))
     .await
     .unwrap();
+}
+
+async fn admit_answer(gateway: &Fixture) -> Uuid {
+    let store = gateway.state.storage.as_ref();
+    let batch = store
+        .drain_queued_turn_inputs(gateway.session_id, &gateway.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let admitted = batch
+        .messages
+        .into_iter()
+        .map(|m| (m.id, m.content))
+        .collect();
+    let id = batch.turn.id;
+    store
+        .settle_queued_input(id, swage_storage::QueuedInputAdmission::Admitted(admitted))
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_pause_keeps_the_original_reporting_links_after_history_is_cleared() {
+    use crate::resumption::{Answered, schedule_routing_of, schedules_of, take_up};
+    use swage_storage::TopicStore;
+
+    for pause in ["approval", "login_request", "helper", "question"] {
+        let mut gateway = started().await;
+        let mut targets = Vec::new();
+        for chat in ["kept", "removed", "moved"] {
+            targets.push(link(&gateway, chat, gateway.session_id).await);
+        }
+        let policy = SessionPolicy::Fresh {
+            topic_id: Some(gateway.storage.general_scope().await.unwrap().id),
+            agent_id: gateway.agent_id.clone(),
+        };
+        let (_, run) = scheduled_run(&mut gateway, policy, &targets).await;
+        let state = &gateway.state;
+        answer_in_browser(&gateway, &run).await;
+        prune_run(&gateway, run.turn_id).await;
+        let turn = admit_answer(&gateway).await;
+        let session = run.session_id;
+        let move_chats = async || {
+            assert!(
+                state
+                    .storage
+                    .delete_channel_link("dev_dm", "local", "removed")
+                    .await
+                    .unwrap()
+            );
+            link(&gateway, "moved", session).await;
+        };
+        match pause {
+            "helper" => {
+                state
+                    .storage
+                    .update_turn_state(turn, TurnState::Delegating)
+                    .await
+                    .unwrap();
+                Box::pin(crate::shutdown::recover_orphaned_turns_at_startup(state))
+                    .await
+                    .unwrap();
+                move_chats().await;
+            }
+            "question" => {
+                move_chats().await;
+                let next = TurnExecutionContext {
+                    turn_id: turn,
+                    ..run
+                };
+                let asked = ask(&gateway, &next, vec![question(true)]).await;
+                state.drain_sends().await;
+                let sent = state.storage.list_delivery_records().await.unwrap();
+                let recipients: Vec<_> = sent
+                    .iter()
+                    .filter(|r| r.turn_id == Some(turn))
+                    .map(|r| &r.target)
+                    .collect();
+                assert_eq!(recipients, [&serde_json::json!(targets[0])]);
+                state
+                    .storage
+                    .update_turn_state(turn, TurnState::Completed)
+                    .await
+                    .unwrap();
+                let _given = respond(
+                    State(state.clone()),
+                    RouteCaller::PERSON,
+                    Path(asked[0].view.id),
+                    Json(answer()),
+                )
+                .await
+                .unwrap();
+            }
+            kind => {
+                let schedules = schedules_of(state, session, Some(turn)).await.unwrap();
+                let routing = schedule_routing_of(state, session, Some(turn))
+                    .await
+                    .unwrap();
+                state
+                    .storage
+                    .update_turn_state(turn, TurnState::Completed)
+                    .await
+                    .unwrap();
+                take_up(
+                    state,
+                    session,
+                    Answered {
+                        kind,
+                        id: Uuid::new_v4(),
+                        asked_in: Some(turn),
+                        schedules: &schedules,
+                        schedule_routing: Some(&routing),
+                        asked_at: Vec::new(),
+                        word: "Done.",
+                        shown: None,
+                    },
+                )
+                .await
+                .unwrap();
+                move_chats().await;
+            }
+        }
+        finish_answer(&gateway, "The final report").await;
+        let sent = state.storage.list_delivery_records().await.unwrap();
+        let reports: Vec<_> = sent
+            .iter()
+            .filter(|r| r.content == "The final report")
+            .map(|r| &r.target)
+            .collect();
+        assert_eq!(reports, [&serde_json::json!(targets[0])], "{pause}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

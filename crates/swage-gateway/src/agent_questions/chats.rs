@@ -74,6 +74,14 @@ pub(super) async fn route(
     turn: Uuid,
 ) -> Result<QuestionRoute, GatewayError> {
     let schedules = schedule_routing_of_turn(state, turn).await?;
+    // A follow-up question in the same work keeps the original audience.
+    // Keep withdrawn links too, so their addresses cannot become ordinary
+    // schedule destinations when this next question is answered.
+    if let Some(sources) = state.storage.admitted_queued_sources(turn).await?
+        && let Some(links) = swage_storage::QueuedTurnOptions::carried_on(&sources).question_links
+    {
+        return Ok(QuestionRoute { schedules, links });
+    }
     let mut links = Vec::new();
     for link in state.storage.list_channel_links().await? {
         let chat = origin_of_link(&link)?;

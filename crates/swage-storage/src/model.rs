@@ -4060,6 +4060,16 @@ impl QueuedTurnOptions {
                 }
             }
         }
+        // Even an empty list matters: this work must not acquire a
+        // conversation's newly linked chats when it pauses again.
+        if let Some(links) = &other.question_links {
+            let kept = self.question_links.get_or_insert_default();
+            for link in links {
+                if !kept.contains(link) {
+                    kept.push(link.clone());
+                }
+            }
+        }
         for entry in &other.resume_schedule_routing {
             if !self.resume_schedule_routing.contains(entry) {
                 self.resume_schedule_routing.push(entry.clone());
@@ -4076,7 +4086,8 @@ impl QueuedTurnOptions {
         !(self.resume_turns.is_empty()
             && self.resume_runs.is_empty()
             && self.resume_schedules.is_empty()
-            && self.resume_schedule_routing.is_empty())
+            && self.resume_schedule_routing.is_empty()
+            && self.question_links.is_none())
     }
 }
 
