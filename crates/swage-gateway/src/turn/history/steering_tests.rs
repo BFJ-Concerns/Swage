@@ -409,3 +409,29 @@ async fn a_partial_reply_from_before_a_steer_is_not_replayed_as_its_answer() {
     assert_eq!(result.answered_call_ids().collect::<Vec<_>>(), ["read"]);
     assert_eq!(correction.id(), input.id);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_without_a_read_receipt_stays_identifiable_when_reopened() {
+    let c = Conversation::start().await;
+    let (queued, offer) = c.offer("Cancel that order", None, 1, 0).await;
+    c.store
+        .confirm_program_steering(InputReceipt {
+            offer,
+            request: ReceivedBy::SentToProgram {
+                program: "Antigravity".into(),
+                after_call_position: None,
+            },
+        })
+        .await
+        .unwrap();
+    c.store
+        .update_turn_state(c.turn, TurnState::Cancelled)
+        .await
+        .unwrap();
+    for views in c.transcripts().await {
+        assert_eq!(views.len(), 2);
+        assert!(views[0].steering_sent_to.is_none());
+        assert_eq!(views[1].id, queued.id);
+        assert_eq!(views[1].steering_sent_to.as_deref(), Some("Antigravity"));
+    }
+}

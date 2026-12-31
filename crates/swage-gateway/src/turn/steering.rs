@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use super::{AgentError, AppState, ChatMessage, GatewayError, ServerEvent, Uuid};
 
-pub(super) struct Corrections {
+pub(crate) struct Corrections {
     state: AppState,
     config: ResolvedConfig,
     events: mpsc::UnboundedSender<ServerEvent>,
@@ -28,7 +28,7 @@ pub(super) struct Corrections {
 }
 
 impl Corrections {
-    pub(super) fn for_turn(
+    pub(crate) fn for_turn(
         state: &AppState,
         config: &ResolvedConfig,
         events: &mpsc::UnboundedSender<ServerEvent>,
@@ -36,12 +36,14 @@ impl Corrections {
         // A custom adapter can translate the whole request to its own
         // format. Without evidence of receipt it would run a message twice.
         match config.default_provider_protocol() {
-            Protocol::ClaudeSubscription | Protocol::Antigravity | Protocol::Plugin => None,
+            Protocol::Plugin => None,
             Protocol::OpenAi
             | Protocol::OpenAiResponses
             | Protocol::OpenRouter
             | Protocol::Google
             | Protocol::Anthropic
+            | Protocol::ClaudeSubscription
+            | Protocol::Antigravity
             | Protocol::Codex => Some(Arc::new(Self {
                 state: state.clone(),
                 config: config.clone(),
