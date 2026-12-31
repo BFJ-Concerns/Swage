@@ -28,15 +28,8 @@ const TELEGRAM_MESSAGE_LIMIT_UTF16: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ChatQuestion<'a> {
-    Permission {
-        id: Uuid,
-        label: &'a str,
-    },
-    Agent {
-        id: Uuid,
-        copy: usize,
-        heading: &'a str,
-    },
+    Permission { id: Uuid, label: &'a str },
+    Agent { id: Uuid, copy: usize },
 }
 
 struct QuestionDelivery<'a> {
@@ -55,7 +48,7 @@ impl QuestionDelivery<'_> {
                     .await?;
                 Ok(())
             }
-            ChatQuestion::Agent { id, copy, .. } => {
+            ChatQuestion::Agent { id, copy } => {
                 crate::agent_questions::chats::sending(self.state, id, copy, digest, last).await
             }
         }
@@ -70,7 +63,7 @@ impl QuestionDelivery<'_> {
                     .await?;
                 Ok(())
             }
-            ChatQuestion::Agent { id, copy, .. } => {
+            ChatQuestion::Agent { id, copy } => {
                 crate::agent_questions::chats::received(self.state, id, copy, digest, message).await
             }
         }
@@ -492,20 +485,11 @@ impl TelegramClient {
         continue_sending: impl Fn() -> bool,
     ) -> Result<Option<Vec<i64>>, TelegramError> {
         let mut message_ids = Vec::new();
-        // Number continuations so even repeated text has a distinct receipt.
-        let heading = |part: usize| match &question {
-            Some(q) if part > 1 => match q.question {
-                ChatQuestion::Permission { label, .. } => format!("Part {part} · #{label}\n"),
-                ChatQuestion::Agent { heading, .. } => format!("Part {part} · {heading}\n"),
-            },
-            _ => String::new(),
-        };
-        let parts = split_parts(content, |part| heading(part).encode_utf16().count());
-        for (confirmed_parts, chunk) in parts.iter().enumerate() {
-            let text = heading(confirmed_parts + 1) + chunk;
+        let parts = message_parts(content, question.as_ref().map(|q| q.question));
+        for (confirmed_parts, text) in parts.iter().enumerate() {
             let mut request = SendMessageRequest {
                 chat_id,
-                text: &text,
+                text,
                 entities: Vec::new(),
             };
             if question.is_some() {
@@ -536,7 +520,7 @@ impl TelegramClient {
                 }
                 Ok(()) => {
                     if let Some(q) = &question {
-                        q.expect(part_digest(&text), confirmed_parts + 1 == parts.len())
+                        q.expect(part_digest(text), confirmed_parts + 1 == parts.len())
                             .await
                             .map_err(|error| TelegramError {
                                 words: format!("Could not send the question: {error}"),
@@ -601,7 +585,7 @@ impl TelegramClient {
                     };
                     message_ids.push(message_id);
                     if let Some(q) = &question {
-                        q.confirm(part_digest(&text), message_id)
+                        q.confirm(part_digest(text), message_id)
                             .await
                             .map_err(|error| TelegramError {
                                 words: format!("Could not record Telegram’s receipt: {error}"),
@@ -1475,20 +1459,62 @@ async fn record_telegram_audit(
     Ok(())
 }
 
+/// A reference seen in an early part cannot prove the whole question
+/// arrived. Give those parts their own marker, distinct even on a resend,
+/// and show the answer code only in the final message.
+fn message_parts(content: &str, question: Option<ChatQuestion<'_>>) -> Vec<String> {
+    // Take the first line from the same masked text as the body.
+    let multipart = matches!(question, Some(ChatQuestion::Agent { .. }))
+        && first_part(content).len() < content.len();
+    let (code, body, marker) = if multipart && let Some((code, body)) = content.split_once('\n') {
+        (
+            code,
+            body,
+            format!("Question · {:.8}", Uuid::new_v4().simple().to_string()),
+        )
+    } else {
+        ("", content, String::new())
+    };
+    let heading = |part: usize, last: bool| match question {
+        Some(ChatQuestion::Permission { label, .. }) if part > 1 => {
+            format!("Part {part} · #{label}\n")
+        }
+        Some(ChatQuestion::Agent { .. }) if !marker.is_empty() => {
+            let label = if last { code } else { &marker };
+            format!("Part {part} · {label}\n")
+        }
+        _ => String::new(),
+    };
+    let chunks = split_parts(body, |part| {
+        heading(part, false)
+            .encode_utf16()
+            .count()
+            .max(heading(part, true).encode_utf16().count())
+    });
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| heading(i + 1, i + 1 == chunks.len()) + chunk)
+        .collect()
+}
+
 pub fn split_telegram_message(content: &str) -> Vec<&str> {
     split_parts(content, |_| 0)
 }
 
 fn split_parts(content: &str, reserved: impl Fn(usize) -> usize) -> Vec<&str> {
-    let mut chunks = vec![first_part(content)];
-    let mut rest = &content[chunks[0].len()..];
-    while !rest.is_empty() {
+    let mut chunks = Vec::new();
+    let mut rest = content;
+    loop {
         let chunk = fitting_part(
             rest,
             TELEGRAM_MESSAGE_LIMIT_UTF16 - reserved(chunks.len() + 1),
         );
         chunks.push(chunk);
         rest = &rest[chunk.len()..];
+        if rest.is_empty() {
+            break;
+        }
     }
     chunks
 }
@@ -2941,6 +2967,87 @@ mod tests {
             assert_eq!(
                 after.last().unwrap().content,
                 "#quarter-end prepare the report"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_code_on_the_last_part_answers_even_after_a_lost_receipt_and_restart() {
+        for long in [false, true] {
+            let (gateway, client, telegram) = linked_questions().await;
+            let state = &gateway.state;
+            let run = crate::question::fixture::running(&gateway, false).await;
+            telegram.pause_second.store(long, Ordering::SeqCst);
+            telegram.lose_answer.store(!long, Ordering::SeqCst);
+            ask_in_telegram(
+                state,
+                run.turn_id,
+                "Where next? ".repeat(if long { 500 } else { 1 }),
+            )
+            .await;
+            if long {
+                tokio::time::timeout(Duration::from_secs(5), telegram.polling.notified())
+                    .await
+                    .unwrap();
+                telegram.lose_answer.store(true, Ordering::SeqCst);
+                telegram.resume.notify_one();
+            }
+            state.drain_sends().await;
+            telegram.lose_answer.store(false, Ordering::SeqCst);
+            let mut sent = telegram.sent.lock().unwrap().clone();
+            let last = sent.pop().unwrap();
+            let code = last
+                .text
+                .split_whitespace()
+                .find(|word| word.starts_with("#q"))
+                .unwrap();
+            assert!(sent.iter().all(|part| !part.text.contains(code)));
+            state
+                .storage
+                .update_turn_state(run.turn_id, TurnState::Interrupted)
+                .await
+                .unwrap();
+            crate::agent_questions::restore(state).await.unwrap();
+            state
+                .occupy_session(run.session_id, Default::default())
+                .await;
+            let reply = |id: i64, date: i64, answer: &str| {
+                serde_json::from_value(json!({
+                    "update_id": id, "message": {
+                        "message_id": id, "date": date, "chat": {"id": 777, "type": "private"},
+                        "text": format!("{code} {answer}")
+                    }
+                }))
+                .unwrap()
+            };
+            let now = chrono::Utc::now().timestamp();
+            for update in [
+                reply(10, 1, "Bath"),
+                reply(11, now, "Bristol"),
+                reply(11, now, "Bristol"),
+                reply(12, now, "London"),
+            ] {
+                Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                    .await
+                    .unwrap();
+            }
+            let queued = state
+                .storage
+                .list_queued_turn_inputs(run.session_id)
+                .await
+                .unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued[0].content.contains("Bristol"));
+            crate::agent_questions::tests::finish_answer(&gateway, "The itinerary").await;
+            assert_eq!(
+                telegram
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m.text == "The itinerary")
+                    .count(),
+                1
             );
         }
     }

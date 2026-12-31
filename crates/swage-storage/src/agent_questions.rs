@@ -86,6 +86,9 @@ pub struct Notice {
     pub id: Uuid,
     pub revision: u32,
     pub answer: Option<PersonAnswer>,
+    /// A code can confirm receipt in this chat without identifying
+    /// which of several copies of the same wording the person saw.
+    pub answered_from: Option<crate::PendingChannelOrigin>,
     pub waiting: bool,
     /// The waiting call that returned this. The person's answer has reached
     /// the agent only once that call's result is on record.
@@ -336,6 +339,7 @@ impl Record {
                 id: Uuid::new_v4(),
                 revision: self.view.revision,
                 answer: None,
+                answered_from: None,
                 waiting,
                 taken_by: None,
             });
@@ -347,7 +351,12 @@ impl Record {
         expired || settled
     }
 
-    fn respond(&mut self, response: RespondToQuestion, now: DateTime<Utc>) -> Result<(), Refused> {
+    fn respond(
+        &mut self,
+        response: RespondToQuestion,
+        answered_from: Option<crate::PendingChannelOrigin>,
+        now: DateTime<Utc>,
+    ) -> Result<(), Refused> {
         let revision = match response {
             RespondToQuestion::Begin { revision }
             | RespondToQuestion::Discard { revision }
@@ -395,6 +404,7 @@ impl Record {
                     id: Uuid::new_v4(),
                     revision,
                     answer: Some(answer),
+                    answered_from,
                     waiting,
                     taken_by: None,
                 });
@@ -462,9 +472,13 @@ impl AskingTurn {
                     changed.push(row);
                 }
             }
-            Change::Respond { id, response, .. } => {
+            Change::Respond {
+                id,
+                response,
+                source,
+            } => {
                 let mut row = open(id)?;
-                row.respond(response, now)?;
+                row.respond(response, source.map(|s| s.chat), now)?;
                 row.refresh(&self.state, now);
                 changed.push(row);
             }

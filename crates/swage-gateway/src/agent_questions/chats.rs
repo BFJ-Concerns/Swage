@@ -49,9 +49,8 @@ fn message(view: &AgentQuestion) -> String {
     } else {
         "a number or your own words"
     };
-    let code = reference(view.id, view.revision);
     lines.push(format!(
-        "Reply to this message or start with {code} followed by {what}. Write “you decide” to leave it to the agent."
+        "Reply to this message or start with the question code above followed by {what}. Write “you decide” to leave it to the agent."
     ));
     lines.join("\n")
 }
@@ -198,11 +197,7 @@ async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             attribution,
             &target,
             &content,
-            Some(ChatQuestion::Agent {
-                id: view.id,
-                copy,
-                heading: &heading,
-            }),
+            Some(ChatQuestion::Agent { id: view.id, copy }),
         )
         .await
         {
@@ -358,7 +353,7 @@ pub(crate) fn marked_question(body: &str) -> bool {
         .strip_prefix("Part ")
         .and_then(|rest| rest.split_once(" · "))
         .map_or(heading, |(_, label)| label);
-    label.split_whitespace().next().is_some_and(is_code)
+    label.starts_with("Question · ") || label.split_whitespace().next().is_some_and(is_code)
 }
 
 pub(crate) async fn answer(
@@ -425,19 +420,31 @@ pub(crate) async fn answer(
         ));
     }
     let had_arrived = |copy: &ChatCopy| {
-        copy.delivered_at.is_some_and(|at| {
+        // Telegram shows the code only in the final part. A code on its
+        // own can therefore confirm that part without inventing a message
+        // number. A native reply must still match its own copy's receipt.
+        let at = copy.delivered_at.or_else(|| {
+            copy.pending
+                .as_ref()
+                .filter(|part| named && native.is_none() && part.last)
+                .map(|part| part.started_at)
+        });
+        at.is_some_and(|at| {
             kept.is_none_or(|m| {
                 m.received_at >= at
                     && m.sent_at
                         .is_none_or(|sent| sent.timestamp() >= at.timestamp())
-                    && m.external_message_id
-                        .is_none_or(|id| copy.message_ids.iter().all(|part| *part < id))
+                    && m.external_message_id.is_none_or(|id| {
+                        // Leave room for the unnumbered final part too.
+                        let last = id.saturating_sub(i64::from(copy.delivered_at.is_none()));
+                        copy.message_ids.iter().all(|part| *part < last)
+                    })
             })
         })
     };
     if !candidates.iter().any(|(_, copy)| had_arrived(copy)) {
         return Ok(Some(
-            "The full question hadn’t arrived yet. Please answer it again.".into(),
+            "I couldn’t confirm the whole question arrived. Reply directly to its last message or answer in Swage.".into(),
         ));
     }
     let revision = first_copy.revision;

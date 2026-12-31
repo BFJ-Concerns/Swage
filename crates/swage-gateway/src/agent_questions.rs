@@ -321,7 +321,7 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             }
             None => words::time_limit_message(&id_of(row), seen),
         };
-        let mut asked_at = Vec::new();
+        let mut asked_at: Vec<_> = notice.answered_from.iter().cloned().collect();
         for copy in &row.chats {
             if copy.revision == notice.revision
                 && copy.delivered_at.is_some()
