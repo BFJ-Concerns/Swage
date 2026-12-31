@@ -210,50 +210,32 @@ impl Conversation {
     /// The saved account cannot include a note supplied for one turn.
     /// Only use an account up to the first interruption. The summaries
     /// that follow it can then stand on either side of each later note.
+    /// An account covering steps shown on the request would also tell
+    /// them twice. A lone summary can still be shortened in place.
     fn account_limit(&self) -> usize {
+        let through = self
+            .reminder
+            .as_ref()
+            .and(self.steps)
+            .map_or(self.stretches.len(), |n| (n - 1).max(1));
         self.passing
             .iter()
             .find(|p| p.after > 0)
-            .map_or(self.stretches.len(), |p| p.after)
+            .map_or(through, |p| p.after.min(through))
     }
 
     /// Use the last complete account and the summaries it leaves out.
     /// A shorter local version of the prefix can stand in on a small model.
     fn place_opening(&mut self, messages: &mut Vec<ChatMessage>, local: Option<&str>) {
-        let through = self.account_limit();
-        let prefix = &self.stretches[..through];
-        let account = match local {
-            Some(text) if through > 1 => Some((through, text)),
-            _ => prefix
-                .iter()
-                .rev()
-                .find_map(|s| Some((s.sequence, s.account.as_deref()?))),
-        };
-        let first = account.map_or(0, |(number, _)| number - 1);
         let summary = |number: usize| {
-            if through == 1
-                && number == 1
+            if number == 1
                 && let Some(text) = local
             {
                 return text;
             }
             self.stretches[number - 1].summary.as_str()
         };
-        let shown = self.stretches[first..]
-            .iter()
-            .map(|stretch| {
-                let number = stretch.sequence;
-                match account {
-                    Some((through, text)) if through == number => Shown::Account { through, text },
-                    _ => Shown::Summary {
-                        number,
-                        text: summary(number),
-                    },
-                }
-            })
-            .collect();
-
-        let on_request = self.steps.and_then(|number| {
+        self.reminder = self.steps.and_then(|number| {
             let message = messages.iter_mut().find(|m| Some(m.id()) == self.current)?;
             let following = self
                 .passing_texts()
@@ -271,11 +253,33 @@ impl Conversation {
                 self.reminder.as_slice(),
                 Some(&note),
             );
-            Some((number, note))
+            Some(note)
         });
-        let opening =
-            self.opening_with(first, shown, on_request.as_ref().map(|(number, _)| *number));
-        self.reminder = on_request.map(|(_, note)| note);
+        let through = self.account_limit();
+        let prefix = &self.stretches[..through];
+        let account = match local {
+            Some(text) if through > 1 => Some((through, text)),
+            _ => prefix
+                .iter()
+                .rev()
+                .find_map(|s| Some((s.sequence, s.account.as_deref()?))),
+        };
+        let first = account.map_or(0, |(number, _)| number - 1);
+        let shown = self.stretches[first..]
+            .iter()
+            .map(|stretch| {
+                let number = stretch.sequence;
+                match account {
+                    Some((through, text)) if through == number => Shown::Account { through, text },
+                    _ => Shown::Summary {
+                        number,
+                        text: summary(number),
+                    },
+                }
+            })
+            .collect();
+
+        let opening = self.opening_with(first, shown, self.reminder.as_ref().and(self.steps));
         self.insert_opening(messages, opening);
     }
 

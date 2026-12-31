@@ -6739,9 +6739,12 @@ mod conversation_compaction {
             Empty,
             Stored(usize),
             Temporary(usize),
+            EarlierCut,
         }
-        use History::{Empty, Stored, Temporary};
+        use History::{EarlierCut, Empty, Stored, Temporary};
         for (window, limit, history, through_step, note) in [
+            (Some(8192), 8192, EarlierCut, false, false),
+            (None, 8192, EarlierCut, true, false),
             (Some(8192), 8192, Empty, false, false),
             (Some(8192), 8192, Temporary(100), true, false),
             (None, 8192, Empty, false, false),
@@ -6756,8 +6759,9 @@ mod conversation_compaction {
             (None, 8192, Empty, true, true),
             (Some(32768), 4096, Stored(100), false, true),
         ] {
-            let stored = matches!(history, Stored(_));
+            let stored = matches!(history, Stored(_) | EarlierCut);
             let earlier = match history {
+                EarlierCut => 100,
                 Empty => 0,
                 Stored(n) | Temporary(n) => n,
             };
@@ -6781,8 +6785,11 @@ mod conversation_compaction {
             });
             let mut config = resolved_config("agent-a");
             config.context_window = window;
-            config.compaction_threshold =
-                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None);
+            config.compaction_threshold = if matches!(history, EarlierCut) {
+                swage_agent::CompactionThreshold::TokenCount(400)
+            } else {
+                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None)
+            };
             let builder = AgentBuilder::new()
                 .config(config)
                 .provider(provider.clone())
@@ -6835,10 +6842,22 @@ mod conversation_compaction {
                     .len(),
                 18
             );
+            let earlier_cut = matches!(history, EarlierCut);
             let history = storage.conversation_stretches(thread.id).await.unwrap();
-            // A note between the previous deliveries and this batch
-            // separates two stored stretches. Otherwise one suffices.
-            assert_eq!(history.len(), 1 + usize::from(stored && note));
+            if earlier_cut {
+                assert!(history[0].round < history[1].round);
+                assert!(
+                    history[1]
+                        .account
+                        .as_deref()
+                        .unwrap()
+                        .contains("invoice-18-paid")
+                );
+            }
+            assert_eq!(
+                history.len(),
+                1 + usize::from(earlier_cut || (stored && note))
+            );
             for stretch in &history {
                 for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
                     assert!(
@@ -7806,6 +7825,14 @@ mod conversation_compaction {
                         let (earlier, later) = text.split_once(name).unwrap();
                         for count in 1..round {
                             let fact = format!("count-{count}");
+                            // A live call and its result share an ID. Once
+                            // summarised it belongs in just one place.
+                            if saved
+                                .iter()
+                                .any(|s| s.round <= round && s.summary.contains(&fact))
+                            {
+                                assert_eq!(text.matches(&fact).count(), 1, "round {round}: {text}");
+                            }
                             assert_eq!(
                                 (earlier.contains(&fact), later.contains(&fact)),
                                 (count <= after, count > after),
@@ -8192,7 +8219,7 @@ mod conversation_compaction {
         }
         // The person should not appear to have written the summary on
         // the next cut. The assistant gets the latest steps once, after
-        // the request, even when the account has absorbed them.
+        // the request. The opening should cover the work before that.
         for request in &requests {
             let material = request.messages[1].text_content();
             if material.contains("Take stock") {
@@ -8216,11 +8243,15 @@ mod conversation_compaction {
                 1
             );
             if index > 0 {
-                assert!(messages.iter().any(|m| {
-                    m.role() == Role::System
-                        && m.text_content()
-                            .contains(stretch.account.as_deref().unwrap())
-                }));
+                let prior = &saved[index - 1];
+                let earlier = prior.account.as_ref().unwrap_or(&prior.summary);
+                let opening = messages
+                    .iter()
+                    .filter(|m| m.role() == Role::System)
+                    .map(ChatMessage::text_content)
+                    .collect::<String>();
+                assert!(opening.contains(earlier));
+                assert!(!opening.contains(stretch.account.as_deref().unwrap()));
             }
         }
     }
