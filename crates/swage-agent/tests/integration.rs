@@ -6650,18 +6650,49 @@ mod conversation_compaction {
 
     // Carry through the receipts each portion actually shows. Even one
     // missing portion would leave the next request short of an invoice.
-    #[derive(Default)]
-    struct Receipts(Mutex<Vec<CompletionRequest>>);
+    struct Receipts {
+        conversation: StreamingProvider,
+        writing: Mutex<Vec<CompletionRequest>>,
+    }
 
     #[async_trait]
-    impl CompactionSummariser for Receipts {
-        async fn summarise(
+    impl LlmProvider for Receipts {
+        fn model_id(&self) -> &str {
+            self.conversation.model_id()
+        }
+
+        fn stream(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.conversation.stream(request)
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("summaries use plain completions")
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
             let source = swage_core::transcript_for_model_context(&request.messages);
-            self.0.lock().expect("invoice requests").push(request);
-            let mut notes = vec!["Checked".to_owned()];
+            let size = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+            self.writing.lock().expect("invoice requests").push(request);
+            if self
+                .conversation
+                .input_limit
+                .is_some_and(|limit| size > limit)
+            {
+                return Err(ProviderError::InvalidRequest {
+                    message: "maximum context length exceeded".into(),
+                });
+            }
+            let mut notes = vec!["Details: Checked".to_owned()];
             if source.contains("previous deliveries") {
                 notes.push("previous deliveries".into());
             }
@@ -6669,10 +6700,31 @@ mod conversation_compaction {
                 let receipt = format!("invoice-{number:02}-paid");
                 notes.extend(source.matches(&receipt).map(str::to_owned));
             }
-            Ok(SummaryAnswer {
-                summary: Ok(notes.join(" ")),
-                calls: vec![],
+            Ok(CompletionResponse {
+                content: notes.join(" "),
+                usage: None,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+                upstream: None,
             })
+        }
+    }
+
+    // The gateway returns failed completions in the step's answer together
+    // with the calls it made. An embedder can also return the provider error.
+    #[async_trait]
+    impl CompactionSummariser for Receipts {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let mut calls = Vec::new();
+            let summary = swage_context::succession::complete_summary(self, request, &mut calls)
+                .await
+                .map_err(|error| error.to_string());
+            Ok(SummaryAnswer { summary, calls })
         }
     }
 
@@ -6680,18 +6732,19 @@ mod conversation_compaction {
     async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
         // Enforce the actual limit on every send, including the one retry.
         // A provider may also have less room than its advertised window.
-        for (window, earlier, stored) in [
-            (Some(8192), 0, false),
-            (Some(8192), 100, false),
-            (None, 0, false),
-            (None, 100, false),
-            (None, 1, false),
-            (None, 100, true),
-            (None, 1, true),
-            (Some(32768), 100, true),
+        for (window, earlier, stored, limit, through_step) in [
+            (Some(8192), 0, false, 8192, false),
+            (Some(8192), 100, false, 8192, true),
+            (None, 0, false, 8192, false),
+            (None, 100, false, 8192, true),
+            (None, 1, false, 8192, false),
+            (None, 100, true, 8192, true),
+            (None, 1, true, 8192, false),
+            (Some(32768), 100, true, 8192, true),
+            (None, 0, false, 4096, true),
+            (Some(32768), 100, true, 4096, false),
         ] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-            let writer = Arc::new(Receipts::default());
             let mut batch = (1..=18)
                 .map(|number| StreamChunk::ToolUse {
                     call_id: format!("read-{number}"),
@@ -6702,24 +6755,31 @@ mod conversation_compaction {
             batch.push(StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),
             });
-            let provider = Arc::new(StreamingProvider {
-                input_limit: Some(8192),
-                ..StreamingProvider::new(vec![batch, done()])
+            let provider = Arc::new(Receipts {
+                conversation: StreamingProvider {
+                    input_limit: Some(limit),
+                    ..StreamingProvider::new(vec![batch, done()])
+                },
+                writing: Mutex::default(),
             });
             let mut config = resolved_config("agent-a");
             config.context_window = window;
             config.compaction_threshold =
                 swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None);
-            let agent = AgentBuilder::new()
+            let builder = AgentBuilder::new()
                 .config(config)
                 .provider(provider.clone())
                 .storage(storage.clone())
                 .tool_dispatcher(ToolDispatcher::allow_all([
                     Arc::new(InvoiceReader) as Arc<dyn Tool>
-                ]))
-                .compaction_summariser(writer.clone())
-                .build()
-                .unwrap();
+                ]));
+            let agent = if through_step {
+                builder.compaction_summariser(provider.clone())
+            } else {
+                builder
+            }
+            .build()
+            .unwrap();
             let task = "Check all eighteen invoices.";
             let mut request = test_request(topic.id, session.id, thread.id, task, None);
             if earlier > 0 {
@@ -6738,10 +6798,8 @@ mod conversation_compaction {
                 }
                 request.assembled_context.insert(0, message);
             }
-            let result = agent
-                .process_turn_streaming(request, mpsc::unbounded_channel().0)
-                .await
-                .unwrap();
+            let (events, recorded) = mpsc::unbounded_channel();
+            let result = agent.process_turn_streaming(request, events).await.unwrap();
             assert_eq!(result.response, "Finished.");
             assert_eq!(
                 storage
@@ -6753,7 +6811,7 @@ mod conversation_compaction {
             );
             let history = storage.conversation_stretches(thread.id).await.unwrap();
             assert_eq!(history.len(), 1);
-            let sent = provider.requests();
+            let sent = provider.conversation.requests();
             assert_eq!(sent.len(), if window == Some(8192) { 2 } else { 3 });
             let last = &sent.last().unwrap().messages;
             let transcript = swage_core::transcript_for_model_context(last);
@@ -6763,17 +6821,19 @@ mod conversation_compaction {
                 .unwrap();
             assert!(current.text_content()[task.len()..].contains(&history[0].summary));
 
-            if let Some(window) = window {
+            {
                 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
                 let codec = TiktokenTokeniser::new(provider.model_id());
-                let requests = writer.0.lock().unwrap();
+                let requests = provider.writing.lock().unwrap();
                 let mut parts = 0;
                 for request in requests.iter() {
-                    assert!(
-                        codec.count_messages(&request.messages)
-                            + request.max_tokens.unwrap() as usize
-                            <= window as usize
-                    );
+                    let size = codec.count_messages(&request.messages);
+                    if let Some(window) = window {
+                        assert!(size + request.max_tokens.unwrap() as usize <= window as usize);
+                    }
+                    if size > limit {
+                        continue;
+                    }
                     let material = request.messages[1].text_content();
                     if material.contains(" clause") {
                         parts += 1;
@@ -6782,8 +6842,26 @@ mod conversation_compaction {
                         assert!(after.split_once(" clause").unwrap().0.contains("tool"));
                     }
                 }
-                if window == 8192 {
-                    assert!(parts > 1, "the invoice results must span requests");
+                assert!(parts > 1, "the invoice results must span requests");
+                let refused = requests
+                    .iter()
+                    .filter(|request| codec.count_messages(&request.messages) > limit)
+                    .count();
+                let calls = drain_events(recorded)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        AgentEvent::CompactionApplied { record, .. } => Some(record.calls),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(calls.len(), requests.len());
+                assert_eq!(
+                    calls.iter().filter(|c| c.failure_reason.is_some()).count(),
+                    refused
+                );
+                if window == Some(8192) {
+                    assert_eq!(refused, 0);
                 }
             }
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
@@ -7210,8 +7288,38 @@ mod conversation_compaction {
         assert!(counting.call_count() < 8);
     }
 
+    #[derive(Default)]
+    struct ArchiveWriter {
+        refused: AtomicUsize,
+        accepted: Notes,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for ArchiveWriter {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+            if TiktokenTokeniser::new("streaming-mock").count_messages(&request.messages) > 4096 {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(ProviderError::HttpError {
+                    status: 400,
+                    body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
+                });
+            }
+            self.accepted.summarise(request).await
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn moving_to_a_small_window_combines_every_part_of_an_interrupted_account() {
+        for window in [Some(4096), None] {
+            resume_archive(window).await;
+        }
+    }
+
+    async fn resume_archive(window: Option<u64>) {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let prior = storage
             .create_turn(NewTurn {
@@ -7247,10 +7355,10 @@ mod conversation_compaction {
                 .await
                 .unwrap();
         }
-        let writer = Arc::new(Notes::default());
+        let writer = Arc::new(ArchiveWriter::default());
         let provider = Arc::new(StreamingProvider::new(vec![done()]));
         let mut config = resolved_config("agent-a");
-        config.context_window = Some(4096);
+        config.context_window = window;
         config.compaction_threshold = swage_agent::CompactionThreshold::for_window(4096, None);
         let agent = AgentBuilder::new()
             .config(config)
@@ -7272,7 +7380,8 @@ mod conversation_compaction {
                 .iter()
                 .any(|m| m.text_content().contains(last))
         );
-        let requests = writer.0.lock().unwrap();
+        assert_eq!(writer.refused.load(Ordering::SeqCst) > 0, window.is_none());
+        let requests = writer.accepted.0.lock().unwrap();
         assert!(requests.len() > 2);
         let combined = requests.join(
             "

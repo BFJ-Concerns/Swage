@@ -463,7 +463,13 @@ impl Conversation {
                 .await
                 .map_err(AgentError::RequiredStepFailed)?;
             let mut work = Compaction {
-                writer: writing::Writer::new(agent, model.as_deref(), focus.as_deref(), wording),
+                writer: writing::Writer::new(
+                    agent,
+                    model.as_deref(),
+                    focus.as_deref(),
+                    wording,
+                    refused.then_some(whole),
+                ),
                 events,
                 execution,
                 round,

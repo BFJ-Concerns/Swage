@@ -25,6 +25,8 @@ pub(super) struct Writer<'a> {
     /// front of it, and thinking is paid for out of the same reply.
     effort: ResolvedEffort,
     codec: TiktokenTokeniser,
+    /// Shared by all portions and joins of this cut. A refusal can lower it.
+    window: usize,
     calls: Vec<SuccessionCall>,
     /// The request being answered, on record even if nothing answers it.
     asking: Option<SuccessionCall>,
@@ -36,6 +38,7 @@ impl<'a> Writer<'a> {
         model: Option<&'a str>,
         focus: Option<&'a str>,
         wording: &'static CompactionWording,
+        refused_input: Option<u64>,
     ) -> Self {
         let model_id = model.unwrap_or_else(|| agent.provider.model_id());
         let effort = agent
@@ -49,7 +52,15 @@ impl<'a> Writer<'a> {
                     capability.as_ref().unwrap_or(&EffortCapability::None),
                 )
             });
+        // Usually the writer is the very model that refused the conversation.
+        // Start below that input, but allow room for the writing instruction
+        // even if our local count grossly underestimated the request.
+        let mut window = agent.config.planning_window();
+        if let Some(input) = refused_input {
+            window = window.min((input - input / 4).max(4096));
+        }
         Self {
+            window: window as usize,
             agent,
             model,
             focus,
@@ -104,12 +115,8 @@ impl<'a> Writer<'a> {
         self.write(source.collect(), carried, previous).await
     }
 
-    fn window(&self) -> usize {
-        self.agent.config.planning_window() as usize
-    }
-
     fn request(&self, pieces: &[Piece], beside: Beside<'_>) -> CompletionRequest {
-        let window = self.window();
+        let window = self.window;
         let text = text_allowance(window as u64) as u32;
         // A model that can't be kept from thinking does it in the same reply
         // and would leave no room for the text.
@@ -142,10 +149,10 @@ impl<'a> Writer<'a> {
             kind,
         };
         let request = self.request(&[nothing], beside);
-        self.window().saturating_sub(
+        self.window.saturating_sub(
             self.codec.count_messages(&request.messages)
                 + request.max_tokens.unwrap_or_default() as usize
-                + self.window() / 10,
+                + self.window / 10,
         )
     }
 
@@ -158,6 +165,21 @@ impl<'a> Writer<'a> {
     fn size(&self, pieces: &[Piece]) -> usize {
         let told = pieces.iter().filter(|piece| !piece.is_kept());
         told.map(|piece| self.codec.count_text(&piece.text)).sum()
+    }
+
+    fn budget(&self, kind: PieceKind, beside: &mut Beside<'_>) -> Result<usize, AgentError> {
+        // Standing material is an aid to avoiding repetition. It must
+        // never crowd out the transcript itself.
+        if self.room(kind, *beside) < self.window / 2 {
+            beside.carried = &[];
+        }
+        let budget = self.room(kind, *beside);
+        if budget < 32 {
+            return Err(AgentError::CompactionFailed(
+                "There is no room for the summary request on this model.".into(),
+            ));
+        }
+        Ok(budget)
     }
 
     async fn write(
@@ -180,17 +202,7 @@ impl<'a> Writer<'a> {
             previous_account: None,
             focus: self.focus,
         };
-        // Standing material is an aid to avoiding repetition. It must
-        // never crowd out the transcript itself.
-        if self.room(kind, beside) < self.window() / 2 {
-            beside.carried = &[];
-        }
-        let budget = self.room(kind, beside);
-        if budget < 32 {
-            return Err(AgentError::CompactionFailed(
-                "There is no room for the summary request on this model.".into(),
-            ));
-        }
+        let mut budget = self.budget(kind, &mut beside)?;
         let whole = self.size(&source);
         let mut pieces = source;
         pieces.retain(|piece| self.wording.takes(piece));
@@ -236,7 +248,26 @@ impl<'a> Writer<'a> {
                 // Whether the answer kept to its allowance is the model's to
                 // say, and a cut one never gets this far: another count of
                 // the same text can come out well above the model's own.
-                let answer = self.ask(request).await?;
+                let input = self.codec.count_messages(&request.messages);
+                let answer = match self.ask(request).await {
+                    Err(error) if length_refusal(&error) => {
+                        // Only the rejected portion goes back on the queue.
+                        // Keep successful work and the original messages, not
+                        // the copies of context added to this portion.
+                        self.window = (self.window - self.window / 4).min(input);
+                        for piece in portion.into_iter().skip(earlier).rev() {
+                            remaining.push_front(piece);
+                        }
+                        budget = self.budget(remaining[0].kind, &mut beside)?;
+                        kept.truncate(earlier);
+                        repeat = kept.iter().map(|message| self.cost(message)).sum();
+                        while repeat > (budget / 2).min(budget - 32) {
+                            repeat -= self.cost(&kept.pop().expect("a repeated request"));
+                        }
+                        continue;
+                    }
+                    outcome => outcome?,
+                };
                 if answer.trim().is_empty() {
                     return Err(AgentError::CompactionFailed(
                         "The summary was empty.".into(),
@@ -348,8 +379,9 @@ impl<'a> Writer<'a> {
             let answer = match step.summarise(request).await {
                 Ok(answer) => answer,
                 Err(error) => {
-                    if let Some(call) = &mut self.asking {
+                    if let Some(mut call) = self.asking.take() {
                         call.failure_reason = Some(error.to_string());
+                        self.calls.push(call);
                     }
                     return Err(error.into());
                 }
@@ -377,6 +409,19 @@ impl<'a> Writer<'a> {
             }
         };
         Ok(self.agent.scan_output(text.trim()))
+    }
+}
+
+/// A captured step reports a failed completion in its answer. An
+/// embedder can return a provider error directly. Required steps and
+/// key failures must still stop the turn.
+fn length_refusal(error: &AgentError) -> bool {
+    match error {
+        AgentError::CompactionFailed(reason) => swage_provider::is_context_length_refusal(reason),
+        AgentError::ProviderFailed(error) if !error.is_key_failure() => {
+            swage_provider::is_context_length_refusal(&error.to_string())
+        }
+        _ => false,
     }
 }
 
