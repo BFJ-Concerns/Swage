@@ -708,61 +708,13 @@ mod tests {
         assert!(none.contains(&Uuid::from_u128(3).to_string()), "{none}");
     }
 
-    /// A question to the worker reads differently from the same post sent for
-    /// any other reason, and a private message from one in a discussion, so
-    /// that the worker can tell what waits for it and who else can see it.
     #[test]
-    fn a_question_and_a_private_message_can_be_told_apart() {
-        let sent = |reason, private: bool| {
-            let mut delivery = delivery(true, true, PostBody::Whole("Is it a date?"));
-            let thread = &mut delivery.threads[0];
-            thread.posts[0].reason = reason;
-            if private {
-                thread.thread = Thread::Private;
-            }
-            delivery.text()
-        };
-        let question = sent(BoardDeliveryReason::Question, false);
-        assert_ne!(question, sent(BoardDeliveryReason::Following, false));
-        assert_ne!(question, sent(BoardDeliveryReason::Mention, false));
-        assert_ne!(
-            sent(BoardDeliveryReason::Question, true),
-            sent(BoardDeliveryReason::Direct, true)
-        );
-        let private = sent(BoardDeliveryReason::Question, true);
-        assert!(!private.contains(&Uuid::from_u128(2).to_string()));
-        assert!(private.contains(&Uuid::from_u128(3).to_string()));
-    }
-
-    /// A worker is pointed only at the tools it has.
-    #[test]
-    fn a_delivery_names_only_the_tools_the_worker_has() {
-        let whole = || PostBody::Whole("Agreed.");
-        let neither = delivery(false, false, whole()).text();
-        assert!(!neither.contains("workflow_inspect") && !neither.contains("workflow_control"));
-        let reader = delivery(true, false, whole()).text();
-        assert!(reader.contains("workflow_inspect") && !reader.contains("workflow_control"));
-        let poster = delivery(false, true, whole()).text();
-        assert!(!poster.contains("workflow_inspect") && poster.contains("workflow_control"));
-    }
-
-    /// An earlier turn's posts come back without the tools they could be
-    /// answered with then. That says nothing of whether the worker can post,
-    /// which it is told as it was the first time.
-    #[test]
-    fn a_replayed_delivery_does_not_take_back_what_the_worker_can_do() {
-        let whole = || PostBody::Whole("Agreed.");
-        let opening = |delivery: &IncomingPosts<'_>| {
-            let text = delivery.text();
-            text.split("\n\n").next().expect("an opening").to_owned()
-        };
-        let mut again = delivery(true, true, whole());
-        let first = opening(&again);
-        again.replayed = true;
-        assert_eq!(opening(&again), first);
-        assert_ne!(opening(&delivery(true, false, whole())), first);
-        let text = again.text();
-        assert!(!text.contains("workflow_inspect") && !text.contains("workflow_control"));
+    fn a_private_delivery_identifies_the_post_without_a_discussion() {
+        let mut private = delivery(true, true, PostBody::Whole("Is it a date?"));
+        private.threads[0].thread = Thread::Private;
+        let text = private.text();
+        assert!(!text.contains(&Uuid::from_u128(2).to_string()));
+        assert!(text.contains(&Uuid::from_u128(3).to_string()));
     }
 
     fn arriving(
@@ -799,85 +751,47 @@ mod tests {
         }
     }
 
-    fn with(reads: bool, takes_part: bool) -> Option<BoardTools> {
-        Some(BoardTools { reads, takes_part })
-    }
-
-    /// A post that joins a turn is recorded as delivered by what its message
-    /// holds: the run, the discussion, the post's own heading outside its
-    /// words, and its words between its marks.
+    /// The receipt recognises exactly what the worker can see, including
+    /// an excerpt or a notice with no words, on first delivery and replay.
     #[test]
     fn an_arriving_post_holds_what_its_delivery_is_recorded_by() {
+        use swage_storage::board_evidence::Post;
         let body = "Two lines fit, three do not.";
-        let text = arriving(
-            with(true, true),
-            BoardDeliveryReason::Question,
-            PostBody::Whole(body),
-        )
-        .text();
-        for id in 1..=2 {
-            assert!(text.contains(&Uuid::from_u128(id).to_string()), "{id}");
-        }
-        let post = Uuid::from_u128(3);
-        let (frame, bodies) = swage_core::board_post::scan_delivery(&text);
-        assert!(frame.contains(&heading(post, 7)), "{frame}");
-        assert_eq!(bodies, vec![(post.to_string().as_str(), body)]);
-    }
-
-    /// A worker at work is pointed only at the tools it has, and a turn shown
-    /// again at none, whatever its worker had then.
-    #[test]
-    fn an_arriving_post_names_only_the_tools_the_worker_has() {
-        let sent = |tools| {
-            let beginning = PostBody::Beginning {
-                shown: "Two lines",
-                of_chars: 417,
-            };
-            arriving(tools, BoardDeliveryReason::Question, beginning).text()
+        let post = Post {
+            run: &Uuid::from_u128(1).to_string(),
+            discussion: Some(&Uuid::from_u128(2).to_string()),
+            id: &Uuid::from_u128(3).to_string(),
+            seq: 7,
+            body,
         };
-        for (reads, takes_part) in [(false, false), (true, false), (false, true), (true, true)] {
-            let text = sent(with(reads, takes_part));
-            assert_eq!(text.contains("workflow_inspect"), reads, "{text}");
-            assert_eq!(text.contains("workflow_control"), takes_part, "{text}");
+        for tools in [
+            Some(BoardTools {
+                reads: true,
+                takes_part: true,
+            }),
+            None,
+        ] {
+            for (shown, expected) in [
+                (PostBody::Whole(body), body),
+                (
+                    PostBody::Beginning {
+                        shown: "Two lines",
+                        of_chars: body.len(),
+                    },
+                    "Two lines",
+                ),
+                (PostBody::Withheld { chars: body.len() }, ""),
+            ] {
+                let text = arriving(tools, BoardDeliveryReason::Question, shown).text();
+                let request = serde_json::json!(text);
+                let carried = post.carried(&request);
+                assert_eq!(carried.delivered, Some(expected));
+                assert_eq!(carried.whole, expected == body);
+                if expected != body {
+                    assert!(!text.contains("three do not"));
+                }
+            }
         }
-        let again = sent(None);
-        assert!(!again.contains("workflow_inspect") && !again.contains("workflow_control"));
-        // Nor is it told what it cannot do now.
-        assert_ne!(again, sent(with(false, false)));
-    }
-
-    /// A question to a worker at work reads differently from the same post
-    /// sent for any other reason, and differently for the worker that can
-    /// answer it on the board and the one that cannot.
-    #[test]
-    fn an_arriving_question_can_be_told_from_a_statement() {
-        let sent = |tools, reason| arriving(tools, reason, PostBody::Whole("Is it a date?")).text();
-        let question = sent(with(true, true), BoardDeliveryReason::Question);
-        assert_ne!(
-            question,
-            sent(with(true, true), BoardDeliveryReason::Mention)
-        );
-        assert_ne!(
-            question,
-            sent(with(true, true), BoardDeliveryReason::Following)
-        );
-        assert_ne!(
-            question,
-            sent(with(true, false), BoardDeliveryReason::Question)
-        );
-    }
-
-    /// A post that asks nothing and is given whole reads the same in its turn
-    /// and when that turn is shown again, so what a later request repeats of
-    /// the turn is what the turn was sent.
-    #[test]
-    fn an_arriving_statement_reads_the_same_when_its_turn_is_shown_again() {
-        let sent = |tools| {
-            let whole = PostBody::Whole("Make that twelve.");
-            arriving(tools, BoardDeliveryReason::Mention, whole).text()
-        };
-        assert_eq!(sent(with(true, true)), sent(None));
-        assert_eq!(sent(with(false, false)), sent(None));
     }
 
     /// Words in a post cannot end the post early: the closing mark carries

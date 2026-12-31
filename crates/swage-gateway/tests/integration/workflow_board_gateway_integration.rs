@@ -15,7 +15,9 @@ use swage_gateway::{
     state::AppState,
     tool::{Tool, ToolDispatcher, workflows},
 };
-use swage_protocol::client::workflow::board::{BoardDeliveryState, BoardReceipt, WorkflowBoard};
+use swage_protocol::client::workflow::board::{
+    BoardDeliveryReason, BoardDeliveryState, BoardReceipt, WorkflowBoard,
+};
 use swage_storage::{SqliteStorage, TopicStore};
 use uuid::Uuid;
 
@@ -567,7 +569,7 @@ async fn two_runs() {
             .find(|input| input.contains("stage.review"))
             .unwrap();
         assert_eq!(review.matches("Use three columns").count(), 1);
-        assert!(!review.contains("workflow_inspect") && !review.contains("workflow_control"));
+        assert!(review.contains(&layout.to_string()));
         let current = inputs.last().unwrap();
         assert!(current.contains("stage.revise"));
         assert!(!current.contains("Use three columns"));
@@ -683,17 +685,13 @@ async fn a_worker_without_tool_support_gets_the_post_without_offers_it_cannot_us
         assert!(input.contains("Print in blue."));
         assert!(input.contains(&board.posts[0].id.to_string()));
         assert!(!input.contains(&brief));
-        assert!(!input.contains("workflow_inspect"));
-        assert!(!input.contains("workflow_control"));
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn when_idle_question_wakes_worker_once_and_unanswered_request_survives_restart() {
-    use swage_protocol::client::workflow::board::{
-        AddressedTurns, BoardDeliveryReason, BoardDestination,
-    };
+    use swage_protocol::client::workflow::board::{AddressedTurns, BoardDestination};
 
     journey(async {
         let root = scratch_tempdir();
@@ -1118,6 +1116,8 @@ async fn whoever_asks_a_worker_that_cannot_post_is_told_so() {
         let requests = gateway.requests.lock().unwrap();
         let input = serde_json::to_string(&requests[3].messages).unwrap();
         assert!(input.contains("Do two lines fit?"), "{input}");
+        assert!(can_answer(&requests[0]));
+        assert!(!can_answer(&requests[3]));
         gateway.server.abort();
     })
     .await;
@@ -1323,11 +1323,12 @@ const SIDE_BY_SIDE: &str = r#"
     const names = ["writer", "checker", "printer"];
     const tools = ["workflow_board_read", "workflow_board_post"];
     const workers = {};
+    const duties = {writer: "Draft captions", checker: "Check proofs", printer: "Print pages"};
     for (const name of names) {
-        workers[name] = await session({agent: "editor", label: name, tools});
+        workers[name] = await session({agent: "editor", label: name, tools: args[name] ?? tools});
     }
     await openBoard({addressed_turns: "when_idle", workers: names.map((name) => ({
-        worker_id: workers[name].workerId, address: name, responsibility: `The ${name}`
+        worker_id: workers[name].workerId, address: name, responsibility: duties[name]
     }))});
     await parallel(names.map((name) => () => send(workers[name], `You are the ${name}.`, {maxAttempts: 1})));
     for (;;) {
@@ -1339,11 +1340,15 @@ const SIDE_BY_SIDE: &str = r#"
 "#;
 
 async fn side_by_side(gateway: &Gateway, storage: &SqliteStorage) -> Uuid {
+    start_team(gateway, storage, json!({})).await
+}
+
+async fn start_team(gateway: &Gateway, storage: &SqliteStorage, tools: Value) -> Uuid {
     let topic = storage.general_scope().await.unwrap().id;
     let started = gateway
         .request(
             &format!("/api/topics/{topic}/workflow-runs"),
-            Some(json!({"source": SIDE_BY_SIDE, "args": {}, "budget": null})),
+            Some(json!({"source": SIDE_BY_SIDE, "args": tools, "budget": null})),
         )
         .await;
     started["id"].as_str().unwrap().parse().unwrap()
@@ -1391,6 +1396,34 @@ fn at_work(board: &WorkflowBoard, address: &str) -> bool {
     members.iter().find(|m| m.id == id).unwrap().at_work
 }
 
+fn can_answer(request: &CompletionRequest) -> bool {
+    request.tool_definitions.iter().any(|tool| {
+        tool["name"] == "workflow_control"
+            && tool["parameters"]["properties"]["action"]["enum"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == "answer_member"))
+    })
+}
+
+/// Attribution and the id needed to answer must be in the post itself,
+/// independently of the surrounding task, tool descriptions and results.
+fn check_post(message: &swage_core::ChatMessage, board: &WorkflowBoard, body: &str, address: &str) {
+    let id = post_with(board, body);
+    let author = board
+        .directory
+        .members
+        .iter()
+        .find(|m| m.address == address)
+        .unwrap();
+    assert!(!message.is_from_person());
+    assert_eq!(message.id(), id);
+    let text = message.text_content();
+    for value in [&author.address, &author.responsibility, &id.to_string()] {
+        assert!(text.contains(value), "{value} missing from {text}");
+    }
+    assert!(text.contains(body));
+}
+
 /// Two workers at work: one asks, the other is told with its next request
 /// and answers, and the first uses the answer, all before either turn ends.
 /// Neither is told twice, the third hears nothing of it, and a later turn
@@ -1428,10 +1461,13 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
         let checking = desk.next("checker").await;
         let asked = checking.text();
         assert_eq!(asked.matches(QUESTION).count(), 1);
-        assert!(asked.contains("From writer (The writer)"), "{asked}");
-        assert!(asked.contains(&question.to_string()));
-        let arrived = checking.request.messages.last().unwrap();
-        assert!(!arrived.is_from_person() && arrived.text_content().contains(QUESTION));
+        check_post(
+            checking.request.messages.last().unwrap(),
+            &board,
+            QUESTION,
+            "writer",
+        );
+        assert!(can_answer(&checking.request));
         // A request that nothing has come of yet proves nothing.
         assert!(matches!(
             delivery_to(&all_of(&storage, run).await, QUESTION, "checker"),
@@ -1451,7 +1487,23 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
         drafting.answer(look_around("page"));
         let drafting = desk.next("writer").await;
         assert_eq!(drafting.text().matches(ANSWER).count(), 1);
-        assert!(drafting.text().contains("From checker (The checker)"));
+        let board = all_of(&storage, run).await;
+        check_post(
+            drafting.request.messages.last().unwrap(),
+            &board,
+            ANSWER,
+            "checker",
+        );
+        let answer_id = post_with(&board, ANSWER);
+        let asked = board
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == question)
+            .unwrap();
+        assert_eq!(asked.reason, BoardDeliveryReason::Question);
+        assert_eq!(asked.answer_post_id, Some(answer_id));
+        let reply = board.posts.iter().find(|p| p.id == answer_id).unwrap();
+        assert_eq!(reply.post.answers, Some(question));
         drafting.answer(text_round("The caption takes two lines."));
         checking.answer(text_round("Proofs checked."));
         printing.answer(look_around("press"));
@@ -1533,6 +1585,13 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
         let later = desk.next("writer").await;
         let text = later.text();
         assert_eq!(text.matches(ANSWER).count(), 1, "{text}");
+        let replay = later
+            .request
+            .messages
+            .iter()
+            .find(|m| m.id() == answer_id)
+            .unwrap();
+        check_post(replay, &board, ANSWER, "checker");
         // In its place: after the call the request before it answered, and
         // ahead of the reply that used it.
         let page = text.find("\"page\"").unwrap();
@@ -1541,6 +1600,61 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
         assert!(page < answer && answer < used, "{text}");
         later.answer(text_round("Page done."));
         gateway.wait(run, "stage.next").await;
+        gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_reader_gets_the_question_but_a_reply_to_the_script_leaves_it_open() {
+    journey(async {
+        const QUESTION: &str = "Can we use this illustration?";
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        register_agent(storage.as_ref(), "editor").await;
+        let (gateway, mut desk) = held_gateway(root.path(), storage.clone()).await;
+        let run = start_team(
+            &gateway,
+            &storage,
+            json!({"checker":["workflow_board_read"]}),
+        )
+        .await;
+        let checking = desk.next("checker").await;
+        desk.next("printer").await.answer(text_round("Ready."));
+        desk.next("writer")
+            .await
+            .answer(message("ask", "checker", QUESTION, true));
+        let writer = desk.next("writer").await;
+        let receipt = serde_json::to_string(writer.request.messages.last().unwrap()).unwrap();
+        assert!(receipt.contains("cannot_answer"), "{receipt}");
+        assert!(cannot_post(&gateway.board(run).await, "checker"));
+        checking.answer(look_around("proofs"));
+        let checking = desk.next("checker").await;
+        let board = all_of(&storage, run).await;
+        check_post(
+            checking.request.messages.last().unwrap(),
+            &board,
+            QUESTION,
+            "writer",
+        );
+        assert!(!can_answer(&checking.request));
+        checking.answer(text_round("Yes, we can."));
+        writer.answer(text_round("Drafted."));
+        gateway.wait(run, "stage.next").await;
+        let board = all_of(&storage, run).await;
+        assert_eq!(board.posts.len(), 1);
+        let question = &board.deliveries[0];
+        assert_eq!(question.reason, BoardDeliveryReason::Question);
+        assert!(question.answer_post_id.is_none());
+        assert!(matches!(
+            question.delivery,
+            BoardDeliveryState::Sent {
+                joined: true,
+                notice_only: false,
+                ..
+            }
+        ));
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
@@ -1671,6 +1785,13 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
         checker.answer(text_round("Checked."));
         gateway.wait(run, "stage.next").await;
         let board = gateway.board(run).await;
+        let sent = board
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == post.id)
+            .unwrap();
+        assert_eq!(sent.reason, BoardDeliveryReason::Direct);
+        assert!(sent.answer_post_id.is_none());
         let receipt = delivery_to(&board, &post.post.body, "writer");
         let BoardDeliveryState::Unconfirmed {
             turn_id: first,
