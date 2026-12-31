@@ -12,43 +12,47 @@
 //! be recorded.
 
 use super::{
-    AgentEvent, AppState, GatewayError, Uuid, WorkflowProviderRoundOutcome, record_durability,
+    AgentEvent, AppState, GatewayError, TurnReport, Uuid, WorkflowProviderRoundOutcome,
+    record_durability,
 };
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 use swage_protocol::client::provider_account::{
     EffectiveModel, ProviderCaptureError, ProviderCaptureErrorKind, ProviderReasoningCapture,
     ProviderRequestCapture, ProviderResponseCapture,
 };
+use swage_storage::ReportList;
 
 pub(crate) fn append_provider_visible_request(
-    report_json: &mut serde_json::Value,
+    report: &mut TurnReport,
     round: usize,
     request: serde_json::Value,
 ) {
-    captures(report_json, "requests").push(capture_value(ProviderRequestCapture {
-        round,
-        attempt_id: None,
-        request,
-    }));
+    report.push(
+        ReportList::Requests,
+        capture_value(ProviderRequestCapture {
+            round,
+            attempt_id: None,
+            request,
+        }),
+    );
 }
 
-pub(crate) fn append_provider_visible_capture_error(
-    report_json: &mut serde_json::Value,
-    round: usize,
-) {
-    captures(report_json, "capture_errors").push(capture_value(ProviderCaptureError {
+pub(crate) fn append_provider_visible_capture_error(report: &mut TurnReport, round: usize) {
+    captures(report.base_mut(), "capture_errors").push(capture_value(ProviderCaptureError {
         round,
         kind: ProviderCaptureErrorKind::SecretRedactionUnavailable,
     }));
 }
 
 pub(crate) fn append_provider_visible_response(
-    report_json: &mut serde_json::Value,
+    report: &mut TurnReport,
     round: usize,
     witness: swage_core::ProviderResponseWitness,
 ) {
-    captures(report_json, "responses")
-        .push(capture_value(ProviderResponseCapture { round, witness }));
+    report.push(
+        ReportList::Responses,
+        capture_value(ProviderResponseCapture { round, witness }),
+    );
 }
 
 pub(crate) async fn redact_provider_visible_request(
@@ -73,7 +77,7 @@ pub(crate) enum ProviderSnapshotCapturePath {
 
 pub(crate) async fn apply_provider_snapshot_event(
     state: &AppState,
-    report_json: &mut serde_json::Value,
+    report: &mut TurnReport,
     event: AgentEvent,
     capture_path: ProviderSnapshotCapturePath,
 ) {
@@ -87,10 +91,12 @@ pub(crate) async fn apply_provider_snapshot_event(
     };
     match event {
         AgentEvent::RuntimeModelServed { model, .. } => {
-            let models = captures(report_json, "runtime_serving_models");
             let model = capture_value(model);
-            if !models.contains(&model) {
-                models.push(model);
+            let known = report.value()["provider_visible"]["runtime_serving_models"]
+                .as_array()
+                .is_some_and(|models| models.contains(&model));
+            if !known {
+                captures(report.base_mut(), "runtime_serving_models").push(model);
             }
         }
         AgentEvent::ProviderAttempt { mut record, .. } => {
@@ -123,7 +129,7 @@ pub(crate) async fn apply_provider_snapshot_event(
                     Err(error) => {
                         tracing::warn!(%error, attempt_id = %record.id, "wrapped provider request capture could not be loaded");
                         record.request = None;
-                        append_provider_visible_capture_error(report_json, record.round);
+                        append_provider_visible_capture_error(report, record.round);
                     }
                 }
             }
@@ -136,7 +142,7 @@ pub(crate) async fn apply_provider_snapshot_event(
                 record.model_id = REDACTED_SECRET.into();
             }
             if secrets.is_none() && (record.request.is_some() || record.destination.is_some()) {
-                append_provider_visible_capture_error(report_json, record.round);
+                append_provider_visible_capture_error(report, record.round);
             }
             if let Some(destination) = &mut record.destination {
                 if let Some(secrets) = &secrets {
@@ -153,7 +159,7 @@ pub(crate) async fn apply_provider_snapshot_event(
                     }
                     // A settlement carries the request its attempt left
                     // with: what was redacted when it left still stands.
-                    None => recorded_attempt_request(report_json, &record.id),
+                    None => recorded_attempt_request(report, &record.id),
                 };
                 // The Messages adapter can lower max_tokens between attempts.
                 // Take the value of each newly sent request, keeping the
@@ -166,37 +172,28 @@ pub(crate) async fn apply_provider_snapshot_event(
                         .and_then(|request| request.pointer("/body/max_tokens"))
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|tokens| u32::try_from(tokens).ok())
-                    && report_json["provider_visible"]["output_limit"]["tokens"] != tokens
+                    && report.value()["provider_visible"]["output_limit"]["tokens"] != tokens
                 {
                     record_output_limit_snapshot(
-                        report_json,
+                        report.base_mut(),
                         swage_core::ResolvedOutputLimit {
                             tokens,
                             source: swage_core::OutputLimitSource::Adapter,
                         },
                     );
                 }
-                let capture = ProviderRequestCapture {
+                let capture = capture_value(ProviderRequestCapture {
                     round: record.round,
                     attempt_id: Some(record.id.clone()),
                     request: record.request.clone().unwrap_or_default(),
-                };
-                let requests = captures(report_json, "requests");
+                });
                 // Replace the provisional pre-stream snapshot with concrete
                 // attempts. Settlements update the same entry in place.
-                requests.retain(|entry| {
+                report.retain(ReportList::Requests, |entry| {
                     entry["round"].as_u64() != Some(record.round as u64)
                         || !entry["attempt_id"].is_null()
                 });
-                let capture = capture_value(capture);
-                if let Some(previous) = requests
-                    .iter_mut()
-                    .find(|entry| entry["attempt_id"].as_str() == Some(record.id.as_str()))
-                {
-                    *previous = capture;
-                } else {
-                    requests.push(capture);
-                }
+                put(report, ReportList::Requests, "attempt_id", capture);
             }
             if let Some(error) = &mut record.error {
                 match &secrets {
@@ -210,22 +207,11 @@ pub(crate) async fn apply_provider_snapshot_event(
                 }
             }
             let value = serde_json::to_value(&record).expect("attempt serialises");
-            let attempts = report_json
-                .as_object_mut()
-                .expect("context report is an object")
-                .entry("provider_attempts")
-                .or_insert_with(|| serde_json::json!([]))
-                .as_array_mut()
-                .expect("provider attempts is an array");
-            if let Some(previous) = attempts.iter_mut().find(|a| a["id"] == record.id) {
-                *previous = value;
-            } else {
-                attempts.push(value);
-            }
+            put(report, ReportList::Attempts, "id", value);
         }
         AgentEvent::ProviderRequestPrepared { round, request, .. } => {
             match redact_provider_visible_request(state, request).await {
-                Ok(request) => append_provider_visible_request(report_json, round, request),
+                Ok(request) => append_provider_visible_request(report, round, request),
                 Err(error) => {
                     match capture_path {
                         ProviderSnapshotCapturePath::Ordinary => tracing::error!(
@@ -241,7 +227,7 @@ pub(crate) async fn apply_provider_snapshot_event(
                             "delegated provider-visible request capture omitted because secret redaction was unavailable"
                         ),
                     }
-                    append_provider_visible_capture_error(report_json, round);
+                    append_provider_visible_capture_error(report, round);
                 }
             }
         }
@@ -258,11 +244,11 @@ pub(crate) async fn apply_provider_snapshot_event(
                     Err(_) => {
                         witness.stop_reason = None;
                         witness.model = None;
-                        append_provider_visible_capture_error(report_json, round);
+                        append_provider_visible_capture_error(report, round);
                     }
                 }
             }
-            append_provider_visible_response(report_json, round, witness);
+            append_provider_visible_response(report, round, witness);
         }
         AgentEvent::ProviderReasoningCaptured {
             round,
@@ -270,19 +256,30 @@ pub(crate) async fn apply_provider_snapshot_event(
             details,
             ..
         } => {
-            append_provider_visible_reasoning(report_json, round, content, details);
+            append_provider_visible_reasoning(report, round, content, details);
         }
         _ => unreachable!("non-provider event returned above"),
     }
 }
 
+/// Put `entry` in the place of the one in `list` with the same `key`, or at
+/// the end where none has it.
+fn put(report: &mut TurnReport, list: ReportList, key: &str, entry: serde_json::Value) {
+    // The latest entries are at the end, and are the ones that change.
+    let place = report
+        .entries(list)
+        .iter()
+        .rposition(|earlier| earlier[key] == entry[key]);
+    match place {
+        Some(position) => report.replace(list, position, entry),
+        None => report.push(list, entry),
+    }
+}
+
 /// The redacted request already recorded for attempt `id`, if any.
-fn recorded_attempt_request(
-    report_json: &serde_json::Value,
-    id: &str,
-) -> Option<serde_json::Value> {
-    report_json["provider_attempts"]
-        .as_array()?
+fn recorded_attempt_request(report: &TurnReport, id: &str) -> Option<serde_json::Value> {
+    report
+        .entries(ReportList::Attempts)
         .iter()
         .find(|attempt| attempt["id"] == id)
         .map(|attempt| attempt["request"].clone())
@@ -313,41 +310,36 @@ pub(crate) async fn registered_secret_values(
 }
 
 pub(crate) fn append_provider_visible_reasoning(
-    report_json: &mut serde_json::Value,
+    report: &mut TurnReport,
     round: usize,
     content: String,
     details: Option<serde_json::Value>,
 ) {
-    let entries = captures(report_json, "reasoning");
+    let entries = report.entries(ReportList::Reasoning);
     if details.is_none()
-        && let Some(last) = entries.last_mut()
+        && let Some(last) = entries.last()
         && last["round"].as_u64() == Some(round as u64)
         && last["details"].is_null()
         && let Some(existing) = last["content"].as_str()
     {
-        let mut combined = String::with_capacity(existing.len() + content.len());
-        combined.push_str(existing);
-        combined.push_str(&content);
-        last["content"] = serde_json::Value::String(combined);
+        let position = entries.len() - 1;
+        let mut combined = last.clone();
+        combined["content"] = [existing, &content].concat().into();
+        report.replace(ReportList::Reasoning, position, combined);
         return;
     }
-    entries.push(capture_value(ProviderReasoningCapture {
-        round,
-        content,
-        details,
-    }));
-}
-
-fn normalise_report_object(report_json: &mut serde_json::Value) {
-    if !report_json.is_object() {
-        let previous = std::mem::replace(report_json, serde_json::json!({}));
-        report_json["assembly_report"] = previous;
-    }
+    report.push(
+        ReportList::Reasoning,
+        capture_value(ProviderReasoningCapture {
+            round,
+            content,
+            details,
+        }),
+    );
 }
 
 /// Update one member at a time so a capture keeps its neighbours intact.
 fn provider_visible(report_json: &mut serde_json::Value) -> &mut serde_json::Value {
-    normalise_report_object(report_json);
     let summary = &mut report_json["provider_visible"];
     if !summary.is_object() {
         *summary = serde_json::json!({});
@@ -376,7 +368,8 @@ fn capture_value(value: impl serde::Serialize) -> serde_json::Value {
 ///
 /// The row's start time with no settlement is what tells an outstanding
 /// provider request from a tool loop that is making progress, so it is
-/// written when the request leaves rather than when the round ends.
+/// written when the request leaves rather than when the round ends, with the
+/// time it left however far behind this record is.
 /// Reconstructive record (record_durability.rs): losing it degrades the
 /// trail's account of the round without falsifying the turn, so the gap is
 /// named rather than swallowed, and a gap that cannot itself be recorded
@@ -386,6 +379,7 @@ pub(super) async fn open_provider_round_record(
     session_id: Uuid,
     turn_id: Uuid,
     round: usize,
+    started_at: chrono::DateTime<chrono::Utc>,
     record_integrity_lost: &mut Option<String>,
 ) {
     let outcome = match serde_json::to_value(WorkflowProviderRoundOutcome::Outstanding) {
@@ -399,7 +393,7 @@ pub(super) async fn open_provider_round_record(
     };
     if let Err(error) = state
         .storage
-        .open_provider_round(turn_id, round as i64, outcome)
+        .open_provider_round(turn_id, round as i64, started_at, outcome)
         .await
     {
         tracing::warn!(error = %error, round, "failed to record provider round start");
@@ -426,6 +420,7 @@ pub(super) async fn settle_provider_round_record(
     session_id: Uuid,
     turn_id: Uuid,
     round: usize,
+    completed_at: chrono::DateTime<chrono::Utc>,
     outcome: WorkflowProviderRoundOutcome,
     record_integrity_lost: &mut Option<String>,
 ) {
@@ -440,7 +435,7 @@ pub(super) async fn settle_provider_round_record(
     };
     if let Err(error) = state
         .storage
-        .settle_provider_round(turn_id, round as i64, outcome)
+        .settle_provider_round(turn_id, round as i64, completed_at, outcome)
         .await
     {
         tracing::warn!(error = %error, round, "failed to record provider round outcome");

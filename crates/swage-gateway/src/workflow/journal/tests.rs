@@ -117,6 +117,7 @@ async fn open_round(storage: &SqliteStorage, turn_id: Uuid, round: i64) {
         .open_provider_round(
             turn_id,
             round,
+            chrono::Utc::now(),
             serde_json::to_value(
                 swage_protocol::client::workflow::WorkflowProviderRoundOutcome::Outstanding,
             )
@@ -136,6 +137,7 @@ async fn settle_round(
         .settle_provider_round(
             turn_id,
             round,
+            chrono::Utc::now(),
             serde_json::to_value(outcome).expect("outcome"),
         )
         .await

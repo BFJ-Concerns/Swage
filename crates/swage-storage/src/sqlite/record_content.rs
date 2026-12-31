@@ -5,8 +5,10 @@
 //! Keep byte offsets, not JSON paths or a delta against an earlier turn:
 //! no reader needs a previous record, even after a deletion.
 
+use std::collections::HashMap;
+
 use fastcdc::v2020::FastCDC;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
 use sha2::{Digest, Sha384};
 
 pub(super) const MIN_BYTES: usize = 4096;
@@ -15,21 +17,57 @@ pub(super) const MIN_BYTES: usize = 4096;
 pub(super) enum Record<'a> {
     Event(&'a str),
     Snapshot(&'a str),
+    ReportEntry(i64),
 }
 
 impl Record<'_> {
-    /// The owner and its parts are written in the same transaction.
+    /// The column of `record_documents` that names the owner, and its value.
+    fn owner(&self) -> (&'static str, &dyn ToSql) {
+        match self {
+            Self::Event(id) => ("event_id", id),
+            Self::Snapshot(id) => ("turn_id", id),
+            Self::ReportEntry(id) => ("entry_id", id),
+        }
+    }
+
+    fn document(self, conn: &Connection) -> rusqlite::Result<Option<i64>> {
+        let (column, id) = self.owner();
+        conn.prepare_cached(&format!(
+            "SELECT id FROM record_documents WHERE {column} = ?1"
+        ))?
+        .query_row([id], |row| row.get(0))
+        .optional()
+    }
+
+    /// Make `text` the owner's document, in the transaction that writes the
+    /// owner. Only what differs from the document it replaces is written.
     pub(super) fn store(self, conn: &Connection, text: &str) -> rusqlite::Result<()> {
-        let (event, turn) = match self {
-            Self::Event(id) => (Some(id), None),
-            Self::Snapshot(id) => (None, Some(id)),
+        let mut earlier = HashMap::new();
+        let document = match self.document(conn)? {
+            Some(document) => {
+                let mut parts = conn.prepare_cached(
+                    "SELECT byte_offset, chunk_id FROM record_parts WHERE document_id = ?1",
+                )?;
+                let mut rows = parts.query([document])?;
+                while let Some(row) = rows.next()? {
+                    earlier.insert(row.get::<_, i64>(0)?, row.get::<_, i64>(1)?);
+                }
+                document
+            }
+            None => {
+                let (column, id) = self.owner();
+                conn.prepare_cached(&format!(
+                    "INSERT INTO record_documents ({column}) VALUES (?1)"
+                ))?
+                .insert([id])?
+            }
         };
-        let document = conn
-            .prepare_cached("INSERT INTO record_documents (event_id, turn_id) VALUES (?1, ?2)")?
-            .insert(params![event, turn])?;
         let mut find = conn.prepare_cached("SELECT id FROM record_chunks WHERE digest = ?1")?;
         let mut insert =
             conn.prepare_cached("INSERT INTO record_chunks (digest, content) VALUES (?1, ?2)")?;
+        let mut unlink = conn.prepare_cached(
+            "DELETE FROM record_parts WHERE document_id = ?1 AND byte_offset = ?2",
+        )?;
         let mut link = conn.prepare_cached(
             "INSERT INTO record_parts (document_id, byte_offset, chunk_id) VALUES (?1, ?2, ?3)",
         )?;
@@ -44,17 +82,32 @@ impl Record<'_> {
                 Some(id) => id,
                 None => insert.insert(params![digest.as_slice(), content])?,
             };
-            link.execute(params![document, chunk.offset as i64, id])?;
+            let offset = chunk.offset as i64;
+            match earlier.remove(&offset) {
+                Some(kept) if kept == id => continue,
+                Some(_) => unlink.execute(params![document, offset])?,
+                None => 0,
+            };
+            link.execute(params![document, offset, id])?;
         }
+        for offset in earlier.into_keys() {
+            unlink.execute(params![document, offset])?;
+        }
+        Ok(())
+    }
+
+    /// Remove the owner's document, where its text is now short enough to
+    /// stand in the owner's own row.
+    pub(super) fn remove(self, conn: &Connection) -> rusqlite::Result<()> {
+        let (column, id) = self.owner();
+        conn.prepare_cached(&format!("DELETE FROM record_documents WHERE {column} = ?1"))?
+            .execute([id])?;
         Ok(())
     }
 
     /// A missing chunk must never look like a shorter, valid record.
     pub(super) fn read(self, conn: &Connection, size: i64) -> rusqlite::Result<String> {
-        let (column, id) = match self {
-            Self::Event(id) => ("event_id", id),
-            Self::Snapshot(id) => ("turn_id", id),
-        };
+        let (column, id) = self.owner();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT part.byte_offset, chunk.content
              FROM record_parts part JOIN record_chunks chunk ON chunk.id = part.chunk_id
@@ -76,7 +129,7 @@ impl Record<'_> {
     }
 }
 
-fn incomplete() -> rusqlite::Error {
+pub(super) fn incomplete() -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         1,
         rusqlite::types::Type::Blob,
