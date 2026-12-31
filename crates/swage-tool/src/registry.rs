@@ -335,6 +335,29 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
+    /// Whether one answer about this grant covers all its calls. Several
+    /// tools can share a grant and its name need not be callable itself.
+    /// A missing tool might still be registered later with its own review.
+    pub fn reviewed_as_a_whole(&self, grant: &str) -> bool {
+        let mut found = false;
+        for (name, tool) in &self.tools {
+            if !crate::operation::of_tool(name).any(|key| key == grant) {
+                continue;
+            }
+            found = true;
+            let by_action = match crate::operation::operations(name) {
+                Some(ops) => ops
+                    .iter()
+                    .any(|op| op.grant.name == grant && op.action.is_some()),
+                None => crate::approval_subject::asked_about_by_action(tool.as_ref()),
+            };
+            if by_action || tool.version_review().is_some() {
+                return false;
+            }
+        }
+        found
+    }
+
     /// Keep the grants that made each tool visible, before any selection
     /// of definitions to send. `offers_grant` takes the wire name and the
     /// canonical grant name, in that order. The host filter applies to
