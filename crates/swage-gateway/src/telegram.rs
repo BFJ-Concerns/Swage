@@ -1053,6 +1053,7 @@ async fn ingest_updates(
         // Telegram supplies the original message, independently of the
         // person's reply text. It can stand in for a lost send response,
         // but only for the exact part still awaiting it in this bot's chat.
+        let mut reply_to_agent_question = false;
         if let Some(original) = &message.reply_to_message
             && original.message_id > 0
             && original
@@ -1071,6 +1072,7 @@ async fn ingest_updates(
             })
         {
             let chat = telegram_chat(bot_id, &message.chat.id.to_string());
+            reply_to_agent_question = crate::agent_questions::chats::marked_question(body);
             let digest = part_digest(body);
             state
                 .storage
@@ -1094,6 +1096,7 @@ async fn ingest_updates(
                 .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0)),
             external_message_id: message.message_id,
             reply_to_message_id: message.reply_to_message.map(|reply| reply.message_id),
+            reply_to_agent_question,
         });
     }
 
@@ -2943,6 +2946,99 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn replies_to_a_deleted_runs_question_never_instruct_the_reporting_conversation() {
+        let (mut gateway, client, telegram) = linked_questions().await;
+        let reporting = gateway.session_id;
+        let policy = swage_storage::SessionPolicy::Fresh {
+            topic_id: Some(gateway.state.topic_store.general_scope().await.unwrap().id),
+            agent_id: gateway.agent_id.clone(),
+        };
+        let target = DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: "12345".into(),
+            conversation: "777".into(),
+        };
+        let (_, run) =
+            crate::agent_questions::tests::scheduled_run(&mut gateway, policy, &[target]).await;
+        let state = &gateway.state;
+        ask_in_telegram(state, run.turn_id, "Where next? ".repeat(500)).await;
+        state.drain_sends().await;
+        let sent = telegram.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        state
+            .storage
+            .update_turn_state(run.turn_id, TurnState::Completed)
+            .await
+            .unwrap();
+        state.occupy_session(reporting, Default::default()).await;
+        let reply = |id: i64, part: usize, marked: bool| {
+            let original = &sent[part];
+            serde_json::from_value(json!({
+                "update_id": id, "message": {
+                    "message_id": id, "chat": {"id": 777, "type": "private"},
+                    "reply_to_message": {"message_id": (part + 1) * 2,
+                        "chat": {"id": 777, "type": "private"}, "from": {"id": 12345},
+                        "text": original.text, "entities": if marked {original.entities.clone()} else {json!([])}},
+                    "text": "Bristol"
+                }
+            })).unwrap()
+        };
+        // The first reply is already in the inbox when the question disappears.
+        state.turn_shutdown_started.store(true, Ordering::Release);
+        Box::pin(ingest_updates(
+            state,
+            &client,
+            "12345",
+            vec![reply(11, 0, true)],
+        ))
+        .await
+        .unwrap();
+        assert!(state.storage.delete_session(run.session_id).await.unwrap());
+        state.turn_shutdown_started.store(false, Ordering::Release);
+        crate::channel_gateway::drain_channel_queue_checked(state)
+            .await
+            .unwrap();
+        for update in [reply(12, 1, true), reply(12, 1, true)] {
+            Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                .await
+                .unwrap();
+        }
+        assert!(
+            state
+                .storage
+                .list_queued_turn_inputs(reporting)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .storage
+                .list_pending_channel_messages()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(telegram.sent.lock().unwrap().len(), 4);
+        // The same words in an ordinary message carry no question marker.
+        Box::pin(ingest_updates(
+            state,
+            &client,
+            "12345",
+            vec![reply(13, 0, false)],
+        ))
+        .await
+        .unwrap();
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(reporting)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].content, "Bristol");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_scheduled_report_needs_no_question_link_after_a_browser_answer() {
         use crate::agent_questions::tests::{answer_in_browser, finish_answer, scheduled_run};
         let (mut gateway, _, telegram) = linked_questions().await;
@@ -4411,6 +4507,7 @@ mod tests {
                     sent_at: None,
                     external_message_id: Some(101),
                     reply_to_message_id: None,
+                    reply_to_agent_question: false,
                 }],
                 vec![NewPendingChannelLinkCommand {
                     integration: "telegram".into(),

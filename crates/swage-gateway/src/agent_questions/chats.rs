@@ -337,6 +337,30 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
     Some(PersonAnswer::Text { text: text.into() })
 }
 
+fn is_code(first: &str) -> bool {
+    first
+        .to_ascii_lowercase()
+        .strip_prefix("#q")
+        .and_then(|code| code.split_once('-'))
+        .is_some_and(|(id, revision)| {
+            id.len() == 8
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && revision.bytes().all(|b| b.is_ascii_digit())
+                && revision.parse::<u32>().is_ok_and(|v| v > 0)
+        })
+}
+
+/// Only called for an original marked by this bot in this chat. The
+/// inbox keeps this fact without retaining the quoted question.
+pub(crate) fn marked_question(body: &str) -> bool {
+    let heading = body.lines().next().unwrap_or_default();
+    let label = heading
+        .strip_prefix("Part ")
+        .and_then(|rest| rest.split_once(" · "))
+        .map_or(heading, |(_, label)| label);
+    label.split_whitespace().next().is_some_and(is_code)
+}
+
 pub(crate) async fn answer(
     state: &AppState,
     origin: &ChannelOrigin,
@@ -346,16 +370,7 @@ pub(crate) async fn answer(
     let text = text.trim();
     let native = kept.and_then(|m| m.reply_to_message_id);
     let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let named = first
-        .to_ascii_lowercase()
-        .strip_prefix("#q")
-        .and_then(|code| code.split_once('-'))
-        .is_some_and(|(id, revision)| {
-            id.len() == 8
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && revision.bytes().all(|b| b.is_ascii_digit())
-                && revision.parse::<u32>().is_ok_and(|v| v > 0)
-        });
+    let named = is_code(first);
     let bare = in_words::read(text).is_some_and(|said| said.is_bare());
     if !named && native.is_none() && !bare {
         return Ok(None);
@@ -380,6 +395,9 @@ pub(crate) async fn answer(
         }
     }
     if candidates.is_empty() && !named {
+        if kept.is_some_and(|message| message.reply_to_agent_question) {
+            return Ok(Some("That question is no longer available. Send a new message without replying to the question to start work.".into()));
+        }
         return Ok(None);
     }
     if !named && native.is_none() {

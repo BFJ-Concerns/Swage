@@ -721,6 +721,10 @@ pub struct ChannelInboundMessage {
     /// The message this one replies to, in the same chat.
     #[serde(default)]
     pub reply_to_message_id: Option<i64>,
+    /// The channel identified the quoted original as an agent question.
+    /// Its conversation can disappear before the inbox drains.
+    #[serde(default)]
+    pub reply_to_agent_question: bool,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -751,6 +755,9 @@ pub struct NewChannelInboundMessage {
     pub sent_at: Option<DateTime<Utc>>,
     pub external_message_id: Option<i64>,
     pub reply_to_message_id: Option<i64>,
+    /// The channel identified the quoted original as an agent question.
+    /// Its conversation can disappear before the inbox drains.
+    pub reply_to_agent_question: bool,
 }
 
 /// Whether delivery of a question to a linked chat was confirmed or left
