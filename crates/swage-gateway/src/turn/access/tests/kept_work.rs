@@ -63,6 +63,7 @@ async fn save(turn: &Turn, change: Change, limits: Limits) -> Saved {
         message: "Check the queue.".into(),
         spec: wire::ScheduleSpec::Interval {
             every: "every 5 minutes".into(),
+            times: None,
         },
         session: wire::SessionPolicy::Fresh {
             topic_id: None,

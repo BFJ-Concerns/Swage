@@ -11,4 +11,9 @@ export type ScheduleRunDetail = { schedule_id: string, trigger: ScheduleRunTrigg
  * where Swage was not running then. Absent for a run started outside the
  * schedule's timing.
  */
-scheduled_for?: string | null, session_id?: string | null, turn_id?: string | null, skip_reason?: SkipReason | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, expression: string, session_policy: SessionPolicy, };
+scheduled_for?: string | null, session_id?: string | null, turn_id?: string | null, skip_reason?: SkipReason | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, expression: string,
+/**
+ * The IANA name of the zone a cron `expression` is read in; UTC where
+ * there is none.
+ */
+time_zone?: string | null, session_policy: SessionPolicy, };

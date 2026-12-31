@@ -1008,6 +1008,7 @@ async fn resumed_schedule_telegram_report_stops_before_next_part_when_destinatio
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id },
             creator: ScheduleCreator::User,
             delivery_routing: routing_of(vec![target.clone()]),
@@ -1139,6 +1140,7 @@ async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id },
             creator: ScheduleCreator::User,
             delivery_routing: routing,
@@ -1221,6 +1223,7 @@ async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation {
                 session_id: tg_session,
             },
@@ -1354,6 +1357,7 @@ async fn a_resumed_telegram_schedule_withdrawn_while_get_me_is_in_flight_is_not_
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "every 1 hours".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id },
             creator: ScheduleCreator::User,
             delivery_routing: serde_json::to_value(DeliveryRoutingRequest {

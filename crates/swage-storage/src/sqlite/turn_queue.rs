@@ -2088,6 +2088,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 seconds".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic_id),
                     agent_id: "gateway".into(),
@@ -2157,6 +2158,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 seconds".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Continuation { session_id },
                 creator: ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),
@@ -2244,6 +2246,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 seconds".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic_id),
                     agent_id: "gateway".into(),
@@ -2941,6 +2944,7 @@ mod tests {
                     status: ScheduleStatus::Active,
                     kind: ScheduleKind::Interval,
                     expression: "every 5 seconds".into(),
+                    terms: Default::default(),
                     session_policy: SessionPolicy::Continuation { session_id },
                     creator: ScheduleCreator::User,
                     delivery_routing: serde_json::json!({}),

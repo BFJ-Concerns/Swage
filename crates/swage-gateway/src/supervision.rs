@@ -207,6 +207,7 @@ async fn get_schedule_run_detail(
         output_text: run.output_text,
         error_message: run.error_message,
         expression: schedule.expression,
+        time_zone: schedule.terms.time_zone,
         session_policy: policy,
     };
     Ok(RunDetailResponse::ScheduleRun {

@@ -716,6 +716,7 @@ async fn a_schedules_pending_or_refused_folder_or_site_is_not_asked_again_for_ot
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(general.id),
                 agent_id: gateway.agent_id.clone(),
@@ -918,6 +919,7 @@ async fn reopened_schedule_question_does_not_resume_maker_or_notice_conversation
             message: "Daily check".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: None,

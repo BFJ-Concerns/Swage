@@ -6,6 +6,10 @@
 //! They also kept, as the time a run was scheduled for, the moment the clock
 //! looked. The next form keeps when the occurrence was due, which those runs
 //! never recorded.
+//!
+//! Every time of day in their schedules was read in UTC, and every recurring
+//! schedule went on for good, which is what a schedule with no time zone and
+//! no count of runs does in the next form.
 
 use super::{ColumnValue, LeftBehind, Step};
 
@@ -94,6 +98,15 @@ mod tests {
             run_snapshot,
             (None, None, None, "2026-12-30T00:00:00Z".into())
         );
+        // A schedule goes on by UTC, and for good, as it did.
+        let terms: (Option<String>, Option<u32>, Option<u32>) = conn
+            .query_row(
+                "SELECT time_zone, times, times_left FROM schedules WHERE id = 'sched-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(terms, (None, None, None));
     }
 
     #[tokio::test(flavor = "multi_thread")]

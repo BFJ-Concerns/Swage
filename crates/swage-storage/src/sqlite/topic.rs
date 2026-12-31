@@ -873,6 +873,7 @@ mod tests {
                 status: crate::ScheduleStatus::Active,
                 kind: crate::ScheduleKind::Interval,
                 expression: "every 1 hour".into(),
+                terms: Default::default(),
                 session_policy: crate::SessionPolicy::Fresh {
                     topic_id: Some(elsewhere),
                     agent_id: "gateway".into(),

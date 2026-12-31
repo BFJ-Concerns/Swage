@@ -1591,9 +1591,10 @@ fn tool_lines(tools: DefinedTools, without: &str) -> String {
 
 async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
+    let person_zone = state.storage.person_time_zone().await.ok().flatten();
     if action == "create" {
         let mut text = format!("make a schedule\n\n{}", arguments["message"].as_str()?);
-        describe_schedule_call(&mut text, arguments, None);
+        describe_schedule_call(&mut text, arguments, None, person_zone.as_deref());
         return Some(text);
     }
     let schedule = state
@@ -1656,7 +1657,12 @@ async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
             text.push_str("\n\nNew instructions:\n\n");
             text.push_str(message);
         }
-        describe_schedule_call(&mut text, arguments, Some(&schedule));
+        describe_schedule_call(
+            &mut text,
+            arguments,
+            Some(&schedule),
+            person_zone.as_deref(),
+        );
     }
     Some(text)
 }
@@ -1668,6 +1674,7 @@ fn describe_schedule_call(
     text: &mut String,
     arguments: &Value,
     existing: Option<&swage_storage::Schedule>,
+    person_zone: Option<&str>,
 ) {
     let removed_script = arguments["remove_script"] == true;
     let resulting_script = if removed_script {
@@ -1741,7 +1748,7 @@ fn describe_schedule_call(
     } else {
         existing.and_then(|s| s.gate.clone())
     };
-    crate::tool::schedule::append_call_timing(text, arguments, existing);
+    crate::tool::schedule::append_call_timing(text, arguments, existing, person_zone);
     crate::tool::schedule::append_resolved_work(
         text,
         resulting_script.as_ref(),

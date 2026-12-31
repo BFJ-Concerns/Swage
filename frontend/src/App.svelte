@@ -29,6 +29,7 @@
   import { accessStatus } from "./lib/protocol/client";
   import { keepsBetweenVisits, openShelf, type Shelf } from "./lib/kept-in-browser";
   import { openPage, type OpenPage } from "./lib/open-pages";
+  import { reportTimeZone } from "./lib/person-time-zone";
   import { randomUuid } from "./lib/random-uuid";
   import {
     prepareRescue,
@@ -1162,8 +1163,10 @@
     window.addEventListener(DISPLAY_PREFERENCES_CHANGED, onPreferencesChange);
     // The gateway holds the person's choices, so every browser draws them.
     const stopFollowing = followGatewayDisplayPreferences();
+    const stopReporting = reportTimeZone();
     return () => {
       stopFollowing();
+      stopReporting();
       stopTracking();
       stopPress();
       stopWatching();

@@ -19,6 +19,7 @@ import type { ScheduleRun } from "../protocol/ScheduleRun";
 import type { ScriptRun } from "../protocol/ScriptRun";
 import type { ServerEvent } from "../types";
 import { UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
+import { browserTimeZone } from "../person-time-zone";
 import { momentWords } from "../schedule-words";
 import { makeSchedule } from "./fixtures/schedules";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
@@ -96,6 +97,12 @@ function fieldLabelled(words: string): HTMLInputElement | HTMLTextAreaElement {
     throw new Error(`No field labelled: ${words}`);
   }
   return control;
+}
+
+function chooseTimeZone(zone: string): void {
+  const select = document.querySelector<HTMLSelectElement>("#schedule-time-zone")!;
+  select.value = zone;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 /** The switch named by the element its aria-labelledby points at. */
@@ -223,22 +230,97 @@ describe("SchedulesPage", () => {
     expect(when).toContain("UTC");
   });
 
-  it("shows the UTC cron example in local time before saving and labels the one-off clock", async () => {
+  it("makes a schedule for set times by the person's own clock unless they choose another", async () => {
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
     render();
     await flushUi();
+    for (const chosen of [undefined, "Asia/Tokyo"]) {
+      vi.mocked(workflowApi.createSchedule).mockClear();
+      buttonContaining("New schedule").click();
+      await flushUi();
+      setFieldValue(fieldLabelled("Instruction"), "Write the morning report.");
+      buttonContaining("At set times").click();
+      await flushUi();
+      setFieldValue(document.querySelector<HTMLInputElement>('input[aria-label="Cron expression"]')!, "0 0 9 * * *");
+      if (chosen) chooseTimeZone(chosen);
+      await flushUi();
+      buttonContaining("Create schedule").click();
+      await flushUi();
+      expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0].spec).toEqual({
+        kind: "cron", cron: "0 0 9 * * *", time_zone: chosen ?? browserTimeZone(),
+      });
+    }
+  });
+
+  it("keeps a schedule made before on UTC while its cron expression is changed", async () => {
+    const daily = makeSchedule({ spec: { kind: "cron", cron: "0 0 9 * * *" } });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [daily] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(daily.message), "Edit")!.click();
+    await flushUi();
+    expect(document.querySelector<HTMLSelectElement>("#schedule-time-zone")!.value).toBe("UTC");
+    setFieldValue(document.querySelector<HTMLInputElement>('input[aria-label="Cron expression"]')!, "0 0 10 * * *");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(daily.id, {
+      expected_updated_at: daily.updated_at, spec: { kind: "cron", cron: "0 0 10 * * *", time_zone: "UTC" },
+    });
+  });
+
+  it("moves a schedule to another time zone without its expression being typed again", async () => {
+    const daily = makeSchedule({ spec: { kind: "cron", cron: "0 0 9 * * *", times: 5 }, times_left: 2 });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [daily] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(daily.message), "Edit")!.click();
+    await flushUi();
+    chooseTimeZone("Europe/London");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(daily.id, {
+      expected_updated_at: daily.updated_at,
+      spec: { kind: "cron", cron: "0 0 9 * * *", time_zone: "Europe/London", times: 5 },
+    });
+  });
+
+  it("starts a schedule again once it has made all its runs", async () => {
+    const finished = makeSchedule({
+      status: "completed", spec: { kind: "interval", every: "every 1 hour", times: 3 }, times_left: 0, next_run_at: null,
+    });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [finished] });
+    render();
+    await flushUi();
+    expect(statusOf(scheduleItem(finished.message))).toBe("Finished");
+    buttonIn(scheduleItem(finished.message), "Start again")!.click();
+    await flushUi();
+    expect(operatorApi.resumeSchedule).toHaveBeenCalledWith(finished.id);
+  });
+
+  it("makes a schedule that stops after a number of runs, and shows how many are left", async () => {
+    const counted = makeSchedule({ spec: { kind: "interval", every: "every 1 hour", times: 3 }, times_left: 2 });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [counted] });
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(counted);
+    render();
+    await flushUi();
+    expect(fact(scheduleItem(counted.message), "When")).toContain("3 times");
+    expect(fact(scheduleItem(counted.message), "Runs left")).toBe("2");
+
     buttonContaining("New schedule").click();
     await flushUi();
-    buttonContaining("At set times").click();
+    setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
+    setFieldValue(fieldLabelled("Stop after"), "0");
+    buttonContaining("Create schedule").click();
     await flushUi();
-    const example = new Date();
-    if (example.getUTCHours() >= 9) example.setUTCDate(example.getUTCDate() + 1);
-    example.setUTCHours(9, 0, 0, 0);
-    const form = document.querySelector("form")!;
-    expect(form.textContent).toContain("UTC");
-    expect(form.textContent).toContain(example.toLocaleTimeString(undefined, { timeStyle: "short" }));
-    buttonContaining("Once").click();
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("1 or more");
+
+    setFieldValue(fieldLabelled("Stop after"), "3");
+    buttonContaining("Create schedule").click();
     await flushUi();
-    expect(form.textContent).toMatch(/local time/i);
+    expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0].spec).toEqual({
+      kind: "interval", every: "every 1 hour", times: 3,
+    });
   });
 
   it("keeps the form opened while another save finishes", async () => {

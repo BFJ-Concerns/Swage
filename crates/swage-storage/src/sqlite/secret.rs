@@ -1742,6 +1742,7 @@ mod tests {
                 status: ScheduleStatus::Completed,
                 kind: crate::ScheduleKind::OneShot,
                 expression: "2026-12-24T12:00:00Z".into(),
+                terms: Default::default(),
                 session_policy: crate::SessionPolicy::Fresh {
                     topic_id: Some(general.id),
                     agent_id: "default".into(),
@@ -1814,6 +1815,7 @@ mod tests {
                     status: ScheduleStatus::Active,
                     kind: ScheduleKind::OneShot,
                     expression: Utc::now().to_rfc3339(),
+                    terms: Default::default(),
                     session_policy: SessionPolicy::Fresh {
                         topic_id: Some(topic.id),
                         agent_id: "gateway".into(),

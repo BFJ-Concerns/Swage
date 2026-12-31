@@ -231,6 +231,7 @@ pub struct ClientSurface {
     schedule_run: schedule::ScheduleRun,
     schedule_run_list: schedule::ScheduleRunListResponse,
     trigger_schedule_response: schedule::TriggerScheduleResponse,
+    person_time_zone: schedule::PersonTimeZone,
     create_workflow_script_request: workflow::CreateWorkflowScriptRequest,
     update_workflow_script_request: workflow::UpdateWorkflowScriptRequest,
     workflow_script_list: workflow::WorkflowScriptListResponse,

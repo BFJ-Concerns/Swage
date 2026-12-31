@@ -5,6 +5,7 @@ import type { SecretResponse } from "../protocol/SecretResponse";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { ApprovalDecisionRequest } from "../protocol/ApprovalDecisionRequest";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
+import type { PersonTimeZone } from "../protocol/PersonTimeZone";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
 import type { ModelCallCursor } from "../protocol/ModelCallCursor";
 import type { ModelCallListResponse } from "../protocol/ModelCallListResponse";
@@ -184,6 +185,11 @@ export async function updateSchedule(
   payload: UpdateScheduleRequest,
 ): Promise<void> {
   await request(`/api/schedules/${scheduleId}`, "PUT", payload);
+}
+
+/** Say which time zone the person is in. */
+export async function setTimeZone(payload: PersonTimeZone): Promise<void> {
+  await request("/api/time-zone", "PUT", payload);
 }
 
 /** Delete a schedule together with its recorded runs. */

@@ -85,6 +85,9 @@ percent-encoding = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 cron = "0.17"
+# Says what a clock in a named time zone shows, and when. The bundled copy of
+# the zones serves a machine that has none of its own.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-fat", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 chromiumoxide = "0.9.1"
 tokio-tungstenite = "0.30"
 jsonschema = { workspace = true }

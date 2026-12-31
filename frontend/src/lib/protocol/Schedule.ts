@@ -47,4 +47,8 @@ agent_missing?: boolean,
 /**
  * Failed deliveries to current destinations on the latest run that tried to send.
  */
-undelivered?: UndeliveredRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
+undelivered?: UndeliveredRun | null,
+/**
+ * How many of the runs the timing's `times` gives it are still to start.
+ */
+times_left?: number | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };

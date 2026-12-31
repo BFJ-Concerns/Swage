@@ -1064,6 +1064,7 @@ async fn relinking_chat_with_schedule_question_does_not_redirect_unqualified_all
             message: "Hourly ping".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: None,

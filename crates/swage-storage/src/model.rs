@@ -2968,6 +2968,8 @@ pub struct Schedule {
     pub kind: ScheduleKind,
     /// Original schedule expression as authored.
     pub expression: String,
+    #[serde(default, skip_serializing_if = "ScheduleTerms::is_default")]
+    pub terms: ScheduleTerms,
     pub session_policy: SessionPolicy,
     /// Where this schedule came from — a person or an agent.
     pub creator: ScheduleCreator,
@@ -3014,6 +3016,41 @@ impl Schedule {
         self.last_run_at = Some(now);
         self.next_run_at = next;
         Ok(due_at)
+    }
+
+    /// Take a run the clock has started from those the schedule has left, and
+    /// finish the schedule with its last.
+    pub fn count_run(&mut self) {
+        if let Some(left) = &mut self.terms.times_left {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.status = ScheduleStatus::Completed;
+                self.next_run_at = None;
+            }
+        }
+    }
+}
+
+/// What a schedule's timing goes by beside its expression: whose clock it is
+/// read on, and how many runs it makes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTerms {
+    /// The IANA name of the zone a cron expression is read in, and a one-off's
+    /// moment is told in. UTC where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// How many runs the clock starts before the schedule is finished; for
+    /// good where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<u32>,
+    /// How many of `times` are still to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times_left: Option<u32>,
+}
+
+impl ScheduleTerms {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -3303,6 +3340,13 @@ pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
         message,
         kind,
         expression,
+        // Included but for `times_left`, which the clock counts down.
+        terms:
+            ScheduleTerms {
+                time_zone,
+                times,
+                times_left: _,
+            },
         session_policy,
         creator,
         delivery_routing,
@@ -3310,7 +3354,7 @@ pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
         limits_handed_on,
         script,
     } = schedule;
-    let definition = serde_json::to_vec(&(
+    let mut definition = serde_json::to_vec(&(
         message,
         kind,
         expression,
@@ -3322,6 +3366,12 @@ pub fn schedule_work_digest(schedule: &Schedule) -> serde_json::Value {
         script,
     ))
     .expect("schedule definition serialises as JSON");
+    // Added only where there is something to add, so that a question asked
+    // about a schedule by a release that had neither still stands.
+    if time_zone.is_some() || times.is_some() {
+        serde_json::to_writer(&mut definition, &(time_zone, times))
+            .expect("schedule terms serialise as JSON");
+    }
     serde_json::json!(Sha384::digest(definition).as_slice())
 }
 
@@ -3755,6 +3805,7 @@ pub struct NewSchedule {
     pub status: ScheduleStatus,
     pub kind: ScheduleKind,
     pub expression: String,
+    pub terms: ScheduleTerms,
     pub session_policy: SessionPolicy,
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
@@ -3784,6 +3835,7 @@ pub struct UpdateSchedule {
     pub status: Option<ScheduleStatus>,
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
+    pub terms: Option<ScheduleTerms>,
     pub delivery_routing: Option<serde_json::Value>,
     /// The revision used to validate this change or select this occurrence.
     pub expected_updated_at: Option<DateTime<Utc>>,

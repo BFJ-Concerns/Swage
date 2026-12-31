@@ -1355,6 +1355,7 @@ mod tests {
                 message: "Check reports".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -1653,6 +1654,7 @@ mod tests {
                 message: "Check metrics".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -1882,6 +1884,7 @@ mod tests {
                 message: "Daily audit".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 days".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -1950,6 +1953,7 @@ mod tests {
             UpdateScheduleRequest {
                 spec: Some(ScheduleSpec::Interval {
                     every: "every 1 minutes".into(),
+                    times: None,
                 }),
                 ..Default::default()
             },
@@ -1995,7 +1999,7 @@ mod tests {
             .approval_prompt("schedule", None, &timing_update_params, &update_ctx)
             .await;
         assert!(
-            update_prompt.contains("New timing: on cron 0 0 9 * * *."),
+            update_prompt.contains("New timing: on cron 0 0 9 * * *, read in UTC."),
             "timing-only update must show proposed timing: {update_prompt}"
         );
 
@@ -2069,6 +2073,7 @@ mod tests {
                 message: "Status digest".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -2282,6 +2287,7 @@ mod tests {
                 message: "Long script job".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -2451,6 +2457,7 @@ mod tests {
                 message: "Original digest work".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -2828,8 +2835,9 @@ mod tests {
         };
         use swage_storage::{
             AgentDefinitionStore, NewAgentDefinition, NewSurface, NewWorkflowScript, Schedule,
-            ScheduleCreator, ScheduleKind, SurfaceStore, TopicStore, UpdateWorkflowScript,
-            WorkflowScriptLimits, WorkflowScriptRecord, WorkflowScriptVersion, WorkflowStore,
+            ScheduleCreator, ScheduleKind, ScheduleTerms, SurfaceStore, TopicStore,
+            UpdateWorkflowScript, WorkflowScriptLimits, WorkflowScriptRecord,
+            WorkflowScriptVersion, WorkflowStore,
         };
         use swage_tool::admission::Admission;
         use uuid::Uuid;
@@ -2842,6 +2850,11 @@ mod tests {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "every 1 hours".into(),
+            terms: ScheduleTerms {
+                time_zone: Some("Europe/London".into()),
+                times: Some(3),
+                times_left: Some(3),
+            },
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(Uuid::new_v4()),
                 agent_id: "assistant".into(),
@@ -2909,6 +2922,14 @@ mod tests {
                 false,
                 Box::new(|s| s.expression = "every 5 minutes".into()),
             ),
+            (
+                "terms",
+                false,
+                Box::new(|s| s.terms.time_zone = Some("Asia/Tokyo".into())),
+            ),
+            ("terms", false, Box::new(|s| s.terms.times = None)),
+            // The clock counts these down as it runs what was agreed to.
+            ("terms", true, Box::new(|s| s.terms.times_left = Some(1))),
             (
                 "session_policy",
                 false,
@@ -3523,6 +3544,7 @@ mod tests {
                 message: "Schedule Alpha".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -3551,6 +3573,7 @@ mod tests {
                 message: "Schedule Beta".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 2 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -4497,6 +4520,7 @@ mod tests {
                 message: "Dual webhook".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -4892,6 +4916,7 @@ mod tests {
                 message: format!("{long_prefix}weekly reconciliation for North."),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -4911,6 +4936,7 @@ mod tests {
                 message: format!("{long_prefix}weekly reconciliation for South."),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,
@@ -5148,6 +5174,7 @@ mod tests {
                 message: "Person schedule".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,

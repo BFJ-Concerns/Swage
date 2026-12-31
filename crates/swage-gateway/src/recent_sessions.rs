@@ -635,6 +635,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Cron,
                 expression: "0 9 * * *".to_string(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".to_string(),
@@ -915,6 +916,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Cron,
                 expression: "0 9 * * *".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(general),
                     agent_id: "gateway".into(),

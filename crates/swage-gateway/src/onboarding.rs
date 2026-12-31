@@ -164,6 +164,12 @@ pub struct RecoveryScheduleRecord {
     pub status: String,
     pub kind: String,
     pub expression: String,
+    /// Absent from a bundle made before a schedule could have any.
+    #[serde(
+        default,
+        skip_serializing_if = "swage_storage::ScheduleTerms::is_default"
+    )]
+    pub terms: swage_storage::ScheduleTerms,
     /// Topic/session ids inside the policy refer to the exporting gateway;
     /// import remaps them onto the freshly created rows.
     pub session_policy: SessionPolicy,
@@ -613,6 +619,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                 status: schedule.status.to_string(),
                 kind: schedule.kind.to_string(),
                 expression: schedule.expression,
+                terms: schedule.terms,
                 session_policy: match schedule.session_policy {
                     SessionPolicy::Fresh { topic_id, agent_id } => SessionPolicy::Fresh {
                         topic_id: *client_topic_ids
@@ -921,6 +928,7 @@ pub async fn import_gateway_recovery_bundle(
             status: parse_recovery_value::<ScheduleStatus>(&schedule.status)?,
             kind: parse_recovery_value::<ScheduleKind>(&schedule.kind)?,
             expression: schedule.expression,
+            terms: schedule.terms,
             session_policy,
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
@@ -1168,6 +1176,64 @@ mod tests {
                 (Some(KeptUntil::Date { .. }), None) => {}
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_keeps_its_clock_and_its_count_through_a_recovery_bundle() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            Default::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let schedule = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "message": "send the report",
+            "status": "active",
+            "kind": "cron",
+            "expression": "0 0 9 * * *",
+            "session_policy": { "policy": "fresh", "topic_id": null, "agent_id": "gateway" },
+            "creator": { "kind": "user" },
+            "delivery_routing": {},
+            "gate": null,
+            "next_run_at": null,
+            "last_run_at": null,
+        });
+        let mut counted = schedule.clone();
+        counted["id"] = serde_json::json!(Uuid::new_v4());
+        counted["terms"] =
+            serde_json::json!({ "time_zone": "Europe/London", "times": 5, "times_left": 3 });
+        let bundle = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "topics": [],
+            "sessions": [],
+            "secrets": [],
+            "channel_links": [],
+            "devices": [],
+            // The first is as a bundle made before schedules had either.
+            "schedules": [schedule, counted],
+        }))
+        .unwrap();
+        import_gateway_recovery_bundle(&state, bundle)
+            .await
+            .unwrap();
+
+        let exported = gateway_recovery_bundle(&state).await.unwrap().schedules;
+        assert_eq!(exported.len(), 2);
+        for terms in [
+            swage_storage::ScheduleTerms::default(),
+            swage_storage::ScheduleTerms {
+                time_zone: Some("Europe/London".into()),
+                times: Some(5),
+                times_left: Some(3),
+            },
+        ] {
+            assert!(exported.iter().any(|schedule| schedule.terms == terms));
         }
     }
 

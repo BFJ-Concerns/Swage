@@ -131,6 +131,7 @@ async fn a_gate_reads_no_file_that_whoever_handed_on_the_schedule_could_not() {
             message: "Answer the letters.".into(),
             spec: wire::ScheduleSpec::Interval {
                 every: "every 5 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic_id),

@@ -1019,6 +1019,7 @@ mod tests {
                     message: "schedule brief".into(),
                     spec: ScheduleSpec::Interval {
                         every: "every 5 seconds".into(),
+                        times: None,
                     },
                     session: SessionPolicy::Continuation { session_id },
                     routing: None,
@@ -2480,6 +2481,7 @@ mod tests {
                         message: "first".into(),
                         spec: ScheduleSpec::Interval {
                             every: "every 5 hours".into(),
+                            times: None,
                         },
                         session: SessionPolicy::Continuation { session_id },
                         routing: None,

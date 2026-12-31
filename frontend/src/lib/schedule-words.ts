@@ -3,6 +3,7 @@
 import { channelName } from "./channel-names";
 import type { Register } from "./components/StatusBadge.svelte";
 import { messagePreview } from "./message-preview";
+import { timeZoneWords } from "./person-time-zone";
 import type { DeliveryTarget } from "./protocol/DeliveryTarget";
 import type { GateDecision } from "./protocol/GateDecision";
 import type { RunDelivery } from "./protocol/RunDelivery";
@@ -21,16 +22,6 @@ export function momentWords(iso: string): string {
   return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-/** The next occurrence of the daily example, including a change of date
- * for anyone whose clock puts it on the following day. */
-export function localCronExample(): string {
-  const now = new Date();
-  const next = new Date(now);
-  next.setUTCHours(9, 0, 0, 0);
-  if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
-  return momentWords(next.toISOString());
-}
-
 /** The count and unit of an interval such as "every 5 minutes"; null when the text is not one. */
 export function intervalParts(every: string): { count: number; unit: IntervalUnit } | null {
   const match = /^every\s+(\d+)\s+(second|minute|hour|day)s?$/.exec(every.trim());
@@ -46,9 +37,20 @@ export function intervalText(count: number, unit: IntervalUnit): string {
 
 export function whenWords(spec: ScheduleSpec): string {
   if (spec.kind === "one_shot") return `Once, ${momentWords(spec.at)}`;
-  if (spec.kind === "cron") return `At set times (${spec.cron}, UTC)`;
-  const parts = intervalParts(spec.every);
-  if (!parts) return spec.every;
+  const often = spec.kind === "cron"
+    ? `At set times (${spec.cron}, ${clockWords(spec.time_zone)})`
+    : everyWords(spec.every);
+  return spec.times ? `${often}, ${spec.times === 1 ? "once" : `${spec.times} times`}` : often;
+}
+
+/** Which clock a time of day is read by: "Europe/London time", or "UTC" where no zone is named. */
+function clockWords(zone: string | null | undefined): string {
+  return !zone || zone === "UTC" ? "UTC" : `${timeZoneWords(zone)} time`;
+}
+
+function everyWords(every: string): string {
+  const parts = intervalParts(every);
+  if (!parts) return every;
   return parts.count === 1 ? `Every ${parts.unit}` : `Every ${parts.count} ${parts.unit}s`;
 }
 

@@ -754,6 +754,7 @@ async fn changes_made_at_once_each_leave_their_limits() {
                 message: "Read".into(),
                 spec: wire::ScheduleSpec::Interval {
                     every: "every 1 hour".into(),
+                    times: None,
                 },
                 session: wire::SessionPolicy::Fresh {
                     topic_id: None,
@@ -881,6 +882,7 @@ async fn a_change_that_changes_nothing_leaves_the_limits() {
             message: "Read".into(),
             spec: wire::ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             session: wire::SessionPolicy::Continuation { session_id: author },
             routing: None,

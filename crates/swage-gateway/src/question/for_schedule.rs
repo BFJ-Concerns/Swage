@@ -417,8 +417,7 @@ pub(crate) async fn say_kept(
     if session_id.is_none() {
         return Ok(());
     }
-    if schedule.kind == before.kind
-        && schedule.expression == before.expression
+    if crate::schedule::spec_of(schedule) == crate::schedule::spec_of(before)
         && schedule.message == before.message
         && schedule.script == before.script
         && schedule.gate == before.gate

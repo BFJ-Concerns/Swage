@@ -448,6 +448,9 @@ pub struct ScheduleRunDetail {
     pub output_text: Option<String>,
     pub error_message: Option<String>,
     pub expression: String,
+    /// The IANA name of the zone a cron `expression` is read in; UTC where
+    /// there is none.
+    pub time_zone: Option<String>,
     pub session_policy: schedule::SessionPolicy,
 }
 

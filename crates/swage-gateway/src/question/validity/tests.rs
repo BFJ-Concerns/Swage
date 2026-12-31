@@ -29,6 +29,7 @@ async fn make_schedule(state: &AppState, message: &str) -> swage_storage::Schedu
             message: message.into(),
             spec: ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: None,

@@ -428,6 +428,7 @@ async fn scheduled(state: &AppState, turn_id: Uuid) -> Uuid {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: swage_storage::SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
                 agent_id: ASKER.into(),

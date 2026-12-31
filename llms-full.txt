@@ -3315,6 +3315,35 @@ did not report the count it needs. **Output** shows tool results and
 completion content or tool calls, when present. A completion error appears in
 a separate **Error** paragraph.
 
+### A schedule's timing
+
+`ScheduleSpec` (`swage-protocol::client::schedule`) has three kinds. A `cron`
+expression starts with seconds and is read in `time_zone`, an IANA name. A
+`one_shot`'s `at` is an RFC 3339 instant, a date and time read in `time_zone`,
+or `in N seconds|minutes|hours|days` from when it is saved, and is stored and
+answered as the instant. An `interval` counts elapsed time, so it has no zone.
+Without a `time_zone` a cron expression is in UTC, and an `at` that is not an
+instant is refused. The `schedule` tool fills in a zone the call does not name:
+the one the schedule goes by already, which for a cron schedule includes UTC,
+or else the person's own. The browser gives the person's with
+`PUT /api/time-zone` (`{"time_zone": "Europe/London"}`), and the gateway keeps
+the last it was given in `person_time_zone`.
+
+`schedule/zone.rs` works out the next time. It goes through the expression on a
+clock that never changes and then finds the moment the zone's clock shows each
+time, because the `cron` crate leaves out a time the clocks go forward past.
+Such a time runs as the clocks go forward, and several of them make one run. A
+time that comes twice runs the first time. An expression that covers every hour
+of the day runs through both showings of an hour and makes nothing up. Zone data
+comes from the host's zoneinfo, or from the copy `jiff` carries where the host
+has none.
+
+`times`, on `cron` and `interval`, is how many runs the clock starts before the
+schedule is `completed`, and `Schedule.times_left` how many remain. A run skipped
+for `overlap` is not counted, nor one asked for with `trigger` or `run_now`. One
+that its script or check ended is. Saving a timing starts the count afresh, as
+does resuming a schedule with none left.
+
 ### Schedule scripts
 
 To request approval for the scheduled agent’s `sudo` calls, see
@@ -7126,7 +7155,7 @@ Former calls keep their arguments and results. For the grants see
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); a run already over answers `finished`, and one still pending says what it waits for; `stop_script` stops the script that the schedule named by `schedule_id` is running, and with it that run; `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left, or sends to the one destination whose `position` is given as `destination` (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); a run already over answers `finished`, and one still pending says what it waits for; `stop_script` stops the script that the schedule named by `schedule_id` is running, and with it that run; `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left, or sends to the one destination whose `position` is given as `destination` (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. `time_zone`, `times` and the forms `at` takes are under [A schedule's timing](#a-schedules-timing). |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

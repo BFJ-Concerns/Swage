@@ -172,6 +172,13 @@ CREATE TABLE schedules (
     status         TEXT NOT NULL,
     kind           TEXT NOT NULL,
     expression     TEXT NOT NULL,
+    -- The IANA name of the zone a cron expression is read in, and a one-off's
+    -- moment is told in. NULL is UTC.
+    time_zone      TEXT,
+    -- How many runs the clock is to start before the schedule is finished, and
+    -- how many of them are left. Both NULL where it goes on for good.
+    times          INTEGER CHECK (times > 0),
+    times_left     INTEGER CHECK (times_left BETWEEN 0 AND times),
     session_policy TEXT NOT NULL,
     topic_id       TEXT REFERENCES topics(id) ON DELETE CASCADE,
     agent_id       TEXT,
@@ -200,6 +207,13 @@ CREATE INDEX idx_schedules_next_run
 
 CREATE INDEX idx_schedules_session_id
         ON schedules(session_id);
+
+-- The IANA name of the time zone of the browser the person last opened Swage
+-- in: one row, or none before they have.
+CREATE TABLE person_time_zone (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    name TEXT NOT NULL
+);
 
 -- Independent of run retention and of other unresolved problems.
 CREATE TABLE schedule_notices_sent (

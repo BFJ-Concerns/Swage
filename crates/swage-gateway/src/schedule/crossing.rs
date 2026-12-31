@@ -48,6 +48,7 @@ async fn interval() -> (
             message: "Read".into(),
             spec: wire::ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             session: SessionPolicy::Continuation { session_id },
             routing: None,
@@ -65,6 +66,7 @@ fn once(at: DateTime<Utc>) -> wire::UpdateScheduleRequest {
     wire::UpdateScheduleRequest {
         spec: Some(wire::ScheduleSpec::OneShot {
             at: at.to_rfc3339(),
+            time_zone: None,
         }),
         ..Default::default()
     }
@@ -354,6 +356,7 @@ async fn changing_only_the_interval_units_keeps_the_agents_limits() {
         wire::UpdateScheduleRequest {
             spec: Some(wire::ScheduleSpec::Interval {
                 every: "every 60 minutes".into(),
+                times: None,
             }),
             ..Default::default()
         },
@@ -516,6 +519,7 @@ async fn a_late_ending_cannot_replace_the_deletion_of_the_runs_conversation() {
             message: "Read".into(),
             spec: wire::ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic_id),
@@ -583,6 +587,7 @@ async fn a_queued_schedule_ends_even_if_the_settled_inputs_cannot_be_read_at_fir
             message: "Read".into(),
             spec: wire::ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             session: SessionPolicy::Continuation { session_id },
             routing: None,

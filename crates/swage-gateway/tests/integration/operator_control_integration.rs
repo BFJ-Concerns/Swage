@@ -539,6 +539,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
             message: "Nightly sweep".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 5 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Continuation { session_id },
             routing: None,
@@ -689,6 +690,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
             message: "Digest".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 10 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Continuation { session_id },
             routing: None,

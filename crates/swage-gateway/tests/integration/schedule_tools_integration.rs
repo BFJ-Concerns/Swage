@@ -627,6 +627,92 @@ async fn agent_created_schedule_is_attributed_and_fires() {
     assert_eq!(runs[0].state, ScheduleRunState::Completed);
 }
 
+/// Nine o'clock is nine by the person's clock, until a schedule has a clock
+/// of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_an_agent_gives_is_read_by_the_persons_clock() {
+    let state = test_state();
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let dispatcher = dispatcher(permissions(&["scheduling"], &[]));
+    let ctx = host_context(&state, "researcher", tool_session(&state, topic.id).await);
+    let create = |timing: serde_json::Value| {
+        let mut call = json!({
+            "action": "create",
+            "message": "write the morning report",
+            "session": "fresh",
+            "topic_id": topic.id,
+            "agent_id": "gateway",
+        });
+        call.as_object_mut()
+            .unwrap()
+            .extend(timing.as_object().unwrap().clone());
+        call
+    };
+    let nine = json!({ "timing": "cron", "cron": "0 0 9 * * *" });
+    let run = async |call: serde_json::Value| {
+        dispatcher
+            .dispatch("schedule", call, &ctx, "researcher")
+            .await
+            .unwrap()
+            .result["schedule"]
+            .clone()
+    };
+
+    // Made before the person's clock was known, and so by UTC.
+    let earlier = run(create(nine.clone())).await;
+    assert!(
+        earlier["spec"]
+            .get("time_zone")
+            .is_none_or(serde_json::Value::is_null)
+    );
+    state
+        .storage
+        .set_person_time_zone("Asia/Tokyo")
+        .await
+        .unwrap();
+
+    let created = run(create(nine.clone())).await;
+    assert_eq!(created["spec"]["time_zone"], "Asia/Tokyo");
+    let once = run(create(
+        json!({ "timing": "once", "at": "2099-07-01T09:00" }),
+    ))
+    .await;
+    assert_eq!(
+        once["next_run_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap(),
+        "2099-07-01T00:00:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap()
+    );
+    let mut elsewhere = nine.clone();
+    elsewhere["time_zone"] = json!("America/New_York");
+    elsewhere["times"] = json!(3);
+    let created = run(create(elsewhere)).await;
+    assert_eq!(created["spec"]["time_zone"], "America/New_York");
+    assert_eq!(created["times_left"], 3);
+
+    // Moving a schedule to ten does not move it to another clock.
+    for (schedule, zone) in [(&earlier, None), (&created, Some("America/New_York"))] {
+        let moved = run(json!({
+            "action": "update",
+            "schedule_id": schedule["id"],
+            "timing": "cron",
+            "cron": "0 0 10 * * *",
+        }))
+        .await;
+        assert_eq!(moved["spec"]["cron"], "0 0 10 * * *");
+        assert_eq!(
+            moved["spec"]
+                .get("time_zone")
+                .and_then(serde_json::Value::as_str),
+            zone
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scheduling_bundle_can_pause_and_resume_a_schedule_through_the_tool() {
     let state = test_state();

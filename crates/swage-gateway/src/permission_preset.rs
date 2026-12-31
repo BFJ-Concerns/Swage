@@ -1015,6 +1015,7 @@ mod tests {
                 message: "Check status".into(),
                 spec: swage_protocol::client::schedule::ScheduleSpec::Interval {
                     every: "every 1 hours".into(),
+                    times: None,
                 },
                 session: swage_protocol::client::schedule::SessionPolicy::Fresh {
                     topic_id: None,

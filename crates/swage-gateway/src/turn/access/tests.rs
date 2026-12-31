@@ -869,6 +869,7 @@ async fn a_yes_for_a_schedule_reaches_its_runs_and_no_other_work_beside_them() {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: swage_protocol::client::schedule::SessionPolicy::Continuation {
                 session_id,
             },

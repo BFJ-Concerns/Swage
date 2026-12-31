@@ -17,17 +17,55 @@ use super::question::QuestionSubject;
 
 /// When a schedule fires.
 ///
-/// - `one_shot` — a single RFC 3339 instant.
+/// - `one_shot` — a single moment. `at` is an RFC 3339 instant, a date and
+///   time with no offset, which is read in `time_zone`, or
+///   `"in N seconds|minutes|hours|days"` from when it is saved. A schedule is
+///   returned with the instant it came to.
 /// - `interval` — natural-language `"every N seconds|minutes|hours|days"`.
 /// - `cron` — a cron expression (seconds-resolution, as parsed by the
-///   `cron` crate).
+///   `cron` crate), read in `time_zone`.
+///
+/// `time_zone` is a zone's IANA name, such as `Europe/London`. Without one, a
+/// time is UTC. `times` is how many runs the schedule's clock starts before
+/// the schedule is completed; without it the schedule goes on for good.
+///
+/// A cron expression keeps to the clock of its zone as the clocks change. A
+/// time the clocks pass over runs as soon as they have gone forward, and one
+/// that comes twice runs the first time. An expression that covers every hour
+/// of the day runs through each hour that passes instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(optional_fields = nullable)]
 pub enum ScheduleSpec {
-    OneShot { at: String },
-    Interval { every: String },
-    Cron { cron: String },
+    OneShot {
+        at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        time_zone: Option<String>,
+    },
+    Interval {
+        every: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        times: Option<u32>,
+    },
+    Cron {
+        cron: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        time_zone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, as = "Option<_>")]
+        times: Option<u32>,
+    },
+}
+
+/// The time zone the person is in, as their browser gives it. A time an agent
+/// puts in a schedule without naming a zone is read in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PersonTimeZone {
+    /// The zone's IANA name, such as `Europe/London`.
+    pub time_zone: String,
 }
 
 /// Which session each run executes in.
@@ -239,8 +277,8 @@ pub struct ScriptRun {
 pub enum ScheduleStatus {
     Active,
     Paused,
-    /// A one-shot that has fired, or an interval/cron with no next
-    /// occurrence.
+    /// A one-shot that has fired, or an interval/cron that has made the runs
+    /// it was given or has no next occurrence.
     Completed,
 }
 
@@ -556,6 +594,9 @@ pub struct Schedule {
     /// Failed deliveries to current destinations on the latest run that tried to send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undelivered: Option<UndeliveredRun>,
+    /// How many of the runs the timing's `times` gives it are still to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times_left: Option<u32>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

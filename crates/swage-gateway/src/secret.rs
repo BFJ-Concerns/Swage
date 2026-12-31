@@ -4140,6 +4140,7 @@ pub(crate) mod tests {
                 status: swage_storage::ScheduleStatus::Completed,
                 kind: swage_storage::ScheduleKind::OneShot,
                 expression: "2026-12-24T12:00:00Z".into(),
+                terms: Default::default(),
                 session_policy: swage_storage::SessionPolicy::Fresh {
                     topic_id: Some(general.id),
                     agent_id: "agent".into(),

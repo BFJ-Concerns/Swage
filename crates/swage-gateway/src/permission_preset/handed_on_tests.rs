@@ -321,6 +321,7 @@ impl Gateway {
                 message: "Do it.".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hour".into(),
+                    times: None,
                 },
                 session,
                 routing: None,

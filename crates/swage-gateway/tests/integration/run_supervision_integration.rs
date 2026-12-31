@@ -319,6 +319,7 @@ async fn operator_runs_survive_restart_with_durable_history() {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Cron,
             expression: "0 * * * * *".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id },
             creator: ScheduleCreator::User,
             delivery_routing: json!({"store_local_output": true}),
@@ -590,6 +591,7 @@ async fn a_loaded_schedule_run_survives_a_missing_topic_lookup() {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Cron,
             expression: "0 * * * * *".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
                 agent_id: "gateway".into(),

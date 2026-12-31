@@ -3,9 +3,21 @@
 /**
  * When a schedule fires.
  *
- * - `one_shot` — a single RFC 3339 instant.
+ * - `one_shot` — a single moment. `at` is an RFC 3339 instant, a date and
+ *   time with no offset, which is read in `time_zone`, or
+ *   `"in N seconds|minutes|hours|days"` from when it is saved. A schedule is
+ *   returned with the instant it came to.
  * - `interval` — natural-language `"every N seconds|minutes|hours|days"`.
  * - `cron` — a cron expression (seconds-resolution, as parsed by the
- *   `cron` crate).
+ *   `cron` crate), read in `time_zone`.
+ *
+ * `time_zone` is a zone's IANA name, such as `Europe/London`. Without one, a
+ * time is UTC. `times` is how many runs the schedule's clock starts before
+ * the schedule is completed; without it the schedule goes on for good.
+ *
+ * A cron expression keeps to the clock of its zone as the clocks change. A
+ * time the clocks pass over runs as soon as they have gone forward, and one
+ * that comes twice runs the first time. An expression that covers every hour
+ * of the day runs through each hour that passes instead.
  */
-export type ScheduleSpec = { "kind": "one_shot", at: string, } | { "kind": "interval", every: string, } | { "kind": "cron", cron: string, };
+export type ScheduleSpec = { "kind": "one_shot", at: string, time_zone?: string | null, } | { "kind": "interval", every: string, times?: number | null, } | { "kind": "cron", cron: string, time_zone?: string | null, times?: number | null, };

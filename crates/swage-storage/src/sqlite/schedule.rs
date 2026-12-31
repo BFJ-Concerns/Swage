@@ -8,7 +8,7 @@ use swage_core::StorageError;
 use crate::model::{
     GateConfig, GateDecision, LimitsChange, NewDeliveryRecord, NewSchedule, NewScheduleRun,
     Schedule, ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript,
-    ScheduleTrouble, ScriptRun, SessionPolicy, UpdateSchedule,
+    ScheduleTerms, ScheduleTrouble, ScriptRun, SessionPolicy, UpdateSchedule,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ScheduleStore;
@@ -219,7 +219,7 @@ fn json_column<T: serde::Serialize>(value: Option<&T>) -> Result<Option<String>,
 pub(super) const SCHEDULE_COLUMNS: &str = "id, message, status, kind, expression, session_policy, topic_id, \
      agent_id, session_id, delivery_json, gate_model, gate_criteria, next_run_at, last_run_at, \
      created_at, updated_at, creator_kind, creator_agent_id, gate_observations, \
-     limits_handed_on_json, script_json";
+     limits_handed_on_json, script_json, time_zone, times, times_left";
 
 pub(super) fn get_schedule_in(
     conn: &rusqlite::Connection,
@@ -261,6 +261,11 @@ pub(super) fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sched
         status: parse_enum(2, &status)?,
         kind: parse_enum(3, &kind)?,
         expression,
+        terms: ScheduleTerms {
+            time_zone: row.get(21)?,
+            times: row.get(22)?,
+            times_left: row.get(23)?,
+        },
         session_policy: parse_session_policy(&session_policy, topic_id, agent_id, session_id)?,
         creator: parse_creator(&creator_kind, creator_agent_id)?,
         delivery_routing: serde_json::from_str(&delivery_json).map_err(|error| {
@@ -485,9 +490,10 @@ impl ScheduleStore for SqliteStorage {
                  (id, message, status, kind, expression, session_policy, topic_id, agent_id,
                   session_id, creator_kind, creator_agent_id, delivery_json, gate_model,
                   gate_criteria, next_run_at, last_run_at, created_at, updated_at,
-                  gate_observations, limits_handed_on_json, script_json)
+                  gate_observations, limits_handed_on_json, script_json, time_zone, times,
+                  times_left)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                  ?17, ?17, ?18, ?19, ?20)",
+                  ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     id.to_string(),
                     &schedule.message,
@@ -509,6 +515,9 @@ impl ScheduleStore for SqliteStorage {
                     &gate_observations,
                     super::json_text(schedule.limits_handed_on.as_ref()),
                     &script_json,
+                    &schedule.terms.time_zone,
+                    schedule.terms.times,
+                    schedule.terms.times_left,
                 ],
             )?;
 
@@ -518,6 +527,7 @@ impl ScheduleStore for SqliteStorage {
                 status: schedule.status,
                 kind: schedule.kind,
                 expression: schedule.expression,
+                terms: schedule.terms,
                 session_policy: schedule.session_policy,
                 creator: schedule.creator,
                 delivery_routing: schedule.delivery_routing,
@@ -586,6 +596,7 @@ impl ScheduleStore for SqliteStorage {
         let message_set = update.message.is_some();
         let kind_set = update.kind.is_some();
         let expression_set = update.expression.is_some();
+        let terms_set = update.terms.is_some();
         let delivery_set = update.delivery_routing.is_some();
         let gate_set = update.gate.is_some();
         let script_set = update.script.is_some();
@@ -594,6 +605,7 @@ impl ScheduleStore for SqliteStorage {
         let message = update.message.take();
         let kind = update.kind.map(|kind| kind.to_string());
         let expression = update.expression.take();
+        let terms = update.terms.take().unwrap_or_default();
         let delivery_json = update
             .delivery_routing
             .as_ref()
@@ -640,6 +652,9 @@ impl ScheduleStore for SqliteStorage {
                      gate_observations = CASE WHEN ?11 THEN ?20 ELSE gate_observations END,
                      limits_handed_on_json = CASE WHEN ?21 THEN ?22 ELSE limits_handed_on_json END,
                      script_json = CASE WHEN ?23 THEN ?24 ELSE script_json END,
+                     time_zone = CASE WHEN ?25 THEN ?26 ELSE time_zone END,
+                     times = CASE WHEN ?25 THEN ?27 ELSE times END,
+                     times_left = CASE WHEN ?25 THEN ?28 ELSE times_left END,
                      next_run_at = CASE WHEN ?14 THEN ?15 ELSE next_run_at END,
                      last_run_at = CASE WHEN ?16 THEN ?17 ELSE last_run_at END,
                      updated_at = ?18
@@ -669,6 +684,10 @@ impl ScheduleStore for SqliteStorage {
                     &limits,
                     script_set,
                     &script_json,
+                    terms_set,
+                    &terms.time_zone,
+                    terms.times,
+                    terms.times_left,
                 ],
             )?;
             let after = get_schedule_in(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -735,27 +754,40 @@ impl ScheduleStore for SqliteStorage {
             super::secret::keep_ends_reached(&tx, Utc::now())?;
             let Some(mut schedule) = get_schedule_in(&tx, id)? else {
                 return Ok(Err(StorageError::NotFound {
-                    entity: "Schedule".into(), id: id.to_string(),
+                    entity: "Schedule".into(),
+                    id: id.to_string(),
                 }));
             };
             let due_at = match schedule.advance_due(expected_updated_at, now, next) {
                 Ok(due_at) => due_at,
                 Err(error) => return Ok(Err(error)),
             };
-            tx.execute(
-                "UPDATE schedules SET status = ?2, last_run_at = ?3, next_run_at = ?4, updated_at = ?5
-                 WHERE id = ?1",
-                params![id.to_string(), schedule.status.to_string(), now.to_rfc3339(),
-                    serialise_optional_dt(next), schedule.updated_at.to_rfc3339()],
-            )?;
             let run = insert_run(
                 &tx,
                 NewScheduleRun::pending(id, crate::ScheduleRunTrigger::Tick, Some(due_at))
                     .with_authorised(schedule.message.clone(), schedule.delivery_routing.clone()),
             )?;
+            // One skipped for a run still going is not one of those asked for.
+            if !run.state.is_terminal() {
+                schedule.count_run();
+            }
+            tx.execute(
+                "UPDATE schedules SET status = ?2, last_run_at = ?3, next_run_at = ?4,
+                     updated_at = ?5, times_left = ?6
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    schedule.status.to_string(),
+                    now.to_rfc3339(),
+                    serialise_optional_dt(schedule.next_run_at),
+                    schedule.updated_at.to_rfc3339(),
+                    schedule.terms.times_left
+                ],
+            )?;
             tx.commit()?;
             Ok(Ok(run))
-        }).await?
+        })
+        .await?
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
@@ -959,6 +991,27 @@ impl ScheduleStore for SqliteStorage {
             )
             .optional()
             .map(Option::unwrap_or_default)
+        })
+        .await
+    }
+
+    async fn person_time_zone(&self) -> Result<Option<String>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row("SELECT name FROM person_time_zone", [], |row| row.get(0))
+                .optional()
+        })
+        .await
+    }
+
+    async fn set_person_time_zone(&self, name: &str) -> Result<(), StorageError> {
+        let name = name.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO person_time_zone (id, name) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+                params![name],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -1238,6 +1291,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -1732,6 +1786,7 @@ mod tests {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "every 5 seconds".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(topic_id),
                 agent_id: "gateway".into(),
@@ -2061,6 +2116,80 @@ mod tests {
             assert!(run.created_at >= took);
             schedule = storage.get_schedule(schedule.id).await.unwrap().unwrap();
             assert_eq!(schedule.last_run_at, Some(took));
+        }
+    }
+
+    /// "Three times and then stop" means three runs that went ahead: one
+    /// skipped for a run still going is not among them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_with_so_many_runs_is_finished_by_the_last_the_clock_starts() {
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let terms = ScheduleTerms {
+            time_zone: None,
+            times: Some(2),
+            times_left: Some(2),
+        };
+        let id = storage
+            .create_schedule(NewSchedule {
+                terms: terms.clone(),
+                ..fresh_schedule(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            storage.get_schedule(id).await.unwrap().unwrap().terms,
+            terms
+        );
+
+        let mut going = None;
+        for (state, left) in [
+            (ScheduleRunState::Pending, 1),
+            (ScheduleRunState::Skipped, 1),
+            (ScheduleRunState::Pending, 0),
+        ] {
+            if left == 0 {
+                // The run still going comes to its end before the last is due.
+                storage
+                    .update_schedule_run(
+                        going.unwrap(),
+                        ScheduleRunUpdate {
+                            state: Some(ScheduleRunState::Completed),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let schedule = storage.get_schedule(id).await.unwrap().unwrap();
+            assert_eq!(schedule.status, ScheduleStatus::Active);
+            let run = storage
+                .claim_due_schedule(id, schedule.updated_at, Utc::now(), Some(Utc::now()))
+                .await
+                .unwrap();
+            assert_eq!(run.state, state);
+            if state == ScheduleRunState::Pending {
+                going = Some(run.id);
+            }
+            let after = storage.get_schedule(id).await.unwrap().unwrap();
+            assert_eq!(after.terms.times_left, Some(left));
+        }
+        let finished = storage.get_schedule(id).await.unwrap().unwrap();
+        assert_eq!(finished.status, ScheduleStatus::Completed);
+        assert_eq!(finished.next_run_at, None);
+        assert_eq!(finished.terms.times, Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_person_is_in_the_time_zone_they_were_last_seen_in() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        assert_eq!(storage.person_time_zone().await.unwrap(), None);
+        for zone in ["Europe/London", "Asia/Tokyo"] {
+            storage.set_person_time_zone(zone).await.unwrap();
+            assert_eq!(
+                storage.person_time_zone().await.unwrap().as_deref(),
+                Some(zone)
+            );
         }
     }
 

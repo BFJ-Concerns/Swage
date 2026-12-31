@@ -309,6 +309,7 @@ fn typescript_bindings_are_regenerated() {
     client::schedule::ScheduleListResponse::export_all(&cfg).expect("export list");
     client::schedule::ScheduleRunListResponse::export_all(&cfg).expect("export runs");
     client::schedule::TriggerScheduleResponse::export_all(&cfg).expect("export trigger");
+    client::schedule::PersonTimeZone::export_all(&cfg).expect("export time zone");
     client::workflow::CreateWorkflowScriptRequest::export_all(&cfg)
         .expect("export workflow create");
     client::workflow::UpdateWorkflowScriptRequest::export_all(&cfg)

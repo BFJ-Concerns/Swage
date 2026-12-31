@@ -570,6 +570,7 @@ async fn a_schedule_that_ran_in_a_deleted_conversation_is_named() {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Interval,
             expression: "every 1 hours".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id },
             creator: swage_storage::ScheduleCreator::User,
             delivery_routing: serde_json::json!({}),
@@ -665,6 +666,7 @@ async fn a_schedules_run_says_that_its_conversation_was_deleted() {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Interval,
             expression: "every 1 hours".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(topic_id),
                 agent_id: "gateway".into(),

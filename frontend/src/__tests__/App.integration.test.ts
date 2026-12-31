@@ -198,6 +198,7 @@ vi.mock("../lib/api/operator", () => ({
   resumeSchedule: vi.fn(),
   fetchScheduleRuns: vi.fn(),
   listSchedules: vi.fn(),
+  setTimeZone: vi.fn(async () => {}),
 }));
 
 vi.mock("../lib/api/settings", () => ({

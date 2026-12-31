@@ -9229,6 +9229,19 @@
         }
       ]
     },
+    "PersonTimeZone": {
+      "description": "The time zone the person is in, as their browser gives it. A time an agent\nputs in a schedule without naming a zone is read in it.",
+      "properties": {
+        "time_zone": {
+          "description": "The zone's IANA name, such as `Europe/London`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "time_zone"
+      ],
+      "type": "object"
+    },
     "PlacedProviderWrapper": {
       "description": "One wrapper placed around the install's provider calls.",
       "properties": {
@@ -13555,6 +13568,15 @@
         "status": {
           "$ref": "#/$defs/ScheduleStatus"
         },
+        "times_left": {
+          "description": "How many of the runs the timing's `times` gives it are still to start.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "undelivered": {
           "anyOf": [
             {
@@ -13917,7 +13939,7 @@
       ]
     },
     "ScheduleSpec": {
-      "description": "When a schedule fires.\n\n- `one_shot` — a single RFC 3339 instant.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate).",
+      "description": "When a schedule fires.\n\n- `one_shot` — a single moment. `at` is an RFC 3339 instant, a date and\n  time with no offset, which is read in `time_zone`, or\n  `\"in N seconds|minutes|hours|days\"` from when it is saved. A schedule is\n  returned with the instant it came to.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate), read in `time_zone`.\n\n`time_zone` is a zone's IANA name, such as `Europe/London`. Without one, a\ntime is UTC. `times` is how many runs the schedule's clock starts before\nthe schedule is completed; without it the schedule goes on for good.\n\nA cron expression keeps to the clock of its zone as the clocks change. A\ntime the clocks pass over runs as soon as they have gone forward, and one\nthat comes twice runs the first time. An expression that covers every hour\nof the day runs through each hour that passes instead.",
       "oneOf": [
         {
           "properties": {
@@ -13927,6 +13949,12 @@
             "kind": {
               "const": "one_shot",
               "type": "string"
+            },
+            "time_zone": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -13943,6 +13971,14 @@
             "kind": {
               "const": "interval",
               "type": "string"
+            },
+            "times": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -13959,6 +13995,20 @@
             "kind": {
               "const": "cron",
               "type": "string"
+            },
+            "time_zone": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "times": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -13981,7 +14031,7 @@
         },
         {
           "const": "completed",
-          "description": "A one-shot that has fired, or an interval/cron with no next\noccurrence.",
+          "description": "A one-shot that has fired, or an interval/cron that has made the runs\nit was given or has no next occurrence.",
           "type": "string"
         }
       ]
@@ -24251,6 +24301,9 @@
     "permission_preset": {
       "$ref": "#/$defs/PermissionPresetResponse"
     },
+    "person_time_zone": {
+      "$ref": "#/$defs/PersonTimeZone"
+    },
     "plugin_control_preview": {
       "$ref": "#/$defs/PluginControlPreview"
     },
@@ -24787,6 +24840,7 @@
     "schedule_run",
     "schedule_run_list",
     "trigger_schedule_response",
+    "person_time_zone",
     "create_workflow_script_request",
     "update_workflow_script_request",
     "workflow_script_list",

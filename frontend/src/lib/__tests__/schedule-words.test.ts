@@ -95,6 +95,17 @@ describe("schedule words", () => {
     expect(whenWords({ kind: "interval", every })).toBe(words);
   });
 
+  it("names the clock a cron schedule goes by, UTC where it names no zone", () => {
+    const cron = "0 0 9 * * *";
+    expect(whenWords({ kind: "cron", cron, time_zone: "America/New_York" })).toContain("America/New York time");
+    expect(whenWords({ kind: "cron", cron })).toContain("UTC");
+  });
+
+  it("says how many times a schedule runs where it stops by itself", () => {
+    expect(whenWords({ kind: "interval", every: "every 2 hours", times: 3 })).toBe("Every 2 hours, 3 times");
+    expect(whenWords({ kind: "cron", cron: "0 0 9 * * *", times: 5 })).toContain("5 times");
+  });
+
   it.each([
     ["active", "Active", "calm"],
     ["paused", "Paused", "not-yet"],

@@ -373,6 +373,7 @@ pub(in crate::schedule) fn request(
         message: "Look after the queue.".into(),
         spec: wire::ScheduleSpec::Interval {
             every: "every 5 minutes".into(),
+            times: None,
         },
         session: SessionPolicy::Fresh {
             topic_id: None,
@@ -2291,6 +2292,7 @@ async fn one_offs_keep_the_agent_warning_while_they_can_be_run_again() {
             wire::CreateScheduleRequest {
                 spec: wire::ScheduleSpec::OneShot {
                     at: due.to_rfc3339(),
+                    time_zone: None,
                 },
                 session: SessionPolicy::Fresh {
                     topic_id: None,

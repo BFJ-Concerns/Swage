@@ -43,6 +43,11 @@ vi.mock("../gateway-display-preferences", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../gateway-display-preferences")>()),
   followGatewayDisplayPreferences: () => () => {},
 }));
+// Telling the gateway the time zone is proven in person-time-zone.test.ts.
+vi.mock("../person-time-zone", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../person-time-zone")>()),
+  reportTimeZone: () => () => {},
+}));
 
 const topic = {
   id: "topic-1",

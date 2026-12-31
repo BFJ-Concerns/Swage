@@ -24,8 +24,8 @@ use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{Resource, ResourceItem, ResourceRefusal};
 use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_storage::{
-    NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScheduleTrouble,
-    ScriptFollowUp, ScriptResult, ScriptRun, SessionPolicy,
+    NewAuditEvent, Schedule, ScheduleRunUpdate, ScheduleScript, ScheduleTrouble, ScriptFollowUp,
+    ScriptResult, ScriptRun, SessionPolicy,
 };
 use swage_tool::run_access::REFUSED;
 use tokio_util::sync::CancellationToken;
@@ -306,13 +306,14 @@ pub(super) async fn run_script(
                 "The schedule's script failed. {}",
                 record.problem.as_deref().unwrap_or_default()
             );
+            let comes_again = super::comes_again(state, schedule).await?;
             let told = super::tell_of_trouble(
                 state,
                 schedule,
                 run_id,
                 ScheduleTrouble::ScriptFailed,
                 &message,
-                |secrets| failure_notice(schedule, &record, secrets),
+                |secrets| failure_notice(schedule, &record, comes_again, secrets),
             )
             .await?;
             ScriptOutcome::Failed { message, told }
@@ -601,7 +602,12 @@ async fn record_ending(
     Ok(())
 }
 
-fn failure_notice(schedule: &Schedule, record: &ScriptRun, secrets: &[String]) -> String {
+fn failure_notice(
+    schedule: &Schedule,
+    record: &ScriptRun,
+    comes_again: bool,
+    secrets: &[String],
+) -> String {
     let name = super::name_in_notice(schedule, secrets);
     let mut notice = format!(
         "The script for the schedule “{name}” failed.\n\n{}",
@@ -616,7 +622,7 @@ fn failure_notice(schedule: &Schedule, record: &ScriptRun, secrets: &[String]) -
         super::mask_and_shorten(&mut output, secrets, NOTICE_EXCERPT_CHARS);
         notice.push_str(&output);
     }
-    if schedule.kind != ScheduleKind::OneShot {
+    if comes_again {
         notice.push_str(
             "\n\nIt will be tried again at the schedule's next time. If it goes on failing you \
              will not be sent another message until it has worked again.",

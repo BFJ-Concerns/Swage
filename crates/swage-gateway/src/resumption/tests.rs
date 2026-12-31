@@ -249,6 +249,7 @@ async fn reporting_schedule(state: &AppState) -> swage_storage::Schedule {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
                 agent_id: FIXTURE_AGENT_ID.into(),
@@ -1363,6 +1364,7 @@ async fn resumed_schedule_work_after_login_or_approval_never_sends_to_destinatio
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation {
                 session_id: conversation,
             },
@@ -1582,6 +1584,7 @@ async fn pre_upgrade_continuation_leaving_a_waiting_approval_never_sends_to_a_ne
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation {
                 session_id: conversation,
             },

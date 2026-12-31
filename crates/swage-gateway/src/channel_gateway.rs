@@ -3085,6 +3085,7 @@ mod tests {
                 status: swage_storage::model::ScheduleStatus::Active,
                 kind: swage_storage::model::ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: swage_storage::model::SessionPolicy::Continuation { session_id },
                 creator: swage_storage::model::ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),

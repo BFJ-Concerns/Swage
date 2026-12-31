@@ -720,6 +720,7 @@ fn api_routes() -> Router<AppState> {
             "/api/background-jobs/{id}/retry",
             post(handlers::attachments::retry_background_job),
         )
+        .route("/api/time-zone", put(handlers::schedules::set_time_zone))
         // Durable schedules and their recorded runs.
         .route(
             "/api/schedules",

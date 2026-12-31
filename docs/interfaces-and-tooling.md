@@ -2927,10 +2927,27 @@ on the **Schedules** page with **New schedule**, or ask an agent to do something
 later. **When** takes one of three timings:
 
 - **Every so often** repeats after a number of seconds, minutes, hours or days.
-- **At set times** takes a cron expression that starts with seconds. Its times
-  are in UTC, whatever your computer's time zone: `0 0 9 * * *` is 09:00 UTC
-  every day.
+- **At set times** takes a cron expression that starts with seconds, and the
+  time zone it is read in: `0 0 9 * * *` is 09:00 there every day.
 - **Once** runs at one date and time, in your local time.
+
+A new schedule is given your browser's time zone, and keeps to that zone's
+clock as the clocks go forward and back. Where they go forward past the time of
+a run, it runs as soon as they have. Where a time comes twice, it runs the first
+time. An expression that covers every hour of the day goes on through the change
+instead, with a run for each hour that passes. A schedule in UTC stays at the
+same UTC time all year, as do those made before a time zone could be chosen,
+until you give them one with **Edit**.
+
+An agent you ask for a report at nine means nine by your clock, as the browser
+you last opened Swage in gives it, unless you name another time zone. You can
+also ask it for something *in twenty minutes*.
+
+**Stop after** ends a repeating schedule once it has made that many runs. The
+card shows how many are left. A run skipped because the one before was still
+going is not counted, nor is one you start with **Run now**. Changing when the
+schedule runs starts the count again, as does **Start again** on its card once
+it has finished.
 
 Each run starts a new session, or continues one you choose, which lets every
 run see the ones before it. A run in a new session is told only how the last

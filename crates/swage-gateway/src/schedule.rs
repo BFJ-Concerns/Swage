@@ -20,8 +20,9 @@ mod check_tests;
 mod crossing;
 mod delivery;
 mod script;
+mod zone;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use cron::Schedule as CronSchedule;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -41,8 +42,8 @@ use swage_storage::{
     DecidedFor, Decision, GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule,
     NewScheduleRun, ResourceDecision, Schedule, ScheduleCreator, ScheduleKind, ScheduleRun,
     ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript, ScheduleStatus,
-    ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun, SessionPolicy, SkipReason, Storage,
-    UpdateSchedule,
+    ScheduleTerms, ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun, SessionPolicy,
+    SkipReason, Storage, UpdateSchedule,
 };
 
 use crate::channel_gateway::{
@@ -56,6 +57,7 @@ use crate::work_behind::{AskedIn, Behind};
 use delivery::{SendingRun, Sends, Until};
 pub(crate) use script::RunningScripts;
 use script::ScriptOutcome;
+pub(crate) use zone::Zone;
 
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const RUN_HISTORY_RETENTION_INTERVAL: Duration = Duration::hours(1);
@@ -77,54 +79,68 @@ const SCRIPT_EXCERPT_CHARS: usize = 2_000;
 enum ParsedSpec {
     OneShot {
         at: DateTime<Utc>,
+        zone: Option<Zone>,
     },
     Interval {
         every: Duration,
         expression: String,
+        times: Option<u32>,
     },
     Cron {
         schedule: Box<CronSchedule>,
         expression: String,
+        zone: Option<Zone>,
+        times: Option<u32>,
     },
 }
 
 impl ParsedSpec {
-    fn parse(spec: &wire::ScheduleSpec) -> Result<Self, GatewayError> {
+    /// Read a timing saved at `now`, from which a one-off `"in 20 minutes"`
+    /// is counted.
+    fn parse(spec: &wire::ScheduleSpec, now: DateTime<Utc>) -> Result<Self, GatewayError> {
+        let zone_named = |name: &Option<String>| name.as_deref().map(Zone::named).transpose();
+        let counted = |times: Option<u32>| match times {
+            Some(0) => Err(GatewayError::ValidationError(
+                "A schedule has to run at least once: leave `times` out for one that goes on \
+                 until it is stopped."
+                    .into(),
+            )),
+            times => Ok(times),
+        };
         match spec {
-            wire::ScheduleSpec::OneShot { at } => Ok(Self::OneShot {
-                at: DateTime::parse_from_rfc3339(at)
-                    .map(|value| value.with_timezone(&Utc))
-                    .map_err(|error| {
-                        GatewayError::ValidationError(format!(
-                            "invalid one-shot timestamp: {error}"
-                        ))
-                    })?,
-            }),
-            wire::ScheduleSpec::Interval { every } => Ok(Self::Interval {
+            wire::ScheduleSpec::OneShot { at, time_zone } => {
+                let zone = zone_named(time_zone)?;
+                Ok(Self::OneShot {
+                    at: one_off_moment(at, zone.as_ref(), now)?,
+                    zone,
+                })
+            }
+            wire::ScheduleSpec::Interval { every, times } => Ok(Self::Interval {
                 every: parse_interval(every)?,
                 expression: every.clone(),
+                times: counted(*times)?,
             }),
-            wire::ScheduleSpec::Cron { cron } => Ok(Self::Cron {
+            wire::ScheduleSpec::Cron {
+                cron,
+                time_zone,
+                times,
+            } => Ok(Self::Cron {
                 schedule: Box::new(CronSchedule::from_str(cron).map_err(|error| {
                     GatewayError::ValidationError(format!("invalid cron expression: {error}"))
                 })?),
                 expression: cron.clone(),
+                zone: zone_named(time_zone)?,
+                times: counted(*times)?,
             }),
         }
     }
 
-    fn parse_stored(kind: ScheduleKind, expression: &str) -> Result<Self, GatewayError> {
-        Self::parse(&match kind {
-            ScheduleKind::OneShot => wire::ScheduleSpec::OneShot {
-                at: expression.to_string(),
-            },
-            ScheduleKind::Interval => wire::ScheduleSpec::Interval {
-                every: expression.to_string(),
-            },
-            ScheduleKind::Cron => wire::ScheduleSpec::Cron {
-                cron: expression.to_string(),
-            },
-        })
+    fn parse_stored(
+        kind: ScheduleKind,
+        expression: &str,
+        terms: &ScheduleTerms,
+    ) -> Result<Self, GatewayError> {
+        Self::parse(&stored_spec(kind, expression, terms), Utc::now())
     }
 
     fn kind(&self) -> ScheduleKind {
@@ -137,9 +153,23 @@ impl ParsedSpec {
 
     fn expression(&self) -> String {
         match self {
-            ParsedSpec::OneShot { at } => at.to_rfc3339(),
+            ParsedSpec::OneShot { at, .. } => at.to_rfc3339(),
             ParsedSpec::Interval { expression, .. } => expression.clone(),
             ParsedSpec::Cron { expression, .. } => expression.clone(),
+        }
+    }
+
+    /// The terms of a schedule beginning now, with every run still to make.
+    fn terms(&self) -> ScheduleTerms {
+        let (zone, times) = match self {
+            ParsedSpec::OneShot { zone, .. } => (zone.as_ref(), None),
+            ParsedSpec::Interval { times, .. } => (None, *times),
+            ParsedSpec::Cron { zone, times, .. } => (zone.as_ref(), *times),
+        };
+        ScheduleTerms {
+            time_zone: zone.map(|zone| zone.name().to_owned()),
+            times,
+            times_left: times,
         }
     }
 
@@ -151,9 +181,8 @@ impl ParsedSpec {
             // asymmetry is deliberate: an explicit create in the past means
             // "run now", while a missed existing schedule must not surprise
             // the user with a late run.
-            ParsedSpec::OneShot { at } => Some(*at),
-            ParsedSpec::Interval { every, .. } => Some(now + *every),
-            ParsedSpec::Cron { schedule, .. } => schedule.after(&now).next(),
+            ParsedSpec::OneShot { at, .. } => Some(*at),
+            ParsedSpec::Interval { .. } | ParsedSpec::Cron { .. } => self.next_run_after(now),
         }
     }
 
@@ -161,7 +190,10 @@ impl ParsedSpec {
         match self {
             ParsedSpec::OneShot { .. } => None,
             ParsedSpec::Interval { every, .. } => Some(now + *every),
-            ParsedSpec::Cron { schedule, .. } => schedule.after(&now).next(),
+            ParsedSpec::Cron { schedule, zone, .. } => zone
+                .as_ref()
+                .unwrap_or(&Zone::utc())
+                .next_named_by(schedule, now),
         }
     }
 
@@ -190,18 +222,85 @@ impl ParsedSpec {
             _ => (ScheduleStatus::Completed, None),
         }
     }
+}
 
-    fn into_spec(self) -> wire::ScheduleSpec {
-        match self {
-            ParsedSpec::OneShot { at } => wire::ScheduleSpec::OneShot {
-                at: at.to_rfc3339(),
-            },
-            ParsedSpec::Interval { expression, .. } => {
-                wire::ScheduleSpec::Interval { every: expression }
-            }
-            ParsedSpec::Cron { expression, .. } => wire::ScheduleSpec::Cron { cron: expression },
-        }
+/// A schedule's timing as it is stored, whether or not it can still be read.
+pub(crate) fn spec_of(schedule: &Schedule) -> wire::ScheduleSpec {
+    stored_spec(schedule.kind, &schedule.expression, &schedule.terms)
+}
+
+fn stored_spec(kind: ScheduleKind, expression: &str, terms: &ScheduleTerms) -> wire::ScheduleSpec {
+    let expression = expression.to_owned();
+    let ScheduleTerms {
+        time_zone, times, ..
+    } = terms.clone();
+    match kind {
+        ScheduleKind::OneShot => wire::ScheduleSpec::OneShot {
+            at: expression,
+            time_zone,
+        },
+        ScheduleKind::Interval => wire::ScheduleSpec::Interval {
+            every: expression,
+            times,
+        },
+        ScheduleKind::Cron => wire::ScheduleSpec::Cron {
+            cron: expression,
+            time_zone,
+            times,
+        },
     }
+}
+
+/// Refuse a timing that no schedule could be saved with.
+pub(crate) fn validate_timing(spec: &wire::ScheduleSpec) -> Result<(), GatewayError> {
+    ParsedSpec::parse(spec, Utc::now()).map(|_| ())
+}
+
+/// How a date and time with no offset can be written.
+const LOCAL_TIMES: [&str; 4] = [
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+];
+
+/// The moment a one-off's `at` names: an instant, a time on `zone`'s clock,
+/// or so long after `now`.
+pub(crate) fn one_off_moment(
+    at: &str,
+    zone: Option<&Zone>,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, GatewayError> {
+    let at = at.trim();
+    let unreadable = || {
+        GatewayError::ValidationError(format!(
+            "“{at}” is not a time a schedule can run at. Give a date and time such as \
+             2027-03-01T09:00, or 'in N seconds|minutes|hours|days'."
+        ))
+    };
+    if let Some(wait) = at.strip_prefix("in ") {
+        let [quantity, unit] = wait.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Err(unreadable());
+        };
+        return now
+            .checked_add_signed(parse_span(quantity, unit)?)
+            .ok_or_else(unreadable);
+    }
+    if let Ok(instant) = DateTime::parse_from_rfc3339(at) {
+        return Ok(instant.with_timezone(&Utc));
+    }
+    let time = LOCAL_TIMES
+        .iter()
+        .find_map(|form| NaiveDateTime::parse_from_str(at, form).ok())
+        .ok_or_else(unreadable)?;
+    zone.ok_or_else(|| {
+        GatewayError::ValidationError(format!(
+            "“{at}” does not say whose clock it is on. Name its time zone, or give its offset \
+             from UTC."
+        ))
+    })?
+    .moment_of(time)
+    .ok_or_else(unreadable)
 }
 
 fn parse_interval(text: &str) -> Result<Duration, GatewayError> {
@@ -212,7 +311,12 @@ fn parse_interval(text: &str) -> Result<Duration, GatewayError> {
         ));
     }
 
-    let quantity: i64 = parts[1].parse().map_err(|error| {
+    parse_span(parts[1], parts[2])
+}
+
+/// So many seconds, minutes, hours or days.
+fn parse_span(quantity: &str, unit: &str) -> Result<Duration, GatewayError> {
+    let quantity: i64 = quantity.parse().map_err(|error| {
         GatewayError::ValidationError(format!("invalid interval quantity: {error}"))
     })?;
     if quantity <= 0 {
@@ -221,11 +325,11 @@ fn parse_interval(text: &str) -> Result<Duration, GatewayError> {
         ));
     }
 
-    let seconds = match parts[2] {
-        "second" | "seconds" => quantity,
-        "minute" | "minutes" => quantity * 60,
-        "hour" | "hours" => quantity * 60 * 60,
-        "day" | "days" => quantity * 60 * 60 * 24,
+    let unit_seconds = match unit {
+        "second" | "seconds" => 1,
+        "minute" | "minutes" => 60,
+        "hour" | "hours" => 60 * 60,
+        "day" | "days" => 60 * 60 * 24,
         other => {
             return Err(GatewayError::ValidationError(format!(
                 "unsupported interval unit: {other}"
@@ -233,7 +337,10 @@ fn parse_interval(text: &str) -> Result<Duration, GatewayError> {
         }
     };
 
-    Ok(Duration::seconds(seconds))
+    quantity
+        .checked_mul(unit_seconds)
+        .and_then(Duration::try_seconds)
+        .ok_or_else(|| GatewayError::ValidationError("the interval is too long".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +463,8 @@ pub(crate) async fn resolve_create_schedule(
             "schedule message must not be empty".into(),
         ));
     }
-    let parsed = ParsedSpec::parse(&request.spec)?;
+    let now = Utc::now();
+    let parsed = ParsedSpec::parse(&request.spec, now)?;
     let session_policy = resolve_session_policy(state, request.session).await?;
     validate_session_policy(state, &session_policy).await?;
     if let Some((agent_id, _)) = missing_agent(state, None, &session_policy).await? {
@@ -375,13 +483,13 @@ pub(crate) async fn resolve_create_schedule(
     // Schedules have no channel origin; reject routing that would need one.
     validate_schedule_delivery_targets(state, &session_policy, routing.clone()).await?;
 
-    let now = Utc::now();
     Ok(NewSchedule {
         id: Uuid::new_v4(),
         message: request.message,
         status: ScheduleStatus::Active,
         kind: parsed.kind(),
         expression: parsed.expression(),
+        terms: parsed.terms(),
         session_policy,
         creator,
         delivery_routing: routing_to_value(&routing)?,
@@ -391,6 +499,16 @@ pub(crate) async fn resolve_create_schedule(
         last_run_at: None,
         limits_handed_on: None,
     })
+}
+
+/// Keep the time zone the person is in, from the browser they opened Swage
+/// in, for the times agents then schedule on their behalf.
+pub async fn set_person_time_zone(
+    state: &AppState,
+    request: wire::PersonTimeZone,
+) -> Result<(), GatewayError> {
+    let zone = Zone::named(&request.time_zone)?;
+    Ok(state.storage.set_person_time_zone(zone.name()).await?)
 }
 
 pub async fn list_schedules(state: &AppState) -> Result<wire::ScheduleListResponse, GatewayError> {
@@ -526,6 +644,7 @@ fn does_the_same(intended: &NewSchedule, now: &Schedule) -> bool {
             || (now.kind == ScheduleKind::Interval
                 && matches!((parse_interval(&intended.expression), parse_interval(&now.expression)),
                     (Ok(a), Ok(b)) if a == b)))
+        && intended.terms == now.terms
         && intended.delivery_routing == now.delivery_routing
         && intended.gate == now.gate
         && intended.script == now.script
@@ -557,7 +676,11 @@ async fn resolve_update_schedule(
     let limits = crate::question::for_schedule::keep_limits(state, existing, limits).await?;
 
     let now = Utc::now();
-    let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
+    let parsed = request
+        .spec
+        .as_ref()
+        .map(|spec| ParsedSpec::parse(spec, now))
+        .transpose()?;
     if let Some(routing) = &request.routing {
         if let Some(expected) = &request.expected_routing {
             let stored: DeliveryRoutingRequest =
@@ -600,6 +723,7 @@ async fn resolve_update_schedule(
         status: armed.map(|(status, _)| status),
         kind: parsed.as_ref().map(ParsedSpec::kind),
         expression: parsed.as_ref().map(ParsedSpec::expression),
+        terms: parsed.as_ref().map(ParsedSpec::terms),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
         expected_updated_at: Some(existing.updated_at),
         audit: None,
@@ -620,6 +744,7 @@ async fn resolve_update_schedule(
             .as_ref()
             .unwrap_or(&existing.expression)
             .clone(),
+        terms: update.terms.as_ref().unwrap_or(&existing.terms).clone(),
         delivery_routing: update
             .delivery_routing
             .as_ref()
@@ -744,12 +869,14 @@ pub(crate) async fn resume_schedule_change_expecting(
         {
             return Err(GatewayError::ValidationError(SCHEDULE_WORK_CHANGED.into()).into());
         }
-        let parsed = ParsedSpec::parse_stored(before.kind, &before.expression)?;
+        let parsed = ParsedSpec::parse_stored(before.kind, &before.expression, &before.terms)?;
         let intended = new_schedule_from_existing(before.clone());
         validate_schedule_shape(&intended)?;
         validate_resolved_schedule(state, &intended).await?;
 
         let resume = UpdateSchedule {
+            // One that has made all its runs is set going to make them again.
+            terms: (before.terms.times_left == Some(0)).then(|| parsed.terms()),
             resume: Some(Box::new(move |now| parsed.arm(now))),
             limits_handed_on: if limits == Limits::NONE {
                 None
@@ -832,6 +959,7 @@ fn new_schedule_from_existing(schedule: Schedule) -> NewSchedule {
         status: schedule.status,
         kind: schedule.kind,
         expression: schedule.expression,
+        terms: schedule.terms,
         session_policy: schedule.session_policy,
         creator: schedule.creator,
         delivery_routing: schedule.delivery_routing,
@@ -1536,6 +1664,7 @@ async fn validate_gate(
         status: ScheduleStatus::Active,
         kind: ScheduleKind::Interval,
         expression: String::new(),
+        terms: Default::default(),
         session_policy: session_policy.clone(),
         creator: ScheduleCreator::User,
         delivery_routing: serde_json::Value::Null,
@@ -1570,7 +1699,7 @@ pub(crate) async fn validate_resolved_schedule(
     state: &AppState,
     schedule: &NewSchedule,
 ) -> Result<(), GatewayError> {
-    ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
+    ParsedSpec::parse_stored(schedule.kind, &schedule.expression, &schedule.terms)?;
     validate_session_policy(state, &schedule.session_policy).await?;
     if let Some((agent_id, _)) =
         missing_agent(state, Some(schedule.id), &schedule.session_policy).await?
@@ -1660,7 +1789,11 @@ pub async fn tick_once(
         if stopping(state) {
             break;
         }
-        let parsed = match ParsedSpec::parse_stored(schedule.kind, &schedule.expression) {
+        let parsed = match ParsedSpec::parse_stored(
+            schedule.kind,
+            &schedule.expression,
+            &schedule.terms,
+        ) {
             Ok(parsed) => parsed,
             // One schedule's timing is no reason to hold up the others.
             Err(error) => {
@@ -2575,6 +2708,7 @@ async fn agent_outcome(
         .get_schedule_run(run_id)
         .await?
         .and_then(|run| run.instructions);
+    let comes_again = comes_again(state, schedule).await?;
     let delivery_attempted = match (Box::pin(tell_of_trouble_from(
         state,
         schedule,
@@ -2588,7 +2722,7 @@ async fn agent_outcome(
                 None => "A scheduled run".to_owned(),
             };
             let mut notice = format!("{name}\n\n{explanation} See the run in Swage for details.");
-            if schedule.kind != ScheduleKind::OneShot {
+            if comes_again {
                 notice.push_str(
                     "\n\nIt will be tried again at the schedule's next time. If it goes on failing \
                      you will not be sent another message until it has worked again.",
@@ -2650,6 +2784,16 @@ pub(crate) async fn admit_queued_run(state: &AppState, run_id: Uuid) -> Result<(
     Ok(())
 }
 
+/// Whether the clock has a run of the schedule still to start.
+async fn comes_again(state: &AppState, schedule: &Schedule) -> Result<bool, GatewayError> {
+    Ok(schedule.kind != ScheduleKind::OneShot
+        && state
+            .storage
+            .get_schedule(schedule.id)
+            .await?
+            .is_some_and(|now| now.terms.times_left != Some(0)))
+}
+
 /// Refuse to go on with a run whose schedule's agent has been deleted, so
 /// that no run has more than that agent had, and send word of it. Whoever
 /// the schedule delivers to is told once for each time the agent goes.
@@ -2682,6 +2826,7 @@ async fn refuse_missing_agent(
         ", so the agent did not start"
     };
     let message = agent_missing_words(&agent_id, progress);
+    let comes_again = comes_again(state, schedule).await?;
     let told = tell_of_trouble(
         state,
         schedule,
@@ -2692,7 +2837,7 @@ async fn refuse_missing_agent(
             let name =
                 name_in_notice_for(instructions.as_deref().unwrap_or(&schedule.message), secrets);
             let mut notice = format!("“{name}”\n\n{message}");
-            if schedule.kind != ScheduleKind::OneShot {
+            if comes_again {
                 notice.push_str(
                     "\n\nNone of its runs will go ahead until then, and you will not be sent another \
                      message about it.",
@@ -4130,7 +4275,8 @@ async fn map_schedule(
         id: schedule.id,
         message: schedule.message,
         status: schedule.status,
-        spec: ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?.into_spec(),
+        spec: spec_of(&schedule),
+        times_left: schedule.terms.times_left,
         session,
         creator: schedule.creator,
         creator_display_name,
@@ -4399,9 +4545,13 @@ mod tests {
 
     #[test]
     fn parses_natural_language_interval() {
-        let parsed = ParsedSpec::parse(&wire::ScheduleSpec::Interval {
-            every: "every 5 minutes".into(),
-        })
+        let parsed = ParsedSpec::parse(
+            &wire::ScheduleSpec::Interval {
+                every: "every 5 minutes".into(),
+                times: None,
+            },
+            Utc::now(),
+        )
         .expect("interval");
 
         match parsed {
@@ -4412,9 +4562,14 @@ mod tests {
 
     #[test]
     fn cron_schedule_computes_next_occurrence() {
-        let parsed = ParsedSpec::parse(&wire::ScheduleSpec::Cron {
-            cron: "0/5 * * * * * *".into(),
-        })
+        let parsed = ParsedSpec::parse(
+            &wire::ScheduleSpec::Cron {
+                cron: "0/5 * * * * * *".into(),
+                time_zone: None,
+                times: None,
+            },
+            Utc::now(),
+        )
         .expect("cron");
         let next = parsed.initial_next_run_at(Utc::now());
         assert!(next.is_some());
@@ -4422,9 +4577,14 @@ mod tests {
 
     #[test]
     fn cron_schedule_respects_supplied_reference_time() {
-        let parsed = ParsedSpec::parse(&wire::ScheduleSpec::Cron {
-            cron: "15 * * * * * *".into(),
-        })
+        let parsed = ParsedSpec::parse(
+            &wire::ScheduleSpec::Cron {
+                cron: "15 * * * * * *".into(),
+                time_zone: None,
+                times: None,
+            },
+            Utc::now(),
+        )
         .expect("cron");
         let reference = DateTime::parse_from_rfc3339("2026-04-17T12:34:10Z")
             .unwrap()
@@ -4444,6 +4604,7 @@ mod tests {
                 message: "Read".into(),
                 spec: wire::ScheduleSpec::Interval {
                     every: "every 1 hour".into(),
+                    times: None,
                 },
                 session: SessionPolicy::Continuation { session_id },
                 routing: None,
@@ -4669,6 +4830,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Continuation {
                     session_id: session.id,
                 },
@@ -4841,6 +5003,7 @@ mod tests {
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "every 1 hours".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Fresh {
                 topic_id: Some(Uuid::nil()),
                 agent_id: "gateway".into(),
@@ -4933,6 +5096,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Continuation {
                     session_id: session.id,
                 },
@@ -5106,6 +5270,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -5183,6 +5348,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -5247,6 +5413,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -5392,6 +5559,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 15 minutes".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),

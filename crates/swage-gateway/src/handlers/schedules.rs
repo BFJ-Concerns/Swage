@@ -30,6 +30,15 @@ pub async fn list_schedules(
     Ok(Json(crate::schedule::list_schedules(&state).await?))
 }
 
+/// `PUT /api/time-zone` — say which time zone the person is in.
+pub async fn set_time_zone(
+    State(state): State<AppState>,
+    Json(req): Json<schedule_wire::PersonTimeZone>,
+) -> Result<StatusCode, ApiError> {
+    crate::schedule::set_person_time_zone(&state, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `PUT /api/schedules/:id` — edit an existing schedule.
 pub async fn update_schedule(
     State(state): State<AppState>,

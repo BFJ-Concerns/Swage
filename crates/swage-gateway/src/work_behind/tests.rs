@@ -156,6 +156,7 @@ impl Installation {
                 message: "Build it".into(),
                 spec: ScheduleSpec::Interval {
                     every: "every 1 hour".into(),
+                    times: None,
                 },
                 session,
                 routing: None,
@@ -553,6 +554,7 @@ async fn a_schedule_with_only_its_changes_recorded_is_read_from_them() {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Cron,
             expression: "0 9 * * *".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation { session_id: other },
             creator: ScheduleCreator::Agent {
                 agent_id: "gateway".into(),

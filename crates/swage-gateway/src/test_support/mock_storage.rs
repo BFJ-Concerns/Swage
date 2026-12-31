@@ -735,6 +735,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
     schedule_troubles_told: HashSet<(Uuid, swage_storage::ScheduleTrouble)>,
+    person_time_zone: Option<String>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
     pub(crate) materials: HashMap<Uuid, Material>,
@@ -2360,6 +2361,7 @@ impl ScheduleStore for MockStorage {
             status: schedule.status,
             kind: schedule.kind,
             expression: schedule.expression,
+            terms: schedule.terms,
             session_policy: schedule.session_policy,
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
@@ -2443,6 +2445,9 @@ impl ScheduleStore for MockStorage {
         if let Some(expression) = update.expression {
             schedule.expression = expression;
         }
+        if let Some(terms) = update.terms {
+            schedule.terms = terms;
+        }
         if let Some(delivery_routing) = update.delivery_routing {
             schedule.delivery_routing = delivery_routing;
         }
@@ -2490,11 +2495,17 @@ impl ScheduleStore for MockStorage {
                 id: id.to_string(),
             })?
             .advance_due(expected_updated_at, now, next)?;
-        Ok(db.insert_schedule_run(NewScheduleRun::pending(
+        let run = db.insert_schedule_run(NewScheduleRun::pending(
             id,
             swage_storage::ScheduleRunTrigger::Tick,
             Some(due_at),
-        )))
+        ));
+        if !run.state.is_terminal()
+            && let Some(schedule) = db.schedules.get_mut(&id)
+        {
+            schedule.count_run();
+        }
+        Ok(run)
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
@@ -2595,6 +2606,15 @@ impl ScheduleStore for MockStorage {
     async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
         // This store does not support deleting agent definitions.
         Ok(false)
+    }
+
+    async fn person_time_zone(&self) -> Result<Option<String>, StorageError> {
+        Ok(self.db.lock().await.person_time_zone.clone())
+    }
+
+    async fn set_person_time_zone(&self, name: &str) -> Result<(), StorageError> {
+        self.db.lock().await.person_time_zone = Some(name.to_owned());
+        Ok(())
     }
 
     async fn schedule_trouble_told(

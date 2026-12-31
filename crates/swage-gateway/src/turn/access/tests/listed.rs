@@ -359,6 +359,7 @@ async fn a_topics_list_leaves_the_yeses_of_schedules_that_run_elsewhere() {
             status: swage_storage::ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Cron,
             expression: "0 9 * * *".into(),
+            terms: Default::default(),
             session_policy: swage_storage::SessionPolicy::Fresh {
                 topic_id: Some(topic_id),
                 agent_id: "gateway".into(),

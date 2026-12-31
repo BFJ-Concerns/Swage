@@ -402,6 +402,7 @@ async fn prompt_over(
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "every 5 minutes".into(),
+            terms: Default::default(),
             session_policy: SessionPolicy::Continuation {
                 session_id: session.id,
             },

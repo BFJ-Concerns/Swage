@@ -32,6 +32,7 @@
   import { messagePreview } from "../message-preview";
   import { allowedWords } from "../question-words";
   import { originLabel, workedRun } from "../session-origin-label";
+  import { browserTimeZone, timeZoneChoices, timeZoneWords } from "../person-time-zone";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
@@ -45,7 +46,6 @@
     intervalParts,
     intervalText,
     LOCAL_LOG,
-    localCronExample,
     momentWords,
     runDueWords,
     runOutcomeWords,
@@ -348,6 +348,9 @@
   let everyCount = $state(1);
   let everyUnit = $state<IntervalUnit>("hour");
   let cron = $state("0 0 9 * * *");
+  let timeZone = $state(browserTimeZone());
+  // Empty for a schedule that goes on until it is paused or deleted.
+  let times = $state<number | null>(null);
   let at = $state("");
   let policy = $state<SessionPolicy["policy"]>("fresh");
   let formTopicId = $state("");
@@ -513,8 +516,8 @@
   }
 
   function timingFields(): string {
-    if (kind === "interval") return intervalText(everyCount, everyUnit);
-    if (kind === "cron") return cron.trim();
+    if (kind === "interval") return JSON.stringify([intervalText(everyCount, everyUnit), times ?? null]);
+    if (kind === "cron") return JSON.stringify([cron.trim(), timeZone, times ?? null]);
     return at;
   }
 
@@ -547,15 +550,19 @@
     linkedChats = [];
     linksError = null;
     void loadLinkedChats(formGeneration);
+    timeZone = browserTimeZone();
+    times = null;
     if (schedule) {
       const spec = schedule.spec;
       kind = spec.kind;
+      if (spec.kind !== "one_shot") times = spec.times ?? null;
       if (spec.kind === "interval") {
         const parts = intervalParts(spec.every);
         everyCount = parts?.count ?? 1;
         everyUnit = parts?.unit ?? "hour";
       } else if (spec.kind === "cron") {
         cron = spec.cron;
+        timeZone = spec.time_zone ?? "UTC";
       } else {
         at = localInputValue(spec.at);
       }
@@ -583,19 +590,27 @@
     formError = null;
   }
 
+  function timesFromForm(): { times?: number } {
+    if (times === null || times === undefined) return {};
+    if (!Number.isInteger(times) || times < 1) {
+      throw new Error("Enter how many runs to stop after as a whole number of 1 or more, or leave it empty.");
+    }
+    return { times };
+  }
+
   function specFromForm(): ScheduleSpec {
     if (kind === "interval") {
       if (!Number.isInteger(everyCount) || everyCount < 1) {
         throw new Error("Enter a whole number of 1 or more.");
       }
-      return { kind: "interval", every: intervalText(everyCount, everyUnit) };
+      return { kind: "interval", every: intervalText(everyCount, everyUnit), ...timesFromForm() };
     }
     if (kind === "cron") {
       if (!cron.trim()) throw new Error("Enter a cron expression.");
-      return { kind: "cron", cron: cron.trim() };
+      return { kind: "cron", cron: cron.trim(), time_zone: timeZone, ...timesFromForm() };
     }
     if (!at) throw new Error("Choose a date and time.");
-    return { kind: "one_shot", at: new Date(at).toISOString() };
+    return { kind: "one_shot", at: new Date(at).toISOString(), time_zone: browserTimeZone() };
   }
 
   function sessionFromForm(): SessionPolicy {
@@ -768,7 +783,7 @@
   <header class="page-head">
     <div>
       <h1>Schedules</h1>
-      <p>Run times are shown in your local time. Cron expressions use UTC.</p>
+      <p>Run times are shown in your local time.</p>
     </div>
     {#if !formOpen}
       <button type="button" class="btn primary reactive" onclick={() => openForm(null)}>
@@ -831,14 +846,37 @@
           {:else if kind === "cron"}
             <input class="input mono" aria-label="Cron expression" bind:value={cron} spellcheck="false" />
             <p class="setting-note">
-              Enter a cron expression in UTC, starting with seconds, then minutes, hours, day of the month, month and day of the week.
-              <code>0 0 9 * * *</code> runs daily at 09:00 UTC. Its next run in your local time is {localCronExample()}.
-              <code>0 30 17 * * Mon-Fri</code> runs at 17:30 UTC on weekdays.
-              Your local time for these runs can change when the clocks change.
+              Enter a cron expression, starting with seconds, then minutes, hours, day of the month, month and day of the week.
+              <code>0 0 9 * * *</code> runs daily at 09:00.
+              <code>0 30 17 * * Mon-Fri</code> runs at 17:30 on weekdays.
+            </p>
+            <div class="every">
+              <label for="schedule-time-zone">Time zone</label>
+              <select id="schedule-time-zone" class="input" bind:value={timeZone}>
+                {#each timeZoneChoices(browserTimeZone(), timeZone) as zone (zone)}
+                  <option value={zone}>{timeZoneWords(zone)}</option>
+                {/each}
+              </select>
+            </div>
+            <p class="setting-note">
+              {timeZone === "UTC"
+                ? "UTC stays the same all year, so your local time for these runs can change when the clocks change."
+                : "The schedule keeps to this zone's clock when the clocks change."}
             </p>
           {:else}
             <input class="input moment" type="datetime-local" step="1" aria-label="Date and time" bind:value={at} />
             <p class="setting-note">Choose a date and time in your local time.</p>
+          {/if}
+          {#if kind !== "one_shot"}
+            <div class="every">
+              <label for="schedule-times">Stop after</label>
+              <input id="schedule-times" class="input count" type="number" min="1" step="1" bind:value={times} aria-describedby="schedule-times-note" />
+              <span>{times === 1 ? "run" : "runs"}</span>
+            </div>
+            <p class="setting-note" id="schedule-times-note">
+              Leave this empty to keep the schedule going. Runs you start with Run now don't count.
+              {#if editing && times}Changing when the schedule runs starts the count again.{/if}
+            </p>
           {/if}
         </div>
       </div>
@@ -1064,6 +1102,9 @@
 
           <dl class="schedule-facts">
             <div><dt>When</dt><dd>{whenWords(schedule.spec)}</dd></div>
+            {#if schedule.times_left}
+              <div><dt>Runs left</dt><dd>{schedule.times_left}</dd></div>
+            {/if}
             <div>
               <dt>Where</dt>
               <dd>
@@ -1180,14 +1221,14 @@
             <button type="button" class="btn small" onclick={() => runNow(schedule)} disabled={busy}>
               <Icon name="play" /><span>{oneOff ? "Run again" : "Run now"}</span>
             </button>
-            {#if !oneOff && schedule.status !== "completed"}
+            {#if !oneOff && (schedule.status !== "completed" || schedule.times_left === 0)}
               {#if schedule.status === "active"}
                 <button type="button" class="btn small" onclick={() => setPaused(schedule, true)} disabled={busy}>
                   <Icon name="pause" /><span>Pause</span>
                 </button>
               {:else}
                 <button type="button" class="btn small" onclick={() => setPaused(schedule, false)} disabled={busy}>
-                  <Icon name="play" /><span>Resume</span>
+                  <Icon name="play" /><span>{schedule.status === "completed" ? "Start again" : "Resume"}</span>
                 </button>
               {/if}
             {/if}

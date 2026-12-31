@@ -564,18 +564,22 @@ async fn each_schedule_kind_fires_on_tick_and_advances() {
             "one_shot",
             ScheduleSpec::OneShot {
                 at: (Utc::now() - Duration::seconds(5)).to_rfc3339(),
+                time_zone: None,
             },
         ),
         (
             "interval",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
         ),
         (
             "cron",
             ScheduleSpec::Cron {
                 cron: "0/5 * * * * * *".into(),
+                time_zone: None,
+                times: None,
             },
         ),
     ];
@@ -628,6 +632,157 @@ async fn each_schedule_kind_fires_on_tick_and_advances() {
             assert!(next > due_at, "{kind} next occurrence should move forward");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_keeps_to_the_clock_it_names_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir.path().join("zones.db"), MockProvider::new(vec![]));
+    let router = build_router(state.clone());
+    let session =
+        json!({ "policy": "continuation", "session_id": create_conversation(&router).await });
+    let create = async |spec: Value| {
+        request_json(
+            &router,
+            "POST",
+            "/api/schedules",
+            Some(json!({ "message": "report", "spec": spec, "session": session })),
+        )
+        .await
+    };
+    let moment =
+        |value: &Value| -> chrono::DateTime<Utc> { value.as_str().unwrap().parse().unwrap() };
+
+    // Tokyo keeps nine hours ahead of UTC all year.
+    let nine = json!({ "kind": "cron", "cron": "0 0 9 * * *", "time_zone": "Asia/Tokyo" });
+    let (status, created) = create(nine).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["spec"]["time_zone"], "Asia/Tokyo");
+    assert_eq!(
+        moment(&created["next_run_at"]).time(),
+        chrono::NaiveTime::MIN
+    );
+
+    // One that names no zone goes by UTC.
+    let (_, created) = create(json!({ "kind": "cron", "cron": "0 0 9 * * *" })).await;
+    assert_eq!(
+        moment(&created["next_run_at"]).time(),
+        chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap()
+    );
+    assert!(created["spec"].get("time_zone").is_none_or(Value::is_null));
+
+    // London is an hour ahead of UTC in July.
+    let (_, created) = create(
+        json!({ "kind": "one_shot", "at": "2099-07-01T09:00", "time_zone": "Europe/London" }),
+    )
+    .await;
+    assert_eq!(
+        moment(&created["next_run_at"]),
+        moment(&json!("2099-07-01T08:00:00Z"))
+    );
+    assert_eq!(
+        moment(&created["spec"]["at"]),
+        moment(&created["next_run_at"])
+    );
+
+    let before = Utc::now();
+    let (_, created) = create(json!({ "kind": "one_shot", "at": "in 20 minutes" })).await;
+    let wait = moment(&created["next_run_at"]) - before;
+    assert!(
+        wait >= Duration::minutes(20) && wait < Duration::minutes(21),
+        "{wait}"
+    );
+
+    let known = state.storage.list_schedules().await.unwrap().len();
+    for unreadable in [
+        json!({ "kind": "cron", "cron": "0 0 9 * * *", "time_zone": "Mars/Olympus" }),
+        // A time on a clock nobody named.
+        json!({ "kind": "one_shot", "at": "2099-07-01T09:00" }),
+        json!({ "kind": "one_shot", "at": "in a while" }),
+        json!({ "kind": "interval", "every": "every 1 hours", "times": 0 }),
+    ] {
+        let (status, body) = create(unreadable.clone()).await;
+        assert!(status.is_client_error(), "{unreadable}: {body}");
+    }
+    assert_eq!(state.storage.list_schedules().await.unwrap().len(), known);
+
+    for (zone, accepted) in [("Europe/London", true), ("Mars/Olympus", false)] {
+        let (status, body) = request_json(
+            &router,
+            "PUT",
+            "/api/time-zone",
+            Some(json!({ "time_zone": zone })),
+        )
+        .await;
+        assert_eq!(status.is_success(), accepted, "{zone}: {body}");
+        assert_eq!(
+            state.storage.person_time_zone().await.unwrap().as_deref(),
+            Some("Europe/London")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_for_two_runs_makes_two_and_can_be_set_going_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        &dir.path().join("counted.db"),
+        MockProvider::new(vec![
+            text_round("asked for"),
+            text_round("first"),
+            text_round("second"),
+        ]),
+    );
+    let router = build_router(state.clone());
+    let created = schedule::create_schedule(
+        &state,
+        create_request(
+            "check the oven",
+            ScheduleSpec::Interval {
+                every: "every 5 seconds".into(),
+                times: Some(2),
+            },
+            continuation(create_conversation(&router).await),
+        ),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.times_left, Some(2));
+
+    // One the person starts is beside those the schedule was given.
+    schedule::trigger_schedule(&state, created.id)
+        .await
+        .unwrap();
+
+    let mut due = created.next_run_at.unwrap();
+    for left in [1, 0] {
+        assert_eq!(tick_to_completion(&state, due).await, 1);
+        let schedule = state
+            .storage
+            .get_schedule(created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(schedule.terms.times_left, Some(left));
+        due = schedule.next_run_at.unwrap_or(due + Duration::seconds(5));
+    }
+    let runs = state.storage.list_schedule_runs(created.id).await.unwrap();
+    assert_eq!(runs.len(), 3);
+    assert!(
+        runs.iter()
+            .all(|run| run.state == ScheduleRunState::Completed)
+    );
+    assert_eq!(tick_to_completion(&state, due).await, 0);
+
+    let finished = &schedule::list_schedules(&state).await.unwrap().schedules[0];
+    assert_eq!(finished.status, ScheduleStatus::Completed);
+    assert_eq!(finished.next_run_at, None);
+
+    let again = schedule::resume_schedule(&state, created.id).await.unwrap();
+    assert_eq!(again.status, ScheduleStatus::Active);
+    assert_eq!(again.times_left, Some(2));
+    assert!(again.next_run_at.is_some());
 }
 
 /// Provider that stalls any turn whose input contains a marker until the
@@ -743,6 +898,7 @@ async fn two_due_schedules_do_not_head_of_line_block() {
             "STALL until released",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             continuation(slow_session),
         ),
@@ -756,6 +912,7 @@ async fn two_due_schedules_do_not_head_of_line_block() {
             "run promptly",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             continuation(fast_session),
         ),
@@ -863,6 +1020,7 @@ async fn a_panicking_spawned_run_is_caught_and_the_tick_survives() {
                 "this run panics in the gate",
                 ScheduleSpec::OneShot {
                     at: due_at.to_rfc3339(),
+                    time_zone: None,
                 },
                 continuation(panic_session),
             )
@@ -877,6 +1035,7 @@ async fn a_panicking_spawned_run_is_caught_and_the_tick_survives() {
             "this run just works",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             continuation(survivor_session),
         ),
@@ -930,6 +1089,7 @@ async fn tick_continues_after_a_due_schedule_run_fails() {
             "this run will fail",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             continuation(first_session),
         ),
@@ -943,6 +1103,7 @@ async fn tick_continues_after_a_due_schedule_run_fails() {
             "this run must still happen",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             continuation(second_session),
         ),
@@ -1043,6 +1204,7 @@ model_id = "schedule-mock"
             "Check the queue.",
             ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
@@ -1093,6 +1255,7 @@ async fn fresh_policy_creates_a_session_per_run_and_seeds_previous_outcome() {
             "Check the queue.",
             ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             SessionPolicy::Fresh {
                 topic_id: Some(target_topic.id),
@@ -1185,6 +1348,7 @@ async fn memory_curation_is_unavailable_to_new_and_stored_schedules() {
             "Check",
             ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             policy,
         );
@@ -1203,6 +1367,7 @@ async fn memory_curation_is_unavailable_to_new_and_stored_schedules() {
             status: ScheduleStatus::Active,
             kind: swage_storage::ScheduleKind::Interval,
             expression: "every 1 hour".into(),
+            terms: Default::default(),
             session_policy: continuation(session.id),
             creator: ScheduleCreator::User,
             delivery_routing: serde_json::to_value(DeliveryRoutingRequest::local_only()).unwrap(),
@@ -1236,6 +1401,7 @@ async fn continuation_policy_reuses_the_named_session() {
             "Anything need attention?",
             ScheduleSpec::Interval {
                 every: "every 15 minutes".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -1305,6 +1471,7 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
             message: "Summarise overnight alerts.".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 30 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
@@ -1404,6 +1571,7 @@ async fn gate_run_verdict_proceeds_to_execution() {
             message: "Summarise overnight alerts.".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 30 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
@@ -1453,6 +1621,7 @@ async fn gate_failure_fails_the_run_instead_of_waking_the_main_model() {
             message: "Summarise overnight alerts.".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 30 minutes".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
@@ -1507,6 +1676,7 @@ async fn gate_model_must_exist_in_the_catalogue() {
             message: "gated".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 1 hours".into(),
+                times: None,
             },
             session: SessionPolicy::Fresh {
                 topic_id: Some(topic.id),
@@ -1546,6 +1716,7 @@ async fn due_run_meeting_an_executing_predecessor_is_skipped_and_recorded() {
             "long task",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -1642,6 +1813,7 @@ async fn stopped_queued_schedule_waits_for_restoration_before_accounting() {
             "check in",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -1799,6 +1971,7 @@ async fn busy_continuation_queues_then_settles_the_run_and_enforces_the_cap() {
             "check in",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -1962,6 +2135,7 @@ async fn completed_runs_deliver_to_local_and_channel_targets() {
             message: "deliver me".into(),
             spec: ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             session: continuation(session_id),
             routing: Some(DeliveryRoutingRequest {
@@ -2048,6 +2222,7 @@ async fn completed_runs_deliver_to_a_surface_through_the_surface_substrate() {
                 "write the scheduled output",
                 ScheduleSpec::Interval {
                     every: "every 5 seconds".into(),
+                    times: None,
                 },
                 continuation(session_id),
             )
@@ -2121,6 +2296,7 @@ async fn surface_delivery_rejects_a_surface_of_another_session_and_any_fresh_pol
         message: "write elsewhere".into(),
         spec: ScheduleSpec::Interval {
             every: "every 5 seconds".into(),
+            times: None,
         },
         session,
         routing: routing(),
@@ -2174,6 +2350,7 @@ async fn empty_successful_run_records_a_distinct_state() {
             "produce no visible text",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -2430,6 +2607,7 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
                 "interrupted work",
                 ScheduleSpec::Interval {
                     every: "every 5 seconds".into(),
+                    times: None,
                 },
                 continuation(session_id),
             ),
@@ -2558,6 +2736,7 @@ fn one_shot_request(session_id: Uuid, at: chrono::DateTime<Utc>) -> CreateSchedu
         "one and done",
         ScheduleSpec::OneShot {
             at: at.to_rfc3339(),
+            time_zone: None,
         },
         continuation(session_id),
     )
@@ -2737,6 +2916,7 @@ async fn updating_one_shot_moment_to_future_rearms_and_fires_once_more() {
         UpdateScheduleRequest {
             spec: Some(ScheduleSpec::OneShot {
                 at: rearm_at.to_rfc3339(),
+                time_zone: None,
             }),
             ..Default::default()
         },
@@ -2928,6 +3108,7 @@ async fn a_run_that_fails_before_its_turn_starts_ends_that_turn() {
     let session_id = create_conversation(&router).await;
     let hourly = || ScheduleSpec::Interval {
         every: "every 1 hour".into(),
+        times: None,
     };
     let gated = schedule::create_schedule(
         &state,
@@ -3034,6 +3215,7 @@ async fn a_run_outlives_the_request_that_fired_it() {
             "long work",
             ScheduleSpec::Interval {
                 every: "every 1 hour".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -3104,6 +3286,7 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
                 "undeliverable",
                 ScheduleSpec::Interval {
                     every: "every 5 seconds".into(),
+                    times: None,
                 },
                 continuation(session_id),
             )
@@ -3157,6 +3340,7 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
                 "webhook output",
                 ScheduleSpec::Interval {
                     every: "every 5 seconds".into(),
+                    times: None,
                 },
                 continuation(session_id),
             )
@@ -3247,6 +3431,7 @@ async fn an_agent_self_wake_queues_once_without_rearming_the_schedule() {
             "resume after the active turn",
             ScheduleSpec::OneShot {
                 at: (Utc::now() - Duration::seconds(1)).to_rfc3339(),
+                time_zone: None,
             },
             continuation(session_id),
         ),
@@ -3375,6 +3560,7 @@ async fn concurrent_manual_triggers_run_one_and_skip_the_overlap_cleanly() {
             "racing",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -3437,6 +3623,7 @@ async fn tick_racing_an_in_flight_manual_run_records_a_clean_overlap_skip() {
             "racing the tick",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         ),
@@ -3656,6 +3843,7 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
             "queued work",
             ScheduleSpec::Interval {
                 every: "every 5 seconds".into(),
+                times: None,
             },
             continuation(session_id),
         );
@@ -3860,6 +4048,7 @@ async fn default_scheduled_session_discovers_topic_workflows() {
             "Check workflows",
             ScheduleSpec::OneShot {
                 at: due_at.to_rfc3339(),
+                time_zone: None,
             },
             SessionPolicy::Fresh {
                 topic_id: Some(topic_id.parse().unwrap()),

@@ -706,6 +706,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 5 seconds".into(),
+                terms: Default::default(),
                 session_policy: SessionPolicy::Continuation {
                     session_id: session.id,
                 },

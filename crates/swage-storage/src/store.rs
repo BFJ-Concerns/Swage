@@ -2885,6 +2885,12 @@ pub trait ScheduleStore: Send + Sync {
     /// namesake cannot stand in for it.
     async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
 
+    /// The time zone the person was last seen in, by its IANA name. None
+    /// before they have opened Swage in a browser.
+    async fn person_time_zone(&self) -> Result<Option<String>, StorageError>;
+
+    async fn set_person_time_zone(&self, name: &str) -> Result<(), StorageError>;
+
     /// Whether this problem has already been reported since it began.
     async fn schedule_trouble_told(
         &self,
@@ -5806,6 +5812,12 @@ mod tests {
             unimplemented!()
         }
         async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn person_time_zone(&self) -> Result<Option<String>, StorageError> {
+            unimplemented!()
+        }
+        async fn set_person_time_zone(&self, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn schedule_trouble_told(

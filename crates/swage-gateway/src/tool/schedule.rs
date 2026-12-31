@@ -14,7 +14,7 @@
 //! person's.
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{Duration, Timelike, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -27,6 +27,7 @@ use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::ToolContext;
 
 use crate::config_change::AgentCaller;
+use crate::schedule::{Zone, one_off_moment};
 use crate::state::AppState;
 use crate::tool::Tool;
 use crate::turn::Limits;
@@ -361,51 +362,58 @@ pub(crate) fn append_external_delivery_routing(text: &mut String, heading: &str,
     }
 }
 
-pub(crate) fn describe_timing(kind: swage_storage::ScheduleKind, expression: &str) -> String {
-    match kind {
-        swage_storage::ScheduleKind::OneShot => format!("once at {expression}"),
-        swage_storage::ScheduleKind::Interval => {
-            if expression.to_ascii_lowercase().starts_with("every ") {
-                expression.to_owned()
-            } else {
-                format!("every {expression}")
-            }
-        }
-        swage_storage::ScheduleKind::Cron => format!("on cron {expression}"),
-    }
-}
-
+/// A schedule's timing as a person reads it, with the clock it goes by.
 pub(crate) fn describe_spec(spec: &wire::ScheduleSpec) -> String {
+    let and_no_more = |times: &Option<u32>| match times {
+        None => String::new(),
+        Some(1) => ", once and then no more".into(),
+        Some(times) => format!(", {times} times and then no more"),
+    };
     match spec {
-        wire::ScheduleSpec::OneShot { at } => {
-            describe_timing(swage_storage::ScheduleKind::OneShot, at)
+        wire::ScheduleSpec::OneShot { at, time_zone } => {
+            if at.trim().starts_with("in ") {
+                return format!("once, {}", at.trim());
+            }
+            let on_its_clock = time_zone.as_deref().and_then(|name| {
+                let zone = Zone::named(name).ok()?;
+                let moment = one_off_moment(at, Some(&zone), Utc::now()).ok()?;
+                let shown = zone.clock_at(moment);
+                let form = if shown.second() == 0 {
+                    "%Y-%m-%d at %H:%M"
+                } else {
+                    "%Y-%m-%d at %H:%M:%S"
+                };
+                Some(format!(
+                    "once on {}, {} time",
+                    shown.format(form),
+                    zone.name()
+                ))
+            });
+            on_its_clock.unwrap_or_else(|| format!("once at {at}"))
         }
-        wire::ScheduleSpec::Interval { every } => {
-            describe_timing(swage_storage::ScheduleKind::Interval, every)
+        wire::ScheduleSpec::Interval { every, times } => {
+            let again = if every.to_ascii_lowercase().starts_with("every ") {
+                every.to_owned()
+            } else {
+                format!("every {every}")
+            };
+            again + &and_no_more(times)
         }
-        wire::ScheduleSpec::Cron { cron } => {
-            describe_timing(swage_storage::ScheduleKind::Cron, cron)
-        }
+        wire::ScheduleSpec::Cron {
+            cron,
+            time_zone,
+            times,
+        } => format!(
+            "on cron {cron}, read in {}{}",
+            time_zone.as_deref().unwrap_or("UTC"),
+            and_no_more(times)
+        ),
     }
 }
 
-fn spec_matches_stored(
-    spec: &wire::ScheduleSpec,
-    kind: swage_storage::ScheduleKind,
-    expression: &str,
-) -> bool {
-    match (spec, kind) {
-        (wire::ScheduleSpec::OneShot { at }, swage_storage::ScheduleKind::OneShot) => {
-            at == expression
-        }
-        (wire::ScheduleSpec::Interval { every }, swage_storage::ScheduleKind::Interval) => {
-            describe_timing(kind, every) == describe_timing(kind, expression)
-        }
-        (wire::ScheduleSpec::Cron { cron }, swage_storage::ScheduleKind::Cron) => {
-            cron == expression
-        }
-        _ => false,
-    }
+/// Whether two timings read the same to the person.
+fn same_timing(a: &wire::ScheduleSpec, b: &wire::ScheduleSpec) -> bool {
+    describe_spec(a) == describe_spec(b)
 }
 
 /// Append the resulting timing for a `schedule` create or update call,
@@ -414,22 +422,16 @@ pub(crate) fn append_call_timing(
     text: &mut String,
     arguments: &Value,
     existing: Option<&swage_storage::Schedule>,
+    person_zone: Option<&str>,
 ) {
-    if arguments.get("timing").is_some()
-        && let Ok(spec) = build_spec(arguments)
-    {
-        let heading = match existing {
-            Some(schedule) if !spec_matches_stored(&spec, schedule.kind, &schedule.expression) => {
-                "New timing"
-            }
-            _ => "Timing",
-        };
+    let stored = existing.map(crate::schedule::spec_of);
+    let given = call_spec(arguments, existing, person_zone).ok().flatten();
+    let heading = match (&given, &stored) {
+        (Some(given), Some(stored)) if !same_timing(given, stored) => "New timing",
+        _ => "Timing",
+    };
+    if let Some(spec) = given.or(stored) {
         text.push_str(&format!("\n\n{heading}: {}.", describe_spec(&spec)));
-    } else if let Some(schedule) = existing {
-        text.push_str(&format!(
-            "\n\nTiming: {}.",
-            describe_timing(schedule.kind, &schedule.expression)
-        ));
     }
 }
 
@@ -587,7 +589,7 @@ async fn resolve_existing_action_plan(
     );
     note.push_str(&format!(
         "\n\nTiming: {}.",
-        describe_timing(existing.kind, &existing.expression)
+        describe_spec(&crate::schedule::spec_of(&existing))
     ));
     append_session_policy(state, &mut note, &existing.session_policy).await;
     append_resolved_work(
@@ -824,7 +826,10 @@ async fn resolve_create_plan(
     calling_session_id: Uuid,
 ) -> Result<CreateSchedulePlan, ToolError> {
     let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
-    let spec = build_spec(params)?;
+    let spec = call_spec(params, None, person_zone(state).await?.as_deref())?
+        .ok_or_else(|| invalid(SCHEDULE_TOOL, "'timing' is required"))?;
+    crate::schedule::validate_timing(&spec)
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
     let raw_session = build_session(
         state.storage.as_ref(),
         state.topic_store.as_ref(),
@@ -903,11 +908,12 @@ async fn resolve_update_plan(
         .await
         .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
         .ok_or_else(|| invalid(SCHEDULE_TOOL, format!("no schedule with id {schedule_id}")))?;
-    let spec = if params.get("timing").is_some() {
-        Some(build_spec(params)?)
-    } else {
-        None
-    };
+    let person_zone = person_zone(state).await?;
+    let spec = call_spec(params, Some(&existing), person_zone.as_deref())?;
+    if let Some(spec) = &spec {
+        crate::schedule::validate_timing(spec)
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+    }
     let message = params
         .get("message")
         .and_then(Value::as_str)
@@ -982,20 +988,7 @@ async fn resolve_update_plan(
     } else {
         note.push_str(&format!("Instructions:\n\n{}", existing.message));
     }
-    match &spec {
-        Some(new_spec) if !spec_matches_stored(new_spec, existing.kind, &existing.expression) => {
-            note.push_str(&format!("\n\nNew timing: {}.", describe_spec(new_spec)));
-        }
-        Some(same_spec) => {
-            note.push_str(&format!("\n\nTiming: {}.", describe_spec(same_spec)));
-        }
-        None => {
-            note.push_str(&format!(
-                "\n\nTiming: {}.",
-                describe_timing(existing.kind, &existing.expression)
-            ));
-        }
-    }
+    append_call_timing(&mut note, params, Some(&existing), person_zone.as_deref());
     append_session_policy(state, &mut note, &existing.session_policy).await;
     append_resolved_work(
         &mut note,
@@ -1198,8 +1191,10 @@ impl Tool for ScheduleTool {
                 },
                 "cron": {
                     "type": "string",
-                    "description": "For `cron`: a cron expression, read in UTC."
+                    "description": "For `cron`: a cron expression, read in `time_zone`."
                 },
+                "time_zone": { "type": "string" },
+                "times": { "type": "integer", "minimum": 1 },
                 "session": {
                     "type": "string",
                     "enum": ["fresh", "continuation"],
@@ -1385,7 +1380,8 @@ impl Tool for ScheduleTool {
                     "properties": {
                         "action": { "const": "create" },
                         "topic_id": true, "agent_id": true, "continuation_session_id": true,
-                        "at": true, "cron": true, "every": true, "routing": true,
+                        "at": true, "cron": true, "every": true, "time_zone": true, "times": true,
+                        "routing": true,
                         "administrator_commands": true, "runs_need": true,
                         "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
                         "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
@@ -1396,7 +1392,8 @@ impl Tool for ScheduleTool {
                     "properties": {
                         "action": { "const": "update" },
                         "message": true, "timing": true, "gate_action": true, "remove_script": true,
-                        "at": true, "cron": true, "every": true, "routing": true,
+                        "at": true, "cron": true, "every": true, "time_zone": true, "times": true,
+                        "routing": true,
                         "administrator_commands": true, "runs_need": true,
                         "gate_model": true, "gate_criteria": true, "gate_observe_files": true,
                         "script": true, "script_needs": true, "script_then": true, "script_timeout_secs": true
@@ -2001,19 +1998,93 @@ async fn asked_about(
     Ok(result)
 }
 
+/// The zone the person was last seen in, for the times an agent gives
+/// without naming one.
+async fn person_zone(state: &AppState) -> Result<Option<String>, ToolError> {
+    state
+        .storage
+        .person_time_zone()
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))
+}
+
+/// The timing a `schedule` call gives, if it gives one, with the clock it is
+/// read on settled: the zone the call names, or else the one the schedule
+/// goes by already, or else the person's own.
+fn call_spec(
+    params: &Value,
+    existing: Option<&swage_storage::Schedule>,
+    person_zone: Option<&str>,
+) -> Result<Option<wire::ScheduleSpec>, ToolError> {
+    if params.get("timing").is_none() {
+        for part in ["time_zone", "times"] {
+            if params.get(part).is_some_and(|value| !value.is_null()) {
+                return Err(invalid(
+                    SCHEDULE_TOOL,
+                    format!("'{part}' is part of the timing: give 'timing' and its value with it"),
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    let mut spec = build_spec(params)?;
+    if let wire::ScheduleSpec::OneShot { time_zone, .. }
+    | wire::ScheduleSpec::Cron { time_zone, .. } = &mut spec
+        && time_zone.is_none()
+    {
+        *time_zone = match existing {
+            // One read in UTC stays so, whether or not it says it.
+            Some(schedule)
+                if schedule.kind == swage_storage::ScheduleKind::Cron
+                    || schedule.terms.time_zone.is_some() =>
+            {
+                schedule.terms.time_zone.clone()
+            }
+            _ => person_zone.map(str::to_owned),
+        };
+    }
+    Ok(Some(spec))
+}
+
 /// Assemble a schedule spec from the flat timing parameters, checking that the
 /// value matching the chosen `timing` is present.
 fn build_spec(params: &Value) -> Result<wire::ScheduleSpec, ToolError> {
     let timing = required_str(SCHEDULE_TOOL, params, "timing")?;
+    let time_zone = params
+        .get("time_zone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let times = match params.get("times") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|times| u32::try_from(times).ok())
+                .filter(|times| *times > 0)
+                .ok_or_else(|| {
+                    invalid(SCHEDULE_TOOL, "'times' must be a whole number, 1 or more")
+                })?,
+        ),
+    };
     match timing {
+        "once" if times.is_some_and(|times| times > 1) => Err(invalid(
+            SCHEDULE_TOOL,
+            "'once' runs a single time: use 'every' or 'cron' with 'times'",
+        )),
         "once" => Ok(wire::ScheduleSpec::OneShot {
             at: required_str(SCHEDULE_TOOL, params, "at")?.to_owned(),
+            time_zone,
         }),
         "every" => Ok(wire::ScheduleSpec::Interval {
             every: required_str(SCHEDULE_TOOL, params, "every")?.to_owned(),
+            times,
         }),
         "cron" => Ok(wire::ScheduleSpec::Cron {
             cron: required_str(SCHEDULE_TOOL, params, "cron")?.to_owned(),
+            time_zone,
+            times,
         }),
         other => Err(invalid(
             SCHEDULE_TOOL,
@@ -2358,6 +2429,7 @@ impl Tool for WakeMeLaterTool {
             message,
             spec: wire::ScheduleSpec::OneShot {
                 at: wake_at.to_rfc3339(),
+                time_zone: None,
             },
             session: wire::SessionPolicy::Continuation { session_id },
             routing: None,
@@ -2508,6 +2580,7 @@ mod tests {
                 status: ScheduleStatus::Active,
                 kind: ScheduleKind::Interval,
                 expression: "every 1 hour".into(),
+                terms: Default::default(),
                 session_policy: wire::SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -2596,6 +2669,7 @@ mod tests {
                 status: ScheduleStatus::Paused,
                 kind: ScheduleKind::Interval,
                 expression: "every 1 hour".into(),
+                terms: Default::default(),
                 session_policy: wire::SessionPolicy::Fresh {
                     topic_id: Some(topic.id),
                     agent_id: "gateway".into(),
@@ -2676,6 +2750,7 @@ mod tests {
                 status: ScheduleStatus::Paused,
                 kind: ScheduleKind::Interval,
                 expression: "every 1 hour".into(),
+                terms: Default::default(),
                 session_policy: wire::SessionPolicy::Continuation { session_id },
                 creator: ScheduleCreator::User,
                 delivery_routing: json!({}),
@@ -2787,6 +2862,7 @@ mod tests {
                 status: ScheduleStatus::Paused,
                 kind: ScheduleKind::Interval,
                 expression: "every 1 hour".into(),
+                terms: Default::default(),
                 session_policy: wire::SessionPolicy::Continuation { session_id },
                 creator: ScheduleCreator::User,
                 delivery_routing: json!({}),
@@ -2910,6 +2986,7 @@ mod tests {
                     status: ScheduleStatus::Paused,
                     kind: ScheduleKind::Interval,
                     expression: "every 1 hour".into(),
+                    terms: Default::default(),
                     session_policy: wire::SessionPolicy::Continuation { session_id },
                     creator: ScheduleCreator::User,
                     delivery_routing: json!({}),
