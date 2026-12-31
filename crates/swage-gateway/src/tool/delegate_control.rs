@@ -148,7 +148,19 @@ impl Tool for DelegateWaitTool {
     }
 
     fn description(&self) -> &str {
-        "Wait for detached helpers started by this conversation to finish and return their results."
+        "Wait for children you started with `delegate` that are still working in the \
+         background, and get their results. Each result reaches you by itself, during your \
+         work or by starting this conversation again after your reply, so call this only \
+         where you can do nothing more until an answer comes.\n\n\
+         It returns once the children chosen have finished, all of them or the first as \
+         `wait_for` says, or when `timeout_ms` runs out. Running out of time stops nothing: \
+         the children carry on, and their results still reach you by themselves.\n\n\
+         The answer gives `results`, each finished child's answer with the ids and name \
+         that say which child it is; `still_running`, the chosen children still at work; \
+         and `timed_out`. A result given here is not brought to you again. An id you gave \
+         that is in neither list is in `already_delivered` where the child's result had \
+         reached this conversation before the call, and otherwise in `not_found`: it \
+         matched no child at work and no result waiting."
     }
 
     fn fixed_effect(&self) -> CallEffect {
@@ -185,20 +197,20 @@ impl Tool for DelegateWaitTool {
                 "ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Helper identifiers (`delegate_message_id`, `child_session_id`, or `child` name) to wait for. Omit to target all helpers running for this conversation."
+                    "description": "The children to wait for, each by the `delegate_message_id` or `child_session_id` its `delegate` call returned, or by its `child` name. Leave it out to wait for every child at work for this conversation."
                 },
                 "wait_for": {
                     "type": "string",
                     "enum": ["all", "any"],
                     "default": "all",
-                    "description": "Whether to wait until all targeted helpers finish (`all`) or until the first finishes (`any`)."
+                    "description": "`all`, the default, returns once every chosen child has finished. `any` returns as soon as one has, for when the first answer lets you go on while the others work."
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": MIN_WAIT_TIMEOUT_MS,
                     "maximum": MAX_WAIT_TIMEOUT_MS,
                     "default": DEFAULT_WAIT_TIMEOUT_MS,
-                    "description": "Maximum milliseconds to wait before returning the current state."
+                    "description": "The longest to wait, in milliseconds: 120000 where left out, at least 1000 and at most 600000. When it runs out the call returns `timed_out: true` with what has finished and what is still running."
                 }
             }
         })
@@ -409,7 +421,15 @@ impl Tool for DelegateStopTool {
     }
 
     fn description(&self) -> &str {
-        "Stop one running detached helper started by this conversation."
+        "Stop one child you started with `delegate` that is still at work, when its work is \
+         no longer wanted. Only that child stops: your other children and your own work go \
+         on. Nothing more comes from a stopped child, and its ending does not start this \
+         conversation again.\n\n\
+         The answer is `stopped: true` with the child's `delegate_message_id`, \
+         `child_session_id`, `target_agent_id` and, where it has a name, `child_name`. A \
+         child that had already finished gives `stopped: false` and `already_finished: \
+         true`, with `helper` saying which child it was; its result reaches you as any \
+         other does."
     }
 
     fn fixed_effect(&self) -> CallEffect {
@@ -431,7 +451,7 @@ impl Tool for DelegateStopTool {
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "The helper's `delegate_message_id`, `child_session_id`, or `child` name."
+                    "description": "The child to stop, by the `delegate_message_id` or `child_session_id` its `delegate` call returned, or by its `child` name."
                 }
             }
         })

@@ -316,7 +316,7 @@ const TOOL_PREFERENCES: &[ToolPreference] = &[
     },
     ToolPreference {
         tool: "delegate",
-        sentence: "`delegate` hands one self-contained task to a child agent.",
+        sentence: "`delegate` hands a self-contained task to a child agent that works on it beside you.",
     },
     ToolPreference {
         tool: "python_execute",

@@ -39,20 +39,30 @@ impl Tool for DelegateTool {
     }
 
     fn description(&self) -> &str {
-        "Hand one self-contained task to another agent, which works on it in a \
-         session of its own and answers when it is done. The child starts from \
-         `task`. Of this conversation it sees only what the installation is set \
-         to pass it, which may be nothing and which no argument here changes, so \
-         `task` carries everything the child needs, the background as well as \
-         the job. \
+        "Hand a self-contained task to another agent, a child that works on it \
+         in a session of its own. The child starts from `task`. Of this \
+         conversation it sees only what the installation is set to pass it, \
+         which may be nothing and which no argument here changes, so `task` \
+         carries everything the child needs, the background as well as the \
+         job.\n\n\
+         The child works in the background unless you ask otherwise: the call \
+         returns at once and you carry on with your own work. You can start \
+         several, in one reply or one after another, and they work at the same \
+         time as each other and as you. Each child's result is brought to you \
+         when it is ready: before your next step if you are still working, or \
+         by starting this conversation again if you have finished your reply. \
+         So you never need to poll for a result, wait for it or end your reply \
+         to receive it. Where you can do nothing more until an answer comes, \
+         wait for it: with `delegate_wait` for children already at work, or \
+         with `completion_mode` on the call that starts the child. \
+         `delegate_stop` ends a child whose work is no longer wanted.\n\n\
          The child runs on the model this conversation is on, unless its \
          task definition or the agent it runs as names a model of its own. \
          `light_work` hands a simple task to the Light work model instead, \
-         where the person has chosen one. \
-         `completion_mode` decides whether this turn waits for the child's \
-         answer or carries on beside it. A job of many agent calls that has to \
-         survive an interruption belongs to `workflow_run`. Name a \
-         child to come back to it later with its context intact."
+         where the person has chosen one.\n\n\
+         A job of many agent calls that has to survive an interruption belongs \
+         to `workflow_run`. Name a child to come back to it later with its \
+         context intact."
     }
 
     fn parameters(&self) -> Value {
@@ -78,7 +88,7 @@ impl Tool for DelegateTool {
                 },
                 "child": {
                     "type": "string",
-                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it."
+                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it. A named child takes one task at a time: a call that names one still at work is refused with an error, so give it its next task once it has finished, and give work that should go on meanwhile to a child under another name or none."
                 },
                 "light_work": {
                     "type": "boolean",
@@ -89,7 +99,7 @@ impl Tool for DelegateTool {
                     "type": "string",
                     "enum": ["wait", "detach"],
                     "default": "detach",
-                    "description": "`detach`, the default, for work that can go on beside this turn: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result reaches this conversation when it is ready. `wait` when the next step needs the child's answer: this turn stops until the child finishes, and the call returns what it answered, with an `incomplete_reason` where the child was cut short."
+                    "description": "`detach`, the default, for work that can go on beside yours: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result is brought to this conversation when it is ready. `wait` when your next step cannot be taken without the child's answer: the call returns only once the child has finished, with what it answered, and with an `incomplete_reason` where the child was cut short."
                 },
                 "cwd": {
                     "type": "string",
