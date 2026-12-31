@@ -943,7 +943,11 @@ test("edits an earlier request and asks again on separate branches", async ({ pa
 
 test("follow-ups keep the same branch and its creation label across reload", async ({ page }) => {
   await send(page, "Choose a name for my cat");
-  await page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" }).click();
+  const branchHere = page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" });
+  await expect(branchHere).toBeEnabled();
+  const main = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+  const originalTurn = main.messages.find((message: { role: string }) => message.role === "assistant").turn_id;
+  await branchHere.click();
   const threads = page.getByRole("combobox", { name: "Active thread" });
   await expect(threads).not.toHaveValue("");
   const branch = await threads.inputValue();
@@ -963,6 +967,13 @@ test("follow-ups keep the same branch and its creation label across reload", asy
   await expect(page.getByLabel("Your message")).toHaveText([
     /Choose a name for my cat/, /Consider short names/, /Try a second choice/,
   ]);
+  const report = page.waitForResponse(response =>
+    new URL(response.url()).pathname === `/api/turns/${originalTurn}/context`);
+  await page.getByLabel("Assistant message").first().getByRole("button", { name: "Turn context" }).click();
+  expect((await report).ok()).toBe(true);
+  const inspector = page.getByRole("complementary", { name: "Turn context" });
+  await expect(inspector.getByRole("heading", { name: "Context for the original turn" })).toBeVisible();
+  await expect(inspector).toContainText("request total");
 });
 
 test("cancels an edited send while its branch is opening", async ({ page }) => {

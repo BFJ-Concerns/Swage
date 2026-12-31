@@ -9,6 +9,7 @@
 
   interface Props {
     turnId: string;
+    inherited?: boolean;
     label?: string;
     presentation?: "message" | "history";
     inspectorTarget?: HTMLElement;
@@ -16,6 +17,7 @@
 
   let {
     turnId,
+    inherited = false,
     label = "context",
     presentation = "message",
     inspectorTarget,
@@ -76,6 +78,7 @@
   {#if inspectedTurn?.triggerId === triggerId}
     <TurnContextInspector
       turnId={inspectedTurn.turnId}
+      {inherited}
       onClose={close}
     />
   {/if}

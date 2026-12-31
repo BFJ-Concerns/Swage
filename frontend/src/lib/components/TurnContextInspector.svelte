@@ -33,11 +33,12 @@
 
   interface Props {
     turnId: string;
+    inherited?: boolean;
     // Called when the user dismisses the inspector.
     onClose: () => void;
   }
 
-  let { turnId, onClose }: Props = $props();
+  let { turnId, inherited = false, onClose }: Props = $props();
 
   let panel: HTMLElement | undefined = $state();
 
@@ -310,7 +311,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside class="context-inspector" aria-label="Turn context" tabindex="-1" bind:this={panel} onkeydown={onKeydown}>
   <header>
-    <h2>Context for this turn</h2>
+    <h2>{inherited ? "Context for the original turn" : "Context for this turn"}</h2>
     <button type="button" class="icon-btn" onclick={onClose} aria-label="Close"><Icon name="close" /></button>
   </header>
 

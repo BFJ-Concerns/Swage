@@ -1036,15 +1036,16 @@
           {@const askFrom = store?.branchFrom && isReply && streamingStore && lastReplyOfTurn(message) ? turnInputs(message)[0]?.id : undefined}
           {@const request = askFrom ? turnRequest(message) : null}
           {@const showsModel = shouldShowModel(message.role) && !!message.model}
-          {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
+          {@const contextTurn = message.context_turn_id === undefined ? message.turn_id : message.context_turn_id}
+          {@const opensRecord = !!contextTurn && opensTurnRecord(message)}
           {#if message.content || showsModel || opensRecord || (store?.branchFrom && (id || request))}
             <div class="colophon message-actions">
               {#if message.content}<CopyMessage {actions} text={message.content} />{/if}
               {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
-              {#if message.turn_id && opensRecord}
-                <!-- Everything the model was given for this turn is one click away. -->
+              {#if contextTurn && opensRecord}
                 <TurnContextInspectorTrigger
-                  turnId={message.turn_id}
+                  turnId={contextTurn}
+                  inherited={contextTurn !== message.turn_id}
                   label="Turn context"
                   presentation="message"
                   {inspectorTarget}

@@ -641,6 +641,11 @@ impl ProviderFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The turn whose context to open. A branch points to the original
+    /// execution, or null if that execution has no report. The message's
+    /// own turn_id still identifies its place in this thread.
+    #[serde(default)]
+    pub context_turn_id: Option<Uuid>,
     /// The turn the person tried to steer. A different turn took a late correction from the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,

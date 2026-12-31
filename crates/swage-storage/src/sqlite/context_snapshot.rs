@@ -366,6 +366,30 @@ impl ContextSnapshotStore for SqliteStorage {
             .await
     }
 
+    async fn turns_with_snapshots(
+        &self,
+        turns: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        let ids = serde_json::to_string(turns).expect("turn ids serialise");
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT turn_id FROM context_snapshots
+                 WHERE turn_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            stmt.query_map([ids], |row| {
+                Uuid::parse_str(row.get_ref(0)?.as_str()?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
     async fn loaded_skills(
         &self,
         turns: &[Uuid],

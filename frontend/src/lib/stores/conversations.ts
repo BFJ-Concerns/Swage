@@ -608,6 +608,7 @@ export function createConversationStore(
       workflow_run_id?: MessageView["workflow_run_id"];
       content: string;
       submitted_content?: MessageView["submitted_content"];
+      context_turn_id?: MessageView["context_turn_id"];
       steer_turn_id?: MessageView["steer_turn_id"];
       steering_sent_to?: MessageView["steering_sent_to"];
       timestamp: string;
@@ -644,6 +645,7 @@ export function createConversationStore(
       role: message.role,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      context_turn_id: message.context_turn_id,
       ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
@@ -713,6 +715,7 @@ export function createConversationStore(
       workflow_run_id: message.workflow_run_id,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      context_turn_id: message.context_turn_id,
       ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
@@ -1023,6 +1026,7 @@ export function createConversationStore(
         position: message.position,
         content: message.content,
         submitted_content: message.submitted_content,
+        context_turn_id: message.context_turn_id,
         ...steeringOf(message),
         thread_id: message.thread_id,
         origin: message.origin,

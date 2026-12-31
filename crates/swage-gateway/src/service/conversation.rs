@@ -109,6 +109,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        context_turn_id: message.turn_id,
         steer_turn_id: None,
         workflow_run_id: message.workflow_run_id,
         id: message.id,
@@ -420,6 +421,7 @@ struct TurnFailure {
 /// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
 struct TurnAccounts {
+    inherited_context: HashMap<Uuid, Option<Uuid>>,
     steering_targets: HashMap<Uuid, Uuid>,
     state: HashMap<Uuid, TurnState>,
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
@@ -492,6 +494,20 @@ impl TurnAccounts {
         let turns: Vec<_> = turns.into_iter().collect();
         let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
         let mut loaded = storage.loaded_skills(&ids).await?;
+        let sources: Vec<_> = turns
+            .iter()
+            .filter_map(|turn| turn.branch_source_turn_id)
+            .collect();
+        if !sources.is_empty() {
+            let recorded = storage.turns_with_snapshots(&sources).await?;
+            for turn in &turns {
+                if let Some(source) = turn.branch_source_turn_id {
+                    accounts
+                        .inherited_context
+                        .insert(turn.id, recorded.contains(&source).then_some(source));
+                }
+            }
+        }
         for turn in turns {
             tokio::task::consume_budget().await;
             let turn_id = turn.id;
@@ -628,6 +644,9 @@ impl TurnAccounts {
             );
         }
         let mut view = message_view_of_parts(message, turn_state, parts)?;
+        if let Some(context) = turn_id.and_then(|id| self.inherited_context.get(&id)) {
+            view.context_turn_id = *context;
+        }
         view.steering_sent_to = self.steering_sent_to.get(&view.id).cloned();
         if let Some(failure) = turn_id
             .filter(|_| is_last)
@@ -2216,6 +2235,66 @@ mod branch_tests {
             .await
             .expect("message")
             .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_links_inherited_replies_to_recorded_context_only() {
+        use swage_storage::{ContextSnapshotStore, NewTurn, TurnStore};
+
+        let (service, storage, session) = service_with_conversation().await;
+        let mut thread = service
+            .get_conversation(session)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let mut sources = Vec::new();
+        for position in 0..2 {
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: thread,
+                    agent_id: "gateway".into(),
+                    state: TurnState::Completed,
+                    user_input: None,
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            let reply = storage
+                .create_message(NewMessage {
+                    turn_id: Some(turn.id),
+                    ..swage_storage::fixtures::new_message(
+                        thread,
+                        Role::Assistant,
+                        "Done",
+                        position,
+                    )
+                })
+                .await
+                .unwrap();
+            sources.push((turn.id, reply.id));
+        }
+        let original = sources[0].0;
+        storage
+            .store_snapshot(original, r#"{"total_tokens":42}"#)
+            .await
+            .unwrap();
+        let mut anchor = sources[1].1;
+        for _ in 0..2 {
+            thread = storage
+                .create_branch(thread, anchor, false)
+                .await
+                .unwrap()
+                .child_thread_id;
+            let detail = service.get_thread_detail(thread).await.unwrap();
+            let [recorded, missing] = detail.messages.as_slice() else {
+                panic!("both replies should be visible");
+            };
+            assert_ne!(recorded.turn_id, Some(original));
+            assert_eq!(recorded.context_turn_id, Some(original));
+            assert!(missing.turn_id.is_some());
+            assert_eq!(missing.context_turn_id, None);
+            anchor = missing.id;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

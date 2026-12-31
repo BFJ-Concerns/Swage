@@ -1860,6 +1860,20 @@ pub trait ContextSnapshotStore: Send + Sync {
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError>;
+    /// Which turns have a context report to open. A conversation view
+    /// needs only the ids, even when each report spans many requests.
+    async fn turns_with_snapshots(
+        &self,
+        turns: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        let mut recorded = std::collections::HashSet::new();
+        for &id in turns {
+            if self.get_snapshot(id).await?.is_some() {
+                recorded.insert(id);
+            }
+        }
+        Ok(recorded)
+    }
     /// Read just the skills carried by these turns, without returning the
     /// provider requests and responses in each snapshot.
     async fn loaded_skills(

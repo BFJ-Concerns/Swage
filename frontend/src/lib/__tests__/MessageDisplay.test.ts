@@ -665,6 +665,23 @@ describe("turn context inspector trigger", () => {
     expect(document.querySelectorAll("button.context-link")).toHaveLength(0);
   });
 
+  it("offers the original turn's context only for inherited replies with a report", async () => {
+    const store = makeConversationStore([
+      { ...makeAssistantMessage("First"), turn_id: "copy-1", context_turn_id: null },
+      { ...makeAssistantMessage("Second"), turn_id: "copy-2", context_turn_id: "original-2" },
+    ]);
+    vi.mocked(fetchTurnContext).mockResolvedValueOnce(null);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    flushSync();
+    const replies = document.querySelectorAll('article[aria-label="Assistant message"]');
+    expect(replies[0].querySelector("button.context-link")).toBeNull();
+    replies[1].querySelector<HTMLButtonElement>("button.context-link")!.click();
+    await vi.waitFor(() => expect(fetchTurnContext).toHaveBeenCalledWith("original-2"));
+  });
+
   it("switches the shared inspector when two completed turns are opened in sequence", async () => {
     vi.mocked(fetchTurnContext).mockImplementation(async (turnId) => ({ report: {
       assembly_name: "balanced",

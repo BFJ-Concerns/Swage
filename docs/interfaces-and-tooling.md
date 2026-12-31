@@ -687,6 +687,12 @@ conversation's main line is its root thread; its messages are what the
 conversation detail returns. A branch's messages are read separately through
 the thread endpoint.
 
+A branch keeps the tool results and summaries from before that point,
+including work done before the agent took a correction. On a reply the
+branch inherited, **Turn context** opens the original turn’s full report
+where one was recorded. That report can include work after the branch
+point. The branch continues with only the work up to that point.
+
 Branching and switching happen in the web UI's conversation channel: every
 recorded message has a branch action, a thread switcher shows when branches
 exist, and the composer sends on whichever thread is active. **Abandon
