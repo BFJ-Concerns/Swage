@@ -6766,6 +6766,9 @@ mod conversation_compaction {
     #[derive(Clone, Copy)]
     enum ReceiptList {
         Brief,
+        Numbered {
+            with_branch: bool,
+        },
         Copies {
             status_first: bool,
         },
@@ -6857,7 +6860,9 @@ mod conversation_compaction {
                 receipts.extend(source.matches(&receipt).map(str::to_owned));
             }
             let description = match self.list {
-                ReceiptList::Brief | ReceiptList::Copies { .. } => "Done:",
+                ReceiptList::Brief | ReceiptList::Numbered { .. } | ReceiptList::Copies { .. } => {
+                    "Done:"
+                }
                 ReceiptList::Inline(description) => description,
                 ReceiptList::Points { .. } | ReceiptList::Swapped { .. } => PAYMENTS,
                 ReceiptList::Varied if receipts.len() > 1 => {
@@ -6899,6 +6904,18 @@ mod conversation_compaction {
                         receipts[0]
                     )
                 }
+                ReceiptList::Numbered { with_branch } if !receipts.is_empty() => {
+                    let points = receipts.iter().map(|receipt| {
+                        let number = &receipt[8..10];
+                        let branch = if with_branch { format!(" from branch 7{number}") } else { String::new() };
+                        if receipts.len() == 1 {
+                            format!("Checked invoice {number}{branch} against register. Payment confirmed with receipt {receipt}.")
+                        } else {
+                            format!("{number}{branch} {receipt}")
+                        }
+                    }).collect::<Vec<_>>();
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
                 ReceiptList::Copies { status_first } if !receipts.is_empty() => {
                     let mut points = Vec::new();
                     for receipt in &receipts {
@@ -6928,7 +6945,8 @@ mod conversation_compaction {
                                 "The customer still needs a copy of the receipt."
                             };
                             points.push(if status_first {
-                                format!("{status} Payment was confirmed for {receipt} in the register.")
+                                let number = &receipt[8..10];
+                                format!("{status} Invoice {number}, confirmed in the register with receipt {receipt}.")
                             } else {
                                 format!("The assistant verified payment in the register for {receipt} {status}")
                             });
@@ -8399,6 +8417,18 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn invoice_numbers_and_receipts_stay_together_between_updates() {
+        check_invoice_list(ReceiptList::Numbered { with_branch: false }, 1).await;
+        run_invoices(
+            swage_agent::CompactionThreshold::MessageCount(5),
+            Some(NOTE_SPEAKERS[2]),
+            1,
+            ReceiptList::Numbered { with_branch: true },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn each_invoice_keeps_its_copy_status_between_updates() {
         check_invoice_list(
             ReceiptList::Copies {
@@ -8528,7 +8558,7 @@ mod conversation_compaction {
                 let (before, _) = line.split_once(&receipt).expect("receipt");
                 let label = before
                     .split(separator)
-                    .find(|word| !word.is_empty())
+                    .find(|word| word.chars().any(char::is_alphabetic))
                     .expect("an outcome reference for this receipt");
                 let mut mentions = words.split(|word| *word == label);
                 let definition = mentions.nth(1).expect("named description");
@@ -8731,10 +8761,29 @@ mod conversation_compaction {
             let mut remaining = text.as_str();
             for i in 1..=completed.min(INVOICE_RUN) {
                 let receipt = format!("invoice-{i:02}-paid");
-                remaining = remaining
+                let (since_previous, rest) = remaining
                     .split_once(&receipt)
-                    .expect("receipts in check order")
-                    .1;
+                    .expect("receipts in check order");
+                if let ReceiptList::Numbered { with_branch } = list
+                    && saved
+                        .iter()
+                        .any(|s| s.round <= completed + 1 && s.summary.contains(&receipt))
+                {
+                    let number = format!("{i:02}");
+                    let mut values = since_previous.split(|c: char| !c.is_alphanumeric());
+                    assert!(
+                        values.any(|word| word == number),
+                        "invoice number missing for {receipt} after {completed}: {since_previous}"
+                    );
+                    if with_branch {
+                        let branch = format!("7{number}");
+                        assert!(
+                            values.any(|word| word == branch),
+                            "branch missing for {receipt} after {completed}: {since_previous}"
+                        );
+                    }
+                }
+                remaining = rest;
                 assert_eq!(
                     text.matches(&receipt).count(),
                     1,

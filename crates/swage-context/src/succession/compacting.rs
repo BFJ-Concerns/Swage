@@ -157,6 +157,12 @@ pub enum Shown<'a> {
         last: usize,
         text: &'a str,
     },
+    /// A numbered entry using a description already shown in this run.
+    Reference {
+        first: usize,
+        last: usize,
+        text: &'a str,
+    },
     /// A summary of what the conversation holds no record of.
     Unstored {
         text: &'a str,
@@ -281,6 +287,17 @@ impl CompactionWording {
                 wording::SUMMARY_LABEL.replace("{number}", &format!("{first}–{last}")),
                 text,
             ),
+            // The definition has the full heading. Keep the source
+            // number on each later row without repeating the heading.
+            Shown::Reference { first, last, text } => {
+                return if self.form == Form::Single {
+                    text.to_owned()
+                } else if first == last {
+                    format!("#{first} {text}")
+                } else {
+                    format!("#{first}–{last} {text}")
+                };
+            }
             // An original message already names its speaker. Separate it
             // from the preceding summary without calling it a summary.
             Shown::Verbatim { text } => {
@@ -328,7 +345,12 @@ impl CompactionWording {
             _ => None,
         });
         let summaries = shown()
-            .filter(|text| matches!(text, Shown::Summary { .. } | Shown::Joined { .. }))
+            .filter(|text| {
+                matches!(
+                    text,
+                    Shown::Summary { .. } | Shown::Joined { .. } | Shown::Reference { .. }
+                )
+            })
             .count();
         let stands = match (account, summaries) {
             (None, 0) => wording::OPENING_UNSTORED_ALONE.to_owned(),

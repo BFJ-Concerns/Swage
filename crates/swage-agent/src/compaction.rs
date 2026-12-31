@@ -2,6 +2,7 @@
 //! saved stretches survive the turn, including a summary whose synthesis
 //! was interrupted.
 
+mod descriptions;
 mod size;
 mod writing;
 
@@ -112,85 +113,6 @@ impl Passing {
             Shown::Verbatim { text: &self.text }
         } else {
             Shown::Unstored { text: &self.text }
-        }
-    }
-}
-
-/// The exact text shared on either side of a varying value. Break at
-/// whitespace so punctuation, signs and identifiers travel with the value.
-fn common_frame<'a>(left: &'a str, right: &str) -> (&'a str, &'a str) {
-    let start = left
-        .split_inclusive(char::is_whitespace)
-        .zip(right.split_inclusive(char::is_whitespace))
-        .take_while(|(a, b)| a == b)
-        .map(|(word, _)| word.len())
-        .sum::<usize>();
-    let (prefix, rest) = left.split_at(start);
-    let same = rest
-        .bytes()
-        .rev()
-        .zip(right[start..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let tail = &rest[rest.ceil_char_boundary(rest.len() - same)..];
-    let suffix = tail.find(char::is_whitespace).map_or("", |at| &tail[at..]);
-    (prefix, suffix)
-}
-
-/// Reuse an exact description by giving it a name at its first
-/// occurrence. For example, S3(□) = "Paid □ in full" can stand beside
-/// S3(£50) and later S3(£20). A different outcome needs its own name
-/// or has to stay in the value. Each value stays in its original place.
-fn abbreviate_reports(
-    reports: &[(usize, &str)],
-    views: &mut HashMap<usize, String>,
-    codec: &dyn Tokeniser,
-) {
-    for (at, &(first, text)) in reports.iter().enumerate() {
-        if views.contains_key(&first) || text.contains('□') {
-            continue;
-        }
-        // Prefer the closest match so alternating outcomes get their
-        // own definitions instead of sharing just an introduction.
-        let Some((prefix, suffix)) = reports[at + 1..]
-            .iter()
-            .filter(|(number, other)| !views.contains_key(number) && *other != text)
-            .map(|(_, other)| common_frame(text, other))
-            .filter(|(a, b)| a.len() + b.len() < text.len())
-            .max_by_key(|(before, after)| before.len() + after.len())
-        else {
-            continue;
-        };
-        if prefix.is_empty() && suffix.is_empty() {
-            continue;
-        }
-        let definition = format!("S{first}(□) = {prefix}□{suffix}\n");
-        let mut group = Vec::new();
-        let mut original = 0;
-        let mut shortened = 0;
-        for &(number, report) in &reports[at..] {
-            if views.contains_key(&number) || report.contains('□') {
-                continue;
-            }
-            let Some(value) = report
-                .strip_prefix(prefix)
-                .and_then(|s| s.strip_suffix(suffix))
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let label = if number == first {
-                definition.as_str()
-            } else {
-                ""
-            };
-            let view = format!("{label}S{first}({value})");
-            original += codec.count_text(report);
-            shortened += codec.count_text(&view);
-            group.push((number, view));
-        }
-        if shortened < original {
-            views.extend(group);
         }
     }
 }
@@ -386,12 +308,19 @@ impl Conversation {
         ranges
     }
 
+    fn report(&self, number: usize) -> (usize, &str) {
+        self.joins.get(&number).map_or_else(
+            || (number, self.stretches[number - 1].summary.as_str()),
+            |(last, text)| (*last, text.as_str()),
+        )
+    }
+
     /// When notes separate many short reports, the same description
     /// can take more room than the results. Keep its first occurrence
     /// and show the distinct part of each later report in its own slot.
     /// Only compare reports following the same visible input. Never
     /// shorten the newest steps or use excerpts to write the account.
-    fn excerpts(&self, mut number: usize) -> HashMap<usize, String> {
+    fn excerpts(&self, mut number: usize) -> HashMap<usize, (usize, String)> {
         let mut excerpts = HashMap::new();
         let Some(codec) = &self.report_codec else {
             return excerpts;
@@ -400,17 +329,14 @@ impl Conversation {
         let mut reports = Vec::new();
         while number < end {
             if self.steps.get(&number) != self.steps.get(&(number - 1)) {
-                abbreviate_reports(&reports, &mut excerpts, codec);
+                descriptions::abbreviate(&reports, &mut excerpts, codec);
                 reports.clear();
             }
-            let (last, text) = self.joins.get(&number).map_or(
-                (number, self.stretches[number - 1].summary.as_str()),
-                |(n, text)| (*n, text.as_str()),
-            );
+            let (last, text) = self.report(number);
             reports.push((number, text));
             number = last + 1;
         }
-        abbreviate_reports(&reports, &mut excerpts, codec);
+        descriptions::abbreviate(&reports, &mut excerpts, codec);
         excerpts
     }
 
@@ -467,22 +393,32 @@ impl Conversation {
             while let Some(p) = passing.next_if(|p| p.after < number) {
                 show(p.on, p.shown());
             }
-            let shown = match (account, self.joins.get(&number)) {
-                (Some((through, text)), _) if through == number => Shown::Account { through, text },
-                (_, Some((last, text))) => {
-                    joined_through = *last;
+            let shown = if let Some((through, text)) = account.filter(|(n, _)| *n == number) {
+                Shown::Account { through, text }
+            } else {
+                let (last, original) = self.report(number);
+                joined_through = last;
+                let (definition, text) = excerpts
+                    .get(&number)
+                    .map_or((number, original), |(n, text)| (*n, text.as_str()));
+                if definition != number {
+                    Shown::Reference {
+                        first: number,
+                        last,
+                        text,
+                    }
+                } else if last > number {
                     Shown::Joined {
                         first: number,
-                        last: *last,
-                        text: excerpts.get(&number).unwrap_or(text),
+                        last,
+                        text,
+                    }
+                } else {
+                    Shown::Summary {
+                        number,
+                        text: local.filter(|_| number == 1).unwrap_or(text),
                     }
                 }
-                _ => Shown::Summary {
-                    number,
-                    text: local
-                        .filter(|_| number == 1)
-                        .unwrap_or_else(|| excerpts.get(&number).unwrap_or(&stretch.summary)),
-                },
             };
             show(self.steps.get(&number).copied(), shown);
         }
