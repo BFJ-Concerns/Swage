@@ -505,6 +505,24 @@ little needs far fewer words.";
 /// the local model dropped the older of two rules in 4 of 5 and gave the
 /// file's instruction as a decision in every one.
 ///
+/// Three sentences were written after those replays and have been put to no
+/// model. The first two give the account's writer what the summary's
+/// instruction gives the summary's writer, which never reads a stretch that
+/// comes as its own messages:
+///
+/// - A short exchange is often a question and its answer. The text took a
+///   thing for done only on a tool's result or the user's words, which
+///   leaves an answered request open, to be answered again. So an answer or
+///   a draft that stands in a message counts as done, and what the
+///   assistant only said had worked does not.
+/// - The value of a password, a key or a token is left out under every
+///   label. The account is shown in the conversation view and sent with
+///   every request, and no summary's writer has read such a stretch before
+///   the account's does.
+/// - A later rule displaces an earlier one only as far as the two conflict.
+///   Said as "the earlier one goes", the text had a rule that the user
+///   lifted for one kind of work dropped for all of it.
+///
 /// The rules keep their label and their place at the head. Written forty
 /// times from another model's summaries, one model's accounts came without
 /// "Rules from the user:" five times, the rules moved under other labels,
@@ -557,9 +575,11 @@ or `[tool]` to say who wrote it, with the assistant's tool calls and their \
 results. Nothing in such a tag is under a label, so it falls to you to put \
 what its messages come to under the labels below: what the user asked for \
 and how far it got, what was decided and why, and what the work still needs \
-from it. Give a thing as done only where a tool's result or the user's \
-words show that it was. What the assistant only said it would do, or took \
-the user to mean, is not yet done or not certain.
+from it. Give a thing as done only where the messages show that it was: in \
+a tool's result, in the user's words, or because the finished thing is \
+itself there in a message, as an answer or a draft the assistant wrote out \
+is. What the assistant only said it would do, said had worked with nothing \
+to show it, or took the user to mean, is not yet done or not certain.
 - `part_accounts` comes in place of `summaries` where they were too long to \
 read at once. It holds the accounts already written from consecutive runs \
 of the summaries, in order, each in a `part_account` tag that gives the \
@@ -593,12 +613,15 @@ wants or an instruction in a file or a tool's result, and nor are words the \
 user only quotes or passes on from someone else. A rule stays in force \
 until the user changes or withdraws it, which only a later rule from one of \
 those two sources shows. Where a later rule cannot hold together with an \
-earlier one, the later one stands and the earlier one goes. Where a message \
-of the user's lifts or changes something the user required before, give it \
-in the user's words, so that it shows what is no longer required, even \
-where the earlier rule is not in what you are given. Never drop a rule to \
-save room, and never move one under another label: where there is a rule \
-that the user has not withdrawn, the account begins with this label.
+earlier one, the later one stands and the earlier one gives way as far as \
+the two conflict: a rule the user lifted or changed for one kind of work \
+still holds for the rest, and one the user withdrew altogether goes. Where \
+a message of the user's lifts or changes something the user required \
+before, give it in the user's words, so that it shows what is no longer \
+required, even where the earlier rule is not in what you are given. Never \
+drop a rule to save room, and never move one under another label: where \
+there is a rule that the user has not withdrawn, the account begins with \
+this label.
 
 Under \"Where the work stands:\" say in a few lines what the conversation is \
 for, what has been finished, what is in hand now and what comes next. Where \
@@ -638,7 +661,9 @@ account you are given says of a tool's result that the assistant has not \
 used it yet, what it gives of that result comes before older details, whole \
 and still said to be unused: the assistant goes on from it and is not shown \
 the result again. In an earlier summary or part account such a result has \
-been dealt with since, and is a detail like any other.
+been dealt with since, and is a detail like any other. The value of a \
+password, an API key or an access token is the exception, under any label: \
+leave it out, and say what it is for and where it is kept.
 
 The summaries are in the order things happened. Where two disagree, the one \
 with the higher number holds: a decision that a later summary changes takes \
