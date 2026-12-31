@@ -433,10 +433,15 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
             .to_string()
             .contains(crate::stand_in::not_for_own_work().message())
     );
+    // A refused read leaves nothing waiting for the person to do.
+    let unread = d
+        .dispatch(WORKFLOW_INSPECT, read.clone(), &worker, "gateway")
+        .await
+        .unwrap_err();
     assert!(
-        d.dispatch(WORKFLOW_INSPECT, read.clone(), &worker, "gateway")
-            .await
-            .is_err()
+        !unread
+            .to_string()
+            .contains(crate::stand_in::not_for_own_work().message())
     );
     assert!(
         d.dispatch_approved(WORKFLOW_CONTROL, send.clone(), &worker, "gateway")

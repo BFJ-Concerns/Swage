@@ -375,6 +375,19 @@ pub const NOT_ON_A_BOARD: &str = "You are on no workflow run's board. A worker i
 /// script opened no board.
 pub const RUN_HAS_NO_BOARD: &str = "This run has no board: its script opened none.";
 
+/// The one board of the agent's own work that it reads in the person's place.
+const ONE_OWN_BOARD_IS_READ: &str = "Of the runs that are your own work, only one that this \
+     conversation started has its board read in the person's place.";
+
+/// Where the person finds a board that the agent is refused.
+const PERSON_READS_IT_ON_THE_PAGE: &str = "The person reads such a board on the run's page.";
+
+/// The refusal of a read made in the person's place on the board of a run
+/// that is the caller's own work. It says what the view's own text says.
+pub fn own_board_is_not_read_for_person() -> String {
+    format!("{ONE_OWN_BOARD_IS_READ} {PERSON_READS_IT_ON_THE_PAGE}")
+}
+
 /// The refusal of a `discussion_id` or a `post_id` that the board in
 /// question does not hold.
 pub const NOT_ON_THIS_BOARD: &str = "Nothing on this run's board has that id. A \
@@ -794,10 +807,10 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
         text.push_str(
             " Tell one run from another by `run_id`: runs of one workflow have boards with \
              the same addresses and often the same titles, and a `discussion_id` or a \
-             `post_id` is good only on the board it came from. Of the runs that are your own \
-             work, only one that this conversation started has its board read in the \
-             person's place. The others refuse such a read: a run started ",
+             `post_id` is good only on the board it came from. ",
         );
+        text.push_str(ONE_OWN_BOARD_IS_READ);
+        text.push_str(" The others refuse such a read: a run started ");
         text.push_str(STARTED_AROUND_THIS_CONVERSATION);
         // Only a worker that has a place on a board is told that it reads
         // one as itself.
@@ -806,7 +819,8 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
         } else {
             ", and a run you are working in."
         });
-        text.push_str(" The person reads such a board on the run's page.");
+        text.push(' ');
+        text.push_str(PERSON_READS_IT_ON_THE_PAGE);
     }
     text.push_str(
         "\n\nWith nothing more, `discussions` lists the board. `members` is everyone on it, \

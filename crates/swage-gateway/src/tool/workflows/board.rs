@@ -281,7 +281,14 @@ impl<'a> Call<'a> {
                 if record.dispatching_session_id != Some(session) {
                     crate::stand_in::refuse_own_run(state, &caller.into(), &record)
                         .await
-                        .map_err(error)?;
+                        .map_err(|e| match self.usage {
+                            // The shared refusal is of an act, and ends by
+                            // having the agent say that it waits.
+                            BoardUse::ReadForPerson if e.code() == ErrorCode::Conflict => {
+                                invalid(name, text::own_board_is_not_read_for_person())
+                            }
+                            _ => error(e),
+                        })?;
                 }
                 (run, BoardCaller::ForOperator(agent), text::RUN_HAS_NO_BOARD)
             }
