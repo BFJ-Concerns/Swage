@@ -73,6 +73,7 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 }
 
 struct BranchMessage {
+    id: Uuid,
     steered: bool,
     turn_id: Option<String>,
     role: String,
@@ -208,6 +209,7 @@ fn copy_tool_calls_for_branch(
     source_turn_id: &str,
     child_turn_id: &str,
     through: Option<&str>,
+    record_ids: &mut HashMap<Uuid, Uuid>,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "WITH calls_at_cut AS (
@@ -226,7 +228,7 @@ fn copy_tool_calls_for_branch(
                 CASE WHEN keeps_result THEN execution END,
                 CASE WHEN keeps_result THEN admitted_tool END,
                 CASE WHEN keeps_result THEN admitted_arguments END,
-                CASE WHEN keeps_result THEN settled_at END
+                CASE WHEN keeps_result THEN settled_at END, id
          FROM calls_at_cut
          ORDER BY provider_round ASC, position ASC",
     )?;
@@ -251,6 +253,7 @@ fn copy_tool_calls_for_branch(
             row.get::<_, Option<String>>(16)?,
             row.get::<_, Option<String>>(17)?,
             row.get::<_, Option<String>>(18)?,
+            parse_uuid(row.get_ref(19)?.as_str()?)?,
         ))
     })?;
     let calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -276,11 +279,13 @@ fn copy_tool_calls_for_branch(
         admitted_tool,
         admitted_arguments,
         settled_at,
+        source_record_id,
     ) in calls
     {
         // Keep the source's model-safe replay and point its envelope at the
         // branch's copy. Calls with only a raw result stay out of model history.
         let record_id = Uuid::new_v4();
+        record_ids.insert(source_record_id, record_id);
         let model_result = source_model_result.map(|stored| {
             crate::branch_copy::branch_model_replay(stored, child_turn_id, &call_id, record_id)
         });
@@ -618,7 +623,7 @@ impl ThreadStore for SqliteStorage {
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id), m.workflow_run_id,
-                        r.message_id IS NOT NULL
+                        r.message_id IS NOT NULL, m.id
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
                  LEFT JOIN steering_receipts r ON r.message_id = m.id
@@ -631,6 +636,7 @@ impl ThreadStore for SqliteStorage {
                 params![parent_thread_id.to_string(), last_position, source_turn_id.as_deref().filter(|_| !before)],
                 |row| {
                     Ok(BranchMessage {
+                        id: parse_uuid(row.get_ref(16)?.as_str()?)?,
                         steered: row.get(15)?,
                         turn_id: row.get(0)?,
                         role: row.get(1)?,
@@ -663,7 +669,8 @@ impl ThreadStore for SqliteStorage {
                 Some(turn_id) if reaches_settlement_at(&messages, turn_id, last_position)? => Some(turn_id),
                 _ => None,
             };
-            let mut turn_id_map: HashMap<String, String> = HashMap::new();
+            let mut turn_id_map = HashMap::new();
+            let mut record_ids = HashMap::new();
             let mut ending_notice_turn = None;
             for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
                 let Some(retained) = retained_messages.remove(original_turn_id) else {
@@ -691,7 +698,8 @@ impl ThreadStore for SqliteStorage {
                                           WHERE turn_id = turns.id AND recorded_at > ?3)
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
-                                step_failure_notices, branch_source_turn_id, provider_failure_json
+                                step_failure_notices, branch_source_turn_id, provider_failure_json,
+                                (SELECT min(written_at) FROM conversation_stretches WHERE turn_id = turns.id)
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, last_position, through_text, reaches_settlement],
                         |row| {
@@ -714,6 +722,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, String>(15)?,
                                 row.get::<_, Option<String>>(16)?,
                                 row.get::<_, Option<String>>(17)?,
+                                row.get::<_, Option<String>>(18)?,
                             ))
                         },
                     )
@@ -738,6 +747,7 @@ impl ThreadStore for SqliteStorage {
                     step_failure_notices,
                     branch_source_turn_id,
                     provider_failure,
+                    first_summary,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -751,6 +761,7 @@ impl ThreadStore for SqliteStorage {
                     // itself, but keeps the work its receipt places before it.
                     let has_activity = retained_reply.is_some()
                         || retained.iter().any(|m| m.steered)
+                        || first_summary.as_deref().map(parse_dt).transpose()?.is_some_and(|time| time <= through)
                         || (preceding_work.is_some() && source_turn_id.as_deref() == Some(original_turn_id));
                     if !recorded_state.is_terminal() && !has_activity {
                         continue;
@@ -835,14 +846,13 @@ impl ThreadStore for SqliteStorage {
                             provider_failure.filter(|_| keeps_turn_outcome),
                         ],
                     )?;
-                    // A retained turn keeps its compaction fact whether or
-                    // not its reply, or every input of a batched request,
-                    // survives the cut: the fact belongs to the turn record
-                    // copied here, and the history it compacted precedes
-                    // the turn's first input, so it is in the prefix.
+                    // Older reports only recorded a flag. Where we know
+                    // when each summary was written, the stretches that
+                    // survive the cut determine the branch's count.
                     tx.execute(
                         "UPDATE turns SET (history_compacted, loaded_skills, known_cost_microcents) =
-                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END,
+                            (SELECT history_compacted AND ?5,
+                                    CASE WHEN ?3 THEN loaded_skills END,
                                     CASE WHEN ?4 THEN known_cost_microcents END
                              FROM turns WHERE id = ?1)
                          WHERE id = ?2",
@@ -850,7 +860,8 @@ impl ThreadStore for SqliteStorage {
                             original_turn_id,
                             &child_turn_id,
                             keeps_activity,
-                            keeps_turn_outcome
+                            keeps_turn_outcome,
+                            first_summary.is_none()
                         ],
                     )?;
 
@@ -863,7 +874,7 @@ impl ThreadStore for SqliteStorage {
                     )?;
 
                     if keeps_activity {
-                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
+                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut, &mut record_ids)?;
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                     }
                     if keeps_turn_outcome {
@@ -886,7 +897,7 @@ impl ThreadStore for SqliteStorage {
                             &|text| self.mask(text),
                         )?;
                     }
-                    turn_id_map.insert(original_turn_id.to_owned(), child_turn_id);
+                    turn_id_map.insert(parse_uuid(original_turn_id)?, parse_uuid(&child_turn_id)?);
                 }
             }
 
@@ -895,6 +906,7 @@ impl ThreadStore for SqliteStorage {
                     continue;
                 }
                 let BranchMessage {
+                    id,
                     steered,
                     turn_id,
                     role,
@@ -913,10 +925,15 @@ impl ThreadStore for SqliteStorage {
                     workflow_run_id,
                 } = row;
                 let child_turn_id = turn_id
+                    .as_deref()
+                    .map(parse_uuid)
+                    .transpose()?
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
-                    .cloned();
-                let child_message_id = Uuid::new_v4().to_string();
+                    .map(Uuid::to_string);
+                let child_id = Uuid::new_v4();
+                record_ids.insert(id, child_id);
+                let child_message_id = child_id.to_string();
                 tx.execute(
                     "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id, workflow_run_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
@@ -951,6 +968,9 @@ impl ThreadStore for SqliteStorage {
                 }
             }
 
+            super::context_snapshot::stretches::copy_to_branch(
+                &tx, parent_thread_id, child_thread_id, through, &turn_id_map, &record_ids,
+            )?;
             tx.execute(
                 "INSERT INTO thread_branches (child_thread_id, parent_thread_id, branched_from_message_id, created_at)
                  VALUES (?1, ?2, ?3, ?4)",

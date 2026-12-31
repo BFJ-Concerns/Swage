@@ -357,6 +357,10 @@ pub struct ConversationDetail {
     /// or run on a branch.
     pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
+    /// Summaries written on the main thread, for the person reading it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub compactions: Vec<ConversationCompaction>,
     /// Messages accepted while a turn was running, waiting in arrival order
     /// to be the next turn's input. Empty when nothing waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -440,12 +444,33 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
+    /// Summaries written on this thread, for the person reading it in full.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub compactions: Vec<ConversationCompaction>,
     /// The session queue at the same instant as this thread's messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub queued: Vec<QueuedMessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<ConversationBranchResponse>,
+}
+
+/// What was written when the model needed room to carry on.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationCompaction {
+    /// Numbered from one within this thread.
+    pub sequence: usize,
+    /// The turn and upcoming request when the summary was written.
+    pub turn_id: Uuid,
+    pub round: usize,
+    pub reason: String,
+    /// Only the part newly summarised.
+    pub summary: String,
+    /// The joint account as it stood then, once there were several summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

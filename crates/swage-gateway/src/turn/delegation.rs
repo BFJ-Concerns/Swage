@@ -1106,7 +1106,7 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
         })?;
         match event {
             AgentEvent::CompactionApplied { record, .. } => {
-                super::projection::append_compaction_record(&mut report, &record);
+                super::projection::append_compaction_record(&self.state, &mut report, record).await;
             }
             event => {
                 super::apply_provider_snapshot_event(

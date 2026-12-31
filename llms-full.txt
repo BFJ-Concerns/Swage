@@ -2203,7 +2203,7 @@ The `[context]` section of the configuration cascade (Global → Topic → Agent
 | `alternatives` | array of strings | `[]` | Named assemblies registered as hidden alternatives; selection records the chosen name locally |
 | `timeout` | positive integer | `5` | Assembly timeout in seconds |
 | `budget` | integer or absent | absent | Context token budget; must be positive when set |
-| `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (100 messages) | Size past which a turn's context is compacted; `N` must be positive |
+| `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (automatic) | Size past which a turn's context is compacted; `N` must be positive |
 | `diagnose_failures` | boolean | true | Whether repeated failures trigger diagnosis and replacement of older messages |
 | `diagnosis_reader_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis synthesis during wall succession |
@@ -2550,40 +2550,38 @@ settles it for ordinary and delegated turns alike.
 
 ## Succession compaction
 
-When a turn's assembled message list exceeds the configured
-`compaction_threshold` (default: 100 messages), the turn runs on a successor:
-the older part of the conversation history is replaced by a summary, the newer
-part is kept verbatim, and every other context element — orientation, norms,
-prompts, briefings, skills — is rendered afresh from its sources, and is
-what the conversation [opens with](#what-a-conversation-opens-with) from then
-on.
+Before each request, including after tools run, Swage checks how much
+room the conversation, tools and other instructions need. It uses the
+model's context window, taking your override first, then the provider's
+listing, then 32,768 tokens if neither gives a size. It allows a fifth
+for the reply, or the reply limit if smaller. The automatic threshold is
+80% of the remaining space. Settings shows the calculation and lets you
+choose a message or token count instead. Swage stops if the request
+still exceeds a known window after compaction. If the window is unknown,
+Swage uses the estimate to decide when to compact and lets the provider
+decide whether the remaining request fits.
 
-Kept history opens on a message from the person
-(`ChatMessage::is_from_person`: a user-role message that is not a replayed
-tool result and not marked `delivered`) wherever the history holds one:
+When the request passes the threshold, Swage saves a summary of the
+work since the last cut. The first summary opens the conversation after
+the standing instructions. From the second cut onwards an account drawn
+from the individual summaries takes its place. The current request,
+corrections and the latest tool exchange stay together. Changes to the
+[opening](#what-a-conversation-opens-with) are restated on the current
+request when earlier messages go. An installed program that keeps its
+own conversation manages its own space.
 
-- Succession moves its split forward to the next such message, falling back
-  to the nearest earlier one (`retained_boundary`,
-  `swage-context/src/succession.rs`; with neither it fails `TooShort` and
-  there is no successor); a split recorded by an earlier pass that does not
-  open on one is refused. The
-  wall-diagnosis readers' slices are exempt.
-- Budget truncation (`swage-context/src/compaction.rs`) drops the oldest
-  rounds until the kept part opens on one, and the protected latest
-  exchange reaches back past its tool rounds to the message that began it.
-- The agent's summarising and truncating tiers
-  (`swage-agent/src/compaction.rs`) carry the message that began a tool
-  loop ahead of the kept rounds; the last-resort tier keeps the latest such
-  message alone. Each truncating tier tries its cut keeping the message a
-  summary left (`staying`) and, where that cut does not fit, the same cut
-  without it, and `truncate` keeps `staying` only where the cut also keeps
-  the turn's latest request; it never keeps fewer than the latest request,
-  so no cut leaves the system messages alone. Where no user-role message
-  `is_from_person` (every one is delivered material), the kept messages
-  open on a user-role message that carries no tool result
-  (`opens_conversation`): a cut already starting on one keeps it, and
-  later ones, as they are; otherwise `opening_person` reaches back to the
-  latest one before the cut.
+Expand a compaction in the conversation to read the summary and any
+account written then. The original messages stay available. A branch
+inherits only what was written by the point where it starts. If an
+account update fails, the last account and newer summaries stand in
+until the update succeeds, provided they fit. A refusal for length
+allows one shorter attempt. If there is nothing left to shorten or
+the second attempt is refused, the turn stops.
+
+A separate context `budget` can limit what the default assembly takes
+from history in the first place. It drops whole old rounds, keeping
+system messages and the latest exchange even if they alone exceed the
+budget. A script's assembly gets a warning in the report if over budget.
 
 ### Wall-triggered succession
 

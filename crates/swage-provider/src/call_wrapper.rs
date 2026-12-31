@@ -2142,7 +2142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_token_counts_identify_their_purpose_to_wrappers() {
+    async fn anthropic_counts_the_tools_it_sends_and_identifies_the_call_to_wrappers() {
         use crate::{LlmProvider, ProviderConfig, anthropic::AnthropicProvider};
 
         #[derive(Debug)]
@@ -2160,16 +2160,32 @@ mod tests {
         let config = ProviderConfig::new("fixture-key", "model", base_url)
             .with_call_wrapper(Some(wrapper.clone()));
         let provider = AnthropicProvider::from_config(config);
-        let count = provider
-            .count_tokens(&crate::test_support::empty_completion_request())
-            .await
-            .unwrap();
+        let mut request = crate::test_support::empty_completion_request();
+        request.tool_definitions = vec![
+            serde_json::json!({
+                "name": "lookup", "description": "Look up a value",
+                "parameters": {"type":"object", "properties":{"key":{"type":"string"}}}
+            }),
+            serde_json::json!({"name":"list", "input_schema":{"type":"object","properties":{}}}),
+        ];
+        let count = provider.count_tokens(&request).await.unwrap();
         assert_eq!(count, Some(42));
-        assert!(
-            received
-                .recv()
-                .unwrap()
-                .starts_with("POST /v1/messages/count_tokens ")
+        let sent = received.recv().unwrap();
+        assert!(sent.starts_with("POST /v1/messages/count_tokens "));
+        let body: serde_json::Value =
+            serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let tools = &body["tools"];
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        assert_eq!(tools[0]["name"], "lookup");
+        assert_eq!(tools[0]["description"], "Look up a value");
+        assert_eq!(
+            tools[0]["input_schema"]["properties"]["key"]["type"],
+            "string"
+        );
+        assert_eq!(tools[1]["name"], "list");
+        assert_eq!(
+            tools,
+            &provider.provider_request_snapshot(&request, true)["body"]["tools"]
         );
         assert_eq!(
             serde_json::to_value(&*wrapper.0.lock().unwrap()).unwrap(),
