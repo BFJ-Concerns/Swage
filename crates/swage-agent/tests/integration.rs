@@ -6788,7 +6788,10 @@ mod conversation_compaction {
                 });
             }
             let mut notes = vec!["Details: Checked".to_owned()];
-            if source.contains("A passing note.") || source.contains("elaborate replacement") {
+            if source.contains("A passing note.")
+                || source.contains("elaborate replacement")
+                || source.contains("Update #")
+            {
                 notes.push("An unnecessarily elaborate replacement for the note.".into());
             }
             if source.contains(RULE) {
@@ -6959,7 +6962,8 @@ mod conversation_compaction {
                 builder.model_call_steps(Arc::new(SuppliesNote {
                     speaker,
                     before_request: None,
-                    after_results: &[1],
+                    after_results: vec![1],
+                    numbered: false,
                     padding: if oversized {
                         1700
                     } else if long_note {
@@ -7989,7 +7993,8 @@ mod conversation_compaction {
         speaker: (TextRole, bool),
         padding: usize,
         before_request: Option<usize>,
-        after_results: &'static [usize],
+        after_results: Vec<usize>,
+        numbered: bool,
     }
 
     #[async_trait]
@@ -7998,7 +8003,11 @@ mod conversation_compaction {
             let mut request = swage_agent::model_request(&messages);
             let (role, delivered) = self.speaker;
             let note = |name| {
-                let mut text = format!("A {name} note.");
+                let mut text = if self.numbered {
+                    format!("Update #{round}.")
+                } else {
+                    format!("A {name} note.")
+                };
                 text.push_str(&" It says a little more.".repeat(self.padding));
                 swage_agent::StepMessage::Text {
                     role,
@@ -8078,6 +8087,22 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn work_after_a_correction_still_fits_after_many_cuts() {
+        use swage_agent::CompactionThreshold;
+        let five = CompactionThreshold::MessageCount(5);
+        run_invoices(five.clone(), None, 2).await;
+        run_invoices(five.clone(), Some(NOTE_SPEAKERS[2]), 1).await;
+        for speaker in NOTE_SPEAKERS {
+            for threshold in [five.clone(), CompactionThreshold::for_window(4096, None)] {
+                run_invoices(threshold, Some(speaker), 2).await;
+            }
+        }
+    }
+
+    async fn run_invoices(
+        threshold: swage_agent::CompactionThreshold,
+        notes: Option<(TextRole, bool)>,
+        interval: usize,
+    ) {
         // The earlier account cannot cross the correction. There is room
         // for the receipts, but not a separate summary for every invoice.
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -8105,9 +8130,9 @@ mod conversation_compaction {
         });
         let mut config = resolved_config("agent-a");
         config.context_window = Some(4096);
-        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(5);
+        config.compaction_threshold = threshold;
         let amendment = "Include June.";
-        let agent = AgentBuilder::new()
+        let builder = AgentBuilder::new()
             .config(config)
             .provider(provider.clone())
             .storage(storage.clone())
@@ -8118,9 +8143,20 @@ mod conversation_compaction {
             }))
             .tool_dispatcher(ToolDispatcher::allow_all([
                 Arc::new(InvoiceReader) as Arc<dyn Tool>
-            ]))
-            .build()
-            .unwrap();
+            ]));
+        let agent = if let Some(speaker) = notes {
+            builder.model_call_steps(Arc::new(SuppliesNote {
+                speaker,
+                padding: 0,
+                before_request: None,
+                after_results: (4..=INVOICE_RUN).step_by(interval).collect(),
+                numbered: true,
+            }))
+        } else {
+            builder
+        }
+        .build()
+        .expect("build the invoice agent");
         let task = "Check the invoices.";
         let mut request = test_request(topic.id, session.id, thread.id, task, None);
         request
@@ -8130,16 +8166,29 @@ mod conversation_compaction {
         let result = agent
             .process_turn_streaming(request, mpsc::unbounded_channel().0)
             .await
-            .unwrap();
-        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+            .expect("finish the invoices");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("stored stretches");
         assert!(saved.len() > 10);
+        for stretch in &saved {
+            assert!(!stretch.summary.contains("Update #"));
+            assert!(
+                !stretch
+                    .account
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Update #")
+            );
+        }
         let sent = provider.conversation.requests();
         assert_eq!(sent.len(), INVOICE_RUN + 1);
         let offered = sent[2]
             .messages
             .iter()
             .find(|m| m.text_content() == amendment)
-            .unwrap();
+            .expect("correction after invoice two");
         let mut history =
             replay_with_correction(&storage, result.turn_id, opening, offered, result.response)
                 .await;
@@ -8153,16 +8202,31 @@ mod conversation_compaction {
             .provider(provider.clone())
             .storage(storage.clone())
             .build()
-            .unwrap()
+            .expect("build the follow-up agent")
             .process_turn_streaming(next, mpsc::unbounded_channel().0)
             .await
-            .unwrap();
+            .expect("continue after restoring the invoices");
         let sent = provider.conversation.requests();
         assert_eq!(sent.len(), INVOICE_RUN + 2);
         for (completed, request) in sent.iter().enumerate().skip(2) {
             let text = swage_core::transcript_for_model_context(&request.messages);
-            let after_request = text.split_once(task).unwrap().1;
-            let (before, after) = after_request.split_once(amendment).unwrap();
+            if notes.is_some() && completed <= INVOICE_RUN {
+                for round in (4..=(completed + 1).min(INVOICE_RUN)).step_by(interval) {
+                    let note = format!("Update #{round}.");
+                    assert_eq!(text.matches(&note).count(), 1, "after {completed}: {note}");
+                    let (before, after) = text.split_once(&note).expect("note in the ongoing turn");
+                    assert!(before.contains(&format!("invoice-{:02}-paid", round - 1)));
+                    if round <= completed {
+                        assert!(after.contains(&format!("invoice-{round:02}-paid")));
+                    }
+                }
+            } else {
+                assert!(!text.contains("Update #"));
+            }
+            let after_request = text.split_once(task).expect("original task").1;
+            let (before, after) = after_request
+                .split_once(amendment)
+                .expect("correction after the task");
             for i in 1..=completed.min(INVOICE_RUN) {
                 let receipt = format!("invoice-{i:02}-paid");
                 assert_eq!(
@@ -8379,7 +8443,8 @@ mod conversation_compaction {
                             speaker,
                             padding: if short { 0 } else { 20 },
                             before_request,
-                            after_results,
+                            after_results: after_results.to_vec(),
+                            numbered: false,
                         }))
                     } else {
                         builder

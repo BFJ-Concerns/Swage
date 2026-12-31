@@ -90,19 +90,14 @@ impl<'a> Writer<'a> {
     }
 
     pub fn worth_joining(&self, stretches: &[ConversationStretch]) -> bool {
-        let size: usize = stretches
+        let texts = stretches
             .iter()
-            .map(|s| {
-                let note = self.wording.note(
-                    succession::compacting::Shown::Summary {
-                        number: s.sequence,
-                        text: &s.summary,
-                    },
-                    false,
-                );
-                self.codec.count_text(&note)
+            .map(|s| succession::compacting::Shown::Summary {
+                number: s.sequence,
+                text: &s.summary,
             })
-            .sum();
+            .collect::<Vec<_>>();
+        let size = self.codec.count_text(&self.wording.note(&texts, None));
         size >= text_allowance(self.window as u64) as usize
     }
 

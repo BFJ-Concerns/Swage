@@ -161,6 +161,10 @@ pub enum Shown<'a> {
     Unstored {
         text: &'a str,
     },
+    /// A temporary message retained with its original speaker.
+    Verbatim {
+        text: &'a str,
+    },
 }
 
 impl CompactionWording {
@@ -229,19 +233,24 @@ impl CompactionWording {
         self.opening_with_notes(shown, &[], readable)
     }
 
-    /// Show a text where it belongs in the ongoing request, with the
-    /// reminder about completed steps over the latest such summary.
-    pub fn note(&self, shown: Shown<'_>, latest: bool) -> String {
-        let steps = if self.form == Form::Apart && latest {
-            format!("{}\n\n", wording::STEPS_ALREADY_TAKEN)
-        } else {
-            String::new()
-        };
-        format!(
-            "{}{steps}{}]",
-            crate::opening::PLATFORM_NOTE,
-            self.render(shown)
-        )
+    /// All the texts after one message share a single attribution.
+    /// Keep the reminder over the latest steps, wherever they stand.
+    pub fn note(&self, texts: &[Shown<'_>], latest: Option<usize>) -> String {
+        let mut note = crate::opening::PLATFORM_NOTE.to_owned();
+        for (index, &text) in texts.iter().enumerate() {
+            if index > 0 {
+                note.push_str("\n\n");
+            }
+            if self.form == Form::Apart
+                && matches!(text, Shown::Summary { number, .. } if Some(number) == latest)
+            {
+                note.push_str(wording::STEPS_ALREADY_TAKEN);
+                note.push_str("\n\n");
+            }
+            note.push_str(&self.render(text));
+        }
+        note.push(']');
+        note
     }
 
     fn render(&self, shown: Shown<'_>) -> String {
@@ -258,6 +267,14 @@ impl CompactionWording {
                 wording::SUMMARY_LABEL.replace("{number}", &format!("{first}–{last}")),
                 text,
             ),
+            // An original message already names its speaker. Separate it
+            // from the preceding summary without calling it a summary.
+            Shown::Verbatim { text } => {
+                return match self.form {
+                    Form::Apart => format!("---\n\n{}", text.trim()),
+                    Form::Single => text.trim().to_owned(),
+                };
+            }
             Shown::Unstored { text } => (wording::UNSTORED_LABEL.to_owned(), text),
         };
         match self.form {
@@ -276,7 +293,9 @@ impl CompactionWording {
     ) -> String {
         let shown = || at_head.iter().chain(on_messages);
         let readable = readable
-            .filter(|_| shown().any(|text| !matches!(text, Shown::Unstored { .. })))
+            .filter(|_| {
+                shown().any(|text| !matches!(text, Shown::Unstored { .. } | Shown::Verbatim { .. }))
+            })
             .map(|id| id.to_string());
         if self.form == Form::Single {
             let mut opening = SUCCESSOR_FRAME.to_owned();
@@ -306,7 +325,7 @@ impl CompactionWording {
                 .replace("{covered}", &through.to_string()),
         };
         let stored = usize::from(account.is_some()) + summaries;
-        let stands = if stored > 0 && stored < at_head.len() + on_messages.len() {
+        let stands = if stored > 0 && shown().any(|text| matches!(text, Shown::Unstored { .. })) {
             format!("{stands} {}", wording::UNSTORED_BESIDE)
         } else {
             stands

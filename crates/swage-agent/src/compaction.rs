@@ -98,10 +98,21 @@ pub struct SummaryAnswer {
 /// itself. It holds for this turn alone and is never saved.
 struct Passing {
     text: String,
+    verbatim: bool,
     /// How many of the saved stretches it comes after.
     after: usize,
     /// The request or correction it followed, if any.
     on: Option<Uuid>,
+}
+
+impl Passing {
+    fn shown(&self) -> Shown<'_> {
+        if self.verbatim {
+            Shown::Verbatim { text: &self.text }
+        } else {
+            Shown::Unstored { text: &self.text }
+        }
+    }
 }
 
 /// The state belongs to a turn, including retries of its current request.
@@ -323,14 +334,10 @@ impl Conversation {
         let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
         let mut opening = Vec::new();
         let mut placed = Vec::new();
-        let mut notes = HashMap::<Uuid, Vec<String>>::new();
+        let mut notes = HashMap::<Uuid, Vec<Shown>>::new();
         let mut show = |on: Option<Uuid>, shown| {
             if let Some(id) = on.filter(|&id| messages.iter().any(|m| m.id() == id)) {
-                let latest = matches!(shown, Shown::Summary { number, .. } if Some(number) == self.latest_steps());
-                notes
-                    .entry(id)
-                    .or_default()
-                    .push(wording.note(shown, latest));
+                notes.entry(id).or_default().push(shown);
                 placed.push(shown);
             } else {
                 opening.push(shown);
@@ -344,7 +351,7 @@ impl Conversation {
                 continue;
             }
             while let Some(p) = passing.next_if(|p| p.after < number) {
-                show(p.on, Shown::Unstored { text: &p.text });
+                show(p.on, p.shown());
             }
             let shown = match (account, self.joins.get(&number)) {
                 (Some((through, text)), _) if through == number => Shown::Account { through, text },
@@ -364,29 +371,32 @@ impl Conversation {
             show(self.steps.get(&number).copied(), shown);
         }
         for p in passing {
-            show(p.on, Shown::Unstored { text: &p.text });
+            show(p.on, p.shown());
         }
         let opening = wording.opening_with_notes(&opening, &placed, self.readable_thread);
 
-        self.reminder = None;
-        self.followups.clear();
+        let latest = self.latest_steps();
+        let mut reminder = None;
+        let mut followups = HashSet::new();
         for at in (0..messages.len()).rev() {
             let id = messages[at].id();
             let Some(texts) = notes.remove(&id) else {
                 continue;
             };
-            let note = texts.join("\n\n");
+            let note = wording.note(&texts, latest);
             if Some(id) == self.current {
                 messages[at] = swage_context::opening::noted(messages[at].clone(), &note);
-                self.reminder = Some(note);
+                reminder = Some(note);
             } else {
                 // A correction or board delivery must still match its
                 // source exactly when the runtime records its offer.
                 let message = ChatMessage::new(Role::User, note).with_delivered(true);
-                self.followups.insert(message.id());
+                followups.insert(message.id());
                 messages.insert(at + 1, message);
             }
         }
+        self.reminder = reminder;
+        self.followups = followups;
         self.insert_opening(messages, opening);
     }
 
@@ -720,9 +730,10 @@ impl Conversation {
                 (
                     earlier,
                     agent.scan_output(&succession::transcript(&messages)),
+                    true,
                 )
             });
-            for (run, text) in originals.chain(summary.map(|text| (run, text))) {
+            for (run, text, verbatim) in originals.chain(summary.map(|text| (run, text, false))) {
                 if run.stored() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
@@ -742,6 +753,7 @@ impl Conversation {
                 } else {
                     self.passing.push(Passing {
                         text,
+                        verbatim,
                         after: self.stretches.len(),
                         on: run.on,
                     });
@@ -793,7 +805,14 @@ impl Conversation {
                 .joined(self.passing.iter().map(|p| p.text.as_str()))
                 .await
             {
-                Ok(text) => self.passing_account = Some(Passing { text, after, on }),
+                Ok(text) => {
+                    self.passing_account = Some(Passing {
+                        text,
+                        after,
+                        on,
+                        verbatim: false,
+                    })
+                }
                 Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
                 Err(error) => return Err(error),
             }
@@ -863,8 +882,12 @@ impl Conversation {
             match shorter {
                 Ok(text) => {
                     if self.stretches.is_empty() {
-                        self.passing_account =
-                            passing_place.map(|(after, on)| Passing { text, after, on });
+                        self.passing_account = passing_place.map(|(after, on)| Passing {
+                            text,
+                            after,
+                            on,
+                            verbatim: false,
+                        });
                         self.place_opening(&mut request.messages, None);
                     } else {
                         self.place_opening(&mut request.messages, Some(&text));
