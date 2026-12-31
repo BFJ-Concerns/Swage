@@ -381,11 +381,17 @@ impl<'a> Call<'a> {
                     .await
                     .map_err(error)?;
                 let post = &receipt.post;
-                let directory = access.directory_now(state).await;
+                // A retry can retrieve a receipt even after the run ended.
+                let (directory, ended) = if receipt.already_sent {
+                    let board = access.snapshot(state).await.map_err(error)?;
+                    (board.directory, board.ended)
+                } else {
+                    (access.directory_now(state).await, false)
+                };
                 let mut sent = json!({
                     "run_id": run_id, "post_id": post.id, "seq": post.seq,
                     "already_sent": receipt.already_sent,
-                    "recipients": reading::recipients(&directory, &receipt.deliveries),
+                    "recipients": reading::recipients(&directory, ended, &receipt.deliveries),
                     "addressed_turns": receipt.addressed_turns,
                 });
                 if let Some(discussion_id) = reading::discussion(post) {

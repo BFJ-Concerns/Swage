@@ -1045,6 +1045,20 @@ async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
     .await;
 }
 
+fn board_result(request: &CompletionRequest) -> Value {
+    let message = request.messages.last().unwrap();
+    let text = message
+        .tool_replay()
+        .into_iter()
+        .flatten()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| message.text_content());
+    swage_core::board_post::structured(&text).unwrap_or_else(|| panic!("{text}"))
+}
+
 /// A question to a worker that could not answer is still sent, and whoever
 /// asks learns that it could not, whether or not it has had a turn yet.
 #[tokio::test(flavor = "multi_thread")]
@@ -1072,6 +1086,10 @@ async fn whoever_asks_a_worker_that_cannot_post_is_told_so() {
                 ask("colleague", "printer"),
                 text_round("Asked"),
                 text_round("Read"),
+                text_round("Printed"),
+                call("check", "workflow_inspect", json!({"view":"messages"})),
+                ask("colleague", "printer"),
+                text_round("Checked"),
             ],
         )
         .await;
@@ -1088,6 +1106,10 @@ async fn whoever_asks_a_worker_that_cannot_post_is_told_so() {
             await send(writer, "Ask your colleagues", {maxAttempts: 1});
             await awaitEvent({kinds: ["stage.read"]});
             await send(checker, "Read your messages", {maxAttempts: 1});
+            await send(printer, "Print the page", {maxAttempts: 1});
+            await awaitEvent({kinds: ["stage.close"]});
+            await close(printer);
+            await send(writer, "Check your questions", {maxAttempts: 1});
             await awaitEvent({kinds: ["stage.finish"]});
         "#;
         let started = gateway
@@ -1104,20 +1126,31 @@ async fn whoever_asks_a_worker_that_cannot_post_is_told_so() {
         assert_eq!(told(&gateway.board(run).await), [false, true, false]);
         {
             let requests = gateway.requests.lock().unwrap();
-            let results = |index: usize| {
-                let messages = &requests[index].messages;
-                serde_json::to_string(messages.last().unwrap()).unwrap()
-            };
-            assert!(results(1).contains("cannot_answer"), "{}", results(1));
-            assert!(!results(2).contains("cannot_answer"), "{}", results(2));
+            assert_eq!(board_result(&requests[1])["recipients"][0]["cannot_answer"], true);
+            assert!(board_result(&requests[2])["recipients"][0].get("cannot_answer").is_none());
         }
-        let read = gateway.stage(run, "stage.read", "stage.finish").await;
+        let read = gateway.stage(run, "stage.read", "stage.close").await;
         assert_eq!(told(&read), [false, true, false]);
+        let closed = gateway.stage(run, "stage.close", "stage.finish").await;
+        assert!(!closed.ended);
+        assert!(closed.directory.members.iter().any(|m| m.address == "printer" && !m.available));
         let requests = gateway.requests.lock().unwrap();
         let input = serde_json::to_string(&requests[3].messages).unwrap();
         assert!(input.contains("Do two lines fit?"), "{input}");
         assert!(can_answer(&requests[0]));
         assert!(!can_answer(&requests[3]));
+        // A printer that could have answered has now left. A read and
+        // a retry of the original send should give the same warning.
+        let messages = board_result(&requests[6]);
+        let retry = board_result(&requests[7]);
+        assert_eq!(retry["already_sent"], true);
+        for receipt in [&messages["asked"][1], &messages["posts"][1], &retry] {
+            let printer = &receipt["recipients"][0];
+            assert_eq!(printer["address"], "printer", "{receipt}");
+            assert_eq!(printer["status"], "sent");
+            assert_eq!(printer["turn_state"], "completed");
+            assert_eq!(printer["cannot_answer"], true);
+        }
         gateway.server.abort();
     })
     .await;
@@ -1626,8 +1659,10 @@ async fn a_busy_reader_gets_the_question_but_a_reply_to_the_script_leaves_it_ope
             .await
             .answer(message("ask", "checker", QUESTION, true));
         let writer = desk.next("writer").await;
-        let receipt = serde_json::to_string(writer.request.messages.last().unwrap()).unwrap();
-        assert!(receipt.contains("cannot_answer"), "{receipt}");
+        assert_eq!(
+            board_result(&writer.request)["recipients"][0]["cannot_answer"],
+            true
+        );
         assert!(cannot_post(&gateway.board(run).await, "checker"));
         checking.answer(look_around("proofs"));
         let checking = desk.next("checker").await;

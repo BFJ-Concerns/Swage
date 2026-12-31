@@ -64,8 +64,7 @@ export function readBoard(board: WorkflowBoard) {
   const names = new Map(
     members.map((member) => [member.id, member.id === person ? "You" : member.address]),
   );
-  const cannotPost = new Set(members.flatMap((member) => (member.cannot_post ? [member.id] : [])));
-  const atWork = new Set(members.flatMap((member) => (member.at_work ? [member.id] : [])));
+  const byId = new Map(members.map(member => [member.id, member]));
   const workers = members.filter((member) => member.role.kind === "worker");
   const discussions = new Map<string, Discussion>();
   const posts = new Map<string, BoardPost>();
@@ -146,9 +145,9 @@ export function readBoard(board: WorkflowBoard) {
     asked: asked.reverse(),
     name: (id: string) => names.get(id) ?? "Unknown member",
     status: (record: BoardDelivery) =>
-      deliveryStatus(record, cannotPost.has(record.member_id), atWork.has(record.member_id)),
-    cannotPost: (id: string) => cannotPost.has(id),
-    atWork: (id: string) => atWork.has(id),
+      deliveryStatus(record, byId.get(record.member_id), board.ended),
+    cannotPost: (id: string) => !!byId.get(id)?.cannot_post,
+    atWork: (id: string) => !!byId.get(id)?.at_work,
     reasonForPerson(post: BoardPost) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
@@ -199,8 +198,12 @@ function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
   }
 }
 
-function deliveryStatus(record: BoardDelivery, cannotPost: boolean, atWork: boolean) {
-  if (record.reason !== "question") return arrivalStatus(record, atWork);
-  if (record.answer_post_id) return `Answered · ${arrivalStatus(record, atWork)}`;
-  return `${arrivalStatus(record, atWork)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
+function deliveryStatus(record: BoardDelivery, member: BoardMember | undefined, ended: boolean) {
+  const status = arrivalStatus(record, !!member?.at_work);
+  if (record.reason !== "question") return status;
+  if (record.answer_post_id) return `Answered · ${status}`;
+  if (ended) return `${status} · Run ended without an answer`;
+  if (member?.available === false) return `${status} · Worker closed without answering`;
+  if (member?.cannot_post) return `${status} · Can’t answer, with no way to post here`;
+  return `${status} · No answer yet`;
 }

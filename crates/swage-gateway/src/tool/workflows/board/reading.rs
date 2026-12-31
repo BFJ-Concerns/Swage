@@ -35,6 +35,7 @@ fn listed(directory: &BoardDirectory, id: Uuid) -> &BoardMember {
 /// What became of a post for each member it went to.
 pub(super) fn recipients<'a>(
     directory: &BoardDirectory,
+    ended: bool,
     deliveries: impl IntoIterator<Item = &'a BoardDelivery>,
 ) -> Vec<Value> {
     deliveries
@@ -93,7 +94,10 @@ pub(super) fn recipients<'a>(
             if d.reason == BoardDeliveryReason::Question {
                 value["needs_answer"] = json!(true);
                 value["answer_post_id"] = json!(d.answer_post_id);
-                if d.answer_post_id.is_none() && member.cannot_post {
+                // A closed worker keeps its name on old posts. Whether it
+                // had a posting tool before it left no longer matters.
+                if d.answer_post_id.is_none() && (ended || !member.available || member.cannot_post)
+                {
                     value["cannot_answer"] = json!(true);
                 }
             }
@@ -137,6 +141,7 @@ fn post_value(board: &WorkflowBoard, reader: Uuid, post: &BoardPost) -> Value {
     if post.author_id == reader {
         value["recipients"] = json!(recipients(
             &board.directory,
+            board.ended,
             board.deliveries.iter().filter(|d| d.post_id == post.id),
         ));
     }
@@ -220,6 +225,7 @@ pub(super) fn messages(board: &WorkflowBoard, reader: Uuid, after: Option<u64>) 
             let mut value = question(board, post);
             value["recipients"] = json!(recipients(
                 &board.directory,
+                board.ended,
                 board.deliveries.iter().filter(|d| {
                     d.post_id == post.id && d.reason == BoardDeliveryReason::Question
                 }),

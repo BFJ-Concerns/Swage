@@ -285,6 +285,28 @@ it("tells whoever asks a member with no way to post that no answer can come", as
 });
 
 it.each([
+  [{ kind: "sent", turn_id: "t", turn_state: "completed", notice_only: false, joined: true }, "Full post sent"],
+  [{ kind: "unconfirmed", turn_id: "t", turn_state: "completed", via: "adapter" }, "wasn’t confirmed"],
+] as const)("keeps the receipt when a worker closes without answering (%j)", async (delivery, receipt) => {
+  const shown = { ...team, directory: { ...team.directory },
+    deliveries: team.deliveries.map(record => record.member_id === "copy" ? { ...record, delivery } : record) };
+  await visit("asked", shown);
+  const outcome = (address: string) => all("p.meta").find(p => p.textContent?.includes(address))?.textContent;
+  expect(outcome("writer")).toContain("No answer yet");
+  shown.directory.members = team.directory.members.map(member => ({ ...member, available: member.id === "me" }));
+  signal();
+  await vi.waitFor(() => expect(outcome("writer")).toContain("Worker closed without answering"));
+  expect(outcome("writer")).toContain(receipt);
+  expect(outcome("writer")).not.toContain("No answer yet");
+  expect(outcome("printer")).toContain("Answered");
+  expect(outcome("printer")).not.toContain("without answering");
+  shown.ended = true;
+  signal();
+  await vi.waitFor(() => expect(outcome("writer")).toContain("Run ended without an answer"));
+  expect(outcome("printer")).toContain("Answered");
+});
+
+it.each([
   "The note said “ask @printer first”.",
   "It said 'don't wait, ask @printer first'.",
   "He said '2 days left, ask @printer now'.",
