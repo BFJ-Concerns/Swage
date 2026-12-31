@@ -14,8 +14,11 @@ import {
   addBundle,
   buttonLabelled,
   buttonNamed,
+  choose,
   closeInstallation,
   configuredProvider,
+  descriptionOf,
+  field,
   fieldError,
   finder,
   flushUi,
@@ -44,6 +47,91 @@ describe("SettingsPage: automation", () => {
     if (component) unmount(component);
     component = undefined;
     closeInstallation();
+  });
+
+  const compaction = () => document.querySelector<HTMLSelectElement>('select[aria-label="Conversation compaction"]')!;
+
+  it("previews compaction for each model without changing the default", async () => {
+    const settings = configuredProvider();
+    settings.models.listed = {
+      provider_id: "proxy", model_id: "listed", aliases: [],
+      listed: { context_window: 10_000, output_limit: 500 },
+    };
+    settings.models.own = {
+      ...settings.models.listed, model_id: "own", context_window: 20_000,
+      generation_preset: "short", capabilities: { output_limit: 1_000 },
+    };
+    settings.generation_presets.short = { max_tokens: 100 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    const preview = document.querySelector<HTMLSelectElement>('select[aria-label="Preview compaction for model"]')!;
+    expect(preview.value).toBe(settings.default_model);
+    const rule = () => descriptionOf(compaction());
+    expect(rule()).toContain("32,768 tokens");
+    expect(rule()).toContain("20,972 tokens");
+    flushSync(() => choose(preview, "listed"));
+    expect(rule()).toContain("10,000 tokens");
+    expect(rule()).toContain("7,600 tokens");
+    flushSync(() => choose(preview, "own"));
+    expect(rule()).toContain("20,000 tokens");
+    expect(rule()).toContain("15,920 tokens");
+    expect(rule()).toContain("short");
+    document.querySelector<HTMLInputElement>('input[aria-label="Diagnose repeated failures"]')!.click();
+    await waitForSaveCall();
+    const body = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(body.default_model).toBe(settings.default_model);
+    expect(body.context?.compaction_threshold).toBeUndefined();
+  });
+
+  it("keeps a message override until a valid token count replaces it, then restores automatic compaction", async () => {
+    const settings = configuredProvider();
+    settings.context.compaction_threshold = { messages: 12 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    expect(descriptionOf(compaction())).toContain("12 messages");
+    expect(descriptionOf(compaction())).toContain("26,215 tokens");
+    flushSync(() => choose(compaction(), "tokens"));
+    const tokens = field("Compaction threshold in tokens");
+    expect(tokens.value).toBe("");
+    flushSync(() => type(tokens, "0"));
+    expect(fieldError(tokens)).toBeTruthy();
+    document.querySelector<HTMLInputElement>('input[aria-label="Diagnose repeated failures"]')!.click();
+    await waitForSaveCall();
+    const saves = vi.mocked(settingsApi.saveSettings);
+    expect(saves.mock.calls.at(-1)![0].context?.compaction_threshold).toEqual({ messages: 12 });
+    saves.mockClear();
+    flushSync(() => type(tokens, "50000"));
+    expect(fieldError(tokens)).toBeNull();
+    expect(descriptionOf(compaction())).toContain("50,000 tokens");
+    expect(descriptionOf(compaction())).toContain("26,215 tokens");
+    await waitForSaveCall();
+    expect(saves.mock.calls.at(-1)![0].context?.compaction_threshold).toEqual({ tokens: 50_000 });
+    saves.mockClear();
+    flushSync(() => choose(compaction(), "automatic"));
+    await waitForSaveCall();
+    expect(saves.mock.calls.at(-1)![0].context?.compaction_threshold).toBeNull();
+    expect(descriptionOf(compaction())).toContain("20,972 tokens");
+  });
+
+  it("caps the reply reserve on a small model and saves an explicit message threshold", async () => {
+    const settings = configuredProvider();
+    settings.models[settings.default_model].listed = { context_window: 10_000, output_limit: 32_000 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    expect(descriptionOf(compaction())).toContain("6,400 tokens");
+    flushSync(() => choose(compaction(), "messages"));
+    const messages = field("Compaction threshold in messages");
+    flushSync(() => type(messages, "4294967296"));
+    expect(fieldError(messages)).toBeTruthy();
+    flushSync(() => type(messages, "6"));
+    expect(descriptionOf(compaction())).toContain("6 messages");
+    expect(descriptionOf(compaction())).toContain("8,000 tokens");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].context?.compaction_threshold)
+      .toEqual({ messages: 6 });
   });
 
   it("lets the person switch off diagnosis without changing the failure limit", async () => {

@@ -5566,8 +5566,8 @@ ID. A saved workflow receives the same input as a plugin at that position.
 Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
-An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available.
+An invalid or failed transform stops the pass. The same steps apply to
+a summary of one stretch and to the account made from the summaries.
 
 Every other slot but `judge` takes added steps, each a plugin or a saved
 workflow:

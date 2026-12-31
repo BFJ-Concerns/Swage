@@ -106,21 +106,19 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         .next()
         .expect("default thread exists");
 
-    for index in 0..101 {
-        let role = if index % 2 == 0 {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        storage
-            .append_message(append_message(
-                thread.id,
-                role,
-                format!("history message {index}"),
-            ))
-            .await
-            .expect("seed history message");
-    }
+    // Exceed the automatic token threshold with a long prior exchange.
+    storage
+        .append_message(append_message(thread.id, Role::User, "Review the minutes."))
+        .await
+        .unwrap();
+    storage
+        .append_message(append_message(
+            thread.id,
+            Role::Assistant,
+            " meeting".repeat(22_000),
+        ))
+        .await
+        .unwrap();
 
     let focus = "Preserve dates and named decisions";
     let turn_id = client
