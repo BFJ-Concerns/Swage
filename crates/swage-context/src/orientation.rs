@@ -9,15 +9,16 @@
 //! whole). Operator instructions layer after it by priority and extend the
 //! baseline rather than replacing it.
 //!
-//! The identity text, the tool preferences, the section on tools not given,
-//! the paragraphs on missing workspaces and the SSH guidance are
-//! instruction text: they steer every session on the platform, so edits to
-//! them are drafting-tier work, not routine maintenance. A preference names
-//! a tool, so it is stated only on a turn that offers that tool; the section
-//! on tools not given is stated only to a session whose definition names
-//! one; the paragraphs on missing workspaces are stated only to a session
-//! that has one; the SSH guidance describes the sandbox, so it is stated
-//! only to a session whose commands run inside it.
+//! The identity text, the tool preferences, the section on asking the
+//! operator, the section on tools not given, the paragraphs on missing
+//! workspaces and the SSH guidance are instruction text: they steer every
+//! session on the platform, so edits to them are drafting-tier work, not
+//! routine maintenance. A preference names a tool, so it is stated only on a
+//! turn that offers that tool, and so is the section on asking the operator;
+//! the section on tools not given is stated only to a session whose
+//! definition names one; the paragraphs on missing workspaces are stated
+//! only to a session that has one; the SSH guidance describes the sandbox,
+//! so it is stated only to a session whose commands run inside it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -324,6 +325,42 @@ const TOOL_PREFERENCES: &[ToolPreference] = &[
 running commands belong to the file and shell tools where you have them.",
     },
 ];
+
+/// The tool [`ASKING_THE_OPERATOR`] names, by its wire name. The section is
+/// stated only on a turn that offers it.
+pub const QUESTION_TOOL: &str = "ask_person";
+
+/// When to put a question to the operator, for a session that has the tool
+/// to ask with; a session without it is told nothing here, and returns what
+/// it needs to know to whoever sent it the work. The tool's own description
+/// says what a call does. This says what is the agent's to decide and what
+/// is the operator's, so that an agent neither guesses for them nor asks
+/// what it could settle, and it says that the tool is how a question is put,
+/// because the working norms that follow speak of asking, and of stopping
+/// for a decision, as a model does that has no such tool. The second
+/// paragraph is the choice the tool's `wait` asks for: what going on without
+/// the answer would cost.
+const ASKING_THE_OPERATOR_HEADING: &str = "## Asking the operator";
+const ASKING_THE_OPERATOR: &str = "\
+Most choices in a piece of work are yours to make. Make them as the request, \
+the project and good practice suggest, and say in your reply which way you \
+went where the operator would want to know. A question is for what only they \
+can settle and the work turns on: what they want, where the request leaves \
+it open and the alternatives lead to different work, or a fact only they \
+have. Put it to them with `ask_person` when it arises, where you would \
+otherwise stop for a decision or end a reply on questions for them to answer \
+in prose.
+
+Wait for the answer where going on without it would waste the work or take a \
+step that is hard to undo. Otherwise ask without waiting and go on by the \
+answer you think likeliest, saying in your reply what you assumed, so that a \
+different answer costs a correction and not the work.";
+
+/// The section on asking the operator, for a session offered
+/// [`QUESTION_TOOL`].
+fn asking_the_operator_section() -> String {
+    format!("{ASKING_THE_OPERATOR_HEADING}\n{ASKING_THE_OPERATOR}")
+}
 
 /// The section for a session whose agent's definition names tools the
 /// session was not given, so that the agent neither counts on such a tool
@@ -652,6 +689,14 @@ impl OrientationElement {
             "Choosing between your tools",
             preferences.join(" "),
         ));
+
+        if self.offered_tools.contains(QUESTION_TOOL) {
+            blocks.push(OpeningPart::new(
+                "asking_the_operator",
+                "Asking the operator",
+                asking_the_operator_section(),
+            ));
+        }
 
         if !self.tools_without_effect.is_empty() {
             blocks.push(OpeningPart::new(
