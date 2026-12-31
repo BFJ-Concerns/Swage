@@ -386,6 +386,15 @@ async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_repo
 }
 
 async fn link(gateway: &Fixture, chat: &str, session_id: Uuid) -> DeliveryTarget {
+    link_with_home(gateway, chat, session_id, None).await
+}
+
+async fn link_with_home(
+    gateway: &Fixture,
+    chat: &str,
+    session_id: Uuid,
+    home: Option<&DeliveryTarget>,
+) -> DeliveryTarget {
     use swage_storage::{NewChannelLink, TopicStore, store::ChannelLinkStore};
 
     let general = gateway.storage.general_scope().await.unwrap();
@@ -398,7 +407,7 @@ async fn link(gateway: &Fixture, chat: &str, session_id: Uuid) -> DeliveryTarget
             topic_id: general.id,
             agent_id: gateway.agent_id.clone(),
             session_id: Some(session_id),
-            home_target: None,
+            home_target: home.map(|target| serde_json::json!(target)),
         })
         .await
         .unwrap();
@@ -473,7 +482,13 @@ async fn an_expiry_found_at_startup_still_uses_the_pruned_runs_reporting_link() 
         topic_id: Some(gateway.storage.general_scope().await.unwrap().id),
         agent_id: gateway.agent_id.clone(),
     };
-    let (schedule, run) = scheduled_run(&mut gateway, policy, std::slice::from_ref(&reports)).await;
+    let unlinked = DeliveryTarget::Channel {
+        integration: crate::channel_gateway::ExternalChannelIntegration::DevDm,
+        account: "local".into(),
+        conversation: "newsletter".into(),
+    };
+    let (schedule, run) =
+        scheduled_run(&mut gateway, policy, &[reports.clone(), unlinked.clone()]).await;
     let state = &gateway.state;
     ask(&gateway, &run, vec![question(true)]).await;
     state.drain_sends().await;
@@ -514,10 +529,15 @@ async fn an_expiry_found_at_startup_still_uses_the_pruned_runs_reporting_link() 
             .unwrap()
     };
     let destinations = resolve().await;
-    assert_eq!(destinations.output, vec![(schedule, reports)]);
+    assert_eq!(
+        destinations.output,
+        vec![(schedule, reports), (schedule, unlinked.clone())]
+    );
     assert!(destinations.replied.is_empty());
     link(&gateway, "reports", run.session_id).await;
-    assert!(resolve().await.output.is_empty());
+    let after_move = resolve().await;
+    assert_eq!(after_move.output, vec![(schedule, unlinked)]);
+    assert!(!after_move.withheld_output.is_empty());
 }
 
 async fn scheduled_question(fresh: bool) {
@@ -954,16 +974,12 @@ async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before_restart() {
-    use crate::channel_gateway::{OutstandingReplies, answer_batch, reply_targets};
-    use std::sync::atomic::Ordering;
-
-    let gateway = started().await;
+pub(crate) async fn answer_in_browser(
+    gateway: &Fixture,
+    run: &TurnExecutionContext,
+) -> swage_storage::QueuedTurnInput {
     let state = &gateway.state;
-    let run = running(&gateway, false).await;
-    let chat = link(&gateway, "home", run.session_id).await;
-    let asked = ask(&gateway, &run, vec![question(true)]).await;
+    let asked = ask(gateway, run, vec![question(true)]).await;
     state.drain_sends().await;
     gateway
         .storage
@@ -986,35 +1002,105 @@ async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before
         .list_queued_turn_inputs(run.session_id)
         .await
         .unwrap();
+    assert_eq!(queued.len(), 1);
+    queued.into_iter().next().unwrap()
+}
+
+/// Taking the queue entry records the outstanding reply, including for
+/// a schedule with no direct chat message behind it.
+pub(crate) async fn finish_answer(gateway: &Fixture, report: &str) {
+    let state = &gateway.state;
+    let store = state.storage.as_ref();
+    let batch = store
+        .drain_queued_turn_inputs(gateway.session_id, &gateway.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let admitted = batch
+        .messages
+        .into_iter()
+        .map(|m| (m.id, m.content))
+        .collect();
+    let id = batch.turn.id;
+    store
+        .settle_queued_input(id, swage_storage::QueuedInputAdmission::Admitted(admitted))
+        .await
+        .unwrap();
+    store.update_response(id, report).await.unwrap();
+    store
+        .update_turn_state(id, TurnState::Completed)
+        .await
+        .unwrap();
+    let turn = store.get_turn(id).await.unwrap().unwrap();
+    let accounts = store.turn_input_accounts(id).await.unwrap();
+    Box::pin(crate::turn_queue::settle_inputs(
+        state,
+        gateway.session_id,
+        &turn,
+        accounts,
+        None,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before_restart() {
+    use crate::channel_gateway::{
+        DeliveryRoutingRequest, ExternalChannelIntegration, OutstandingReplies, ReplyChat,
+        ReplyDestination, reply_targets, stored_destinations,
+    };
+    use std::sync::atomic::Ordering;
+
+    let gateway = started().await;
+    let state = &gateway.state;
+    let channel = |name: &str| DeliveryTarget::Channel {
+        integration: ExternalChannelIntegration::DevDm,
+        account: "local".into(),
+        conversation: name.into(),
+    };
+    let desk = channel("desk");
+    let chat = link_with_home(&gateway, "home", gateway.session_id, Some(&desk)).await;
+    let named = [channel("archive"), channel("team"), channel("reports")];
+    let copy = channel("copy");
+    let office = link_with_home(&gateway, "office", gateway.session_id, Some(&copy)).await;
+    let shared = channel("shared");
+    for name in ["first", "second"] {
+        link_with_home(&gateway, name, gateway.session_id, Some(&shared)).await;
+    }
+    let previous = channel("previous");
+    let mobile = link_with_home(&gateway, "mobile", gateway.session_id, Some(&previous)).await;
+    let destinations = stored_destinations(&[
+        ReplyDestination::Named(named[0].clone()),
+        ReplyDestination::Chat(ReplyChat {
+            chat: swage_storage::PendingChannelOrigin {
+                integration: "dev_dm".into(),
+                account: "local".into(),
+                conversation: "home".into(),
+            },
+            linked: true,
+            routing: DeliveryRoutingRequest {
+                home_target: Some(named[1].clone()),
+                explicit_targets: vec![named[2].clone()],
+                ..Default::default()
+            },
+        }),
+    ])
+    .unwrap();
+    let run =
+        crate::question::fixture::running_with_destinations(&gateway, false, destinations).await;
+    let queued = answer_in_browser(&gateway, &run).await;
     let resolve = async || {
-        reply_targets(state, run.session_id, (&queued[0]).into())
+        reply_targets(state, run.session_id, (&queued).into())
             .await
             .unwrap()
     };
     let targets = resolve().await;
     assert!(targets.replied.contains(&chat));
-    let mut turn = state
-        .storage
-        .create_attributed_turn(
-            swage_storage::NewTurn {
-                thread_id: run.thread_id,
-                agent_id: gateway.agent_id.clone(),
-                state: TurnState::Completed,
-                user_input: Some(queued[0].content.clone()),
-                parent_turn_id: None,
-            },
-            swage_storage::model::TurnAttribution {
-                delivery_targets: queued[0].delivery_targets.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    turn.assistant_response = Some("Here is the itinerary".into());
+    assert!(targets.replied.contains(&desk));
+    assert!(named.iter().all(|target| targets.replied.contains(target)));
     state.turn_shutdown_started.store(true, Ordering::Release);
-    answer_batch(state, run.session_id, turn.id, vec![(turn, targets)])
-        .await
-        .unwrap();
+    finish_answer(&gateway, "Here is the itinerary").await;
     assert!(
         state
             .storage
@@ -1031,7 +1117,27 @@ async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before
             .await
             .unwrap()
     );
-    assert!(!resolve().await.replied.contains(&chat));
+    let unlinked = resolve().await.replied;
+    assert!(!unlinked.contains(&chat));
+    assert!(!unlinked.contains(&desk));
+    assert!(named.iter().all(|target| unlinked.contains(target)));
+    link_with_home(&gateway, "home", run.session_id, Some(&channel("other"))).await;
+    assert_eq!(resolve().await.replied, unlinked);
+    assert!(
+        state
+            .storage
+            .delete_channel_link("dev_dm", "local", "first")
+            .await
+            .unwrap()
+    );
+    // Only the home address changes on this link.
+    link_with_home(
+        &gateway,
+        "mobile",
+        run.session_id,
+        Some(&channel("replacement")),
+    )
+    .await;
     state.turn_shutdown_started.store(false, Ordering::Release);
     OutstandingReplies::read(state)
         .await
@@ -1039,11 +1145,26 @@ async fn a_browser_answer_cannot_send_a_prepared_reply_to_a_chat_unlinked_before
         .deliver(state)
         .await;
     let log = state.storage.list_delivery_records().await.unwrap();
-    let reply = log
-        .iter()
-        .find(|r| r.content == "Here is the itinerary" && r.target == serde_json::json!(chat))
-        .unwrap();
-    assert_eq!(reply.status, "failed");
+    let status = |target: &DeliveryTarget| {
+        log.iter()
+            .find(|r| r.content == "Here is the itinerary" && r.target == serde_json::json!(target))
+            .unwrap()
+            .status
+            .as_str()
+    };
+    assert_eq!(status(&chat), "failed");
+    assert_eq!(status(&desk), "failed");
+    assert_eq!(status(&previous), "failed");
+    // The development channel records a no-op for authorised deliveries.
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.target == serde_json::json!(shared))
+            .count(),
+        1
+    );
+    for target in named.into_iter().chain([office, copy, mobile, shared]) {
+        assert_eq!(status(&target), "not_sent", "{target:?}");
+    }
     assert!(
         state
             .storage

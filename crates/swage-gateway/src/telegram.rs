@@ -2943,6 +2943,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_report_needs_no_question_link_after_a_browser_answer() {
+        use crate::agent_questions::tests::{answer_in_browser, finish_answer, scheduled_run};
+        let (mut gateway, _, telegram) = linked_questions().await;
+        // The link for 777 uses the bot's numeric id. 888 has no link,
+        // and 999 first links after the question.
+        let targets =
+            [("mybot", "777"), ("mybot", "888"), ("12345", "999")].map(|(account, chat)| {
+                DeliveryTarget::Channel {
+                    integration: ExternalChannelIntegration::Telegram,
+                    account: account.into(),
+                    conversation: chat.into(),
+                }
+            });
+        let policy = swage_storage::SessionPolicy::Continuation {
+            session_id: gateway.session_id,
+        };
+        let (_, run) = scheduled_run(&mut gateway, policy, &targets).await;
+        answer_in_browser(&gateway, &run).await;
+        assert!(telegram.sent.lock().unwrap().is_empty());
+        let state = &gateway.state;
+        state
+            .storage
+            .upsert_channel_link(swage_storage::NewChannelLink {
+                integration: "telegram".into(),
+                account: "12345".into(),
+                conversation: "999".into(),
+                topic_id: state.topic_store.general_scope().await.unwrap().id,
+                agent_id: gateway.agent_id.clone(),
+                session_id: Some(gateway.session_id),
+                home_target: None,
+            })
+            .await
+            .unwrap();
+        let report = "Here is the itinerary";
+        finish_answer(&gateway, report).await;
+        let sent = telegram.sent.lock().unwrap();
+        let mut chats = sent.iter().map(|m| m.chat_id.as_str()).collect::<Vec<_>>();
+        chats.sort_unstable();
+        assert_eq!(chats, ["777", "888", "999"]);
+        assert!(sent.iter().all(|m| m.text == report));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_question_stops_between_parts_and_before_another_chat() {
         use crate::agent_questions::tests::{change_destinations, scheduled_run};
         use swage_storage::agent_questions::{Change, Edit};

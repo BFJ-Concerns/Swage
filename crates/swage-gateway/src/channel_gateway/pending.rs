@@ -23,7 +23,7 @@ pub(super) fn for_targets(
             session_id: from.map(|(session, _)| session),
             turn_id: from.map(|(_, turn)| turn),
             schedule_id: None,
-            required_link: None,
+            required_links: Vec::new(),
             target: Some(target.clone()),
             content: text.to_owned(),
             sending: false,
@@ -165,11 +165,12 @@ pub(crate) async fn answer_batch(
                     session_id: Some(session_id),
                     turn_id: Some(turn.id),
                     schedule_id,
-                    required_link: targets
+                    required_links: targets
                         .required_links
                         .iter()
-                        .find(|(chat, _)| *chat == target)
-                        .map(|(_, link)| link.clone()),
+                        .filter(|(address, _)| *address == target)
+                        .map(|(_, link)| link.clone())
+                        .collect(),
                     target: Some(target),
                     content: reply.text.clone(),
                     sending: false,
@@ -195,6 +196,7 @@ pub(super) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError>
             input.targets,
             &input.message_ids,
             false,
+            None,
         )
         .await?;
         if targets.unresolved {
@@ -275,6 +277,7 @@ async fn resume(state: &AppState, pending: PendingChatTurn) -> Result<(), Gatewa
             turn.attribution.delivery_targets.clone(),
             &[],
             false,
+            None,
         )
         .await?;
         answer_batch(state, session, id, vec![(turn, targets)]).await

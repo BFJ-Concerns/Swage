@@ -461,15 +461,19 @@ async fn configured_home_target(
             &origin.conversation,
         )
         .await?
-        .and_then(|link| link.home_target)
+        .map_or(Ok(None), home_of)
+}
+
+fn home_of(
+    link: swage_storage::model::ChannelLink,
+) -> Result<Option<DeliveryTarget>, GatewayError> {
+    link.home_target
         .map(serde_json::from_value::<DeliveryTarget>)
         .transpose()
         .map_err(|error| {
             GatewayError::ValidationError(format!(
                 "invalid stored channel home_target for {}:{}:{}: {error}",
-                origin.integration.as_metadata_value(),
-                origin.account,
-                origin.conversation
+                link.integration, link.account, link.conversation
             ))
         })
 }
@@ -785,29 +789,51 @@ pub(crate) async fn still_linked(
     state: &AppState,
     link: &QuestionLink,
 ) -> Result<bool, GatewayError> {
+    Ok(current_question_link(state, link).await?.is_some())
+}
+
+async fn current_question_link(
+    state: &AppState,
+    link: &QuestionLink,
+) -> Result<Option<swage_storage::model::ChannelLink>, GatewayError> {
     let chat = &link.chat;
     let Some(live) = state
         .storage
         .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if !link.matches(&live) {
-        return Ok(false);
+        return Ok(None);
     }
     // An unused link can acquire its own conversation on first contact.
     // A different conversation in the same topic is still a new audience.
     if link.session_id.is_none()
         && let Some(session) = live.session_id
-    {
-        return Ok(state
+        && state
             .storage
             .find_session_by_channel_origin(&chat.integration, &chat.account, &chat.conversation)
             .await?
-            .is_some_and(|opened| opened.id == session));
+            .is_none_or(|opened| opened.id != session)
+    {
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(live))
+}
+
+/// A prepared copy addressed through the link's home must still have
+/// that home when the gateway sends it, including after a restart.
+async fn link_allows(
+    state: &AppState,
+    link: &QuestionLink,
+    target: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    let Some(live) = current_question_link(state, link).await? else {
+        return Ok(false);
+    };
+    Ok(*target == channel_origin(&link.chat)?.home_target()
+        || home_of(live)?.as_ref() == Some(target))
 }
 
 /// Where the reply to a queued input goes.
@@ -825,6 +851,33 @@ pub(crate) struct ReplyTargets {
     /// predating routing snapshots) so the conversation sees them.
     pub(crate) withheld_output: Vec<String>,
     pub(crate) unresolved: bool,
+}
+
+impl ReplyTargets {
+    fn add_reply(&mut self, target: DeliveryTarget, link: Option<&QuestionLink>) {
+        // A separately named copy survives withdrawal of a configured
+        // home. Otherwise keep every link that can still authorise it.
+        let seen = self.replied.contains(&target);
+        if !seen {
+            self.replied.push(target.clone());
+        }
+        let Some(link) = link else {
+            self.required_links
+                .retain(|(address, _)| *address != target);
+            return;
+        };
+        if !seen
+            || self
+                .required_links
+                .iter()
+                .any(|(address, _)| *address == target)
+        {
+            let route = (target, link.clone());
+            if !self.required_links.contains(&route) {
+                self.required_links.push(route);
+            }
+        }
+    }
 }
 
 /// Whether `input` goes on with work begun earlier, so that where its reply
@@ -868,6 +921,7 @@ pub(crate) async fn reply_targets(
         input.delivery_targets,
         &input.channel_message_ids,
         goes_on,
+        question_links.as_deref(),
     )
     .await?;
     for schedule in schedules {
@@ -926,23 +980,22 @@ pub(crate) async fn reply_targets(
             }
         }
     }
-    if let Some(links) = question_links {
-        for link in links {
-            if still_linked(state, &link).await? {
-                targets
-                    .required_links
-                    .push((channel_origin(&link.chat)?.home_target(), link));
+    // The schedule itself authorises reports to addresses with no chat
+    // link. Where a link carried the question it must still be the same one.
+    for link in question_links.unwrap_or_default() {
+        let chat = channel_origin(&link.chat)?.home_target();
+        if !targets.output.iter().any(|(_, target)| *target == chat) {
+            continue;
+        }
+        if still_linked(state, &link).await? {
+            targets.required_links.push((chat, link));
+        } else {
+            targets.output.retain(|(_, target)| *target != chat);
+            let note = "A reporting chat’s link changed before this resumed run finished, so its copy was not sent automatically.".to_owned();
+            if !targets.withheld_output.contains(&note) {
+                targets.withheld_output.push(note);
             }
         }
-        let entitled = |target: &DeliveryTarget| {
-            !matches!(target, DeliveryTarget::Channel { .. })
-                || targets
-                    .required_links
-                    .iter()
-                    .any(|(chat, _)| chat == target)
-        };
-        targets.replied.retain(entitled);
-        targets.output.retain(|(_, target)| entitled(target));
     }
     Ok(targets)
 }
@@ -953,6 +1006,7 @@ async fn resolve_chats(
     stored: Vec<serde_json::Value>,
     messages: &[Uuid],
     goes_on: bool,
+    question_links: Option<&[QuestionLink]>,
 ) -> Result<ReplyTargets, GatewayError> {
     let mut unresolved = false;
     let mut destinations = Vec::new();
@@ -965,7 +1019,7 @@ async fn resolve_chats(
     let rows = state.storage.channel_messages(messages).await?;
     unresolved |= rows.len() < messages.len();
     destinations.extend(origins(rows).into_iter().map(ReplyDestination::linked));
-    let mut targets = Vec::new();
+    let mut targets = ReplyTargets::default();
     for destination in destinations {
         let ReplyChat {
             chat,
@@ -973,7 +1027,7 @@ async fn resolve_chats(
             routing,
         } = match destination {
             ReplyDestination::Named(target) => {
-                push_unique_target(&mut targets, target);
+                targets.add_reply(target, None);
                 continue;
             }
             ReplyDestination::Chat(chat) => chat,
@@ -982,21 +1036,38 @@ async fn resolve_chats(
             unresolved = true;
             continue;
         };
+        let link = question_links.and_then(|links| links.iter().find(|link| link.chat == chat));
+        let live = match link {
+            Some(original) => current_question_link(state, original).await?,
+            // A replacement link cannot inherit an earlier question.
+            None if linked && question_links.is_some() => None,
+            None => {
+                state
+                    .storage
+                    .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+                    .await?
+            }
+        };
         let hears = !goes_on
-            || match linked_session_of(state, &chat).await? {
+            || match live.as_ref().and_then(|current| current.session_id) {
                 Some(session) => session == conversation,
-                None => !linked,
+                None => !linked && link.is_none(),
             };
+        let own = origin.home_target();
+        let mut configured = None;
         let resolved = if hears {
             let home_target = match routing.home_target.clone() {
                 Some(named) => Some(named),
-                None => match configured_home_target(state, &origin).await {
-                    Ok(home) => home,
-                    Err(_) => {
+                None => {
+                    let home = live.map_or(Ok(None), home_of).unwrap_or_else(|_| {
                         unresolved = true;
                         None
-                    }
-                },
+                    });
+                    configured = home
+                        .clone()
+                        .filter(|target| !routing.explicit_targets.contains(target));
+                    home
+                }
             };
             match resolve_delivery_targets(
                 Some(&origin),
@@ -1014,7 +1085,6 @@ async fn resolve_chats(
         } else {
             // What the message named besides its own chat does not hang on
             // that chat's link.
-            let own = origin.home_target();
             routing
                 .home_target
                 .into_iter()
@@ -1028,16 +1098,12 @@ async fn resolve_chats(
                 .collect()
         };
         for target in resolved {
-            push_unique_target(&mut targets, target);
+            let required = link.filter(|_| target == own || configured.as_ref() == Some(&target));
+            targets.add_reply(target, required);
         }
     }
-    Ok(ReplyTargets {
-        replied: targets,
-        required_links: Vec::new(),
-        output: Vec::new(),
-        withheld_output: Vec::new(),
-        unresolved,
-    })
+    targets.unresolved = unresolved;
+    Ok(targets)
 }
 
 /// The chats that sent `messages`, whichever turn answers them: a restart hands
@@ -1345,13 +1411,14 @@ async fn still_entitled(state: &AppState, item: &ChatDelivery, target: &Delivery
     {
         return false;
     }
-    if let Some(link) = &item.required_link {
-        return still_linked(state, link).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not check the link for a question's reply");
-            false
-        });
+    for link in &item.required_links {
+        match link_allows(state, link, target).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not check the link for a question's reply"),
+        }
     }
-    true
+    item.required_links.is_empty()
 }
 
 async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveries {
@@ -1393,7 +1460,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             .filter(|item| !item.sending)
             .and_then(|item| item.schedule_id);
         let checked = pending.filter(|item| {
-            !item.sending && (item.schedule_id.is_some() || item.required_link.is_some())
+            !item.sending && (item.schedule_id.is_some() || !item.required_links.is_empty())
         });
         let withdrawn = if let Some(item) = checked {
             !still_entitled(state, item, target).await
@@ -1474,7 +1541,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 ("not_sent", Some(why.to_owned()))
             }
             Ok(DeliveryOutcome::Withdrawn) => {
-                let reason = if pending.is_some_and(|item| item.required_link.is_some()) {
+                let reason = if pending.is_some_and(|item| !item.required_links.is_empty()) {
                     "This chat is no longer linked or no longer receives this report."
                 } else {
                     WITHDRAWN_SCHEDULE_DESTINATION_REASON

@@ -386,7 +386,7 @@ CREATE TABLE pending_chat_deliveries (
     session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
     turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
     schedule_id TEXT,
-    required_link TEXT,
+    required_links TEXT NOT NULL DEFAULT '[]',
     target_json TEXT NOT NULL,
     content TEXT NOT NULL,
     sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))

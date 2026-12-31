@@ -479,8 +479,9 @@ pub struct ChatDelivery {
     /// Present when this delivery carries resumed schedule output, so mid-send
     /// or across-restart destination withdrawals are respected.
     pub schedule_id: Option<Uuid>,
-    /// The link that must still hold when this question's reply leaves.
-    pub required_link: Option<crate::agent_questions::QuestionLink>,
+    /// Where the reply depends on a question's links, at least one must
+    /// still authorise this address when the copy leaves.
+    pub required_links: Vec<crate::agent_questions::QuestionLink>,
     /// A stored address that can no longer be read must not prevent
     /// startup or silence the other destinations.
     pub target: Option<swage_protocol::client::delivery::DeliveryTarget>,

@@ -72,6 +72,14 @@ pub(crate) async fn started() -> Fixture {
 }
 
 pub(crate) async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionContext {
+    running_with_destinations(gateway, attended, Vec::new()).await
+}
+
+pub(crate) async fn running_with_destinations(
+    gateway: &Fixture,
+    attended: bool,
+    delivery_targets: Vec<serde_json::Value>,
+) -> TurnExecutionContext {
     use swage_storage::{
         TurnState, TurnStore,
         model::{NewTurn, TurnAttribution},
@@ -96,6 +104,7 @@ pub(crate) async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionC
             },
             TurnAttribution {
                 attended,
+                delivery_targets,
                 ..Default::default()
             },
         )
