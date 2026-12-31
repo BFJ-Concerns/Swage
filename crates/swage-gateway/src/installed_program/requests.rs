@@ -687,9 +687,7 @@ impl<'a> Needed<'a> {
         if !self.lacks {
             return self.action.have_the_tool().await;
         }
-        self.action
-            .have(&self.places, self.reviewed, self.opens)
-            .await
+        Box::pin(self.action.have(&self.places, self.reviewed, self.opens)).await
     }
 }
 
