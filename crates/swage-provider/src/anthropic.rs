@@ -771,6 +771,7 @@ async fn forward_anthropic_stream(
     let mut calls_closed = false;
 
     while let Some(result) = sse_stream.next().await {
+        let sent_tool_calls = witness.tool_outputs > 0;
         let event = match result {
             Err(error) => {
                 if tx.send(witness.witness_chunk()).is_err() {
@@ -781,6 +782,7 @@ async fn forward_anthropic_stream(
                     sse_stream.as_mut(),
                     crate::http::failure_chunk(error),
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -797,6 +799,7 @@ async fn forward_anthropic_stream(
                 sse_stream.as_mut(),
                 error,
                 metadata.wrapped.as_ref(),
+                sent_tool_calls,
             )
             .await;
         }
@@ -843,6 +846,7 @@ async fn forward_anthropic_stream(
                     sse_stream.as_mut(),
                     chunk,
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -887,6 +891,7 @@ async fn forward_anthropic_stream(
                     sse_stream.as_mut(),
                     chunk,
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -903,6 +908,7 @@ async fn forward_anthropic_stream(
         (!tool_acc.inputs.is_empty())
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
+    let sent_tool_calls = witness.tool_outputs > 0;
     let terminal = if let Some(message) = unfinished
         && !calls_closed
     {
@@ -928,6 +934,7 @@ async fn forward_anthropic_stream(
         sse_stream.as_mut(),
         terminal,
         metadata.wrapped.as_ref(),
+        sent_tool_calls,
     )
     .await;
 }

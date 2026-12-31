@@ -290,6 +290,7 @@ impl Drop for AbortTaskOnDrop {
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
     pub(crate) saw_output: bool,
+    pub(crate) sent_tool_calls: bool,
     /// The stream delivered a completion with model output or a cause for
     /// having none.
     pub(crate) completed: bool,
@@ -302,6 +303,9 @@ impl ModelOutputWitness {
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
         self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } => {
+                self.sent_tool_calls = true
+            }
             StreamChunk::Done { .. } if chunk.cuts_off_tool_calls() => self.completed = true,
             StreamChunk::Done { .. } if !self.saw_output => return None,
             StreamChunk::Done { .. } => self.completed = true,

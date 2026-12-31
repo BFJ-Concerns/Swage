@@ -600,6 +600,10 @@ async fn a_stop_at_the_end_of_a_reply_that_failed_part_way_is_the_calls_outcome(
 /// An endpoint that answers one request with `body` as the start of an
 /// event stream and then holds the body open.
 fn held_open(body: String) -> String {
+    held_open_until(body, || std::thread::sleep(Duration::from_secs(30)))
+}
+
+fn held_open_until(body: String, wait: impl FnOnce() + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -622,7 +626,8 @@ fn held_open(body: String) -> String {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
             body.len()
         );
-        std::thread::sleep(Duration::from_secs(30));
+        wait();
+        let _ = socket.write_all(b"0\r\n\r\n");
     });
     base_url
 }
@@ -1513,4 +1518,137 @@ async fn a_request_redirected_to_a_refusing_address_was_sent() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_known_failure_closes_waiting_calls_before_the_wrapper_finishes() {
+    let replies: [(Build, String); 4] = [
+        (
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            events(
+                &[
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"write","arguments":"{}"}}]}}]}),
+                    json!({"error":{"message":"upstream failed","type":"server_error"}}),
+                ],
+                false,
+            ),
+        ),
+        (
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"write","arguments":"{}"}}),
+                    json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream failed"}}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":{"page":1}}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"write","input":{"page":2}}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            |config| Box::new(GoogleProvider::from_config(config)),
+            events(
+                &[
+                    json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"page":1}}},{"functionCall":{"name":"write","args":{"page":2}}}]}}]}),
+                    json!({"error":{"message":"upstream failed"}}),
+                ],
+                false,
+            ),
+        ),
+    ];
+    for (build, frames) in replies {
+        for stop_at_end in [false, true] {
+            let (release, released) = std::sync::mpsc::channel();
+            let base_url = held_open_until(frames.clone(), move || {
+                let _ = released.recv_timeout(Duration::from_secs(10));
+            });
+            let probe = Arc::new(Probe {
+                stop_at_end,
+                ..Probe::default()
+            });
+            let mut stream = build(config(&base_url, &probe)).stream(request());
+            let mut calls = 0;
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } => calls += 1,
+                        StreamChunk::ToolCallsClosed => return true,
+                        _ => {}
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            let _ = release.send(());
+            assert_eq!(calls, 2, "{frames}");
+            assert!(closed, "admission stayed open for {frames}");
+            let rest: Vec<_> = stream.collect().await;
+            if stop_at_end {
+                assert!(ends_on_stop(&rest, END_STOP), "{rest:?}");
+            } else {
+                assert!(
+                    matches!(
+                        rest.last(),
+                        Some(StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_))
+                    ),
+                    "{rest:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wrapped_failure_before_output_leaves_the_retry_free_to_call_a_tool() {
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+
+    let probe = Arc::new(Probe::default());
+    let attempts = Arc::clone(&probe);
+    let (url, _) = endpoint(move |_| {
+        if *attempts.asked.lock().unwrap() == 1 {
+            streamed(events(
+                &[json!({"error":{"message":"upstream failed","type":"server_error"}})],
+                false,
+            ))
+        } else {
+            streamed(events(
+                &[
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+                ],
+                false,
+            ))
+        }
+    });
+    let provider = RetryProvider::new_erased(
+        Box::new(OpenAiProvider::from_config(config(&url, &probe))),
+        RetryConfig {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            ..RetryConfig::default()
+        },
+    );
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    assert!(
+        !chunks.contains(&StreamChunk::ToolCallsClosed),
+        "{chunks:?}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { name, .. } if name == "read")),
+        "{chunks:?}"
+    );
 }

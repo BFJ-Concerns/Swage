@@ -1512,6 +1512,7 @@ impl LlmProvider for GoogleProvider {
                             events.as_mut(),
                             error,
                             wrapped.as_ref(),
+                            !stream.call_ids.is_empty(),
                         )
                         .await;
                     }
@@ -1527,6 +1528,7 @@ impl LlmProvider for GoogleProvider {
                             events.as_mut(),
                             chunk,
                             wrapped.as_ref(),
+                            !stream.call_ids.is_empty(),
                         )
                         .await;
                     }
@@ -1564,7 +1566,14 @@ impl LlmProvider for GoogleProvider {
                 // The rest is read as a known failure's is, for a wrapper's
                 // stop in it.
                 let early = stream_ended_early("Gemini", saw_output);
-                return crate::http::end_reply(&tx, events.as_mut(), early, wrapped.as_ref()).await;
+                return crate::http::end_reply(
+                    &tx,
+                    events.as_mut(),
+                    early,
+                    wrapped.as_ref(),
+                    !stream.call_ids.is_empty(),
+                )
+                .await;
             }
             for kept in stream.take_signed_text() {
                 if tx.send(kept).is_err() {
@@ -1594,7 +1603,13 @@ impl LlmProvider for GoogleProvider {
                 finish_reason: Some(finish_reason),
             };
             read_on
-                .end(&tx, events.as_mut(), done, wrapped.as_ref())
+                .end(
+                    &tx,
+                    events.as_mut(),
+                    done,
+                    wrapped.as_ref(),
+                    !stream.call_ids.is_empty(),
+                )
                 .await;
         })
     }

@@ -2795,7 +2795,12 @@ async fn forward_responses_stream(
         stream_ended_early("Responses", witness.has_content() || output.saw_output)
     });
     let terminal = crate::http::ReadOn::default()
-        .settle(sse_stream.as_mut(), terminal, wrapped.as_ref())
+        .settle(
+            sse_stream.as_mut(),
+            terminal,
+            wrapped.as_ref(),
+            output.sent_tool_calls.then_some(tx),
+        )
         .await;
     Some(StreamEnd {
         saw_output: output.saw_output,

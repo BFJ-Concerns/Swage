@@ -2460,6 +2460,7 @@ impl LlmProvider for OpenAiProvider {
                     sse_stream.as_mut(),
                     without_key(terminal),
                     metadata.wrapped.as_ref(),
+                    output.sent_tool_calls.then_some(&tx),
                 )
                 .await;
             if !output.saw_output
