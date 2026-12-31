@@ -82,7 +82,7 @@ apply. The most recent part of the conversation follows the notes unchanged.";
 /// What follows [`SUCCESSOR_FRAME`], in its paragraph, for an assistant that
 /// holds the `conversation` tool: where the messages behind the notes can
 /// still be read. `{thread_id}` stands for the thread the turn runs on.
-pub const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when you need \
+const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when you need \
     something the notes do not give, look for it there before saying it was never said: \
     `conversation`'s `get_thread` with `path.id` `{thread_id}` lists each summarised \
     stretch, and its answer says how to search those messages and how to read one \
@@ -92,6 +92,8 @@ pub const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when yo
 #[derive(Debug, Clone)]
 pub struct SuccessionElement {
     summary: String,
+    /// The thread whose earlier messages the reader can still look up.
+    readable_thread: Option<uuid::Uuid>,
     summarised: usize,
     retained: usize,
 }
@@ -105,9 +107,17 @@ impl SuccessionElement {
     pub fn new(summary: impl Into<String>, summarised: usize, retained: usize) -> Self {
         Self {
             summary: summary.into(),
+            readable_thread: None,
             summarised,
             retained,
         }
+    }
+
+    /// For a reader that can open `thread_id`, say where the messages behind
+    /// its saved summaries are.
+    pub fn with_readable_thread(mut self, thread_id: Option<uuid::Uuid>) -> Self {
+        self.readable_thread = thread_id;
+        self
     }
 
     /// The frame comes before the notes, so the reader knows what they are
@@ -115,7 +125,13 @@ impl SuccessionElement {
     /// replaced or of how many there were: the same frame serves a pass run
     /// for size and one run for a stall, over any split.
     pub fn render(&self) -> String {
-        format!("{SUCCESSOR_FRAME}\n\n{}", self.summary.trim())
+        let readable = self.readable_thread.map_or_else(String::new, |id| {
+            format!(
+                " {}",
+                EARLIER_MESSAGES_READABLE.replace("{thread_id}", &id.to_string())
+            )
+        });
+        format!("{SUCCESSOR_FRAME}{readable}\n\n{}", self.summary.trim())
     }
 }
 

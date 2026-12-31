@@ -6658,6 +6658,31 @@ mod conversation_compaction {
         assert!(!next.contains("Progress 1"));
     }
 
+    struct ConversationReader;
+
+    #[async_trait]
+    impl Tool for ConversationReader {
+        fn name(&self) -> &str {
+            "conversation"
+        }
+
+        fn description(&self) -> &str {
+            "Reads conversations."
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {} })
+        }
+
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            Ok(json!({}))
+        }
+    }
+
     struct Journal {
         requests: Mutex<Vec<String>>,
         fail_update: bool,
@@ -6709,13 +6734,18 @@ mod conversation_compaction {
                 let mut config = resolved_config("agent-a");
                 config.context_window = Some(4096);
                 config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
-                let agent = AgentBuilder::new()
+                let mut agent = AgentBuilder::new()
                     .config(config)
                     .provider(provider.clone())
                     .storage(storage.clone())
-                    .compaction_summariser(writer.clone())
-                    .build()
-                    .unwrap();
+                    .compaction_summariser(writer.clone());
+                if index == 4 {
+                    agent = agent
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(ConversationReader) as Arc<dyn Tool>
+                        ]));
+                }
+                let agent = agent.build().unwrap();
                 storage
                     .append_message(swage_storage::fixtures::append_message(
                         thread.id,
@@ -6766,6 +6796,10 @@ mod conversation_compaction {
             let last = swage_core::transcript_for_model_context(&sent[4].messages);
             assert!(last.contains("No glue. Chose oak.") && last.contains("Oil next."));
             assert!(!last.contains("bin 17") && !last.contains("workshop log"));
+            // Only an agent that can open the thread is told where the rest is.
+            assert!(last.contains(&thread.id.to_string()));
+            let without = swage_core::transcript_for_model_context(&sent[3].messages);
+            assert!(!without.contains(&thread.id.to_string()));
             let requests = writer.requests.lock().unwrap();
             assert_eq!(requests.len(), if fail_update { 6 } else { 5 });
             for (index, part) in [0, 1, 3].into_iter().enumerate() {
