@@ -52,6 +52,7 @@ struct CompletionRecorder {
 }
 
 struct RecordedSummaryCall {
+    form: Option<succession::compacting::ReplyForm>,
     call: SuccessionCall,
     /// The reply was cut, refused or filtered: whatever the plugin writes
     /// from it is not whole notes, so the pass fails with this.
@@ -70,6 +71,12 @@ impl PluginHost for CompletionRecorder {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| self.model.clone());
+        let form = request["messages"]
+            .as_array()
+            .and_then(|messages| messages.first())
+            .filter(|m| m["role"] == "system")
+            .and_then(|m| m["content"].as_str())
+            .and_then(succession::compacting::ReplyForm::for_instruction);
         let capture = Arc::new(completion::SummaryAttempt::default());
         let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let started = std::time::Instant::now();
@@ -79,8 +86,9 @@ impl PluginHost for CompletionRecorder {
         };
         let duration_ms = succession::elapsed_ms(started);
         let mut recorded = match &reply {
-            Ok(reply) => summary_call(reply),
+            Ok(reply) => summary_call(reply, form),
             Err(error) => RecordedSummaryCall {
+                form: None,
                 call: SuccessionCall {
                     stage: SuccessionStage::Summary,
                     model: model.unwrap_or_default(),
@@ -182,7 +190,10 @@ impl PluginHost for SecretReadWatch {
 /// cut at its output limit, refused or filtered fails the pass, as the
 /// kernel's does; an empty one is recorded as such, and the summary the
 /// plugin writes is judged on its own.
-fn summary_call(reply: &Value) -> RecordedSummaryCall {
+fn summary_call(
+    reply: &Value,
+    form: Option<succession::compacting::ReplyForm>,
+) -> RecordedSummaryCall {
     let tokens = |key: &str| {
         reply
             .get(key)
@@ -197,6 +208,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
         .unwrap_or(swage_core::FinishReason::Unknown);
     let unusable = UnusableSummary::of(&finish_reason, content.unwrap_or_default());
     RecordedSummaryCall {
+        form,
         call: SuccessionCall {
             stage: SuccessionStage::Summary,
             model: reply
@@ -643,7 +655,20 @@ impl PluginSlot {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .drain(..)
-                .map(|recorded| {
+                .map(|mut recorded| {
+                    // Only a provider answer passed straight through as the
+                    // summary must have the form its instruction asked for.
+                    if recorded.call.failure_reason.is_none()
+                        && let Some(form) = recorded.form
+                        && let Some(reply) = recorded.call.response.as_deref()
+                        && let Some(summary) =
+                            output.as_ref().ok().and_then(|v| v["summary"].as_str())
+                        && summary.trim() == reply.trim()
+                        && let Err(error) = form.check(reply)
+                    {
+                        recorded.call.failure_reason = Some(error.to_string());
+                        recorded.fails_pass = Some(error);
+                    }
                     if fails_pass.is_none()
                         || matches!(&recorded.fails_pass, Some(SuccessionError::Provider(_)))
                     {
@@ -2288,6 +2313,34 @@ mod tests {
             "{result:?} {calls:?}"
         );
         assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_can_replace_the_instruction_or_write_its_own_summary() {
+        use swage_context::succession::compacting::{Beside, SUMMARY_AND_ACCOUNT};
+        let slot = slot(
+            "summariser",
+            "[[provides.slots]]\nname = \"succession\"",
+            r#"swage.provide.slot("succession", async input => {
+                if (input.model === "custom") input.messages[0].content += " Free prose.";
+                const reply = await swage.complete({ messages: input.messages });
+                return { summary: input.model === "own" ? "Oak was ordered." : reply.content };
+            });"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        for (mode, expected) in [
+            ("custom", Some("the gist")),
+            ("own", Some("Oak was ordered.")),
+            ("forward", None),
+        ] {
+            let request = SUMMARY_AND_ACCOUNT.request(&[], Beside::default(), 1000);
+            let mut calls = Vec::new();
+            let result = slot.summarise(request, Some(mode), &mut calls).await;
+            assert_eq!(calls[0].response.as_deref(), Some("the gist"));
+            assert_eq!(result.as_deref().ok(), expected);
+            assert_eq!(calls[0].failure_reason.is_some(), expected.is_none());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

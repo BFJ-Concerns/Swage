@@ -1666,7 +1666,7 @@ mod compaction_caller_tests {
             _request: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
             Ok(CompletionResponse {
-                content: "brief".into(),
+                content: "Done: brief".into(),
                 usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,

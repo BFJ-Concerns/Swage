@@ -188,9 +188,7 @@ impl CompactionWording {
             _ => self.summary,
         };
         let words = (allowance / 6 / 10 * 10).max(10);
-        let instruction = instruction
-            .replace("{words}", &words.to_string())
-            .replace("{points}", &(words / 12).max(1).to_string());
+        let instruction = with_limits(instruction, words);
         let standing = beside
             .carried
             .iter()
@@ -287,6 +285,74 @@ impl CompactionWording {
             opening.push(text.trim().to_owned());
         }
         opening.join("\n\n")
+    }
+}
+
+fn with_limits(instruction: &str, words: u32) -> String {
+    instruction
+        .replace("{words}", &words.to_string())
+        .replace("{points}", &(words / 12).max(1).to_string())
+}
+
+/// Only the two instructions which ask for labelled points require them.
+/// Check the instruction actually sent, since a plugin may replace it.
+#[derive(Clone, Copy)]
+pub struct ReplyForm(&'static [&'static str]);
+
+impl ReplyForm {
+    pub fn for_instruction(sent: &str) -> Option<Self> {
+        for (template, labels) in [
+            (
+                wording::STRETCH_SUMMARY_INSTRUCTIONS,
+                &wording::SUMMARY_LABELS,
+            ),
+            (wording::ACCOUNT_INSTRUCTIONS, &wording::ACCOUNT_LABELS),
+        ] {
+            let Some((prefix, _)) = template.split_once("{words}") else {
+                continue;
+            };
+            if let Some(rest) = sent.strip_prefix(prefix)
+                && let Ok(words) = rest.split(|c: char| !c.is_ascii_digit()).next()?.parse()
+                && sent == with_limits(template, words)
+            {
+                return Some(Self(labels));
+            }
+        }
+        None
+    }
+
+    /// A label may have its point alongside or below it. Leave the whole
+    /// reply intact, including any rules that came before the first label.
+    pub fn check(self, reply: &str) -> Result<(), super::SuccessionError> {
+        let mut waiting = false;
+        for line in reply.lines() {
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || "-*#>_".contains(c));
+            if line.is_empty() {
+                continue;
+            }
+            let point = self.0.iter().find_map(|label| {
+                let (name, rest) = line.split_at_checked(label.len())?;
+                if !name.eq_ignore_ascii_case(label) {
+                    return None;
+                }
+                let emphasis = |c: char| c.is_whitespace() || matches!(c, '*' | '_');
+                let rest = rest.trim_start_matches(emphasis);
+                if rest.is_empty() {
+                    Some("")
+                } else {
+                    Some(rest.strip_prefix(':')?.trim_start_matches(emphasis))
+                }
+            });
+            match point {
+                Some("") => waiting = true,
+                Some(_) => return Ok(()),
+                None if waiting => return Ok(()),
+                None => {}
+            }
+        }
+        Err(super::SuccessionError::Summariser(
+            "The reply contained no labelled point about the conversation.".into(),
+        ))
     }
 }
 

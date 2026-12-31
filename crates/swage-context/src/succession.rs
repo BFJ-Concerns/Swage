@@ -171,6 +171,11 @@ pub async fn complete_summary(
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
     let model = request.model.clone();
+    let form = request
+        .messages
+        .first()
+        .filter(|m| m.role() == Role::System)
+        .and_then(|m| compacting::ReplyForm::for_instruction(&m.text_content()));
     let capture = SummaryCapture::default();
     let started = std::time::Instant::now();
     let response = swage_provider::attribution::made_for(
@@ -195,6 +200,8 @@ pub async fn complete_summary(
         call.response = Some(response.content.clone());
         call.provider_stop_reason = response.provider_stop_reason.clone();
         UnusableSummary::of(&response.finish_reason, &response.content)
+            .map(SuccessionError::from)
+            .or_else(|| form?.check(&response.content).err())
     });
     if let Some(unusable) = &unusable {
         call.failure_reason = Some(unusable.to_string());
@@ -202,7 +209,7 @@ pub async fn complete_summary(
     calls.push(call);
     let response = response?;
     match unusable {
-        Some(unusable) => Err(unusable.into()),
+        Some(unusable) => Err(unusable),
         None => Ok(response.content),
     }
 }
@@ -975,6 +982,61 @@ mod tests {
                     .unwrap()
                     .contains("message 0")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_label_with_a_point_can_replace_the_conversation() {
+        use compacting::{Beside, Piece, PieceKind, SUMMARY_AND_ACCOUNT};
+        for kind in [
+            PieceKind::Message { kept: false },
+            PieceKind::PartSummary,
+            PieceKind::Summary { number: 1 },
+            PieceKind::PartAccount { first: 1, last: 2 },
+        ] {
+            let account = matches!(
+                kind,
+                PieceKind::Summary { .. } | PieceKind::PartAccount { .. }
+            );
+            let request = SUMMARY_AND_ACCOUNT.request(
+                &[Piece {
+                    kind,
+                    text: "The door is oak.".into(),
+                }],
+                Beside::default(),
+                682,
+            );
+            for (reply, valid) in [
+                ("I can't write the account from here.", false),
+                ("**Done:**\n# Details\n  - Decided:", false),
+                ("Done yesterday: ordered oak", false),
+                ("Summary\n- **dONe**: ordered oak", true),
+                ("# Asked for: a door", !account),
+                (
+                    "- No pine.\n> __Where the work stands:__\n\n- Ordered oak.",
+                    account,
+                ),
+                ("Details\n- None.", true),
+                ("<notes>\n**Decided:** Oak.", true),
+            ] {
+                let mut calls = Vec::new();
+                let result = complete_summary(
+                    &RecordingProvider::answering(reply),
+                    request.clone(),
+                    &mut calls,
+                )
+                .await;
+                assert_eq!(calls[0].response.as_deref(), Some(reply));
+                assert_eq!(calls[0].failure_reason.is_none(), valid, "{kind:?} {reply}");
+                if valid {
+                    assert_eq!(result.unwrap(), reply);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        calls[0].failure_reason.as_deref().unwrap()
+                    );
+                }
+            }
         }
     }
 

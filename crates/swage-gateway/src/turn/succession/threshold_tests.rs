@@ -127,7 +127,11 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
                     "event: message_stop\ndata: {}\n\n"
                 )).into_response()
             } else {
-                ([("content-type", "application/json")], include_str!("../../../../swage-provider/tests/fixtures/claude-succession-response.json")).into_response()
+                // Keep the recorded usage and thinking, with a summary in
+                // the form the conversation now asks for.
+                let mut response: serde_json::Value = serde_json::from_str(include_str!("../../../../swage-provider/tests/fixtures/claude-succession-response.json")).unwrap();
+                response["content"][1]["text"] = serde_json::json!(SUCCESSOR_SUMMARY);
+                Json(response).into_response()
             }
         }
     }));
@@ -202,8 +206,12 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
 async fn removing_the_graph_step_leaves_the_runtime_its_own_summariser() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
     let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     let mut graph = TurnGraph::shipped();
     graph.steps.retain(|step| step.slot != TurnSlot::Succession);
     for step in &mut graph.steps {
@@ -246,8 +254,12 @@ async fn removing_the_graph_step_leaves_the_runtime_its_own_summariser() {
 #[tokio::test]
 async fn a_summary_is_counted_once_and_uses_the_sessions_instruction_variant() {
     let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
 
     run_continue_turn(&state, session_id).await;
@@ -496,7 +508,10 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             .await;
     *state.runtime_provider.write().unwrap() =
         Arc::new(crate::completion_record::RecordingProvider::new(
-            state.active_provider(),
+            Arc::new(
+                MockProvider::new(provider_witness_chunks())
+                    .with_completion_text(SUCCESSOR_SUMMARY),
+            ),
             Arc::clone(&state.storage),
             (*state.secret_manager).clone(),
         ));
@@ -570,6 +585,39 @@ async fn token_threshold_triggers_succession_for_a_turn() {
     assert!(request.contains("[REDACTED_SECRET]"), "{request}");
     assert!(summary_call["response"].is_string(), "{summary_call}");
     assert!(!report_json.contains(secret), "{report_json}");
+}
+
+#[tokio::test]
+async fn an_unflagged_refusal_is_recorded_and_the_original_messages_stay() {
+    let storage = Arc::new(MockStorage::new());
+    let refusal = "I can't write the account from here.";
+    let provider = Arc::new(SummarisingCapturingProvider {
+        reply: Some(refusal),
+        ..Default::default()
+    });
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+    let thread = seed_history_over_threshold(&state, &storage, session_id).await;
+    run_continue_turn(&state, session_id).await;
+
+    assert!(
+        storage
+            .conversation_stretches(thread)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let records = only_snapshot_records(&*storage.db.lock().await);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["messages_removed"], 0);
+    assert!(records[0]["failure_reason"].is_string());
+    let call = &records[0]["calls"][0];
+    assert_eq!(call["response"], refusal);
+    assert!(call["failure_reason"].is_string());
+    let sent =
+        swage_core::transcript_for_model_context(&provider.streamed.lock().unwrap()[0].messages);
+    assert!(sent.contains("history message 0") && sent.contains("history message 100"));
+    assert!(!sent.contains(refusal));
 }
 
 #[tokio::test]
@@ -678,8 +726,12 @@ async fn a_message_threshold_keeps_the_pending_request_and_rendered_briefing() {
 async fn compaction_snapshot_failure_records_reconstruction_gap_through_turn_loop() {
     let storage = Arc::new(MockStorage::new());
     storage.fail_snapshot_writes();
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     seed_history_over_threshold(&state, &storage, session_id).await;
 
     run_continue_turn(&state, session_id).await;

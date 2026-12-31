@@ -81,6 +81,7 @@ pub(super) async fn run_continue_turn(state: &AppState, session_id: Uuid) {
 /// them, and records each streamed turn request.
 #[derive(Default)]
 pub(super) struct SummarisingCapturingProvider {
+    pub(super) reply: Option<&'static str>,
     pub(super) completions: AtomicUsize,
     pub(super) hold_counts: bool,
     pub(super) hold_stream: bool,
@@ -92,7 +93,7 @@ pub(super) struct SummarisingCapturingProvider {
     pub(super) asked: std::sync::Mutex<Vec<CompletionRequest>>,
 }
 
-pub(super) const SUCCESSOR_SUMMARY: &str = "The plot is twelve metres by eight.";
+pub(super) const SUCCESSOR_SUMMARY: &str = "Details: The plot is twelve metres by eight.";
 
 impl SummarisingCapturingProvider {
     async fn hold_request(&self) {
@@ -126,7 +127,7 @@ impl LlmProvider for SummarisingCapturingProvider {
         self.asked.lock().expect("asked requests").push(request);
         self.hold_request().await;
         Ok(CompletionResponse {
-            content: SUCCESSOR_SUMMARY.into(),
+            content: self.reply.unwrap_or(SUCCESSOR_SUMMARY).into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,

@@ -57,7 +57,7 @@ impl LlmProvider for SummaryProvider {
             self.finish_summary.notified().await;
         }
         Ok(CompletionResponse {
-            content: "prepared → summarised".into(),
+            content: "Done: prepared → summarised".into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -176,10 +176,10 @@ async fn assert_succession(
         .unwrap();
     assert_eq!(
         final_step.metadata["result"]["summary"],
-        "prepared → summarised → titled → finished"
+        "Done: prepared → summarised → titled → finished"
     );
     assert_eq!(
-        final_step.metadata["input"]["summary"], "prepared → summarised → titled",
+        final_step.metadata["input"]["summary"], "Done: prepared → summarised → titled",
         "an after step's visit records the summary it was handed"
     );
     for event in completed {
@@ -482,7 +482,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     {
         assert!(request.messages.iter().any(|m| {
             m.text_content()
-                .contains("prepared → summarised → titled → finished")
+                .contains("Done: prepared → summarised → titled → finished")
         }));
         assert!(
             request
@@ -1245,7 +1245,7 @@ impl LlmProvider for KeyRefusedAfter {
             });
         }
         Ok(CompletionResponse {
-            content: "summarised".into(),
+            content: "Done: summarised".into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,

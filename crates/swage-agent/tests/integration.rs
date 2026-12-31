@@ -103,7 +103,7 @@ impl LlmProvider for CompactionStreamingProvider {
             .expect("summary output limits")
             .push(request.max_tokens);
         Ok(CompletionResponse {
-            content: "summary from compacted history".to_string(),
+            content: "Done: summary from compacted history".to_string(),
             usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -196,7 +196,7 @@ impl LlmProvider for NativeCountCompactionProvider {
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
-            content: "brief".to_string(),
+            content: "Done: brief".to_string(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
