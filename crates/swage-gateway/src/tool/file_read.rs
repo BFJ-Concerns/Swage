@@ -9,6 +9,7 @@ use super::call_limits;
 use super::cut_edges::{AROUND, TextCut, note_cut};
 use super::output_window::optional_offset_bytes;
 use super::pdf::{self, Document, Unopened};
+use super::picture;
 use super::reading_definitions as wording;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -18,7 +19,7 @@ use swage_core::secret_masking::whole_characters;
 use swage_core::{ToolError, sniff_image};
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
-use swage_tool::result_images::{MOST_RESULT_IMAGE_BYTES, RESULT_IMAGES_FIELD, ResultImage};
+use swage_tool::result_images::{MOST_RESULT_IMAGE_BYTES, RESULT_IMAGES_FIELD};
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
@@ -331,35 +332,49 @@ fn binary_refusal(total_bytes: u64) -> String {
     )
 }
 
-/// The picture as the result's image, with what it is as the text.
+/// The picture as the result's image, with what it is as the text. One too
+/// large to be sent to a model is returned as a smaller copy.
 fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Value, ToolError> {
     use std::io::Read;
 
+    // Of one too large to copy, only what says how large it is.
+    let wanted = if total_bytes > picture::MOST_PICTURE_BYTES {
+        MOST_RESULT_IMAGE_BYTES
+    } else {
+        picture::MOST_PICTURE_BYTES
+    };
     let mut bytes = Vec::new();
-    file.take(MOST_RESULT_IMAGE_BYTES + 1)
+    file.take(wanted)
         .read_to_end(&mut bytes)
         .map_err(read_failed)?;
     let size = total_bytes.max(bytes.len() as u64);
     let Some(kind) = sniff_image(&bytes) else {
         return Err(read_failed(format!("{path} changed while it was read")));
     };
-    let told = wording::picture_read(path, &kind, size);
-    Ok(match ResultImage::check(bytes) {
-        Ok(image) => json!({
-            "output": told,
-            (RESULT_IMAGES_FIELD): [image_entry(&image.bytes, image.kind.media_type)],
-        }),
-        // It is a picture, so its size is all that can be wrong with it.
-        Err(_) => json!({
-            "output": told + &wording::picture_too_large(MOST_RESULT_IMAGE_BYTES),
-        }),
-    })
+    let mut told = wording::picture_read(path, &kind, size);
+    let whole = bytes.len() as u64 == size;
+    let shown = if whole && picture::can_be_sent(&bytes, &kind) {
+        Some(bytes)
+    } else {
+        let copy = whole.then(|| picture::smaller_copy(&bytes)).flatten();
+        told += &match copy.as_deref().and_then(sniff_image) {
+            Some(copy) => wording::picture_shown_smaller(&copy),
+            None => wording::picture_not_shown(),
+        };
+        copy
+    };
+    let mut result = json!({"output": told});
+    if let Some(image) = shown.as_deref().and_then(image_entry) {
+        result[RESULT_IMAGES_FIELD] = json!([image]);
+    }
+    Ok(result)
 }
 
 /// An image the call holds in memory. The gateway saves it as the call
 /// returns, on whichever machine the file was read.
-fn image_entry(bytes: &[u8], media_type: &str) -> Value {
-    json!({"data": BASE64.encode(bytes), "media_type": media_type})
+fn image_entry(bytes: &[u8]) -> Option<Value> {
+    let kind = sniff_image(bytes)?;
+    Some(json!({"data": BASE64.encode(bytes), "media_type": kind.media_type}))
 }
 
 fn read_pdf(
@@ -557,16 +572,21 @@ fn pages_drawn(
         .pictures(asked.first)
         .take(wanted.min(asked.most_pictures))
     {
-        let picture = picture.map_err(|error| {
+        let unreadable = || read_failed(wording::pdf_unreadable(file_name(path)));
+        let mut picture = picture.map_err(|error| {
             tracing::debug!(%error, "a page of a PDF could not be drawn");
-            read_failed(wording::pdf_unreadable(file_name(path)))
+            unreadable()
         })?;
+        // A page that is one photograph hardly compresses as it is drawn.
+        if sniff_image(&picture).is_none_or(|kind| !picture::can_be_sent(&picture, &kind)) {
+            picture = picture::smaller_copy(&picture).ok_or_else(unreadable)?;
+        }
         bytes += picture.len() as u64;
         // One result has to pass between two machines in one message.
         if !images.is_empty() && bytes > MOST_RESULT_IMAGE_BYTES {
             break;
         }
-        images.push(image_entry(&picture, "image/png"));
+        images.extend(image_entry(&picture));
     }
     let shown = asked.first + images.len() - 1;
     let mut result = json!({
@@ -935,7 +955,8 @@ mod tests {
         let told = shown["output"].as_str().unwrap();
         assert!(told.contains("PNG") && told.contains("640"), "{told}");
 
-        // One too large for a result is told of and not refused.
+        // One too large to send that cannot be made smaller is told of and
+        // not refused.
         png.resize(usize::try_from(MOST_RESULT_IMAGE_BYTES).unwrap() + 1, 0);
         std::fs::write(dir.path().join("large.png"), &png).unwrap();
         let large = tool(&dir)
@@ -944,6 +965,38 @@ mod tests {
             .unwrap();
         assert!(large.get("images").is_none());
         assert!(large["output"].as_str().unwrap().contains("480"));
+    }
+
+    /// A phone's or a camera's picture is often larger than a provider takes.
+    #[tokio::test]
+    async fn a_picture_too_large_to_send_is_shown_as_a_smaller_copy() {
+        let dir = TempDir::new().unwrap();
+        // Noise, so that the file is as large as its pixels.
+        let mut noise = 1u32;
+        let photo = image::RgbImage::from_fn(1800, 1000, |_, _| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(noise >> 24) as u8, (noise >> 16) as u8, (noise >> 8) as u8])
+        });
+        let path = dir.path().join("photo.png");
+        photo.save(&path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MOST_RESULT_IMAGE_BYTES);
+
+        let shown = tool(&dir)
+            .execute(json!({"path": "photo.png"}), &ctx(&dir))
+            .await
+            .unwrap();
+        let copy = BASE64
+            .decode(shown["images"][0]["data"].as_str().unwrap())
+            .unwrap();
+        let (width, height) = sniff_image(&copy).unwrap().dimensions.unwrap();
+        assert!(width < 1800 && width > height, "{width} {height}");
+        // The model reads both sizes, since places in one are not places in
+        // the other.
+        let told = shown["output"].as_str().unwrap();
+        assert!(
+            told.contains("1800") && told.contains(&width.to_string()),
+            "{told}"
+        );
     }
 
     fn write_pdf(dir: &TempDir, pages: &[&str]) {

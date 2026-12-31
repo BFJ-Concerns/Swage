@@ -26,6 +26,7 @@ pub mod model_provider;
 pub mod nested_tool_runtime;
 mod output_window;
 mod pdf;
+mod picture;
 pub mod plugin_package;
 pub mod plugin_settings;
 pub(crate) mod program_output;

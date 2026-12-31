@@ -3925,7 +3925,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP; ≤ 5 MiB) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -3979,7 +3979,12 @@ Where neither can read it, the field is absent.
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
 `file_read` tells a picture or a PDF by its first kilobyte
-(`read_opened` in `tool/file_read.rs`). `tool/pdf.rs` reads the PDF
+(`read_opened` in `tool/file_read.rs`). A picture some provider would refuse
+(`can_be_sent` in `tool/picture.rs`: > 3.75 MiB, which is 5 MB as base64, or a
+side > 8000 pixels) is returned as a smaller copy (`smaller_copy`: ≤ 1568
+pixels and 1.7 megapixels, turned by its EXIF orientation, JPEG, or PNG where
+it is see-through), or described where none can be made (damaged, > 256 MiB, or
+past the decoder's memory limit). `tool/pdf.rs` reads the PDF
 (≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
 reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
 PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from

@@ -17,15 +17,11 @@ use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
+use super::picture::{LONGEST_EDGE, MOST_PIXELS};
+
 /// The largest PDF opened. It is held in memory while it is read.
 pub(super) const MOST_PDF_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A page is drawn no longer than this in pixels, which is as far as
-/// providers scale a picture down before a model reads it.
-const LONGEST_EDGE: f32 = 1568.0;
-/// The most pixels a page is drawn with. Even a page that does not compress
-/// at all is then a picture small enough for a result to carry.
-const MOST_PIXELS: f32 = 1_700_000.0;
 /// How far a small page is enlarged at most.
 const MOST_ENLARGED: f32 = 4.0;
 

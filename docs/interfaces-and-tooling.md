@@ -3810,9 +3810,13 @@ empty file returns empty text.
 `file_read` also opens pictures and PDFs, by what the file holds and not by
 its name:
 
-- A PNG, JPEG, GIF or WebP picture of at most 5 MiB is returned as the
-  result's [image](#images-in-tool-results), with its format and size as text.
-  A larger one is described and not shown.
+- A PNG, JPEG, GIF or WebP picture is returned as the result's
+  [image](#images-in-tool-results), with its format and size as text. One over
+  3.75 MiB, as many a phone or camera takes, or longer than 8000 pixels, is
+  more than some providers take, so a smaller copy is returned in its place,
+  at most 1568 pixels long and the right way up, and the text gives both
+  sizes. Your file stays as it is. One that can't be made smaller, because it
+  is damaged or over 256 MiB, is described and not shown.
 - A PDF of at most 256 MiB is returned as the text of its pages, each under a
   line with its number, and read on like any long text. `page` and
   `page_count` choose the pages. `as_pictures` returns them as pictures

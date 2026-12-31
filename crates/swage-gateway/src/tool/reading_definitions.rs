@@ -660,14 +660,22 @@ pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> Str
     format!("{path} is a {format} picture{pixels}, {bytes} bytes.")
 }
 
-/// What follows [`picture_read`] where the picture itself is not returned.
-pub fn picture_too_large(most_bytes: u64) -> String {
-    format!(
-        " That is more than the {} MiB that can be attached, so the picture is not shown \
-         here. A copy under that size, scaled down or compressed harder, can be read in \
-         its place.",
-        most_bytes / (1024 * 1024)
-    )
+/// What follows [`picture_read`] where a smaller copy is returned in the
+/// picture's place, since no model is sent one as large. `copy` is that copy.
+pub fn picture_shown_smaller(copy: &swage_core::ImageKind) -> String {
+    let pixels = copy
+        .dimensions
+        .map(|(width, height)| format!(" of {width} × {height} pixels"))
+        .unwrap_or_default();
+    format!(" It is too large to attach, so a smaller copy{pixels} is attached in its place.")
+}
+
+/// What follows [`picture_read`] where neither the picture nor a copy is
+/// returned: it is too large to send, and a smaller copy could not be made,
+/// because it is damaged or larger than can be opened.
+pub fn picture_not_shown() -> String {
+    " It is too large to attach, and no smaller copy could be made, so it is not shown here."
+        .to_owned()
 }
 
 /// What stands above the text of a page of a PDF.
