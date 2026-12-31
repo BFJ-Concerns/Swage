@@ -951,6 +951,19 @@ async fn project_sent_events(
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
 ) {
+    // A listener still owns a sender after the runtime has returned.
+    project_runtime(state, session_id, turn_id, event_rx, async {}).await;
+    assert!(event_tx.is_closed());
+}
+
+/// Project a turn's events until `runtime` has returned.
+async fn project_runtime(
+    state: &crate::state::AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    runtime: impl Future<Output = ()> + Send + 'static,
+) {
     let report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],
@@ -968,7 +981,6 @@ async fn project_sent_events(
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
-    // A listener still owns a sender after the runtime has returned.
     let projection = crate::turn::projection::project_agent_events(
         state,
         crate::turn::projection::TurnProjection {
@@ -987,13 +999,57 @@ async fn project_sent_events(
             workflow_observer: None,
         },
         event_rx,
-        tokio::spawn(async { 42 }),
+        tokio::spawn(runtime),
     );
     let (_, joined) = tokio::time::timeout(std::time::Duration::from_secs(5), projection)
         .await
-        .expect("the runtime ended with a sender still held");
-    assert_eq!(joined.unwrap(), 42);
-    assert!(event_tx.is_closed());
+        .expect("the projection ends with the runtime");
+    joined.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_stored_as_a_secret_after_a_turns_last_request_leaves_its_report() {
+    const VALUE: &str = "token-given-with-the-answer";
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let (state, session_id) =
+        crate::test_support::make_state_with_storage_and_root(vec![], Arc::clone(&storage), None)
+            .await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let runtime = {
+        let storage = Arc::clone(&storage);
+        async move {
+            let send = |event| event_tx.send(event).unwrap();
+            send(AgentEvent::TurnStarted { turn_id });
+            send(AgentEvent::ProviderRequestPrepared {
+                turn_id,
+                round: 1,
+                at: chrono::Utc::now(),
+                request: serde_json::json!({"messages": [VALUE]}),
+            });
+            // The request is on disk, with the value in it, before the value
+            // is known to be a secret.
+            while !storage
+                .get_snapshot(turn_id)
+                .await
+                .unwrap()
+                .is_some_and(|stored| stored.contains(VALUE))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+                .keep_given(VALUE);
+        }
+    };
+    project_runtime(&state, session_id, turn_id, event_rx, runtime).await;
+
+    let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    assert!(!stored.contains(VALUE));
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored["provider_visible"]["requests"][0]["request"]["messages"][0],
+        "[REDACTED_SECRET]"
+    );
 }
 
 #[tokio::test]

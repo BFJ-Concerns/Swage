@@ -132,22 +132,29 @@ impl TurnReport {
         self.masked_of = masked_of;
     }
 
-    /// Write what has changed since the last write that succeeded.
+    /// Write what has changed since the last write that succeeded, and all of
+    /// the report where a value has been registered as a secret since.
+    ///
+    /// A value can be registered while the write waits its turn. The write
+    /// masks what it was given of that value too, but it was given only what
+    /// had changed, so what is stored is looked at again after each write.
     pub(crate) async fn store(
         &mut self,
         storage: &dyn Storage,
         turn_id: Uuid,
     ) -> Result<(), StorageError> {
-        let values = storage.registered_secret_values().current();
-        if values.iter().any(|value| !self.masked_of.contains(value)) {
-            self.change_all();
-        }
-        let update = self.update();
-        if !update.is_empty() {
+        loop {
+            let values = storage.registered_secret_values().current();
+            if values.iter().any(|value| !self.masked_of.contains(value)) {
+                self.change_all();
+            }
+            let update = self.update();
+            if update.is_empty() {
+                return Ok(());
+            }
             storage.update_snapshot(turn_id, update).await?;
+            self.settle(values);
         }
-        self.settle(values);
-        Ok(())
     }
 
     fn update(&self) -> ReportUpdate {

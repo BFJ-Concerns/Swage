@@ -601,9 +601,10 @@ changed since (`provider_attempts`, `compaction_applied`, and
 `provider_visible`'s `requests`, `responses` and `reasoning`). A running turn
 writes only the entries that changed (`TurnReport` in the gateway,
 `ContextSnapshotStore::update_snapshot`), so recording a request costs what
-that request does however long the turn has been. Read a report through the
-store, never from `report_json` alone: a large text is held as shared parts in
-`record_documents`. The endpoint returns
+that request does however long the turn has been. A value registered as a
+secret before the turn has ended has all of the report written again, masked
+of it. Read a report through the store, never from `report_json` alone: a
+large text is held as shared parts in `record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or
 where a call's cost is unknown, `known_cost_microcents` is the least the turn

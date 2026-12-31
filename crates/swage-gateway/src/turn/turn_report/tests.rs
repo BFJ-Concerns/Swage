@@ -44,6 +44,49 @@ impl Running {
         serde_json::from_str(&stored.unwrap().unwrap()).unwrap()
     }
 
+    /// Whether the report's rows hold `text`, in any form it is stored in.
+    async fn rows_hold(&self, text: &str) -> bool {
+        self.storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM context_snapshots
+                                    WHERE instr(report_json, ?1))
+                         OR EXISTS (SELECT 1 FROM context_report_entries
+                                    WHERE instr(entry_json, ?1))
+                         OR EXISTS (SELECT 1 FROM record_chunks
+                                    WHERE instr(content, CAST(?1 AS BLOB)))",
+                    [text],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Write, with `value` registered as a secret while the write waits for
+    /// the store.
+    async fn write_while_registering(&mut self, value: &str) {
+        let (holding, held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let storage = Arc::clone(&self.storage);
+        let holder = tokio::spawn(async move {
+            storage
+                .with_conn(move |_| {
+                    holding.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        held.await.unwrap();
+        let mut write = std::pin::pin!(self.report.store(self.storage.as_ref(), self.turn));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        self.storage.registered_secret_values().keep_given(value);
+        release.send(()).unwrap();
+        write.await.unwrap();
+        holder.await.unwrap().unwrap();
+    }
+
     async fn write(&mut self) {
         self.report
             .store(self.storage.as_ref(), self.turn)
@@ -172,6 +215,62 @@ async fn a_value_stored_as_a_secret_during_a_turn_leaves_the_requests_already_wr
         stored["provider_attempts"][0]["request"]["body"]["messages"][0],
         "[REDACTED_SECRET]"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_stored_as_a_secret_during_the_last_write_leaves_the_whole_report() {
+    const VALUE: &str = "token-given-at-the-end";
+    let mut turn = running(json!({"assembly_name": VALUE})).await;
+    // Long enough for a request to be stored in parts as well as in its row.
+    turn.round(1, VALUE, async |_| {}).await;
+    turn.round(2, &format!("{VALUE} ").repeat(400), async |_| {})
+        .await;
+    assert!(turn.rows_hold(VALUE).await);
+
+    turn.report.push(
+        swage_storage::ReportList::Requests,
+        json!({"round": 3, "request": {"body": {"messages": [VALUE]}}}),
+    );
+    turn.write_while_registering(VALUE).await;
+
+    assert!(!turn.rows_hold(VALUE).await);
+    let stored = turn.stored().await;
+    assert_eq!(stored["assembly_name"], "[REDACTED_SECRET]");
+    assert_eq!(
+        stored["provider_attempts"][0]["request"]["body"]["messages"],
+        json!(["[REDACTED_SECRET]"])
+    );
+    let requests = stored["provider_visible"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2]["request"]["body"]["messages"],
+        json!(["[REDACTED_SECRET]"])
+    );
+    assert_eq!(stored["provider_attempts"][1]["outcome"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_request_costs_what_an_early_one_did_though_a_secret_came_between() {
+    let mut turn = running(json!({"assembly_name": "default"})).await;
+    let mut written = Vec::new();
+    for round in 1..=12 {
+        if round == 6 {
+            let values = turn.storage.registered_secret_values();
+            values.keep_given("token-given-in-the-middle");
+        }
+        let before = rows_changed(&turn).await;
+        turn.round(round, "said", async |_| {}).await;
+        written.push(rows_changed(&turn).await - before);
+    }
+    assert!(written[5] > written[4], "{written:?}");
+    assert_eq!(written[11], written[4], "{written:?}");
+}
+
+async fn rows_changed(turn: &Running) -> i64 {
+    turn.storage
+        .with_conn(|conn| conn.query_row("SELECT total_changes()", [], |row| row.get(0)))
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

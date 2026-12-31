@@ -817,6 +817,11 @@ pub(super) async fn project_agent_events<T>(
             | AgentEvent::ApprovalExpired { .. } => {}
         }
     }
+    // Nothing writes the report after this, so a value registered as a
+    // secret since the last write has to be taken out of what is stored now.
+    if let Some(turn_id) = turn_id {
+        pending_snapshot_flush.get_or_insert((turn_id, "context_snapshot"));
+    }
     flush_pending_snapshot(
         state,
         session_id,
