@@ -10,6 +10,7 @@ import type {
   ConversationBranch,
   ConversationSummary,
   ConversationDetail,
+  ConversationThreadDetail,
   MessageView,
   ToolCallView,
 } from "../types";
@@ -286,6 +287,22 @@ export function createConversationStore(
       : record;
   }
 
+  // The summary and the account at each compaction belong to the same
+  // thread as the messages. Never carry them across from another thread.
+  function onBranch(detail: ConversationDetail, branch: ConversationThreadDetail): ConversationDetail {
+    return {
+      ...detail,
+      messages: branch.messages,
+      compactions: branch.compactions,
+      queued: branch.queued,
+      processing: branch.state === "processing",
+    };
+  }
+
+  function withoutTranscript(detail: ConversationDetail): ConversationDetail {
+    return { ...detail, messages: [], compactions: undefined };
+  }
+
   // A thread still working can show that a message arrived, never that one
   // did not. What it shows is as fresh as the read.
   function arrivalsOnly(checkMissing: SendsLookedFor | undefined): SendsLookedFor | undefined {
@@ -337,8 +354,7 @@ export function createConversationStore(
     threadSelection += 1;
     // Stop may have put a message back after the root was read. Always
     // pair a transcript with the queue from its own snapshot.
-    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued, processing: branch.state === "processing" }
-      : branch === null ? { ...detail, messages: [] } : detail;
+    const selected = branch ? onBranch(detail, branch) : branch === null ? withoutTranscript(detail) : detail;
     activeConversationStore.set(selected);
     activeThreadIdStore.set(branchId);
     branchesStore.set(branches);
@@ -365,7 +381,7 @@ export function createConversationStore(
     // while its snapshot is in flight. The refresh merges those rows.
     if (get(activeThreadIdStore) !== threadId) {
       activeThreadIdStore.set(threadId);
-      activeConversationStore.set({ ...active, messages: [] });
+      activeConversationStore.set(withoutTranscript(active));
       onThreadSwitch?.(active.id, threadId);
     }
     await refreshConversationRecord(active.id, threadId, {
@@ -483,7 +499,6 @@ export function createConversationStore(
       ? initial : undefined;
 
     let record: ConversationDetail;
-    let threadProcessing = false;
     try {
       const [root, thread] = await Promise.all([
         knownConversation ?? readConversation(id),
@@ -498,9 +513,7 @@ export function createConversationStore(
       branchId = branchIdFor(id, threadId);
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
-      threadProcessing = branch?.state === "processing";
-      record = withoutDeletedRows(branch
-        ? { ...root, messages: branch.messages, queued: branch.queued, processing: threadProcessing } : root);
+      record = withoutDeletedRows(branch ? onBranch(root, branch) : root);
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -517,7 +530,7 @@ export function createConversationStore(
 
     // A superseded read can still confirm a send, but cannot report one missing.
     onRecordRead?.(record, branchId, !canInstall(key) ? undefined
-      : threadProcessing ? arrivalsOnly(checkMissing) : checkMissing);
+      : record.processing ? arrivalsOnly(checkMissing) : checkMissing);
     if (!canInstall(key)) return;
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);
@@ -559,8 +572,9 @@ export function createConversationStore(
 
   function sortQueued(items: WireQueuedMessageView[]): WireQueuedMessageView[] {
     return [...items].sort((a, b) => {
+      if (!!a.interrupt_turn_id !== !!b.interrupt_turn_id) return a.interrupt_turn_id ? -1 : 1;
       const diff = Date.parse(a.queued_at) - Date.parse(b.queued_at);
-      return Number.isNaN(diff) ? 0 : diff;
+      return Number.isNaN(diff) ? 0 : a.interrupt_turn_id ? -diff : diff;
     });
   }
 
@@ -578,6 +592,14 @@ export function createConversationStore(
     return threadId === current;
   }
 
+  /** Where a correction was addressed, and the program that took it unconfirmed. */
+  function steeringOf(message: Pick<MessageView, "steer_turn_id" | "steering_sent_to">) {
+    return {
+      ...(message.steer_turn_id == null ? {} : { steer_turn_id: message.steer_turn_id }),
+      ...(message.steering_sent_to == null ? {} : { steering_sent_to: message.steering_sent_to }),
+    };
+  }
+
   function appendMessage(
     message: {
       attachments?: MessageView["attachments"];
@@ -589,6 +611,8 @@ export function createConversationStore(
       workflow_run_id?: MessageView["workflow_run_id"];
       content: string;
       submitted_content?: MessageView["submitted_content"];
+      steer_turn_id?: MessageView["steer_turn_id"];
+      steering_sent_to?: MessageView["steering_sent_to"];
       timestamp: string;
       turn_state: MessageView["turn_state"];
       thread_id?: string;
@@ -623,6 +647,7 @@ export function createConversationStore(
       role: message.role,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       ...(message.id === undefined ? {} : { id: message.id }),
@@ -691,6 +716,7 @@ export function createConversationStore(
       workflow_run_id: message.workflow_run_id,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
+      ...steeringOf(message),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       thread_id: message.thread_id,
@@ -1006,6 +1032,7 @@ export function createConversationStore(
         position: message.position,
         content: message.content,
         submitted_content: message.submitted_content,
+        ...steeringOf(message),
         thread_id: message.thread_id,
         origin: message.origin,
         timestamp: message.timestamp,

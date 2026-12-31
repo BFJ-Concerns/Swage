@@ -21,6 +21,32 @@ pub struct SessionVariable {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One compaction of a conversation, in the order it was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationStretch {
+    pub thread_id: Uuid,
+    /// One-based within the thread.
+    pub sequence: usize,
+    /// The turn and request before which the summary was written.
+    pub turn_id: Uuid,
+    pub round: usize,
+    /// Message ids and the first top-level tool call record id of each
+    /// summarised round, in conversation order.
+    pub covered: Vec<Uuid>,
+    pub summary: String,
+    /// The account up to this stretch, once written, from the second on.
+    pub account: Option<String>,
+    pub reason: String,
+}
+
+impl ConversationStretch {
+    pub fn mask(&mut self, secrets: &swage_core::RegisteredSecretValues) {
+        secrets.mask(&mut self.summary);
+        secrets.mask_option(&mut self.account);
+        secrets.mask(&mut self.reason);
+    }
+}
+
 /// Persisted context snapshot metadata for topic-scoped listing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextSnapshotRecord {
@@ -575,6 +601,9 @@ pub struct NewScheduleDeliveries {
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
     pub targets: Vec<serde_json::Value>,
+    /// Positions whose destination was withdrawn from the schedule before this
+    /// run finished, with the explanation shown on the run instead of sending.
+    pub withdrawn: Vec<(u32, String)>,
     pub content: String,
     /// Whether `content` is what the run's work produced, which the run then
     /// keeps, and not word that it went wrong.
@@ -587,6 +616,60 @@ pub enum ChannelInboundMessageState {
     Pending,
     Presented,
     Discarded,
+}
+
+/// Decision recorded for a durable inbound link command once processed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingLinkCommandOutcome {
+    Linked,
+    Invalid,
+}
+
+impl std::fmt::Display for PendingLinkCommandOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Linked => "linked",
+            Self::Invalid => "invalid",
+        })
+    }
+}
+
+impl std::str::FromStr for PendingLinkCommandOutcome {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "linked" => Ok(Self::Linked),
+            "invalid" => Ok(Self::Invalid),
+            other => Err(format!("unknown pending link command outcome: {other}")),
+        }
+    }
+}
+
+/// Inbound channel link command captured atomically with the poll cursor.
+/// Holds only the SHA-384 hex digest of the code, never the code itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPendingChannelLinkCommand {
+    pub integration: String,
+    pub account: String,
+    pub conversation: String,
+    pub external_id: String,
+    pub code_digest: String,
+}
+
+/// Durable inbound channel link command awaiting redemption or its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChannelLinkCommand {
+    pub id: Uuid,
+    pub integration: String,
+    pub account: String,
+    pub conversation: String,
+    pub external_id: String,
+    pub code_digest: Option<String>,
+    pub outcome: Option<PendingLinkCommandOutcome>,
+    pub sending: bool,
+    pub received_at: DateTime<Utc>,
 }
 
 impl std::fmt::Display for ChannelInboundMessageState {
@@ -843,6 +926,9 @@ pub struct NewLoginRequest {
     pub site: Option<String>,
     /// The schedules whose run is asking.
     pub schedule_ids: Vec<Uuid>,
+    /// The authorised delivery routing captured for each schedule when the
+    /// request was recorded, carried across waits, edits, and restarts.
+    pub schedule_routing: Vec<ResumedScheduleRouting>,
 }
 
 impl NewLoginRequest {
@@ -2818,6 +2904,8 @@ pub enum ScheduleTrouble {
     ScriptFailed,
     /// The agent it runs as was deleted.
     AgentMissing,
+    /// The agent's turn failed or stopped short.
+    AgentFailed,
 }
 
 impl std::fmt::Display for ScheduleTrouble {
@@ -2825,6 +2913,7 @@ impl std::fmt::Display for ScheduleTrouble {
         f.write_str(match self {
             Self::ScriptFailed => "script_failed",
             Self::AgentMissing => "agent_missing",
+            Self::AgentFailed => "agent_failed",
         })
     }
 }
@@ -2836,6 +2925,7 @@ impl FromStr for ScheduleTrouble {
         match s {
             "script_failed" => Ok(Self::ScriptFailed),
             "agent_missing" => Ok(Self::AgentMissing),
+            "agent_failed" => Ok(Self::AgentFailed),
             other => Err(format!("unknown schedule trouble: {other}")),
         }
     }
@@ -2945,7 +3035,19 @@ pub struct ScheduleRun {
     pub gate: Option<GateDecision>,
     /// The schedule's script as this run ran it, when it has one.
     pub script: Option<ScriptRun>,
+    /// The schedule's instructions as authorised when this run began.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// The schedule's delivery routing as authorised when this run began.
+    #[serde(default)]
+    pub delivery_routing: Option<serde_json::Value>,
     pub output_text: Option<String>,
+    /// Retrying a notice can never make the work itself successful.
+    #[serde(default)]
+    pub sending_notice: bool,
+    /// Why delivery stopped, independent of what still has to arrive.
+    #[serde(default)]
+    pub delivery_interruption: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -3139,6 +3241,11 @@ pub const TOOL_CALL_ID_KEY: &str = "tool_call_id";
 /// was put.
 pub const SCHEDULE_WORK_KEY: &str = "schedule_work";
 
+/// The key in [`ApprovalRequest::context`] holding the authorised delivery
+/// routing of the scheduled work that raised the question, carried across
+/// waits, schedule edits, restarts, and run-history pruning.
+pub const SCHEDULE_ROUTING_KEY: &str = "schedule_routing";
+
 /// Attach `call_id` to `context` under [`TOOL_CALL_ID_KEY`], preserving any
 /// other fields already present.
 pub fn with_tool_call_id(
@@ -3228,6 +3335,41 @@ pub fn with_schedule_work(
     };
     map.insert(SCHEDULE_WORK_KEY.into(), schedule_work_digest(schedule));
     Some(serde_json::Value::Object(map))
+}
+
+/// Attach the authorised delivery routing of scheduled work to `context` under
+/// [`SCHEDULE_ROUTING_KEY`], preserving any other fields already present.
+pub fn with_schedule_routing(
+    context: Option<serde_json::Value>,
+    routing: &[ResumedScheduleRouting],
+) -> Option<serde_json::Value> {
+    if routing.is_empty() {
+        return context;
+    }
+    let Ok(value) = serde_json::to_value(routing) else {
+        return context;
+    };
+    let mut map = match context {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("detail".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    map.insert(SCHEDULE_ROUTING_KEY.into(), value);
+    Some(serde_json::Value::Object(map))
+}
+
+/// Read the authorised schedule routing snapshot kept in
+/// [`ApprovalRequest::context`], if any. Returns `None` when the question was
+/// recorded without a snapshot (such as one carried from an earlier release).
+pub fn schedule_routing_of_context(
+    context: Option<&serde_json::Value>,
+) -> Option<Vec<ResumedScheduleRouting>> {
+    let value = context?.get(SCHEDULE_ROUTING_KEY)?;
+    serde_json::from_value(value.clone()).ok()
 }
 
 impl ApprovalRequest {
@@ -3713,6 +3855,8 @@ pub struct NewScheduleRun {
     pub state: ScheduleRunState,
     pub skip_reason: Option<SkipReason>,
     pub scheduled_for: Option<DateTime<Utc>>,
+    pub instructions: Option<String>,
+    pub delivery_routing: Option<serde_json::Value>,
     pub error_message: Option<String>,
 }
 
@@ -3732,6 +3876,18 @@ impl NewScheduleRun {
 
     pub const OVERLAP: &str = "a previous run of this schedule was still in flight";
 
+    /// Record the schedule's instructions and delivery routing as authorised
+    /// when this run began.
+    pub fn with_authorised(
+        mut self,
+        instructions: String,
+        delivery_routing: serde_json::Value,
+    ) -> Self {
+        self.instructions = Some(instructions);
+        self.delivery_routing = Some(delivery_routing);
+        self
+    }
+
     /// A run about to execute: created `Pending`, to be advanced through
     /// [`ScheduleRunUpdate`] as it progresses.
     pub fn pending(
@@ -3745,6 +3901,8 @@ impl NewScheduleRun {
             state: ScheduleRunState::Pending,
             skip_reason: None,
             scheduled_for,
+            instructions: None,
+            delivery_routing: None,
             error_message: None,
         }
     }
@@ -3764,6 +3922,8 @@ impl NewScheduleRun {
             state: ScheduleRunState::Skipped,
             skip_reason: Some(SkipReason::Overlap),
             scheduled_for,
+            instructions: None,
+            delivery_routing: None,
             error_message: Some(error_message.into()),
         }
     }
@@ -3785,6 +3945,7 @@ pub struct ScheduleRunUpdate {
     /// it starts and again as it ends.
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
+    pub delivery_interruption: Option<String>,
     /// Record why nothing was sent in the same write as the ending.
     pub no_delivery: Option<String>,
     pub error_message: Option<String>,
@@ -3821,8 +3982,22 @@ pub struct HelperFailures {
 }
 
 /// Settings kept with an input through queueing, admission and recovery.
+/// Authorised delivery routing captured for one schedule when its work began,
+/// carried with resumed work across waits, schedule edits, restarts, and
+/// run-history pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumedScheduleRouting {
+    pub schedule_id: Uuid,
+    /// `None` only when the underlying run predates routing snapshots; such
+    /// work never falls back to the schedule's current destinations.
+    pub delivery_routing: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
+    /// A message that stops this turn goes first, in a turn of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_turn_id: Option<Uuid>,
     /// Only this turn may take the input before an ordinary queue drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
@@ -3844,6 +4019,10 @@ pub struct QueuedTurnOptions {
     /// Schedules whose output this continues, even after history is cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_schedules: Vec<Uuid>,
+    /// Authorised delivery routing captured when the resumed scheduled work
+    /// began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_schedule_routing: Vec<ResumedScheduleRouting>,
 }
 
 impl QueuedTurnOptions {
@@ -3873,6 +4052,11 @@ impl QueuedTurnOptions {
                 }
             }
         }
+        for entry in &other.resume_schedule_routing {
+            if !self.resume_schedule_routing.contains(entry) {
+                self.resume_schedule_routing.push(entry.clone());
+            }
+        }
     }
 
     /// Whether this is the continuation of the turn or workflow run `work`.
@@ -3883,7 +4067,8 @@ impl QueuedTurnOptions {
     pub fn continues_work(&self) -> bool {
         !(self.resume_turns.is_empty()
             && self.resume_runs.is_empty()
-            && self.resume_schedules.is_empty())
+            && self.resume_schedules.is_empty()
+            && self.resume_schedule_routing.is_empty())
     }
 }
 
@@ -3908,7 +4093,7 @@ pub struct QueuedTurnInput {
     /// admits it.
     #[serde(default)]
     pub skill_names: Vec<String>,
-    /// Arrival order within the session's queue.
+    /// Delivery order within the session's queue.
     pub seq: i64,
     pub origin: MessageOrigin,
     pub content: String,
@@ -3935,18 +4120,51 @@ impl QueuedTurnInput {
         let batchable = |input: &Self| {
             !input.own_turn
                 && input.turn_options.as_ref().is_none_or(|options| {
-                    options.retry_of.is_none()
+                    options.interrupt_turn_id.is_none()
+                        && options.retry_of.is_none()
                         && options.output_schema.is_none()
                         && options.compaction_focus.is_none()
                         && !options.continues_work()
                 })
+        };
+        // Two separate schedule runs never share a turn, nor does a schedule
+        // run share a turn with an external channel message: each has its own
+        // authorised recipients and must not carry another run's or chat's
+        // answer there.
+        let separate_schedule_work = match (self.schedule_run_id, other.schedule_run_id) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) => {
+                !other.delivery_targets.is_empty() || !other.channel_message_ids.is_empty()
+            }
+            (None, Some(_)) => {
+                !self.delivery_targets.is_empty() || !self.channel_message_ids.is_empty()
+            }
+            (None, None) => false,
         };
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             // Work handed on keeps its limits, and what a person wrote has
             // none, so the two never run as one turn.
             && self.limits_handed_on == other.limits_handed_on
+            && !separate_schedule_work
             && (self.id == other.id || (batchable(self) && batchable(other)))
+    }
+
+    /// Length of the longest leading group in `queued` whose members can all
+    /// share one turn pairwise.
+    pub fn group_len(queued: &[Self]) -> usize {
+        let mut len = 0;
+        for item in queued {
+            if queued[..len]
+                .iter()
+                .all(|prior| item.shares_turn_with(prior))
+            {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        len
     }
 }
 

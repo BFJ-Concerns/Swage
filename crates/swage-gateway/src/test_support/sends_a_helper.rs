@@ -3,6 +3,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
@@ -23,6 +24,10 @@ pub(crate) struct SendsAHelper {
     pub(crate) helper_started: Arc<Notify>,
     /// Lets the helper finish.
     pub(crate) helper_may_finish: Arc<Notify>,
+    /// Keeps the agent from ending the reply it sends a helper in.
+    pub(crate) keeps_replying: Arc<AtomicBool>,
+    /// The agent is in a reply it is kept from ending.
+    pub(crate) still_replying: Arc<Notify>,
 }
 
 impl SendsAHelper {
@@ -89,6 +94,10 @@ impl LlmProvider for SendsAHelper {
             .last()
             .is_some_and(|message| message.tool_replay().is_some())
         {
+            if self.keeps_replying.load(Ordering::SeqCst) {
+                self.still_replying.notify_one();
+                return Box::pin(stream::pending());
+            }
             self.replied.notify_one();
             return Box::pin(stream::iter(says(Self::MEANWHILE)));
         }

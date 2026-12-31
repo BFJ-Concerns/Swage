@@ -56,14 +56,38 @@ impl QueueRemoval {
     }
 }
 
-/// Record each API request the deletion `removal` of `id` takes from the
-/// queue, so polling its turn ID still says what became of it. Call it in
-/// the deleting transaction, before the delete.
-pub(super) fn record_discarded_api_requests(
+/// Keep the outcome of queued requests for chats and for callers polling
+/// a turn ID. Call in the deleting transaction, before the delete.
+pub(super) fn record_discarded_requests(
     tx: &rusqlite::Transaction<'_>,
     removal: QueueRemoval,
     id: Uuid,
 ) -> rusqlite::Result<()> {
+    // Removing the queue must not put the same messages back in the
+    // inbox. Retain only the addresses for a notice, never the question.
+    tx.execute(
+        &format!(
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids)
+             SELECT q.id, session_id, delivery_targets,
+                    (SELECT json_group_array(message_id) FROM turn_queue_channel_messages
+                     WHERE queued_id = q.id)
+             FROM turn_queue q WHERE ({}) AND origin = 'user'
+               AND (delivery_targets <> '[]' OR EXISTS (
+                    SELECT 1 FROM turn_queue_channel_messages WHERE queued_id = q.id))",
+            removal.rows(),
+        ),
+        [id.to_string()],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE channel_inbound_messages SET state = 'discarded', discard_reason = ?2
+             WHERE state = 'pending' AND id IN (
+                 SELECT message_id FROM turn_queue_channel_messages
+                 WHERE queued_id IN (SELECT id FROM turn_queue WHERE {}))",
+            removal.rows(),
+        ),
+        params![id.to_string(), removal.reason()],
+    )?;
     let discarded = {
         let mut stmt = tx.prepare(&format!(
             "WITH claiming AS (
@@ -217,8 +241,14 @@ fn enqueue_inputs(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        // A Stop during admission puts its inputs back in their original
+        // positions. Reserve ahead of those too, even if the queue is empty.
+        let first = input
+            .turn_options
+            .as_ref()
+            .is_some_and(|o| o.interrupt_turn_id.is_some());
         let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM (
+            "SELECT COALESCE(CASE WHEN ?2 THEN MIN(seq) - 1 ELSE MAX(seq) + 1 END, 0) FROM (
                 SELECT seq FROM turn_queue WHERE session_id = ?1
                 UNION ALL
                 SELECT a.seq FROM turn_input_accounts a
@@ -226,7 +256,7 @@ fn enqueue_inputs(
                 JOIN threads th ON th.id = t.thread_id
                 WHERE th.session_id = ?1 AND a.outcome = 'awaiting'
             )",
-            params![input.session_id.to_string()],
+            params![input.session_id.to_string(), first],
             |row| row.get(0),
         )?;
         tx.execute(
@@ -468,6 +498,22 @@ impl TurnQueueStore for SqliteStorage {
         .await?
     }
 
+    async fn queued_steering_targets(
+        &self,
+        messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id, json_extract(source, '$.queue.turn_options.steer_turn_id') AS target
+                 FROM turn_input_accounts
+                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND target IS NOT NULL",
+            )?;
+            stmt.query_map([serde_json::to_string(messages).map_err(json_write_error)?], |row| {
+                Ok((parse_uuid(&row.get::<_, String>(0)?)?, parse_uuid(&row.get::<_, String>(1)?)?))
+            })?.collect()
+        }).await
+    }
+
     async fn steering_receipts(
         &self,
         turn_ids: &[Uuid],
@@ -562,9 +608,14 @@ impl TurnQueueStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             // Consume the recovery mark in the same transaction as the queue
             // write, so a second startup cannot enqueue this parent again.
+            // The continuation answers the admitted inputs. A neighbour
+            // refused at admission still needs its own answer.
             let interrupted = tx.execute(
                 "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
-                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0
+                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0,
+                 reply_pending = CASE WHEN reply_pending IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'refused'
+                 ) THEN 'refused' END
                  WHERE id = ?1 AND (state = 'delegating' OR resume_delegation) AND parent_turn_id IS NULL
                    AND thread_id = ?3
                    AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)",
@@ -698,9 +749,7 @@ impl TurnQueueStore for SqliteStorage {
                 |row| row.get(0),
             )?;
             if live { return Ok(None); }
-            let group_len = queued.iter()
-                .take_while(|item| item.shares_turn_with(first))
-                .count();
+            let group_len = QueuedTurnInput::group_len(&queued);
             let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
             queued.truncate(group_len);
             let now = Utc::now();
@@ -718,8 +767,8 @@ impl TurnQueueStore for SqliteStorage {
             let delivery_targets_json = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             match tx.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned, limits_handed_on_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned, limits_handed_on_json, reply_pending)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, CASE WHEN ?11 THEN 'all' END)",
                 params![
                     turn_id.to_string(),
                     thread_id.to_string(),
@@ -731,6 +780,8 @@ impl TurnQueueStore for SqliteStorage {
                     &delivery_targets_json,
                     attribution.automation_owned,
                     crate::sqlite::json_text(attribution.limits_handed_on.as_ref()),
+                    queued.iter().any(|item| !item.delivery_targets.is_empty() || !item.channel_message_ids.is_empty()
+                        || item.turn_options.as_ref().is_some_and(|options| !options.resume_schedules.is_empty())),
                 ],
             ) {
                 Ok(_) => {}
@@ -1683,6 +1734,55 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupt_precedes_work_restored_by_the_stop_even_after_reopening() {
+        use crate::model::QueuedTurnOptions;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("queue.sqlite");
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::open(&path).unwrap()).await;
+        let earlier = storage
+            .enqueue_turn_input(queued(session, thread, "Earlier"))
+            .await
+            .unwrap();
+        let taking = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let next = storage
+            .enqueue_turn_input(queued(session, thread, "Later"))
+            .await
+            .unwrap();
+        let urgent = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                turn_options: Some(QueuedTurnOptions {
+                    interrupt_turn_id: Some(taking.turn.id),
+                    ..Default::default()
+                }),
+                ..queued(session, thread, "Urgent")
+            })
+            .await
+            .unwrap();
+        storage
+            .restore_unadmitted_queue(taking.turn.id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(storage);
+        let storage = SqliteStorage::open(&path).unwrap();
+        let first = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.inputs, [urgent]);
+        assert_eq!(
+            storage.list_queued_turn_inputs(session).await.unwrap(),
+            [earlier, next]
         );
     }
 
@@ -2809,6 +2909,176 @@ mod tests {
         assert_eq!(
             messages[0].history,
             crate::model::MessageHistory::TranscriptOnly
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scheduled_runs_do_not_share_a_turn_with_each_other_or_with_a_chat_message() {
+        use crate::model::{
+            NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunTrigger,
+            ScheduleStatus, SessionPolicy,
+        };
+        use crate::store::{ScheduleStore, TurnStore};
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let mut run_ids = Vec::new();
+        for i in 0..4 {
+            let schedule = storage
+                .create_schedule(NewSchedule {
+                    id: Uuid::new_v4(),
+                    message: format!("scheduled brief {i}"),
+                    status: ScheduleStatus::Active,
+                    kind: ScheduleKind::Interval,
+                    expression: "every 5 seconds".into(),
+                    session_policy: SessionPolicy::Continuation { session_id },
+                    creator: ScheduleCreator::User,
+                    delivery_routing: serde_json::json!({}),
+                    gate: None,
+                    script: None,
+                    next_run_at: None,
+                    last_run_at: None,
+                    limits_handed_on: None,
+                })
+                .await
+                .unwrap();
+            let run = storage
+                .create_schedule_run(NewScheduleRun::pending(
+                    schedule.id,
+                    ScheduleRunTrigger::Tick,
+                    None,
+                ))
+                .await
+                .unwrap();
+            run_ids.push(run.id);
+        }
+        let [run_a, run_b, run_c, run_d] = [run_ids[0], run_ids[1], run_ids[2], run_ids[3]];
+
+        // A person's web message followed by two queued schedule runs:
+        // pairwise compatibility admits [user, run_a], leaving run_b for its own turn.
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "person on web"))
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                origin: MessageOrigin::Schedule,
+                schedule_run_id: Some(run_a),
+                ..queued(session_id, thread_id, "schedule A")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                origin: MessageOrigin::Schedule,
+                schedule_run_id: Some(run_b),
+                ..queued(session_id, thread_id, "schedule B")
+            })
+            .await
+            .unwrap();
+
+        let first = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["person on web", "schedule A"]
+        );
+        storage
+            .update_turn_state(first.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let second = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["schedule B"]
+        );
+        storage
+            .update_turn_state(second.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        // A scheduled run also never shares a turn with an external channel message
+        // in either order.
+        let chat_target = serde_json::json!({
+            "type": "webhook",
+            "url": "https://example.invalid/hook",
+        });
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                delivery_targets: vec![chat_target.clone()],
+                ..queued(session_id, thread_id, "chat first")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                origin: MessageOrigin::Schedule,
+                schedule_run_id: Some(run_c),
+                ..queued(session_id, thread_id, "schedule C")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                origin: MessageOrigin::Schedule,
+                schedule_run_id: Some(run_d),
+                ..queued(session_id, thread_id, "schedule D")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                delivery_targets: vec![chat_target],
+                ..queued(session_id, thread_id, "chat last")
+            })
+            .await
+            .unwrap();
+
+        for expected in ["chat first", "schedule C", "schedule D", "chat last"] {
+            let drained = storage
+                .drain_queued_turn_inputs(session_id, "gateway")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                drained
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+            storage
+                .update_turn_state(drained.turn.id, TurnState::Completed)
+                .await
+                .unwrap();
+        }
+        assert!(
+            storage
+                .drain_queued_turn_inputs(session_id, "gateway")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

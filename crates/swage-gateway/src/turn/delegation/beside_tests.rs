@@ -118,6 +118,15 @@ impl Beside {
             .collect()
     }
 
+    fn at_work(&self) -> Vec<Uuid> {
+        self.state
+            .active_helpers
+            .list_for_session(self.session)
+            .into_iter()
+            .map(|helper| helper.delegate_message_id)
+            .collect()
+    }
+
     /// A helper's result waits to be given.
     async fn keeps_a_result(&self) {
         observe_until(async || {
@@ -252,6 +261,86 @@ async fn a_stopped_helper_starts_nothing_after_the_persons_next_message() {
         turns[2].assistant_response.as_deref(),
         Some(SendsAHelper::ANSWER)
     );
+}
+
+/// Interrupting a reply to send something else first stops the helpers that
+/// reply sent, and says so. One sent earlier works on and is heard from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_reply_takes_only_its_own_helpers_with_it() {
+    let conversation = Beside::new().await;
+    let earlier = conversation.at_work();
+    let queue = async |message: &str, options| {
+        crate::turn_queue::queue_input_with_options(
+            &conversation.state,
+            conversation.session,
+            conversation.thread,
+            message.to_string().into(),
+            None,
+            options,
+            crate::turn_queue::QueueAttendance::Attended,
+            None,
+        )
+        .await
+        .expect("the message is taken")
+    };
+    conversation
+        .model
+        .keeps_replying
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    queue("Measure the other one too", None).await;
+    tokio::time::timeout(HANG_BOUND, async {
+        conversation.model.helper_started.notified().await;
+        conversation.model.still_replying.notified().await;
+    })
+    .await
+    .expect("the second helper is at work beside the agent");
+    let interrupted = conversation.turns().await[1].id;
+
+    conversation
+        .model
+        .keeps_replying
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    queue(
+        "Forget the other one",
+        Some(swage_storage::QueuedTurnOptions {
+            interrupt_turn_id: Some(interrupted),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let turns = conversation.ended(3).await;
+    assert_eq!(turns[1].state, TurnState::Cancelled);
+    assert_eq!(turns[2].user_input.as_deref(), Some("Forget the other one"));
+    let told = observe_until(async || {
+        let told = conversation.told().await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await
+    .expect("the conversation says what became of the second helper");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("was stopped"), "{told:?}");
+    assert!(
+        conversation.at_work().contains(&earlier[0]),
+        "the helper of the first reply works on"
+    );
+
+    // It is heard from once, as is each that the agent has sent since.
+    let finished = observe_until(async || {
+        conversation.model.helper_may_finish.notify_one();
+        let waiting = conversation.storage.list_waiting_helper_results().await;
+        (conversation.at_work().is_empty() && waiting.unwrap().is_empty()).then_some(())
+    })
+    .await;
+    let told = conversation.told().await;
+    assert!(finished.is_some(), "{told:?} {:?}", conversation.at_work());
+    assert!(
+        told[1..].iter().all(|told| told.contains("completed")),
+        "{told:?}"
+    );
+    let heard = |told: &&String| told.contains(&earlier[0].to_string());
+    assert_eq!(told.iter().filter(heard).count(), 1, "{told:?}");
+    let distinct: std::collections::BTreeSet<_> = told.iter().collect();
+    assert_eq!(distinct.len(), told.len(), "{told:?}");
 }
 
 /// A result never goes ahead of a message the person has waiting: their

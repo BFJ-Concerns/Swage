@@ -11,9 +11,9 @@ use axum::{
 use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
-    ConversationDetail, ConversationEffortResponse, ConversationModelResponse,
-    ConversationSearchQuery, SetConversationEffortRequest, SetConversationModelRequest,
-    ThreadQuery,
+    ConversationCompaction, ConversationDetail, ConversationEffortResponse,
+    ConversationModelResponse, ConversationSearchQuery, MessageView, SetConversationEffortRequest,
+    SetConversationModelRequest, ThreadQuery,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -121,6 +121,7 @@ pub async fn list_recent_sessions(
 /// Returns 200 with the conversation detail, or 404 if not found.
 pub async fn get_conversation(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let config = state.active_config();
@@ -132,17 +133,57 @@ pub async fn get_conversation(
     let view = state.view_holds.view_of(id);
     let arriving = state.arrivals.of(id);
     let active_helpers = state.active_helpers.views_for_session(id);
-    let detail = ConversationDetail {
+    let mut detail = ConversationDetail {
         view,
         arriving,
         active_helpers,
         ..svc.get_conversation(id).await?
     };
+    detail.compactions =
+        compactions(&state, &caller, detail.root_thread_id, &detail.messages).await?;
     Ok(typed_response(
         state.storage.as_ref(),
         detail,
         mask_conversation_detail,
     ))
+}
+
+/// Only the person reading a full transcript gets these texts. The conversation
+/// tool uses the same routes. A later read of the summaries can also see a turn
+/// that hadn't begun when the transcript was read.
+async fn compactions(
+    state: &AppState,
+    caller: &RouteCaller,
+    thread_id: Uuid,
+    messages: &[MessageView],
+) -> Result<Vec<ConversationCompaction>, ApiError> {
+    if caller.agent().is_some() || messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stretches = state
+        .storage
+        .conversation_stretches(thread_id)
+        .await
+        .map_err(swage_core::GatewayError::Storage)?;
+    if stretches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turns: std::collections::HashSet<_> = messages
+        .iter()
+        .filter_map(|message| message.turn_id)
+        .collect();
+    Ok(stretches
+        .into_iter()
+        .filter(|stretch| stretch.thread_id == thread_id && turns.contains(&stretch.turn_id))
+        .map(|stretch| ConversationCompaction {
+            sequence: stretch.sequence,
+            turn_id: stretch.turn_id,
+            round: stretch.round,
+            reason: stretch.reason,
+            summary: stretch.summary,
+            account: stretch.account,
+        })
+        .collect())
 }
 
 /// `GET /api/conversations/:id/permission-preset` — the preset the
@@ -339,6 +380,7 @@ pub async fn search_conversations(
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
 pub async fn get_thread_detail(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Query(query): Query<ThreadQuery>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
@@ -380,6 +422,8 @@ pub async fn get_thread_detail(
             const NEIGHBOURS: usize = 3;
             resp.messages.truncate(index + NEIGHBOURS + 1);
             resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
+        } else {
+            resp.compactions = compactions(&state, &caller, thread_id, &resp.messages).await?;
         }
         let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
         if registry.current() == secrets {

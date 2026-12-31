@@ -101,6 +101,7 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
+  import type { ConversationCompaction } from "../protocol/ConversationCompaction";
   import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, textOf, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
@@ -327,6 +328,19 @@
   // ---- What is in view ------------------------------------------------------
 
   const messages = $derived(store?.activeConversation?.messages ?? []);
+  // Several model requests can make up a single reply. Keep their summaries
+  // together at that reply, or with the last input if no reply arrived.
+  const compactions = $derived.by(() => {
+    const records = store?.activeConversation?.compactions ?? [];
+    const owners = new Map<string, MessageView>();
+    if (records.length) {
+      for (const message of messages) {
+        const turn = message.turn_id;
+        if (turn && owners.get(turn)?.role !== "assistant") owners.set(turn, message);
+      }
+    }
+    return Map.groupBy(records, record => owners.get(record.turn_id));
+  });
   const threadInView = $derived(store?.activeThreadId ?? store?.activeConversation?.root_thread_id);
   const queued = $derived((store?.activeConversation?.queued ?? []).filter(
     (input) => threadInView === undefined || input.thread_id === threadInView,
@@ -883,6 +897,8 @@
     {#each messages as message, row (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
       {@const anchor = message.position == null ? undefined : messageAnchor(message.position, store?.activeThreadId)}
+      {@const summaries = compactions.get(message)}
+      {#if summaries && isReply}{@render conversationSummaries(summaries)}{/if}
       <article
         class="message"
         id={anchor}
@@ -907,7 +923,7 @@
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
-          {@const target = message.id && stream?.steeringTargets?.get(message.id)}
+          {@const target = message.steer_turn_id ?? (message.id && stream?.steeringTargets?.get(message.id))}
           {#if message.steering_sent_to}
             <p class="waiting-note" role="status">
               Sent to {message.steering_sent_to}. It doesn’t confirm whether the model read this message. Swage won’t send it again.
@@ -1077,6 +1093,7 @@
         {/if}
         </div>
       </article>
+      {#if summaries && !isReply}{@render conversationSummaries(summaries)}{/if}
     {/each}
 
     <!-- ---- The running reply, drawn as its frames arrive: each passage and
@@ -1159,7 +1176,8 @@
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
-          <span class="margin-note" role="status">{held.steer_turn_id && !queueStands &&
+          <span class="margin-note" role="status">{held.interrupt_turn_id && !queueStands
+            ? "first after this turn stops" : held.steer_turn_id && !queueStands &&
             (!stream?.turnId || held.steer_turn_id === stream.turnId)
             ? "waiting to steer this turn" : "held for the next turn"}</span>
         </header>
@@ -1217,6 +1235,21 @@
     </div>
   {/if}
 </div>
+
+{#snippet conversationSummaries(records: ConversationCompaction[])}
+  {#each records as record (record.sequence)}
+    <details class="compaction">
+      <summary>Conversation compacted · before round {record.round}</summary>
+      <p>{record.reason}</p>
+      <h3>Summary {record.sequence}</h3>
+      <p>{record.summary}</p>
+      {#if record.account}
+        <h3>Account of the conversation so far</h3>
+        <p>{record.account}</p>
+      {/if}
+    </details>
+  {/each}
+{/snippet}
 
 {#snippet pendingMessage(content: string, attachments: MessageAttachment[] | null | undefined)}
   <div class="message-content user-content slip queued-content">{content}{@render attachedImages(attachments)}</div>
@@ -1328,6 +1361,29 @@
     color: var(--ink-mute);
     font-size: var(--font-body-md);
     line-height: 1.55;
+  }
+
+  .compaction {
+    border-block: 1px solid var(--rule-soft);
+    overflow-wrap: anywhere;
+    font-size: var(--font-body-sm);
+    line-height: 1.55;
+  }
+
+  .compaction summary {
+    padding-block: var(--space-2);
+    color: var(--ink-soft);
+    cursor: pointer;
+  }
+
+  .compaction h3 {
+    font-size: inherit;
+    font-weight: 500;
+  }
+
+  .compaction p {
+    margin: 0 0 var(--space-3);
+    white-space: pre-wrap;
   }
 
   /* ---- A message: who and when in the margin, the words beside it ------ */

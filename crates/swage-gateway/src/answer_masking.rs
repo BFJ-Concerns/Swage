@@ -17,10 +17,10 @@ use serde::Serialize;
 use swage_core::secret_masking::{answer_key_candidates, mask_answer, mask_record_text};
 use swage_protocol::client::{
     conversation::{
-        ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessagePart,
-        MessageView, QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
-        ToolInvocation,
+        ConversationBranchListResponse, ConversationBranchResponse, ConversationCompaction,
+        ConversationDetail, ConversationListResponse, ConversationResponse,
+        ConversationThreadDetail, MessagePart, MessageView, QueuedMessageView,
+        RecentSessionsResponse, RecentSessionsSource, ToolInvocation,
     },
     turn::{SubmitTurnResponse, TurnIsolationView, TurnListResponse, TurnPollResponse},
 };
@@ -71,6 +71,7 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
         mask_record_text(choice, secrets);
     }
     mask_messages(&mut response.messages, secrets);
+    mask_compactions(&mut response.compactions, secrets);
     for message in &mut response.queued {
         mask_queued_message(message, secrets);
     }
@@ -95,11 +96,20 @@ pub(crate) fn mask_conversation_search(
 
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
+    mask_compactions(&mut response.compactions, secrets);
     for message in &mut response.queued {
         mask_queued_message(message, secrets);
     }
     if let Some(branch) = &mut response.branch {
         mask_conversation_branch(branch, secrets);
+    }
+}
+
+fn mask_compactions(compactions: &mut [ConversationCompaction], secrets: &[String]) {
+    for compaction in compactions {
+        mask_record_text(&mut compaction.reason, secrets);
+        mask_record_text(&mut compaction.summary, secrets);
+        mask_optional_text(&mut compaction.account, secrets);
     }
 }
 
@@ -363,6 +373,7 @@ mod tests {
             model_replay_truncated: Some(false),
         };
         let mut message = MessageView {
+            steer_turn_id: None,
             workflow_run_id: None,
             id: Uuid::new_v4(),
             position: 1,

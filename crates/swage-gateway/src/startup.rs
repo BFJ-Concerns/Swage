@@ -505,6 +505,20 @@ async fn run_admitted(
         }
     }
 
+    let outstanding_replies = crate::channel_gateway::OutstandingReplies::read(&state)
+        .await
+        .map_err(|error| format!("Could not read outstanding chat replies: {error}"))?;
+
+    match crate::telegram::recover_interrupted_link_commands(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Accounted for {n} Telegram link reply(ies) interrupted by shutdown"),
+        Err(error) => {
+            return Err(format!(
+                "Telegram link command startup recovery failed: {error}"
+            ));
+        }
+    }
+
     match crate::plugin::reply_control::end_unfinished(&state).await {
         Ok(0) => {}
         Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
@@ -763,6 +777,8 @@ async fn run_admitted(
         let stopping = background_shutdown.clone();
         tokio::spawn(async move {
             if !stopping.is_cancelled() {
+                crate::telegram::drain_pending_link_commands(&state).await;
+                outstanding_replies.deliver(&state).await;
                 if let Err(error) = crate::turn::deliver_waiting_at_startup(&state).await {
                     warn!(%error, "helpers' results could not be delivered at startup");
                 }

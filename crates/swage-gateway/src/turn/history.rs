@@ -381,7 +381,10 @@ async fn rebuild_thread_history(
         match message.role {
             Role::Tool => {
                 if let Some(call_id) = message.tool_call_id {
-                    rebuilt.push(ChatMessage::tool_result(call_id, message.content));
+                    rebuilt.push(
+                        ChatMessage::tool_result(call_id, message.content)
+                            .with_record_id(message.id),
+                    );
                 }
             }
             role => {
@@ -403,10 +406,14 @@ async fn rebuild_thread_history(
                 } else {
                     message.content
                 };
-                let mut rebuilt_message =
-                    ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reply_reasoning)
-                        .with_delivered(message.delivered);
+                let mut rebuilt_message = ChatMessage::recorded_parts(
+                    message.id,
+                    message.created_at,
+                    role,
+                    super::content_parts(text, &attachments),
+                )
+                .with_reasoning(reply_reasoning)
+                .with_delivered(message.delivered);
                 if role == Role::User
                     && !(message.delivered
                         && message.origin == swage_storage::MessageOrigin::Platform)
@@ -880,6 +887,7 @@ fn compact_tool_replay_messages_with_retrieval(
         let mut tool_results = Vec::new();
         let mut result_images = Vec::new();
 
+        let round_id = round_records[0].1.id;
         for (_, record) in round_records {
             // The images the result named travel by reference; the turn
             // decides which are read again and sent (`carry_recent_result_images`).
@@ -925,6 +933,7 @@ fn compact_tool_replay_messages_with_retrieval(
                     *results = results.clone().with_images_at_result(position, images);
                 }
             }
+            round_messages[0] = round_messages[0].clone().with_record_id(round_id);
             replay_messages.extend(round_messages);
             previous = Some(round);
         }

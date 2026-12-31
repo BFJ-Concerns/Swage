@@ -13,6 +13,7 @@ test-fixtures = ["dep:tracing-subscriber"]
 
 [dependencies]
 swage-core = { path = "../swage-core" }
+swage-context = { path = "../swage-context" }
 swage-provider = { path = "../swage-provider" }
 swage-tool = { path = "../swage-tool" }
 swage-storage = { path = "../swage-storage" }

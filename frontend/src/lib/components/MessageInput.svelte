@@ -2,7 +2,7 @@
   The composer: where a message is written, what goes with it, and who it is
   sent to. Images travel with the next message; files and folders register at
   once as the session's reference material. A message can steer the running
-  turn or wait for a new one. Stop remains a separate action.
+  turn, interrupt it or wait for a new one. Stop remains a separate action.
 -->
 <script lang="ts">
   import { tick, untrack } from "svelte";
@@ -783,6 +783,9 @@
     return null;
   });
 
+  const interruptTarget = $derived(busy && connected && !retryOf && !awaitingFirstSend
+    ? stream?.interruptTurnId : null);
+  const interruptHint = "Interrupt and send stops this turn and sends your message before queued work.";
   const timingHint = {
     Steer: "Steer with the next model request",
     Queue: "Queue for the next turn",
@@ -792,9 +795,10 @@
   const primary = $derived<Action>(!busy ? "Send" : queueReason || busySend === "queue" ? "Queue" : "Steer");
   const alternate = $derived<BusyAction | null>(busy && !queueReason ? (primary === "Steer" ? "Queue" : "Steer") : null);
 
-  function send(action: Action) {
+  function send(action: Action | "Interrupt") {
     if (cannotSend) return;
     const target = stream?.steerTurnId;
+    if (action === "Interrupt" && !interruptTarget) return;
     if (action === "Steer" && (!target || queueReason)) return;
     // The message is sent as typed, its indentation and line breaks
     // included; whitespace alone sends no text.
@@ -823,7 +827,9 @@
     const prompt: TurnPrompt = action === "Send" && !retryOf ? text : {
       content: text,
       ...(retryOf ? { retry_of: retryOf } : {}),
-      ...(action === "Steer" ? { steer_turn_id: target } : action === "Queue" ? { queue_only: true } : {}),
+      ...(action === "Steer" ? { steer_turn_id: target } : {}),
+      ...(action === "Queue" ? { queue_only: true } : {}),
+      ...(action === "Interrupt" ? { interrupt_turn_id: interruptTarget } : {}),
     };
     if (!sessionId) creatingSession = true;
     const result = prepareSendRequest()(prompt, attachments, releaseDraft);
@@ -881,6 +887,11 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && event.altKey && event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (interruptTarget && !event.repeat) send("Interrupt");
+      return;
+    }
     if (suggestions?.handleKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -1065,6 +1076,9 @@
         {:else if queueReason}
           Queue (Enter). {queueReason}
         {/if}
+        {#if interruptTarget}
+          {interruptHint} (Alt+Shift+Enter)
+        {/if}
         {#if stream?.pendingApproval}
           Messages go to the agent. Use the buttons above to answer the question.
         {/if}
@@ -1131,8 +1145,15 @@
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
         {/if}
-        {#if alternate}{@render sendButton(alternate, false)}{/if}
-        {@render sendButton(primary, true)}
+        {#if interruptTarget}
+          {#key interruptTarget}
+            <button type="button" class="btn small quiet action" aria-keyshortcuts="Alt+Shift+Enter"
+              title={interruptHint} disabled={cannotSend} onclick={() => send("Interrupt")}>Interrupt and send</button>
+          {/key}
+        {/if}
+        {#each alternate ? [alternate, primary] : [primary] as action (action)}
+          {@render sendButton(action, action === primary)}
+        {/each}
       </span>
     </div>
   </div>

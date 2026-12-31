@@ -974,12 +974,13 @@ async fn tick_continues_after_a_due_schedule_run_fails() {
     assert!(failed.error_message.is_some());
     assert!(failed.completed_at.is_some());
     let deliveries = state.storage.list_delivery_records().await.unwrap();
-    let no_delivery = deliveries
+    let notice = deliveries
         .iter()
         .find(|delivery| delivery.run_id == Some(failed.id))
-        .expect("a run failing before delivery records why it made no delivery");
-    assert_eq!(no_delivery.status, "not_delivered");
-    assert_eq!(no_delivery.error, failed.error_message);
+        .expect("the failed turn's destination hears how the run ended");
+    assert_eq!(notice.status, "sent");
+    assert_eq!(notice.turn_id, failed.turn_id);
+    assert!(notice.content.contains("failed"));
     assert_eq!(completed.trigger, ScheduleRunTrigger::Tick);
     assert_eq!(completed.state, ScheduleRunState::Completed);
     assert_eq!(
@@ -2351,7 +2352,7 @@ async fn graceful_shutdown_keeps_partial_output_without_delivering_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn provider_failure_without_reply_keeps_its_existing_error() {
+async fn provider_failure_without_reply_stays_a_failure_even_during_shutdown() {
     for shutdown_started in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(
@@ -2387,15 +2388,27 @@ async fn provider_failure_without_reply_keeps_its_existing_error() {
             .unwrap();
         assert_eq!(turn.state, TurnState::Failed);
         assert!(turn.assistant_response.is_none());
-        assert_eq!(
-            run.error_message.as_deref(),
-            Some("automated turn completed without assistant response")
+        assert_eq!(run.error_message, turn.failure_message);
+        assert!(
+            run.error_message
+                .as_deref()
+                .unwrap()
+                .contains("provider ended without a reply")
         );
-        let records = state.storage.list_delivery_records().await.unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].run_id, Some(run.id));
-        assert_eq!(records[0].target, json!({ "kind": "no_delivery" }));
-        assert_eq!(records[0].error, run.error_message);
+        let deliveries = state.storage.list_run_deliveries(run.id).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let notice = &deliveries[0];
+        assert!(notice.content.contains("failed"));
+        assert!(!notice.content.contains("provider ended without a reply"));
+        use swage_protocol::client::schedule::RunDeliveryStatus;
+        assert_eq!(
+            notice.status,
+            if shutdown_started {
+                RunDeliveryStatus::Waiting
+            } else {
+                RunDeliveryStatus::Sent
+            }
+        );
     }
 }
 

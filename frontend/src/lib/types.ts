@@ -250,7 +250,7 @@ export type ClientEvent = WireClientEvent;
 
 type SendMessage = Extract<ClientEvent, { type: "send_message" }>;
 /** The choice made for this message, kept even if it waits for a connection. */
-export type SendTiming = Readonly<Pick<SendMessage, "steer_turn_id" | "queue_only">>;
+export type SendTiming = Readonly<Pick<SendMessage, "steer_turn_id" | "interrupt_turn_id" | "queue_only">>;
 export type TurnPrompt = string | (Pick<SendMessage, "content" | "retry_of"> & SendTiming);
 export type KnownServerEvent = Exclude<WireServerEvent, { type: "unknown" }>;
 export type KnownServerEventType = KnownServerEvent["type"];

@@ -209,6 +209,41 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+describe("conversation compaction", () => {
+  it("shows each summary once beside its reply and keeps the account as it stood then", async () => {
+    const store = makeConversationStore([
+      { role: "user", content: "Original request", timestamp: "2026-03-20T09:00:00Z", turn_id: "turn" },
+      makeAssistantMessage("Reply", undefined, undefined, "completed", "turn"),
+      { role: "user", content: "Next request", timestamp: "2026-03-20T10:05:00Z", turn_id: "stopped", turn_state: "cancelled" },
+    ]);
+    store.activeConversation!.compactions = [
+      { sequence: 1, turn_id: "turn", round: 1, reason: "The model needed room.", summary: "First decision" },
+      { sequence: 2, turn_id: "turn", round: 4, reason: "The request was too long.", summary: "Second decision", account: "Both decisions" },
+      { sequence: 3, turn_id: "stopped", round: 2, reason: "The model needed room.", summary: "Correction", account: "Revised plan" },
+    ];
+    for (let visit = 0; visit < 2; visit++) {
+      component = mount(MessageDisplay, { target: document.body, props: { store } });
+      flushSync();
+      const summaries = [...document.querySelectorAll("details")];
+      expect(summaries).toHaveLength(3);
+      expect(summaries.every(summary => !summary.open)).toBe(true);
+      expect(summaries[1].querySelector("summary")!.textContent).toContain("round 4");
+      for (const summary of summaries) summary.querySelector("summary")!.click();
+      expect(summaries.every(summary => summary.open)).toBe(true);
+      expect(document.body.textContent).toMatch(/Original request.*First decision.*Second decision.*Reply.*Next request.*Correction/s);
+      expect(summaries[0].textContent).toContain("First decision");
+      expect(summaries[0].textContent).not.toContain("Both decisions");
+      expect(summaries[1].textContent).toContain("The request was too long.");
+      expect(summaries[1].textContent).toContain("Second decision");
+      expect(summaries[1].textContent).toContain("Both decisions");
+      expect(summaries[1].textContent).not.toContain("Revised plan");
+      expect(summaries[2].textContent).toContain("Revised plan");
+      await unmount(component);
+      component = undefined;
+    }
+  });
+});
+
 describe("fenced code rendering", () => {
   it("keeps highlighted source exact across conversation remounts", async () => {
     const yaml = "- first\n- second\n";

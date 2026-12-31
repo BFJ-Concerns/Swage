@@ -25,6 +25,7 @@ fn mail(session_id: Uuid) -> NewLoginRequest {
         username: Some("ada@example.org".into()),
         site: None,
         schedule_ids: Vec::new(),
+        schedule_routing: Vec::new(),
     }
 }
 
@@ -611,7 +612,7 @@ async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_
                 .output;
         assert_eq!(targets.len(), 1, "workflow: {through_a_workflow}");
         assert_eq!(
-            serde_json::to_value(&targets[0]).unwrap()["conversation"],
+            serde_json::to_value(&targets[0].1).unwrap()["conversation"],
             "reports"
         );
     }

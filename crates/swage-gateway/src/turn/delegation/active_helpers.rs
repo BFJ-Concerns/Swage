@@ -280,29 +280,34 @@ impl ActiveHelpers {
     /// presses Stop on that conversation) and suppress auto-wake turns until
     /// the person writes again. Returns the child session IDs that were stopped.
     pub(crate) fn cancel_for_session(&self, parent_session_id: Uuid) -> Vec<Uuid> {
-        let targets: Vec<(Uuid, CancellationToken, CancellationToken)> = {
-            let mut state = self.lock();
-            state.person_stopped_sessions.insert(parent_session_id);
-            state
-                .helpers
-                .values()
-                .filter(|helper| helper.parent_session_id == parent_session_id)
-                .map(|helper| {
-                    (
-                        helper.child_session_id,
-                        helper.stopped_token.clone(),
-                        helper.cancel_token.clone(),
-                    )
-                })
-                .collect()
-        };
-        for (_, stopped, cancel) in &targets {
-            stopped.cancel();
-            cancel.cancel();
+        self.lock()
+            .person_stopped_sessions
+            .insert(parent_session_id);
+        self.stopped_by_person(|helper| helper.parent_session_id == parent_session_id)
+    }
+
+    /// Stop the helpers that the turn `parent_turn_id` sent, as the person
+    /// interrupts it, and name their sessions. Those that earlier turns of the
+    /// conversation sent work on, and may start it again.
+    pub(crate) fn stop_with_turn(&self, parent_turn_id: Uuid) -> Vec<Uuid> {
+        self.stopped_by_person(|helper| helper.parent_turn_id == parent_turn_id)
+    }
+
+    fn stopped_by_person(&self, which: impl Fn(&ActiveHelper) -> bool) -> Vec<Uuid> {
+        let targets: Vec<ActiveHelper> = self
+            .lock()
+            .helpers
+            .values()
+            .filter(|helper| which(helper))
+            .cloned()
+            .collect();
+        for helper in &targets {
+            helper.stopped_token.cancel();
+            helper.cancel_token.cancel();
         }
         targets
             .into_iter()
-            .map(|(session_id, _, _)| session_id)
+            .map(|helper| helper.child_session_id)
             .collect()
     }
 

@@ -2434,7 +2434,7 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
   });
 
-  it("keeps the original delivery choice through reload and Send again without answering either question", () => {
+  it("keeps the message through reload and Send again without repeating a Stop or answering a question", () => {
     function makeMockWs(): {
       ws: WebSocketClient;
       triggerStatus: (s: ConnectionStatus) => void;
@@ -2465,7 +2465,7 @@ describe("approval card", () => {
       };
     }
 
-    for (const timing of [{}, { steer_turn_id: "original-turn" }, { queue_only: true }] as const) {
+    for (const timing of [{}, { steer_turn_id: "original-turn" }, { queue_only: true }, { interrupt_turn_id: "original-turn" }] as const) {
       const shelf = new Map<string, KeptSend>();
       const storage = {
         put: (send: KeptSend) => { shelf.set(send.client_id, send); },
@@ -2515,7 +2515,8 @@ describe("approval card", () => {
       const retryFrames = secondWire.sentFrames().filter((f) => f.type === "send_message");
       expect(retryFrames).toHaveLength(1);
       expect(retryFrames[0]).toEqual({
-        type: "send_message", content: "allow", client_id: expect.any(String), no_question_shown: true, ...timing,
+        type: "send_message", content: "allow", client_id: expect.any(String), no_question_shown: true,
+        ...("interrupt_turn_id" in timing ? { queue_only: true } : timing),
       });
     }
   });

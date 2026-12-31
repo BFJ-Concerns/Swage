@@ -52,7 +52,9 @@ pub(super) fn await_ending<T>(
 /// chosen here: a runtime that records its own ending (the native agent,
 /// Codex) never passes through `conclude`, so a Stop acknowledged while it
 /// wrote that ending still keeps the queue standing, whatever the record
-/// says. A settlement the store cannot confirm keeps its owner until the
+/// says. Interrupt and send reserves a new first message and explicitly
+/// releases the queue even on cancellation.
+/// A settlement the store cannot confirm keeps its owner until the
 /// store can read back an ending.
 pub(crate) async fn hand_off(
     state: &AppState,

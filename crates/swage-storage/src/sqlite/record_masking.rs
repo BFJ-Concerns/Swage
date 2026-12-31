@@ -100,7 +100,9 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
             | "dispatch_bounds_json",
         )
         | ("threads", "state" | "created_at" | "updated_at")
-        | ("turns", "state" | "isolation_kind" | "created_at" | "completed_at")
+        | ("turns", "state" | "reply_pending" | "isolation_kind" | "created_at" | "completed_at")
+        | ("discarded_chat_inputs", "message_ids")
+        | ("pending_channel_link_commands", "code_digest" | "outcome" | "received_at")
         | ("messages", "role" | "origin" | "created_at")
         | ("turn_queue", "origin" | "created_at")
         | ("tool_calls", "execution" | "status" | "created_at")
@@ -110,6 +112,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         | ("workflow_board_subscriptions", "changed_at")
         | ("workflow_board_deliveries", "reason" | "state" | "inbox_at")
         | ("thread_branches", "created_at")
+        | ("conversation_stretches", "written_at" | "account_written_at")
         | ("login_requests", "state" | "material_kind" | "created_at" | "settled_at")
         | ("audit_events", "entity_kind" | "event_kind" | "created_at")
         | ("model_calls", "ended_at" | "purpose" | "outcome" | "cache_verdict") => None,

@@ -701,6 +701,7 @@ async fn a_message_to_a_freer_conversation_brings_its_senders_preset() {
             username: None,
             site: None,
             schedule_ids: Vec::new(),
+            schedule_routing: Vec::new(),
         },
     )
     .await

@@ -282,7 +282,8 @@ pub(super) fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sched
 
 const SCHEDULE_RUN_COLUMNS: &str = "id, schedule_id, trigger_kind, state, skip_reason, \
      scheduled_for, session_id, turn_id, gate_model, gate_verdict, gate_reasoning, output_text, \
-     error_message, created_at, started_at, completed_at, script_json";
+     error_message, created_at, started_at, completed_at, script_json, sending_notice, \
+     delivery_interruption, instructions, delivery_json";
 
 fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
     let id: String = row.get(0)?;
@@ -302,6 +303,8 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
     let started_at: Option<String> = row.get(14)?;
     let completed_at: Option<String> = row.get(15)?;
     let script: Option<String> = row.get(16)?;
+    let instructions: Option<String> = row.get(19)?;
+    let delivery_json: Option<String> = row.get(20)?;
 
     Ok(ScheduleRun {
         id: parse_uuid(&id)?,
@@ -317,7 +320,11 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         gate: gate_decision_from_columns(9, gate_model, gate_verdict, gate_reasoning)?,
         script: json_from_column(16, script)?,
+        instructions,
+        delivery_routing: json_from_column(20, delivery_json)?,
         output_text,
+        sending_notice: row.get(17)?,
+        delivery_interruption: row.get(18)?,
         error_message,
         created_at: parse_dt(&created_at)?,
         started_at: parse_optional_dt(started_at)?,
@@ -366,12 +373,40 @@ fn insert_run(
     let id = Uuid::new_v4();
     let now = Utc::now();
     let created_at = now.to_rfc3339();
+    let (instructions, delivery_json) = match (run.instructions, run.delivery_routing) {
+        (Some(instructions), Some(routing)) => (
+            Some(instructions),
+            Some(
+                serde_json::to_string(&routing)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+            ),
+        ),
+        (instructions, routing) => {
+            let from_schedule: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT message, delivery_json FROM schedules WHERE id = ?1",
+                    params![run.schedule_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let routing_json = routing
+                .map(|value| {
+                    serde_json::to_string(&value)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+                })
+                .transpose()?;
+            (
+                instructions.or_else(|| from_schedule.as_ref().map(|(msg, _)| msg.clone())),
+                routing_json.or_else(|| from_schedule.map(|(_, routing)| routing)),
+            )
+        }
+    };
     let inserted = tx.query_row(
         &format!(
             "INSERT INTO schedule_runs
              (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
-              error_message, created_at, completed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+              error_message, created_at, completed_at, instructions, delivery_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              RETURNING {SCHEDULE_RUN_COLUMNS}"
         ),
         params![
@@ -384,6 +419,8 @@ fn insert_run(
             &run.error_message,
             &created_at,
             run.state.is_terminal().then_some(&created_at),
+            &instructions,
+            &delivery_json,
         ],
         row_to_schedule_run,
     )?;
@@ -704,7 +741,11 @@ impl ScheduleStore for SqliteStorage {
                  WHERE schedule_id = ?1 AND state IN ('pending', 'running'))",
                 [id.to_string()], |row| row.get(0),
             )?;
-            let run = insert_run(&tx, NewScheduleRun::due(id, now, busy))?;
+            let run = insert_run(
+                &tx,
+                NewScheduleRun::due(id, now, busy)
+                    .with_authorised(schedule.message.clone(), schedule.delivery_routing.clone()),
+            )?;
             tx.commit()?;
             Ok(Ok(run))
         }).await?
@@ -865,7 +906,8 @@ impl ScheduleStore for SqliteStorage {
                      error_message = COALESCE(?9, error_message),
                      started_at = COALESCE(?10, started_at),
                      completed_at = COALESCE(?11, completed_at),
-                     script_json = COALESCE(?13, script_json)
+                     script_json = COALESCE(?13, script_json),
+                     delivery_interruption = COALESCE(?14, delivery_interruption)
                  WHERE id = ?12 AND state IN ('pending', 'running')",
                 params![
                     &state,
@@ -881,6 +923,7 @@ impl ScheduleStore for SqliteStorage {
                     &completed_at,
                     id.to_string(),
                     &script_json,
+                    &update.delivery_interruption,
                 ],
             )?;
             if changed > 0
@@ -1069,7 +1112,7 @@ pub(super) const CONVERSATION_DELETED: &str =
     "The conversation this run was working in was deleted.";
 
 /// Whether a row of `schedule_runs` has sent all its output everywhere.
-const ALL_SENT: &str = "(output_text IS NOT NULL
+const ALL_SENT: &str = "(NOT sending_notice AND output_text IS NOT NULL
      AND EXISTS (SELECT 1 FROM schedule_deliveries WHERE run_id = schedule_runs.id)
      AND NOT EXISTS (SELECT 1 FROM schedule_deliveries
                      WHERE run_id = schedule_runs.id AND status NOT IN ('sent', 'not_sent')))";
@@ -1092,18 +1135,46 @@ pub(super) fn end_open_runs(
     let open = tx
         .prepare(&format!(
             "SELECT id, EXISTS (SELECT 1 FROM delivery_records WHERE run_id = schedule_runs.id)
-                 OR EXISTS (SELECT 1 FROM schedule_deliveries WHERE run_id = schedule_runs.id)
+                 OR EXISTS (SELECT 1 FROM schedule_deliveries WHERE run_id = schedule_runs.id),
+                 COALESCE(
+                     (SELECT COALESCE(assistant_response, '') FROM turns
+                      WHERE id = schedule_runs.turn_id AND state = 'completed'),
+                     CASE WHEN json_extract(script_json, '$.result') = 'done'
+                          THEN json_extract(script_json, '$.output') END
+                 ),
+                 error_message
              FROM schedule_runs
              WHERE state IN ('pending', 'running') AND {which}"
         ))?
         .query_map(by, |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let now = Utc::now().to_rfc3339();
-    for (run_id, accounted) in &open {
+    for (run_id, accounted, output, failure) in &open {
+        if !accounted
+            && failure.is_none()
+            && let Some(empty) = output.as_ref().filter(|text| text.trim().is_empty())
+        {
+            tx.execute(
+                "UPDATE schedule_runs SET state = 'completed_empty', output_text = ?2,
+                 completed_at = ?3 WHERE id = ?1",
+                params![run_id, empty, now],
+            )?;
+            no_delivery(tx, parse_uuid(run_id)?, "the run wrote nothing to send")?;
+            continue;
+        }
         if !accounted {
-            no_delivery(tx, parse_uuid(run_id)?, reason)?;
+            no_delivery(
+                tx,
+                parse_uuid(run_id)?,
+                failure.as_deref().unwrap_or(reason),
+            )?;
         }
         tx.execute(
             &format!(
@@ -1117,9 +1188,10 @@ pub(super) fn end_open_runs(
                  END,
                  error_message = CASE
                      WHEN {ALL_SENT} THEN NULL
-                     WHEN active_notice IS NOT NULL THEN COALESCE(error_message, ?2)
-                     ELSE ?2
+                     ELSE COALESCE(error_message, ?2)
                  END,
+                 delivery_interruption = CASE WHEN NOT sending_notice AND output_text IS NOT NULL
+                     AND NOT {ALL_SENT} THEN ?2 END,
                  completed_at = ?3,
                  -- A script still running for the run ends with it.
                  script_json = CASE
@@ -1387,6 +1459,7 @@ mod tests {
                     session_id: None,
                     turn_id: None,
                     targets: vec![serde_json::json!({ "kind": "webhook", "url": "http://a/" })],
+                    withdrawn: Vec::new(),
                     content: "It went wrong".into(),
                     is_output: false,
                 })
@@ -1483,6 +1556,7 @@ mod tests {
                         serde_json::json!({ "kind": "webhook", "url": "http://a/" }),
                         serde_json::json!({ "kind": "webhook", "url": "http://b/" }),
                     ],
+                    withdrawn: Vec::new(),
                     content: "said".into(),
                     is_output,
                 })
@@ -1571,6 +1645,7 @@ mod tests {
                     session_id: None,
                     turn_id: None,
                     targets: vec![serde_json::json!({ "kind": "local_storage" })],
+                    withdrawn: Vec::new(),
                     content: "said".into(),
                     is_output: true,
                 };
