@@ -171,7 +171,11 @@ impl TimeLeft {
 pub enum QuestionError {
     #[error("A tool may ask about a tool call, a location or a site")]
     UnsupportedSubject,
-    #[error("The requested action was refused")]
+    /// The person said no. A tool that asked while it ran puts these words
+    /// in its own error, so they say only how the question ended: what the
+    /// call had done by then, and what follows from the no, are for whatever
+    /// tells the model that the call failed.
+    #[error("The person was asked to allow this and said no")]
     Rejected,
     #[error("The question expired before the action was approved")]
     Expired,
