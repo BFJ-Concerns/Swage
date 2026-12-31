@@ -369,6 +369,87 @@ async fn an_external_delegate_leaves_the_question_for_a_gated_tool_and_goes_on()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_external_delegate_includes_its_helpers_answer_in_the_result_for_the_sender() {
+    use crate::test_support::{HANG_BOUND, SendsAHelper, observe_until, register_test_agent};
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::store::AgentMessageStore;
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let topic = storage.general_scope().await.unwrap();
+    let model = SendsAHelper::default();
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(model.clone()),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+    let response = build_router(state)
+        .oneshot(
+            Request::post("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "agent-a",
+                        "recipient_agent_id": "gateway",
+                        "kind": "delegate",
+                        "topic_id": topic.id,
+                        "payload": { "task": "Does the sample fit?" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id: Uuid = serde_json::from_value(body_json(response).await["id"].clone()).unwrap();
+
+    // The delegate has written an interim reply while its helper is
+    // still measuring. Only the final result goes to the API sender.
+    tokio::time::timeout(HANG_BOUND, async {
+        model.helper_started.notified().await;
+        model.replied.notified().await;
+    })
+    .await
+    .expect("the delegate carried on while its helper worked");
+    assert!(storage.list_by_correlation(id).await.unwrap().is_empty());
+    model.helper_may_finish.notify_one();
+
+    let delegate = observe_until(async || {
+        let message = storage.get_agent_message(id).await.unwrap().unwrap();
+        (message.status != MessageStatus::Pending).then_some(message)
+    })
+    .await
+    .expect("the external delegation ended");
+    assert_eq!(delegate.status, MessageStatus::Delivered, "{delegate:?}");
+    let replies = storage.list_by_correlation(id).await.unwrap();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    let reply = &replies[0];
+    assert_eq!(reply.kind, MessageKind::Result);
+    assert_eq!(reply.recipient_agent_id, "agent-a");
+    assert_eq!(reply.status, MessageStatus::Delivered);
+    assert!(
+        reply.payload["response"]
+            .as_str()
+            .unwrap()
+            .contains(SendsAHelper::ANSWER),
+        "{reply:?}"
+    );
+    assert!(
+        storage
+            .list_waiting_helper_results()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn external_delegate_message_uses_shared_context_assembly() {
     use swage_agent::MessageRouter;
     use swage_core::{FinishReason, MessageKind, StreamChunk};
