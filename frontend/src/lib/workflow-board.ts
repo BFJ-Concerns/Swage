@@ -30,34 +30,6 @@ export function mentionAt(text: string, caret: number) {
   return name ? { start: caret - name[1].length - 1, end: caret, query: name[1] } : null;
 }
 
-const quotationMarks: Record<string, string> = {
-  "“": "”", "„": "“”", "‘": "’", "«": "»", "»": "«", "‹": "›", "›": "‹", "「": "」", "『": "』",
-  '"': '"', "'": "'", "`": "`",
-};
-
-/** Whether a place in the text is in somebody else's words: a quoted line, code or quotation marks. */
-export function inQuotation(text: string, at: number) {
-  const before = text.slice(0, at);
-  if (/^\s*>/.test(before.slice(before.lastIndexOf("\n") + 1))) return true;
-  if ((before.match(/^\s*(?:```|~~~)/gm) ?? []).length % 2) return true;
-  let closing = "";
-  for (let i = 0; i < before.length; i++) {
-    const mark = before[i];
-    const next = before[i + 1] ?? "";
-    // A straight mark looks the same at both ends, and may be a stray
-    // apostrophe or inch mark. A new paragraph ends any left open.
-    const straight = `"'\``.includes(closing || mark);
-    if (closing) {
-      const apostrophe = "'’".includes(mark) && /[\p{L}\p{N}]/u.test(next);
-      if ((closing.includes(mark) && !apostrophe) || (straight && mark + next === "\n\n")) closing = "";
-    } else if (mark in quotationMarks) {
-      const opens = /^[\s([{—–-]?$/.test(before[i - 1] ?? "") && /\S/.test(next) && !/'\d/.test(mark + next);
-      if (!straight || opens) closing = quotationMarks[mark];
-    }
-  }
-  return !!closing;
-}
-
 /** By address or by what each member is there to do. */
 export function findMembers(members: BoardMember[], query: string) {
   const wanted = query.toLowerCase();
@@ -65,6 +37,22 @@ export function findMembers(members: BoardMember[], query: string) {
     ({ address, responsibility }) =>
       address.toLowerCase().includes(wanted) || responsibility.toLowerCase().includes(wanted),
   );
+}
+
+/**
+ * The members a text names with an @. It may be quoting somebody, which
+ * nothing here can tell, so a name in the text alone addresses nobody.
+ */
+export function namedMembers(members: BoardMember[], text: string) {
+  const named = new Set<BoardMember>();
+  for (const { index } of text.matchAll(/(?<![\p{L}\p{N}_])@/gu)) {
+    const rest = text.slice(index + 1).toLowerCase();
+    const [member] = members
+      .filter(({ address }) => rest.startsWith(address.toLowerCase()) && !/^[\p{L}\p{N}_-]/u.test(rest.slice(address.length)))
+      .sort((a, b) => b.address.length - a.address.length);
+    if (member) named.add(member);
+  }
+  return [...named];
 }
 
 // A follow is the choice now. Only the recorded recipients tell us who

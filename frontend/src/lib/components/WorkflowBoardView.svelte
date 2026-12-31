@@ -12,7 +12,7 @@
   import { formatRunTime } from "../run-times";
   import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
   import {
-    deliveryStatus, didNotArrive, discussionId, findMembers, inQuotation, mentionAt, readBoard, reasonLabel,
+    deliveryStatus, didNotArrive, discussionId, findMembers, mentionAt, namedMembers, readBoard, reasonLabel,
     type Discussion,
   } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
@@ -83,13 +83,14 @@
   });
 
   // Typing @ offers the members to address. Only choosing one addresses
-  // them, and only a name typed as the person's own words can be chosen by
-  // typing on, so a name in quoted or pasted text reaches nobody.
+  // them. Typing on, a new line included, never chooses, since the person
+  // may be writing out what somebody else said.
   let caret = $state(0);
   let choosing = $state(false);
-  // Where the @ stands that the person typed, until its offers are put away.
+  // Where the @ stands of the name being typed, until its offers are put away.
   let started = $state(-1);
-  let highlighted = $state(0);
+  // None until the person steps into the offers.
+  let highlighted = $state(-1);
   const typing = $derived(partner ? null : mentionAt(writing.body, caret));
   const mention = $derived(typing?.start === started ? typing : null);
   const offered = $derived(findMembers(view?.recipients ?? [], mention?.query ?? ""));
@@ -100,6 +101,10 @@
     choosing = false;
     started = -1;
   });
+
+  // Named in the text and not addressed. The person may have meant either.
+  const onlyNamed = $derived(partner || picking ? [] : namedMembers(view?.recipients ?? [], writing.body).filter(({ id }) =>
+    !addressed.some(item => item.member_id === id) && view?.posts.get(writing.answers ?? "")?.author_id !== id));
 
   // A member can finish after a draft has addressed them.
   const reachable = (id: string) => !!view?.recipients.some(member => member.id === id);
@@ -224,24 +229,23 @@
   }
 
   function write(event: Event & { currentTarget: HTMLTextAreaElement }) {
-    const field = event.currentTarget;
-    // Typing a whole name and then a space chooses it too. Pasting does not.
-    const typed = event instanceof InputEvent && event.data === " " && mention
-      ? offered.find(member => member.address.toLowerCase() === mention.query.toLowerCase()) : undefined;
-    if (typed) address(typed, { body: field.value });
-    else edit({ body: field.value });
+    edit({ body: event.currentTarget.value });
+    if (event instanceof InputEvent && event.data === "@") started = event.currentTarget.selectionStart - 1;
+    highlighted = -1;
+    moved(event);
+  }
+
+  function moved({ currentTarget: field }: { currentTarget: HTMLTextAreaElement }) {
     caret = field.selectionStart;
-    if (event instanceof InputEvent && event.data === "@" && !inQuotation(field.value, caret - 1)) started = caret - 1;
-    const pasted = !(event instanceof InputEvent) || /Paste|Drop|Yank|Replacement/.test(event.inputType);
-    if (pasted || mentionAt(field.value, caret)?.start !== started) started = -1;
-    highlighted = 0;
+    if (mentionAt(field.value, caret)?.start !== started) started = -1;
   }
 
   function pick(event: KeyboardEvent) {
     if (!mention || !offered.length || event.isComposing) return;
-    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? offered.length - 1 : 0;
-    if (step) highlighted = (highlighted + step) % offered.length;
-    else if (event.key === "Enter" || event.key === "Tab") choose(offered[highlighted] ?? offered[0]);
+    const chosen = offered[highlighted];
+    if (event.key === "ArrowDown") highlighted = (highlighted + 1) % offered.length;
+    else if (event.key === "ArrowUp") highlighted = (highlighted > 0 ? highlighted : offered.length) - 1;
+    else if (chosen && (event.key === "Enter" || event.key === "Tab")) choose(chosen);
     else if (event.key === "Escape") { started = -1; choosing = false; }
     else return;
     event.preventDefault();
@@ -567,10 +571,8 @@
       <label>{opening ? "Opening post" : partner ? "Message" : "Reply"}
         <textarea bind:this={replyField} class="input" rows="3" required value={writing.body}
           aria-autocomplete={partner ? undefined : "list"} aria-controls={picking ? "board-members" : undefined}
-          aria-activedescendant={mention && picking ? `board-member-${offered[highlighted]?.id}` : undefined}
-          oninput={write} onkeydown={pick} onselect={event => caret = event.currentTarget.selectionStart}
-          onclick={event => caret = event.currentTarget.selectionStart}
-          onkeyup={event => caret = event.currentTarget.selectionStart}></textarea>
+          aria-activedescendant={mention && offered[highlighted] ? `board-member-${offered[highlighted].id}` : undefined}
+          oninput={write} onkeydown={pick} onselect={moved} onclick={moved} onkeyup={moved}></textarea>
       </label>
       {#if partner}
         <label class="choice">
@@ -582,7 +584,7 @@
       {:else if view && (view.recipients.length || addressed.length)}
         <div class="shortcuts">
           {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
-            onclick={() => { choosing = !picking; started = -1; highlighted = 0; }}>Address someone</button>{/if}
+            onclick={() => { choosing = !picking; started = -1; highlighted = -1; }}>Address someone</button>{/if}
           {#each addressed as item (item.member_id)}
             <span class="chosen">
               <strong>@{view.name(item.member_id)}</strong>
@@ -600,7 +602,14 @@
             </span>
           {/each}
         </div>
+        {#each onlyNamed as member (member.id)}
+          <div class="shortcuts">
+            <span class="meta">The text names @{member.address}, but this isn’t addressed to them.</span>
+            <button type="button" class="btn" onclick={() => address(member)}>Address @{member.address}</button>
+          </div>
+        {/each}
         {#if picking}
+          {#if mention}<p class="meta">To address someone, press ↓ and then Enter, or click them.</p>{/if}
           <div id="board-members" class="members" role="listbox" aria-label="Members to address">
             {#each offered as member, index (member.id)}
               <button type="button" role="option" id="board-member-{member.id}" class="entry"

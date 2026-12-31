@@ -165,10 +165,22 @@ async function visit(place: string, shown = team) {
   return requests;
 }
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
-const button = (name: string) => all("button").find(item => item.textContent?.trim() === name)!;
+const button = (name: string) =>
+  all("button").find(item => (item.getAttribute("aria-label") ?? item.textContent?.trim()) === name)!;
+const addressing = () => all("button").flatMap(item => /^Don’t address (.+)/.exec(item.getAttribute("aria-label") ?? "")?.[1] ?? []);
+const offers = () => all('[role="option"]').map(item => /@\S+/.exec(item.textContent ?? "")?.[0]);
+const tick = (name: string) => flushSync(() =>
+  all("label").find(item => item.textContent?.trim() === name)!.querySelector("input")!.click());
+/** Press a key in the message, and say whether the page left it to the browser. */
+function press(key: string) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+  flushSync(() => reply().dispatchEvent(event));
+  return !event.defaultPrevented;
+}
 // Each character reaches the field as a keyboard sends it.
 function type(text: string) {
   for (const data of text) {
+    if (!press(data === "\n" ? "Enter" : data)) continue;
     reply().setRangeText(data, reply().selectionStart, reply().selectionEnd, "end");
     flushSync(() => reply().dispatchEvent(new InputEvent("input", { bubbles: true, data, inputType: "insertText" })));
   }
@@ -178,12 +190,18 @@ it("addresses the members a person chooses, and nobody in quoted text", async ()
   const requests = await visit("proof");
   // Found by what they do. Nobody can choose a worker that has finished.
   type("Ask @press");
-  expect(all('[role="option"]').map(item => item.id)).toEqual(["board-member-press"]);
+  expect(offers()).toEqual(["@printer"]);
   flushSync(() => all('[role="option"]')[0].click());
   await vi.waitFor(() => expect(reply().value).toBe("Ask @printer "));
-  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  tick("Needs an answer");
   reply().setSelectionRange(reply().value.length, reply().value.length);
-  type("and @writer too");
+  type("and @writer");
+  press("ArrowDown");
+  press("Enter");
+  await vi.waitFor(() => expect(reply().value).toBe("Ask @printer and @writer "));
+  expect(addressing()).toEqual(["printer", "writer"]);
+  reply().setSelectionRange(reply().value.length, reply().value.length);
+  type("too");
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].body).toBe("Ask @printer and @writer too");
@@ -202,7 +220,7 @@ it("addresses the members a person chooses, and nobody in quoted text", async ()
 it("offers no worker that has finished", async () => {
   await visit("proof");
   flushSync(() => button("Address someone").click());
-  expect(all('[role="option"]').map(item => item.id)).toEqual(["board-member-press", "board-member-copy"]);
+  expect(offers()).toEqual(["@printer", "@writer"]);
 });
 
 it("takes a private question from the inbox to an answer that settles it", async () => {
@@ -225,7 +243,7 @@ it("takes a private question from the inbox to an answer that settles it", async
 it("asks a member in private when the person needs an answer", async () => {
   const requests = await visit("private/press");
   write("Is the ink dry?");
-  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  tick("I need an answer");
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].destination).toEqual({ kind: "direct" });
@@ -234,9 +252,9 @@ it("asks a member in private when the person needs an answer", async () => {
 
 it("shows an asker who still owes an answer and links to the one that came", async () => {
   await visit("asked");
-  const answers = all(".entries a").filter(item => item.getAttribute("href")?.endsWith("/yes"));
+  const answers = all("a").filter(item => item.getAttribute("href")?.endsWith("/yes"));
   expect(answers).toHaveLength(1);
-  const outcomes = all(".entries p.meta").map(item => item.textContent ?? "");
+  const outcomes = all("p").map(item => item.textContent ?? "");
   expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
   expect(outcomes.find(text => text.includes("writer"))).not.toContain("Answered");
 });
@@ -246,14 +264,14 @@ it("tells whoever asks a member with no way to post that no answer can come", as
   const mute = { ...team, directory: { ...team.directory, members } };
   const told = () => all("form").some(item => item.textContent?.includes("no way to post"));
   await visit("private/press", mute);
-  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  tick("I need an answer");
   expect(told()).toBe(false);
   page!.$destroy();
 
   const sent = await visit("private/copy", mute);
   write("Is the caption right?");
   expect(told()).toBe(false);
-  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  tick("I need an answer");
   expect(told()).toBe(true);
   // They can still be asked.
   send();
@@ -261,49 +279,40 @@ it("tells whoever asks a member with no way to post that no answer can come", as
   page!.$destroy();
 
   await visit("asked", mute);
-  const outcomes = all(".entries p.meta").map(item => item.textContent ?? "");
+  const outcomes = all("p").map(item => item.textContent ?? "");
   expect(outcomes.find(text => text.includes("writer"))).toContain("Can’t answer");
   expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
 });
 
 it.each([
-  "The note said “ask @printer first”. ",
-  "The note said \"ask @printer first\". ",
-  "It said 'don't wait, ask @printer first'. ",
-  "He wrote «ask @printer first». ",
-  "Run `tell @printer now` first. ",
-  "> @writer please check",
-  "Their words:\n```\nask @printer first\n```\n",
-])("addresses nobody named in quoted text as it is typed: %s", async text => {
+  "The note said “ask @printer first”.",
+  "It said 'don't wait, ask @printer first'.",
+  "He said '2 days left, ask @printer now'.",
+  "He wrote:\"ask @printer first\".",
+  "He said **\"ask @printer first\"**.",
+  "They wrote ‘the writers’ room, ask @printer first’.",
+  "Run `tell @printer now` first.",
+  "> ask @printer\n> and then @writer\n",
+  "The note said ask @printer first",
+])("addresses nobody while a name is typed, and says so: %s", async text => {
   const requests = await visit("proof");
   type(text);
+  expect(addressing()).toEqual([]);
+  // The person may have meant it, and then it takes one press.
+  expect(button("Address @printer")).toBeTruthy();
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].body).toBe(text);
   expect(requests[0].addressed).toEqual([]);
 });
 
-it("addresses nobody named in pasted text, whatever is typed after it", async () => {
+it("addresses a member only named in the text once the person says so", async () => {
   const requests = await visit("proof");
-  const pasted = "They said to ask @printer";
-  reply().setRangeText(pasted, 0, 0, "end");
-  flushSync(() => reply().dispatchEvent(
-    new InputEvent("input", { bubbles: true, data: pasted, inputType: "insertFromPaste" }),
-  ));
-  type(" first");
-  send();
-  await vi.waitFor(() => expect(requests).toHaveLength(1));
-  expect(requests[0].addressed).toEqual([]);
-});
-
-it.each([
-  "Don't wait for the writers' room. @writer please check",
-  "They said “ask first”, so @writer please check",
-  "\"Noon\" is what they said. @writer please check",
-  "> Is it noon?\n@writer please check",
-])("addresses a member named in the person's own words beside a quotation: %s", async text => {
-  const requests = await visit("proof");
-  type(text);
+  write("@writer-to-be and mail@printer are nobody here, @writer, please check");
+  expect(button("Address @printer")).toBeUndefined();
+  flushSync(() => button("Address @writer").click());
+  expect(button("Address @writer")).toBeUndefined();
+  expect(addressing()).toEqual(["writer"]);
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].addressed).toEqual([{ kind: "mention", member_id: "copy" }]);
@@ -311,7 +320,10 @@ it.each([
 
 it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes before they post (%s left)", async (left, choices) => {
   const requests = await visit("proof");
-  type("@writer hello");
+  type("@wri");
+  press("ArrowDown");
+  press("Enter");
+  type("hello");
   const members = team.directory.members.map(member =>
     member.role.kind === "worker" ? { ...member, available: member.id === left } : member);
   const stillOpen = fetch;
@@ -321,7 +333,7 @@ it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes 
   await vi.waitFor(() => expect(document.querySelector("form")!.textContent).toContain("has finished"));
   expect(all("button").filter(item => item.textContent?.trim() === "Address someone")).toHaveLength(choices);
   expect(reply().value).toBe("@writer hello");
-  flushSync(() => button("Remove").click());
+  flushSync(() => button("Don’t address writer").click());
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].addressed).toEqual([]);

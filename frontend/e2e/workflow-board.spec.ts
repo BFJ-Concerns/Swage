@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { TopicResponse } from "../src/lib/protocol/TopicResponse";
+import type { WorkflowBoard } from "../src/lib/protocol/WorkflowBoard";
 import type { WorkflowRun } from "../src/lib/protocol/WorkflowRun";
 
 // Give both runs the same script and the same worker. The script opens the
@@ -257,13 +258,23 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   // with the keyboard alone.
   const reply = board.getByRole("textbox", { name: "Reply" });
   await reply.focus();
-  // A name in somebody else's words offers and addresses nobody.
-  await page.keyboard.type("The note said “ask @editor first”. ");
-  await expect(board.getByRole("option")).toHaveCount(0);
-  await expect(button("Remove")).toHaveCount(0);
-  await reply.fill("");
+  // A name in somebody else's words is sent to nobody.
+  await page.keyboard.type("> ask @editor");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("The note said “ask @editor first”.");
+  await expect(button("Address @editor")).toBeVisible();
+  await expect(button("Don’t address editor")).toHaveCount(0);
+  await button("Post reply").click();
+  await expect(board.getByRole("article").filter({ hasText: "The note said" })).toBeVisible();
+  const { posts, deliveries }: WorkflowBoard = await (await request.get(`/api/workflow-runs/${id}/board`)).json();
+  const quoted = posts.find(post => post.post.body.includes("The note said"))!;
+  expect(quoted.post.body).toBe("> ask @editor\nThe note said “ask @editor first”.");
+  expect(deliveries.filter(delivery => delivery.post_id === quoted.id)).toEqual([]);
+
+  await reply.focus();
   await page.keyboard.type("@prepares");
   await expect(board.getByRole("option", { name: /@editor/ })).toBeVisible();
+  await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await expect(reply).toHaveValue("@editor ");
   await expect(reply).toBeFocused();
@@ -295,5 +306,6 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   await signal("issue.update");
   await signal("issue.finish");
   await expect(board.getByText(/Discussions are read-only/)).toBeVisible();
-  await expect(board.locator(".entries").getByText(/Not delivered/)).toHaveCount(2);
+  await link("Asked (2)").click();
+  await expect(board.getByText(/Not delivered/)).toHaveCount(2);
 });
