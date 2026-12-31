@@ -238,7 +238,8 @@ pub(crate) struct HelperResults {
     /// What the turn is given of each waiting result, by its id, so delivery
     /// hooks run once and retries reuse the exact parts.
     visited: Mutex<HashMap<Uuid, GivenResult>>,
-    /// The results that were in a request the turn made.
+    /// The results that were put to the turn's model. In Swage's own loop each
+    /// was in a request; an installed program may never have taken one.
     offered: Mutex<HashSet<Uuid>>,
 }
 
@@ -472,6 +473,26 @@ impl PendingTurnHelpers {
             waited_results: Mutex::default(),
         })
     }
+
+    /// The results still in the turn's mailbox once every helper it launched
+    /// has ended.
+    async fn once_helpers_end(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
+        self.results
+            .state
+            .active_helpers
+            .wait_for_turn_helpers(execution.turn_id, cancel)
+            .await?;
+        let waiting = self.results.addressed_to(execution).await?;
+        // The Stop that ended the helpers ends this turn too.
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        Ok(waiting)
+    }
 }
 
 #[async_trait::async_trait]
@@ -481,30 +502,26 @@ impl PendingHelpers for PendingTurnHelpers {
         execution: &TurnExecutionContext,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
-        self.results
-            .state
-            .active_helpers
-            .wait_for_turn_helpers(execution.turn_id, cancel)
-            .await?;
+        let waiting = self.once_helpers_end(execution, cancel).await?;
         // That a helper ended is nothing new by itself: the agent may have
         // stopped it, or have been given its result by the request it has just
         // answered, whose receipt can be written after the answer.
-        let given = self.results.offered.lock().await.clone();
+        let given = self.results.offered.lock().await;
         let mut waited_results = self.waited_results.lock().await;
         let mut something_new = false;
-        for result in self.results.addressed_to(execution).await? {
+        for result in waiting {
             something_new |= !given.contains(&result.id) && waited_results.insert(result.id);
-        }
-        // The Stop that ended the helpers ends this turn too.
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
         }
         Ok(something_new)
     }
 
-    async fn waiting(&self, execution: &TurnExecutionContext) -> Result<Vec<Arrival>, AgentError> {
+    async fn left_by_program(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Arrival>, AgentError> {
         let mut arrivals = Vec::new();
-        for result in self.results.addressed_to(execution).await? {
+        for result in self.once_helpers_end(execution, cancel).await? {
             arrivals.push(self.results.arrival(&result).await);
         }
         Ok(arrivals)

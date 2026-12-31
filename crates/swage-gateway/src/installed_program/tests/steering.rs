@@ -423,6 +423,19 @@ impl Helper {
     pub(super) async fn ends(&self, found: &str) {
         crate::test_support::helper_finishes(&self.storage, self.session, self.thread, found).await;
     }
+
+    /// Waits until the program has a question open.
+    async fn asked(&self) {
+        while self
+            .storage
+            .list_pending_by_session(self.session)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// A turn of `program` that sent a helper off, and is one of those that give
@@ -631,6 +644,104 @@ async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_r
         .await;
     assert!(ran.reply().ends_with("It fits."), "{}", ran.reply());
     assert_eq!(arrived(&session, ran.turn_id).await.len(), 1);
+}
+
+/// Claude Code can be sent a result as it works and end its reply without its
+/// model having read it, as where a hook of its own drops the message. The
+/// turn's one answer waits for it to be given the result again. One that its
+/// model has read is given once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_with_one_answer_goes_on_with_a_result_claude_did_not_read() {
+    for read in [false, true] {
+        let (session, helper) = with_helper(Program::ClaudeCode, true).await;
+        let mut parts = vec![part(move |mut stage| async move {
+            let first = start_claude(&mut stage).await;
+            stage.say(requesting(&[&first])).await;
+            helper.ends("32 wide").await;
+            let result = stage.hear().await.unwrap();
+            assert_framed(&result["message"]["content"], "32 wide");
+            if read {
+                stage.say(requesting(&[&first, &result["uuid"]])).await;
+            }
+            claude_says(&mut stage, "one", "Measured.").await;
+            stage.say(claude_done()).await;
+        })];
+        if !read {
+            parts.push(part(move |mut stage| async move {
+                assert_framed(&stage.claude_prompt().await.into(), "32 wide");
+                stage.say(claude_opens("one")).await;
+                claude_says(&mut stage, "two", "It fits.").await;
+                stage.say(claude_done()).await;
+            }));
+        }
+        let ran = session.run(opening(), "Look", parts).await;
+        let reply = if read {
+            "Measured."
+        } else {
+            "Measured.\n\nIt fits."
+        };
+        assert_eq!(ran.reply(), reply);
+        let arrived = arrived(&session, ran.turn_id).await;
+        assert_eq!(arrived.len(), 1, "{arrived:?}");
+    }
+}
+
+/// Antigravity refuses what it is sent while it has a question open. A result
+/// it refused, and one still held back for such a question when its reply
+/// ends, are given to it after the reply, and one it took is given once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_with_one_answer_goes_on_with_a_result_antigravity_did_not_take() {
+    for case in ["refused", "held back", "taken"] {
+        let (session, helper) = with_helper(Program::Antigravity, true).await;
+        if case == "held back" {
+            std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+        }
+        let mut parts = vec![part(move |mut stage| async move {
+            let (first, _) = antigravity_opens(&mut stage).await;
+            if case == "held back" {
+                stage.say(json!({
+                    "jsonrpc":"2.0", "id":"leave", "method":"session/request_permission",
+                    "params":{"sessionId":"conversation-1","toolCall":command("make"),
+                        "options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}
+                })).await;
+                helper.asked().await;
+                helper.ends("32 wide").await;
+                // Long enough to be looked for, and nothing is sent.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(450), stage.hear())
+                        .await
+                        .is_err()
+                );
+                antigravity_ends(&mut stage, &first, "A").await;
+                return;
+            }
+            helper.ends("32 wide").await;
+            let result = stage.hear().await.unwrap();
+            assert_framed(&result["params"]["prompt"][0]["text"], "32 wide");
+            if case == "refused" {
+                stage
+                    .say(json!({"id":result["id"],"error":{
+                        "code":-32603,"message":"waiting for permission"
+                    }}))
+                    .await;
+                antigravity_ends(&mut stage, &first, "A").await;
+            } else {
+                antigravity_ends(&mut stage, &first, "A").await;
+                antigravity_ends(&mut stage, &result, "B").await;
+            }
+        })];
+        if case != "taken" {
+            parts.push(part(move |mut stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert_framed(&prompt["params"]["prompt"][0]["text"], "32 wide");
+                antigravity_ends(&mut stage, &prompt, "It fits.").await;
+            }));
+        }
+        let ran = session.run(opening(), "Look", parts).await;
+        let last = if case == "taken" { "B" } else { "It fits." };
+        assert!(ran.reply().ends_with(last), "{case}: {}", ran.reply());
+        assert_eq!(arrived(&session, ran.turn_id).await.len(), 1, "{case}");
+    }
 }
 
 /// A program is told that a result was kept from it, and why, where a hook

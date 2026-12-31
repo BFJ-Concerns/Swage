@@ -312,6 +312,15 @@ impl RequestInputs for HelperEnds {
 /// `framed`, and then goes on with `then`, which may call the tools that wait
 /// for helpers.
 async fn codex_is_sent_a_result(then: impl FnOnce(&str) -> Vec<Value>) -> Ran<SqliteStorage> {
+    codex_is_sent_a_result_in(false, then).await
+}
+
+/// The same, in one of the turns that give a single answer where
+/// `one_answer`.
+async fn codex_is_sent_a_result_in(
+    one_answer: bool,
+    then: impl FnOnce(&str) -> Vec<Value>,
+) -> Ran<SqliteStorage> {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let (state, _) = crate::test_support::make_state_with_storage_and_root(
         Vec::new(),
@@ -319,15 +328,16 @@ async fn codex_is_sent_a_result(then: impl FnOnce(&str) -> Vec<Value>) -> Ran<Sq
         None,
     )
     .await;
+    let results = crate::turn::steering::HelperResults::for_turn(
+        &state,
+        &swage_config::ResolvedConfig::default(),
+        "gateway".into(),
+        Default::default(),
+        None,
+    );
     let source = Arc::new(HelperEnds {
         storage: storage.clone(),
-        results: crate::turn::steering::HelperResults::for_turn(
-            &state,
-            &swage_config::ResolvedConfig::default(),
-            "gateway".into(),
-            Default::default(),
-            None,
-        ),
+        results: results.clone(),
         ended: AtomicBool::new(false),
     });
     // The script matches whole requests, so it is given the product's own
@@ -345,6 +355,8 @@ async fn codex_is_sent_a_result(then: impl FnOnce(&str) -> Vec<Value>) -> Ran<Sq
     steps.push(commands_stopped("fake-thread"));
     let scripted = Scripted {
         dispatcher: crate::test_support::helper_tools(&state),
+        helpers: one_answer
+            .then(|| crate::turn::steering::PendingTurnHelpers::new(results) as Arc<_>),
         ..Scripted::new(json!({ "steps": steps }))
     };
     scripted.run_on(storage, Some(source)).await
@@ -484,4 +496,70 @@ async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
         .expect("the conversation keeps the result");
     assert_eq!(kept.origin, MessageOrigin::Delegation);
     assert_eq!(kept.turn_id, Some(ran.turn_id));
+}
+
+/// A schedule's run or a workflow's worker gives one answer. Codex can refuse
+/// a result sent to it as it works, or end its reply without a model having
+/// read it. It is then given the result in the same conversation, once, and
+/// the turn's answer has what it makes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_with_one_answer_goes_on_with_a_result_codex_did_not_read() {
+    let refused = || {
+        vec![json!({"jsonrpc":"2.0","id":"$request_id","error":{
+            "code":-32600,"message":"no active turn to steer"
+        }})]
+    };
+    let accepted =
+        || vec![json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}})];
+    let unread = |framed: &str| {
+        let mut then = accepted();
+        then.push(reads_it(framed).remove(0));
+        then
+    };
+    for case in ["refused", "never taken in", "taken in and not read"] {
+        let ran = codex_is_sent_a_result_in(true, |framed| {
+            let mut then = match case {
+                "refused" => refused(),
+                "never taken in" => accepted(),
+                _ => unread(framed),
+            };
+            then.extend(successful_turn_notifications());
+            vec![
+                sent_a_result(framed, then),
+                json!({"receive":{"method":"turn/start","params":{
+                    "threadId":"fake-thread","input":[{"type":"text","text":framed}]
+                }},"send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"second"}}},
+                    {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"It fits."}},
+                    {"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{
+                        "id":"second","status":"completed","error":null
+                    }}},
+                ]}),
+            ]
+        })
+        .await;
+        let reply = &ran.result.as_ref().expect("Codex finishes").response;
+        assert!(reply.ends_with("It fits."), "{case}: {reply}");
+        use swage_storage::AgentMessageStore;
+        let waiting = ran.storage.list_waiting_helper_results().await.unwrap();
+        assert!(waiting.is_empty(), "{case}: {waiting:?}");
+        let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+        assert_eq!(receipts.len(), 1, "{case}");
+        assert_eq!(receipts[0].offer.round, 2, "{case}");
+    }
+
+    // One that a model has read is not given again.
+    let ran = codex_is_sent_a_result_in(true, |framed| {
+        let mut then = accepted();
+        then.extend(reads_it(framed));
+        vec![sent_a_result(framed, then)]
+    })
+    .await;
+    assert_eq!(
+        ran.result.as_ref().expect("Codex finishes").response,
+        "done"
+    );
+    let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].offer.round, 1);
 }

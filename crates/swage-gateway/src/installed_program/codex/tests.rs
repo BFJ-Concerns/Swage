@@ -164,6 +164,8 @@ struct Scripted {
     cancellation: CancellationToken,
     model_call_steps: Option<Arc<dyn ModelCallSteps>>,
     step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
+    /// What the turn waits for before it ends.
+    helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>>,
     /// What the turn's work came with.
     limits: crate::turn::Limits,
     /// What the person answers each question with, in turn. A question
@@ -305,6 +307,7 @@ impl Scripted {
             cancellation: CancellationToken::new(),
             model_call_steps: None,
             step_failures: None,
+            helpers: None,
             limits: crate::turn::Limits::NONE,
             answers: Vec::new(),
             stops_at_an_open_question: false,
@@ -466,6 +469,9 @@ impl Scripted {
             .interruption(Arc::clone(&state.turn_interruption));
         if let Some(inputs) = inputs {
             agent = agent.request_inputs(inputs);
+        }
+        if let Some(helpers) = self.helpers {
+            agent = agent.pending_helpers(helpers);
         }
         if let Some(policy) = &self.step_failures {
             agent = agent.required_step_failure(policy.stop_reason());

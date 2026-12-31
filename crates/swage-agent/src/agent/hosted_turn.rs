@@ -240,20 +240,17 @@ impl HostedTurn {
 
     /// What the turn's helpers bring back after the program has replied, for
     /// a turn whose one answer has to take them in: waits until each has
-    /// ended. Empty where the turn ends without them.
+    /// ended. Includes a result the program was offered while it replied and
+    /// is not known to have taken. Empty where the turn ends without them.
     pub async fn results_of_helpers(
         &self,
     ) -> Result<Vec<crate::request_input::Arrival>, AgentError> {
         let Some(helpers) = &self.agent.pending_helpers else {
             return Ok(Vec::new());
         };
-        if !helpers
-            .wait_for_pending(&self.execution, &self.cancel_token)
-            .await?
-        {
-            return Ok(Vec::new());
-        }
-        helpers.waiting(&self.execution).await
+        helpers
+            .left_by_program(&self.execution, &self.cancel_token)
+            .await
     }
 
     pub fn context(&self) -> &[ChatMessage] {

@@ -248,17 +248,23 @@ pub trait PendingHelpers: Send + Sync {
     /// `cancel`), and return `Ok(true)` where they brought back something its
     /// model has not been given, so the agent loop runs another round to take
     /// it in. Return `Ok(false)` where there is nothing new.
+    ///
+    /// Only for a loop that makes the model's requests itself. It asks once a
+    /// request has been answered, so every result it offered was in one.
     async fn wait_for_pending(
         &self,
         execution: &TurnExecutionContext,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError>;
 
-    /// Every result that still waits for this turn, one offered to it before
-    /// without a sign that it arrived included.
-    async fn waiting(
+    /// Wait as [`Self::wait_for_pending`] does, for a program that makes its
+    /// own requests, and return every result that still waits for this turn.
+    /// An offer to a program proves nothing: it can refuse the result, or end
+    /// its reply without reading it. Only a receipt takes a result out.
+    async fn left_by_program(
         &self,
         execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
     ) -> Result<Vec<crate::request_input::Arrival>, AgentError>;
 }
 
