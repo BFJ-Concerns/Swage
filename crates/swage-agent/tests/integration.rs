@@ -6900,7 +6900,6 @@ mod conversation_compaction {
                 for stretch in &history {
                     assert!(update.contains(&stretch.summary));
                 }
-                assert!(!update.contains("Fit legs next"));
             }
         }
     }
@@ -7000,7 +6999,7 @@ mod conversation_compaction {
                     sequence,
                     round: sequence,
                     covered: vec![row.id],
-                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(70)),
+                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(300)),
                     account: (sequence > 1 && sequence < 20)
                         .then(|| "Previously catalogued".to_owned()),
                     reason: "Low space".to_owned(),
@@ -7011,8 +7010,8 @@ mod conversation_compaction {
         let writer = Arc::new(Notes::default());
         let provider = Arc::new(StreamingProvider::new(vec![done()]));
         let mut config = resolved_config("agent-a");
-        config.context_window = Some(1024);
-        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(1024, None);
+        config.context_window = Some(4096);
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(4096, None);
         let agent = AgentBuilder::new()
             .config(config)
             .provider(provider.clone())
@@ -7246,7 +7245,7 @@ mod conversation_compaction {
         ) -> Result<SummaryAnswer, ProviderError> {
             let body = request.messages.last().expect("the request").text_content();
             let body = body
-                .split_once("<conversation_to_summarise>")
+                .split_once("<stretch_messages>")
                 .map_or(body.as_str(), |(_, body)| body);
             let seen = ["passing note", "count-1", "count-2", "count-3", "count-4"]
                 .into_iter()
@@ -7511,7 +7510,7 @@ mod conversation_compaction {
         ) -> Result<SummaryAnswer, ProviderError> {
             let limit = request.max_tokens.expect("a limit") as usize;
             Ok(SummaryAnswer {
-                summary: Ok(format!("Oak it is.{}", " ᚠᛇᚻ".repeat(limit / 2))),
+                summary: Ok(format!("Oak it is.{}", " ᚠᛇᚻ".repeat(limit / 8))),
                 calls: vec![],
             })
         }
@@ -7629,5 +7628,208 @@ mod conversation_compaction {
         let sent = provider.requests();
         let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
         assert!(last.contains("Chose oak.") && !last.contains("We chose oak."));
+    }
+
+    /// Keeps the requests it is sent, and answers with less than it was given.
+    #[derive(Default)]
+    struct KeepsRequests(Mutex<Vec<CompletionRequest>>);
+
+    #[async_trait]
+    impl CompactionSummariser for KeepsRequests {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
+            let mut requests = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            requests.push(request);
+            Ok(SummaryAnswer {
+                summary: Ok(format!("Text {}", requests.len())),
+                calls: vec![],
+            })
+        }
+    }
+
+    /// In the middle of a turn the writer has the request that the work was
+    /// for, where it was made, and is told that it stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_summary_of_work_is_written_beside_the_request_it_was_for() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(8)));
+        let writer = Arc::new(KeepsRequests::default());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Take stock", None);
+        request
+            .assembled_context
+            .insert(0, ChatMessage::new(Role::System, "Work in the archive."));
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let requests = std::mem::take(&mut *writer.0.lock().unwrap());
+        let first = requests[0].messages[1].text_content();
+        let (standing, stretch) = first.split_once("<stretch_messages>").unwrap();
+        assert!(standing.contains("Work in the archive."));
+        assert!(!standing.contains("Take stock"));
+        let (request, work) = stretch.split_once("</kept_message>").unwrap();
+        assert!(request.contains("Take stock"));
+        assert!(work.contains("counting") && !work.contains("Take stock"));
+
+        // The account is made from the numbered summaries, with the one
+        // before it to go by, and the request is none of it.
+        let accounts = requests
+            .iter()
+            .map(|request| request.messages[1].text_content())
+            .filter(|material| material.contains("<summaries>"))
+            .collect::<Vec<_>>();
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(accounts.len() > 1 && accounts.len() == saved.len() - 1);
+        assert!(!accounts[0].contains("<previous_account>"));
+        let last = accounts.last().unwrap();
+        for stretch in &saved {
+            assert!(last.contains(&format!(
+                "<summary number=\"{}\">\n{}\n",
+                stretch.sequence, stretch.summary
+            )));
+        }
+        let before = saved[saved.len() - 2].account.as_ref().unwrap();
+        assert!(last.contains(&format!("<previous_account>\n{before}\n")));
+        assert!(!last.contains("Take stock"));
+    }
+
+    /// A provider whose model thinks unless it is told not to, where it can
+    /// be told.
+    struct Thinks {
+        can_stop: bool,
+        replies: StreamingProvider,
+    }
+
+    #[async_trait]
+    impl LlmProvider for Thinks {
+        fn model_id(&self) -> &str {
+            "thinks"
+        }
+
+        fn effort_capability(&self, _: &str) -> Option<swage_core::EffortCapability> {
+            Some(swage_core::EffortCapability::Levels {
+                levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                can_disable: self.can_stop,
+            })
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("the summaries have a writer of their own")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("the turn streams")
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.replies.stream(request)
+        }
+    }
+
+    /// Thinking comes out of the same reply as the summary, and a summary
+    /// that is cut off is lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_summary_is_asked_for_with_the_least_thinking_and_room_for_what_is_left_of_it() {
+        let mut limits = Vec::new();
+        for can_stop in [true, false] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let writer = Arc::new(KeepsRequests::default());
+            let mut config = resolved_config("agent-a");
+            config.context_window = Some(8_192);
+            config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(2_000);
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(Arc::new(Thinks {
+                    can_stop,
+                    replies: StreamingProvider::new(vec![done()]),
+                }))
+                .storage(storage)
+                .compaction_summariser(writer.clone())
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "And now?", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(Role::Assistant, "A long report. ".repeat(600)),
+            );
+            agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .unwrap();
+            let asked = writer.0.lock().unwrap()[0].clone();
+            let control = asked.effort.unwrap().control;
+            if can_stop {
+                assert_eq!(control, swage_core::EffortControl::Disabled);
+            } else {
+                assert_eq!(
+                    control,
+                    swage_core::EffortControl::Level {
+                        level: swage_core::Effort::Low
+                    }
+                );
+            }
+            limits.push(asked.max_tokens.unwrap());
+        }
+        assert!(limits[1] >= 2 * limits[0], "{limits:?}");
+    }
+
+    /// What has to be read in parts takes no more requests than its size
+    /// calls for, whatever short message stands before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_message_before_a_very_long_one_gets_no_request_of_its_own() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let writer = Arc::new(KeepsRequests::default());
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(16_384);
+        config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(4_000);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(Arc::new(StreamingProvider::new(vec![done()])))
+            .storage(storage)
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "And now?", None);
+        request.assembled_context.splice(
+            0..0,
+            [
+                ChatMessage::new(Role::User, "Review the minutes."),
+                ChatMessage::new(Role::Assistant, " meeting".repeat(12_000)),
+            ],
+        );
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let requests = writer.0.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two parts, then one text from both");
+        let first = requests[0].messages[1].text_content();
+        assert!(first.contains("Review the minutes.") && first.contains(" meeting meeting"));
     }
 }

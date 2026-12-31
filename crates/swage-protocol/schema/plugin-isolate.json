@@ -302,6 +302,13 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "wording": {
+          "description": "The words the summary and the account were asked for and shown in, so\nthat the conversations written in each can be compared.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1445,13 +1452,6 @@
     "PluginCompletionRequest": {
       "description": "Request for a plain model completion. Omitted or null generation\noptions use the session provider's defaults.",
       "properties": {
-        "max_tokens": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
         "effort": {
           "anyOf": [
             {
@@ -1463,6 +1463,13 @@
           ],
           "description": "How hard the model is to think, as near as it can: `off` asks for no\nthinking, or the least of a model that can't stop."
         },
+        "max_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "messages": {
           "items": {

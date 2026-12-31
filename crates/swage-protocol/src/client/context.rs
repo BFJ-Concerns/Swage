@@ -246,6 +246,11 @@ pub struct CompactionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub focus: Option<String>,
+    /// The words the summary and the account were asked for and shown in, so
+    /// that the conversations written in each can be compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub wording: Option<String>,
     /// Every model call this succession pass made, in order: readers,
     /// synthesis, then summary. A reused diagnosis makes no call: it
     /// carries the notes and synthesis of the pass that wrote it. Ordinary

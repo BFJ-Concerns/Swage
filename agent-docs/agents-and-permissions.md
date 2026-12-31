@@ -2321,7 +2321,7 @@ The shipped locations:
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
-| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.succession_summary` | What the models that write a [compacted](#succession-compaction) conversation's summaries and account are asked, and how the agent is given them, chosen when a session first needs one | `default`, and `single-summary` once the location has an entry of its own |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2563,7 +2563,12 @@ decide whether the remaining request fits.
 When the request passes the threshold, Swage saves a summary of the
 work since the last cut. The first summary opens the conversation after
 the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. The current request,
+from the individual summaries takes its place. A summary holds the
+details of its own stretch and is never rewritten. The account is short:
+where the work stands now, and the person's rules and decisions with
+their reasons. The agent is told which of the two it has been given, and
+an agent with the `conversation` tool is told to look up what it leaves
+out. The current request,
 corrections and the latest tool exchange stay together. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
@@ -2582,6 +2587,24 @@ An assembly that leaves the history out is sent no account of it. What
 Swage summarises during such a turn, and any note a plugin supplied for one
 turn alone, serves that turn and isn't saved (`Conversation`,
 `swage-agent/src/compaction.rs`).
+
+What the writers are asked and what the agent is told is one
+`CompactionWording` (`swage-context/src/succession/compacting.rs`), which a
+session draws at `prompts.succession_summary`. Each compaction record names
+the one it used in `wording`: `summary-and-account`, which `default` serves,
+or `single-summary`, the one instruction and frame used for both before.
+
+- A summary's writer is given the standing instructions, then the stretch,
+  with a message that stays before the agent shown where it was said. An
+  account's writer is given every summary of the conversation by number, with
+  the previous account while all of it fits in one request.
+- Material too long for the writer's window is written up in parts, and the
+  parts are joined. An account's parts carry the numbers they came from.
+- The writer thinks as little as its model allows. Where thinking can't be
+  turned off, the request leaves room for it beside the text
+  (`compaction/writing.rs`).
+- The thread is named to the agent only where it has the `conversation` tool
+  and something it was given is stored.
 
 A separate context `budget` can limit what the default assembly takes
 from history in the first place. It drops whole old rounds, keeping
@@ -2609,11 +2632,12 @@ reports in two tagged sections, `part_notes` (the user's rules, then what the
 part established) and `part_failures` (`READER_INSTRUCTIONS`). The synthesis
 (`recorded_failures` and every report in its own `part_report` tag, in
 history order) and the notes (the standing context and the same reports,
-under the `from_part_reports` text of the session's
-`prompts.succession_summary` variant) are then written side by side, never
-from the messages. A reply has no output limit of its own; a reader's report
+under `SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS`) are then written side by
+side, never from the messages. A reply has no output limit of its own; a reader's report
 cut at the provider's limit fails the pass. The successor replaces the older
-history with the notes followed by the synthesis (`turn/succession.rs`).
+history with the notes followed by the synthesis (`turn/succession.rs`),
+under a heading of their own (`SuccessionElement`), since the runtime may put
+a summary or account at the head of the same request.
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
   diagnosis answered carries that diagnosis and its notes again over the same

@@ -2158,7 +2158,7 @@ The shipped locations:
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
-| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.succession_summary` | What the models that write a [compacted](#succession-compaction) conversation's summaries and account are asked, and how the agent is given them, chosen when a session first needs one | `default`, and `single-summary` once the location has an entry of its own |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#what-swage-finds-out-by-asking-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2376,7 +2376,12 @@ decide whether the remaining request fits.
 When the request passes the threshold, Swage saves a summary of the
 work since the last cut. The first summary opens the conversation after
 the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. The current request,
+from the individual summaries takes its place. A summary holds the
+details of its own stretch and is never rewritten. The account is short:
+where the work stands now, and the person's rules and decisions with
+their reasons. The agent is told which of the two it has been given, and
+an agent with the `conversation` tool is told to look up what it leaves
+out. The current request,
 corrections and the latest tool exchange stay together. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
@@ -2424,10 +2429,10 @@ readers each report on part of it: what that part established and where the
 work went wrong. The readers share the history by size, so a few large tool
 results do not leave one reader with nearly all of it. Two writers then work
 from the readers' reports, side by side and without the messages: one writes
-the notes on what the conversation established, under the session's summary
-instructions, and the other a synthesis of what went wrong. The session goes
+the notes on what the conversation established, and the other a synthesis of what went wrong. The session goes
 on with the notes, so work unrelated to the walls is kept, followed by the
-synthesis.
+synthesis, under a heading that sets them apart from the conversation's own
+summary or account.
 
 - A turn whose walls match the set the previous diagnosis answered carries
   the same notes and synthesis again over the same split, without any model

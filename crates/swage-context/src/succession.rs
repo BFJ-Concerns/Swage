@@ -1,9 +1,10 @@
 //! The summary writer and the opening used to resume a conversation.
 //!
-//! Ordinary compaction runs on the agent's prepared request. A temporary
-//! diagnosis of repeated failures still replaces history at assembly. Its
-//! readers divide the transcript on the same round boundaries, and the
-//! retained conversation starts with the latest request.
+//! Ordinary compaction runs on the agent's prepared request, in the words
+//! [`compacting`] holds. A temporary diagnosis of repeated failures still
+//! replaces history at assembly. Its readers divide the transcript on the
+//! same round boundaries, and the retained conversation starts with the
+//! latest request.
 
 use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, UnusableSummary};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
@@ -13,6 +14,7 @@ use crate::element::ContextElement;
 use crate::report::CompactionRecord;
 use crate::tokeniser::Tokeniser;
 
+pub mod compacting;
 pub mod wording;
 
 /// The element name the successor's summary is carried under.
@@ -90,50 +92,44 @@ const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when you ne
     stretch, and its answer says how to search those messages and how to read one \
     stretch's own summary or its messages.";
 
-/// The summary of the conversation's earlier part, as an element.
+/// What stands in for the older messages of a conversation whose work kept
+/// failing, for as long as it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureReview {
+    /// The notes on what the conversation established.
+    pub established: String,
+    /// The account of what went wrong.
+    pub went_wrong: String,
+}
+
+/// A failure review in place of the conversation's earlier part, as an
+/// element.
 #[derive(Debug, Clone)]
 pub struct SuccessionElement {
-    summary: String,
-    /// The thread whose earlier messages the reader can still look up.
-    readable_thread: Option<uuid::Uuid>,
+    review: FailureReview,
     summarised: usize,
     retained: usize,
 }
 
 impl SuccessionElement {
-    /// The summary that stands in for the summarised history.
-    pub fn summary(&self) -> &str {
-        &self.summary
-    }
-
-    pub fn new(summary: impl Into<String>, summarised: usize, retained: usize) -> Self {
+    pub fn new(review: FailureReview, summarised: usize, retained: usize) -> Self {
         Self {
-            summary: summary.into(),
-            readable_thread: None,
+            review,
             summarised,
             retained,
         }
     }
 
-    /// For a reader that can open `thread_id`, say where the messages behind
-    /// its saved summaries are.
-    pub fn with_readable_thread(mut self, thread_id: Option<uuid::Uuid>) -> Self {
-        self.readable_thread = thread_id;
-        self
-    }
-
-    /// The frame comes before the notes, so the reader knows what they are
-    /// before reading them. It says nothing of why the earlier messages were
-    /// replaced or of how many there were: the same frame serves a pass run
-    /// for size and one run for a stall, over any split.
     pub fn render(&self) -> String {
-        let readable = self.readable_thread.map_or_else(String::new, |id| {
-            format!(
-                " {}",
-                EARLIER_MESSAGES_READABLE.replace("{thread_id}", &id.to_string())
-            )
-        });
-        format!("{SUCCESSOR_FRAME}{readable}\n\n{}", self.summary.trim())
+        [
+            wording::REVIEW_HEADING,
+            wording::REVIEW_OPENING,
+            wording::REVIEW_ESTABLISHED_LABEL,
+            self.review.established.trim(),
+            wording::REVIEW_WENT_WRONG_LABEL,
+            self.review.went_wrong.trim(),
+        ]
+        .join("\n\n")
     }
 }
 
@@ -227,11 +223,11 @@ pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value 
                 },
                 "content": message.text_content(),
             }))
-        "effort": request.effort.as_ref().map(|effort| effort.requested),
             .collect::<Vec<_>>(),
         "model": request.model,
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
+        "effort": request.effort.as_ref().map(|effort| effort.requested),
     })
 }
 
@@ -383,19 +379,19 @@ pub fn retained_boundary(history: &[ChatMessage], split: usize) -> Result<usize,
         .ok_or(SuccessionError::TooShort(history_len))
 }
 
-/// The successor's parts from a summary of `request`'s older history,
-/// whoever wrote it, recorded under `strategy`.
+/// The successor's parts from a review of `request`'s older history,
+/// recorded under `strategy`.
 pub fn successor(
     request: &SuccessionRequest<'_>,
-    summary: String,
+    review: FailureReview,
     strategy: &str,
     tokeniser: &dyn Tokeniser,
 ) -> Result<Succession, SuccessionError> {
     let summarised = split_point(request)?;
-    successor_after(request, summarised, summary, strategy, tokeniser)
+    successor_after(request, summarised, review, strategy, tokeniser)
 }
 
-/// The successor's parts when `summary` replaces the first `summarised`
+/// The successor's parts when `review` replaces the first `summarised`
 /// messages of `request`'s history — a split an earlier pass chose, taken
 /// again over the history as it has since grown. A split that summarises
 /// nothing, retains nothing, or leaves the retained history opening other
@@ -403,7 +399,7 @@ pub fn successor(
 pub fn successor_after(
     request: &SuccessionRequest<'_>,
     summarised: usize,
-    summary: String,
+    review: FailureReview,
     strategy: &str,
     tokeniser: &dyn Tokeniser,
 ) -> Result<Succession, SuccessionError> {
@@ -413,12 +409,12 @@ pub fn successor_after(
     {
         return Err(SuccessionError::SplitUnavailable(summarised));
     }
-    if summary.trim().is_empty() {
+    if review.established.trim().is_empty() || review.went_wrong.trim().is_empty() {
         return Err(SuccessionError::Unusable(UnusableSummary::Empty));
     }
     let newer = &request.history[summarised..];
     let tokens_before = tokeniser.count_messages(request.history);
-    let element = SuccessionElement::new(summary, summarised, newer.len());
+    let element = SuccessionElement::new(review, summarised, newer.len());
     let retained_history = newer.to_vec();
     let tokens_after = element.token_count(tokeniser) + tokeniser.count_messages(&retained_history);
     let record = CompactionRecord {
@@ -432,6 +428,7 @@ pub fn successor_after(
         budget: None,
         failure_reason: None,
         focus: request.focus.map(str::to_owned),
+        wording: None,
         diagnosis: None,
         calls: Vec::new(),
         duration_ms: None,
@@ -464,37 +461,16 @@ pub fn failure_record(
         budget: None,
         failure_reason: Some(error.to_string()),
         focus: focus.map(str::to_owned),
+        wording: None,
         diagnosis: None,
         calls: Vec::new(),
         duration_ms: None,
     }
 }
 
-/// One wording of the hand-over notes' instruction, as a text for each form
-/// a request can carry the earlier conversation in. A variant of the
-/// instruction is one of these, so whoever rewords the notes rewords them
-/// for both forms, and a session is served the wording it drew whichever
-/// form a pass sends. The caller takes the text its request matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SummaryInstructions {
-    /// For a request that carries the earlier messages themselves, in
-    /// `conversation_to_summarise`.
-    pub from_conversation: &'static str,
-    /// For a request that carries readers' reports on those messages, each
-    /// in a `part_report` tag, where the messages are not sent.
-    pub from_part_reports: &'static str,
-}
-
-/// The wording the hand-over notes are written under unless the caller
-/// selects another.
-pub const DEFAULT_SUMMARY_INSTRUCTIONS: SummaryInstructions = SummaryInstructions {
-    from_conversation: SUMMARY_INSTRUCTIONS,
-    from_part_reports: SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS,
-};
-
 /// The default instruction for notes written from the earlier messages
 /// themselves. Instruction text: it decides what every successor knows of
-/// its own conversation. It names the tags `summary_request` wraps each
+/// its own conversation. It names the tags `summary_request_for_text` wraps each
 /// part in, so the two change together. Its word limit is the only bound on
 /// the notes' length: the request sets no output limit of its own, so the
 /// notes are not cut short of what the model itself can write. It speaks of
@@ -620,7 +596,7 @@ pub fn requested_focus(focus: Option<&str>) -> String {
 /// only as readers' reports on it (`from_part_reports`): the carried
 /// context, every report in its own `part_report` tag in the history's
 /// order, and the focus last. The messages themselves are not sent. Like
-/// [`summary_request`] it sets no output limit, so the instruction's word
+/// [`summary_request_for_text`] it sets no output limit, so the instruction's word
 /// limit is the notes' only bound.
 pub fn summary_request_from_part_reports(
     instructions: &str,
@@ -632,24 +608,13 @@ pub fn summary_request_from_part_reports(
     let carried_text = transcript(carried);
     let reports = part_reports(reports);
     let focus_block = requested_focus(focus);
-    CompletionRequest {
-        effort: None,
-        messages: vec![
-            ChatMessage::new(Role::System, instructions),
-            ChatMessage::new(
-                Role::User,
-                format!(
-                    "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n{reports}{focus_block}"
-                ),
-            ),
-        ],
-        model: model.map(str::to_owned),
-        max_tokens: None,
-        temperature: Some(0.3),
-        stop_sequences: None,
-        metadata: None,
-        tool_definitions: vec![],
-    }
+    summary_request(
+        instructions,
+        format!(
+            "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n{reports}{focus_block}"
+        ),
+        model,
+    )
 }
 
 /// The same envelope for a portion of a transcript, or for notes already
@@ -662,30 +627,35 @@ pub fn summary_request_for_text(
     model: Option<&str>,
 ) -> CompletionRequest {
     let inert = |text: &str| {
-        [
-            "assistant_standing_context",
-            "conversation_to_summarise",
-            "requested_focus",
-        ]
-        .iter()
-        .fold(text.to_owned(), |text, tag| {
-            text.replace(&format!("</{tag}"), &format!("&lt;/{tag}"))
-                .replace(&format!("<{tag}"), &format!("&lt;{tag}"))
-        })
+        inert(
+            text,
+            &[
+                "assistant_standing_context",
+                "conversation_to_summarise",
+                "requested_focus",
+            ],
+        )
     };
     let focus_block = requested_focus(focus.map(inert).as_deref());
     let carried_text = inert(&transcript(carried));
     let older_text = inert(text);
+    summary_request(
+        instructions,
+        format!(
+            "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n<conversation_to_summarise>\n{older_text}\n</conversation_to_summarise>{focus_block}"
+        ),
+        model,
+    )
+}
+
+/// What every request for a summary comes to: the instruction, and the
+/// material it is to be written from.
+fn summary_request(instructions: &str, material: String, model: Option<&str>) -> CompletionRequest {
     CompletionRequest {
         effort: None,
         messages: vec![
             ChatMessage::new(Role::System, instructions),
-            ChatMessage::new(
-                Role::User,
-                format!(
-                    "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n<conversation_to_summarise>\n{older_text}\n</conversation_to_summarise>{focus_block}"
-                ),
-            ),
+            ChatMessage::new(Role::User, material),
         ],
         model: model.map(str::to_owned),
         max_tokens: None,
@@ -694,6 +664,14 @@ pub fn summary_request_for_text(
         metadata: None,
         tool_definitions: vec![],
     }
+}
+
+/// `text` with nothing in it that reads as one of `tags` opening or closing.
+fn inert(text: &str, tags: &[&str]) -> String {
+    tags.iter().fold(text.to_owned(), |text, tag| {
+        text.replace(&format!("</{tag}"), &format!("&lt;/{tag}"))
+            .replace(&format!("<{tag}"), &format!("&lt;{tag}"))
+    })
 }
 
 /// Messages as labelled prose for a reader outside the conversation, tool
@@ -714,6 +692,13 @@ mod tests {
         CompletionResponse, FinishReason, StreamChunk, ToolCompletionRequest,
         ToolCompletionResponse,
     };
+
+    fn review(went_wrong: &str) -> FailureReview {
+        FailureReview {
+            established: "They want a build.".into(),
+            went_wrong: went_wrong.into(),
+        }
+    }
 
     /// Retained history opens on a person's message, never on delivered
     /// material or a platform notice in the person's role.
@@ -885,7 +870,7 @@ mod tests {
                 history: &history,
                 focus: None,
             },
-            "The build kept failing on a missing file.".to_string(),
+            review("The build kept failing on a missing file."),
             DEGRADATION_STRATEGY,
             &CharTokeniser,
         )
@@ -1110,7 +1095,7 @@ mod tests {
         let succession = successor_after(
             &request,
             2,
-            "The earlier diagnosis.".to_string(),
+            review("The earlier diagnosis."),
             DEGRADATION_STRATEGY,
             &CharTokeniser,
         )
@@ -1124,7 +1109,7 @@ mod tests {
                     successor_after(
                         &request,
                         refused,
-                        "notes".to_string(),
+                        review("notes"),
                         DEGRADATION_STRATEGY,
                         &CharTokeniser
                     ),
@@ -1138,7 +1123,7 @@ mod tests {
     #[test]
     fn the_succession_element_is_baseline_content_a_named_assembly_cannot_drop() {
         assert!(default_assembly_carries(SUCCESSION_ELEMENT));
-        let element = SuccessionElement::new("notes", 4, 2);
+        let element = SuccessionElement::new(review("notes"), 4, 2);
         assert_eq!(element.priority(), SUCCESSION_PRIORITY);
         assert!(element.priority() > 0, "sits directly above history");
         assert_eq!(

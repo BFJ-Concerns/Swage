@@ -105,7 +105,7 @@ async fn assembly_leaves_the_count_and_instruction_selection_to_the_runtime() {
     assert!(outcome.output.report.compaction_applied.is_empty());
     assert!(pending.try_recv().is_err());
     let step = outcome.compaction_summariser.expect("the captured step");
-    let refusal = step.instructions().await.unwrap_err();
+    let refusal = step.wording().await.unwrap_err();
     assert!(refusal.contains("unregistered"));
 }
 
@@ -336,11 +336,121 @@ async fn the_same_step_writes_each_stretch_and_the_joint_account() {
     }
     let asked = provider.asked.lock().unwrap();
     assert_eq!(asked.len(), 3);
+    for request in asked.iter() {
+        let effort = request.effort.as_ref().expect("the step's effort");
+        assert_eq!(effort.requested, swage_core::Effort::Off);
+    }
     let text = |index: usize| swage_core::transcript_for_model_context(&asked[index].messages);
     assert!(text(0).contains("history message 99"));
     assert!(!text(1).contains("history message 99"));
     assert_eq!(text(2).matches(SUCCESSOR_SUMMARY).count(), 2);
     assert!(!text(2).contains("history message"));
+}
+
+/// What was asked for a summary and an account under each wording can be
+/// told apart afterwards, from the turn's own record.
+#[tokio::test]
+async fn a_compaction_records_the_words_it_was_made_with() {
+    let mut asked = Vec::new();
+    for (forced, wording) in [
+        (None, "summary-and-account"),
+        (Some("single-summary"), "single-summary"),
+    ] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider::default());
+        let (state, session_id) =
+            make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+        let mut config = state.active_config();
+        if let Some(variant) = forced {
+            config.experimentation.locations.insert(
+                crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT.into(),
+                swage_config::model::ExperimentLocationConfig {
+                    enabled: true,
+                    forced_variant: Some(variant.into()),
+                },
+            );
+        }
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
+        run_continue_turn(&state, session_id).await;
+        seed_history(&storage, session_id, 40).await;
+        run_continue_turn(&state, session_id).await;
+
+        let turns = storage.list_turns_by_thread(thread_id).await.unwrap();
+        assert_eq!(turns.len(), 2);
+        for turn in turns {
+            let db = storage.db.lock().await;
+            let (report, _) = db.snapshots.get(&turn.id).expect("the turn's report");
+            let report: serde_json::Value = serde_json::from_str(report).unwrap();
+            assert_eq!(report["compaction_applied"][0]["wording"], wording);
+        }
+        let requests = provider.asked.lock().unwrap();
+        asked.push(
+            requests
+                .iter()
+                .map(|request| request.messages[0].text_content())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let [new, old] = asked.as_slice() else {
+        unreachable!()
+    };
+    assert_ne!(new[0], old[0]);
+    assert_ne!(
+        new[1], new[2],
+        "a summary and an account are asked for apart"
+    );
+    assert_eq!(old[1], old[2], "one instruction served both");
+}
+
+/// A compacted conversation whose work then keeps failing opens with both
+/// what was saved of it and the review of the failures, each by a name of
+/// its own, and the review's notes are written with what was saved in view.
+#[tokio::test]
+async fn a_review_of_failures_stands_apart_from_the_conversations_summary() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+    let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
+    run_continue_turn(&state, session_id).await;
+    super::degradation_tests::seed_three_failed_reads(&storage, thread_id).await;
+    seed_history(&storage, session_id, 8).await;
+    let compacted_with = provider.asked.lock().unwrap().len();
+    run_continue_turn(&state, session_id).await;
+
+    let asked = provider.asked.lock().unwrap();
+    let with_the_summary = asked[compacted_with..]
+        .iter()
+        .filter(|request| {
+            let material = request.messages[1].text_content();
+            material
+                .split("<part_report>")
+                .next()
+                .is_some_and(|standing| standing.contains(SUCCESSOR_SUMMARY))
+        })
+        .count();
+    assert_eq!(with_the_summary, 1, "the notes' writer alone is given it");
+
+    let streamed = provider.streamed.lock().unwrap();
+    let sent = swage_core::transcript_for_model_context(&streamed.last().unwrap().messages);
+    assert_eq!(
+        sent.matches(SUCCESSOR_SUMMARY).count(),
+        3,
+        "the summary, the notes and what went wrong: {sent}"
+    );
+    let headings = sent
+        .lines()
+        .filter(|line| line.contains("## "))
+        .collect::<Vec<_>>();
+    let mut distinct = headings.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), headings.len(), "{headings:?}");
 }
 
 async fn summary_instruction_draws(

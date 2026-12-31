@@ -3189,6 +3189,13 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "wording": {
+            "description": "The words the summary and the account were asked for and shown in, so\nthat the conversations written in each can be compared.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

@@ -283,6 +283,7 @@ async fn seed_diagnosed_report(
         budget: None,
         failure_reason: None,
         focus: None,
+        wording: None,
         calls: Vec::new(),
         diagnosis: Some(DiagnosisRecord {
             signal: "The `file_read` tool failed three times.".to_string(),
@@ -370,7 +371,8 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     assert_eq!(diagnosis["walls"], serde_json::json!(walls));
     let text = streamed_text(&provider);
     assert!(
-        text.contains(&format!("{PRIOR_NOTES}\n\n{PRIOR_DIAGNOSIS}")),
+        text.split_once(PRIOR_NOTES)
+            .is_some_and(|(_, after)| after.contains(PRIOR_DIAGNOSIS)),
         "the successor carries the notes, then the diagnosis: {text}"
     );
     assert!(
@@ -674,12 +676,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
         } else {
             between("<conversation_part>\n", "\n</conversation_part>")
                 .or_else(|| between("<part_report>\n", "\n</part_report>"))
-                .or_else(|| {
-                    between(
-                        "<conversation_to_summarise>\n",
-                        "\n</conversation_to_summarise>",
-                    )
-                })
+                .or_else(|| between("<stretch_messages>\n", "\n</stretch_messages>"))
                 .expect("a reader's, the notes' or a summary's request")
         };
         Ok(CompletionResponse {

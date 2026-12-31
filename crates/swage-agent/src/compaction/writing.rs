@@ -4,15 +4,22 @@
 //! intermediate results.
 
 use super::{Agent, AgentError, ChatMessage, CompletionRequest, SuccessionCall, succession};
+use std::collections::VecDeque;
 use swage_context::succession::SuccessionError;
+use swage_context::succession::compacting::{Beside, CompactionWording, Piece, PieceKind};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, resolve_effort};
 use swage_protocol::client::context::SuccessionStage;
+use swage_storage::model::ConversationStretch;
 
 pub(super) struct Writer<'a> {
     agent: &'a Agent,
     model: Option<&'a str>,
     focus: Option<&'a str>,
-    instructions: &'static str,
+    wording: &'static CompactionWording,
+    /// As little thinking as the model can do. These texts retell what is in
+    /// front of it, and thinking is paid for out of the same reply.
+    effort: ResolvedEffort,
     codec: TiktokenTokeniser,
     calls: Vec<SuccessionCall>,
     /// The request being answered, on record even if nothing answers it.
@@ -20,27 +27,34 @@ pub(super) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub async fn new(
+    pub fn new(
         agent: &'a Agent,
         model: Option<&'a str>,
         focus: Option<&'a str>,
-    ) -> Result<Self, AgentError> {
-        let instructions = match agent.compaction_summariser.as_deref() {
-            Some(step) => step
-                .instructions()
-                .await
-                .map_err(AgentError::RequiredStepFailed)?,
-            None => succession::SUMMARY_INSTRUCTIONS,
-        };
-        Ok(Self {
+        wording: &'static CompactionWording,
+    ) -> Self {
+        let model_id = model.unwrap_or_else(|| agent.provider.model_id());
+        let effort = agent
+            .compaction_summariser
+            .as_deref()
+            .and_then(super::CompactionSummariser::effort)
+            .unwrap_or_else(|| {
+                let capability = agent.provider.effort_capability(model_id);
+                resolve_effort(
+                    Effort::Off,
+                    capability.as_ref().unwrap_or(&EffortCapability::None),
+                )
+            });
+        Self {
             agent,
             model,
             focus,
-            instructions,
-            codec: TiktokenTokeniser::new(model.unwrap_or_else(|| agent.provider.model_id())),
+            wording,
+            effort,
+            codec: TiktokenTokeniser::new(model_id),
             calls: Vec::new(),
             asking: None,
-        })
+        }
     }
 
     pub fn take_calls(&mut self) -> Vec<SuccessionCall> {
@@ -48,74 +62,159 @@ impl<'a> Writer<'a> {
         std::mem::take(&mut self.calls)
     }
 
-    pub async fn stretch(
+    /// The summary of a stretch, from its messages.
+    pub async fn summary(
         &mut self,
-        source: &[ChatMessage],
+        source: Vec<Piece>,
         carried: &[ChatMessage],
     ) -> Result<String, AgentError> {
-        let transcript = succession::transcript(source);
-        self.write(&transcript, carried).await
+        self.write(source, carried, None).await
     }
 
-    pub async fn account<'s>(
+    /// One summary in place of several of consecutive parts, or of one that
+    /// is too long.
+    pub async fn joined(
         &mut self,
-        summaries: impl Iterator<Item = &'s str>,
+        summaries: impl Iterator<Item = &str>,
     ) -> Result<String, AgentError> {
-        let summaries = summaries.collect::<Vec<_>>();
-        self.write(&summaries.join("\n\n"), &[]).await
+        let source = summaries.map(|text| Piece {
+            text: text.to_owned(),
+            kind: PieceKind::PartSummary,
+        });
+        self.write(source.collect(), &[], None).await
     }
 
-    fn request(&self, body: &str, carried: &[ChatMessage]) -> CompletionRequest {
-        // The existing summary instructions and envelope also serve the
-        // synthesis until it has its own wording.
-        let mut request = succession::summary_request_for_text(
-            self.instructions,
-            carried,
-            body,
-            self.focus,
-            self.model,
-        );
-        let allowance = (self.agent.config.planning_window() / 12).clamp(1, 4096) as u32;
+    /// The account of the whole conversation, from every stored summary.
+    pub async fn account(
+        &mut self,
+        stretches: &[ConversationStretch],
+        carried: &[ChatMessage],
+    ) -> Result<String, AgentError> {
+        let previous = stretches.iter().rev().find_map(|s| s.account.as_deref());
+        let source = stretches.iter().map(|stretch| Piece {
+            text: stretch.summary.clone(),
+            kind: PieceKind::Summary {
+                number: stretch.sequence,
+            },
+        });
+        self.write(source.collect(), carried, previous).await
+    }
+
+    fn window(&self) -> usize {
+        self.agent.config.planning_window() as usize
+    }
+
+    fn request(&self, pieces: &[Piece], beside: Beside<'_>) -> CompletionRequest {
+        let window = self.window();
+        let text = (window / 12).clamp(1, 4096) as u32;
+        // A model that can't be kept from thinking does it in the same reply
+        // and would leave no room for the text.
+        let thinking = match self.effort.control {
+            EffortControl::Disabled => 0,
+            _ => (window / 8).min(8192) as u32,
+        };
         // The turn leaves an adapter-supplied limit implicit. A summary
         // names its own allowance, so apply that limit here too.
-        let limit = self.agent.config.max_tokens.or_else(|| {
-            let provider = &self.agent.provider;
-            provider.output_limit(self.model.unwrap_or_else(|| provider.model_id()))
-        });
-        request.max_tokens = Some(limit.map_or(allowance, |tokens| tokens.min(allowance)));
+        let limit = self
+            .agent
+            .config
+            .max_tokens
+            .or_else(|| {
+                let provider = &self.agent.provider;
+                provider.output_limit(self.model.unwrap_or_else(|| provider.model_id()))
+            })
+            .unwrap_or(u32::MAX);
+        let mut request = self.wording.request(pieces, beside, text.min(limit));
+        request.model = self.model.map(str::to_owned);
+        request.effort = Some(self.effort.clone());
+        request.max_tokens = Some((text + thinking).min(limit));
         request
     }
 
-    async fn write(&mut self, text: &str, carried: &[ChatMessage]) -> Result<String, AgentError> {
-        let window = self.agent.config.planning_window() as usize;
-        let room = |carried: &[ChatMessage]| {
-            let request = self.request("", carried);
-            window.saturating_sub(
-                self.codec.count_messages(&request.messages)
-                    + request.max_tokens.unwrap_or_default() as usize
-                    + window / 10,
-            )
+    /// The tokens a request has for pieces of `kind` beside everything else.
+    fn room(&self, kind: PieceKind, beside: Beside<'_>) -> usize {
+        let nothing = Piece {
+            text: String::new(),
+            kind,
+        };
+        let request = self.request(&[nothing], beside);
+        self.window().saturating_sub(
+            self.codec.count_messages(&request.messages)
+                + request.max_tokens.unwrap_or_default() as usize
+                + self.window() / 10,
+        )
+    }
+
+    /// A piece with the tag it may come in.
+    fn cost(&self, piece: &Piece) -> usize {
+        self.codec.count_text(&piece.text) + 16
+    }
+
+    /// What has to be told in fewer words. A kept message stays as it is.
+    fn size(&self, pieces: &[Piece]) -> usize {
+        let told = pieces.iter().filter(|piece| !piece.is_kept());
+        told.map(|piece| self.codec.count_text(&piece.text)).sum()
+    }
+
+    async fn write(
+        &mut self,
+        source: Vec<Piece>,
+        carried: &[ChatMessage],
+        mut previous: Option<&str>,
+    ) -> Result<String, AgentError> {
+        let Some(kind) = source
+            .iter()
+            .find(|piece| !piece.is_kept() && !piece.text.trim().is_empty())
+            .map(|piece| piece.kind)
+        else {
+            return Err(AgentError::CompactionFailed(
+                "There was nothing to sum up.".into(),
+            ));
+        };
+        let mut beside = Beside {
+            carried,
+            previous_account: None,
+            focus: self.focus,
         };
         // Standing material is an aid to avoiding repetition. It must
         // never crowd out the transcript itself.
-        let carried = if room(carried) < window / 2 {
-            &[][..]
-        } else {
-            carried
-        };
-        let budget = room(carried);
-        if budget < 2 || text.trim().is_empty() {
+        if self.room(kind, beside) < self.window() / 2 {
+            beside.carried = &[];
+        }
+        let budget = self.room(kind, beside);
+        if budget < 32 {
             return Err(AgentError::CompactionFailed(
                 "There is no room for the summary request on this model.".into(),
             ));
         }
-        let mut source = text.to_owned();
+        let whole = self.size(&source);
+        let mut pieces = source;
+        pieces.retain(|piece| self.wording.takes(piece));
         loop {
-            let mut remaining = source.as_str();
-            let mut answers = Vec::new();
+            let before = self.size(&pieces);
+            let mut remaining = VecDeque::from(pieces);
+            let mut parts = Vec::new();
             while !remaining.is_empty() {
-                let (part, rest) = portion(remaining, budget, &self.codec)?;
-                let request = self.request(part, carried);
+                let portion = self.portion(&mut remaining, budget)?;
+                if portion.iter().all(Piece::is_kept) {
+                    continue;
+                }
+                // The account before says nothing of a part of the summaries
+                // that it wouldn't take for the whole.
+                let with_previous = Beside {
+                    previous_account: previous,
+                    ..beside
+                };
+                let request = if previous.is_some()
+                    && parts.is_empty()
+                    && remaining.is_empty()
+                    && portion.iter().map(|piece| self.cost(piece)).sum::<usize>()
+                        <= self.room(kind, with_previous)
+                {
+                    self.request(&portion, with_previous)
+                } else {
+                    self.request(&portion, beside)
+                };
                 // Whether the answer kept to its allowance is the model's to
                 // say, and a cut one never gets this far: another count of
                 // the same text can come out well above the model's own.
@@ -125,20 +224,65 @@ impl<'a> Writer<'a> {
                         "The summary was empty.".into(),
                     ));
                 }
-                answers.push(answer);
-                remaining = rest;
+                parts.push(Piece::standing_for(&portion, answer));
             }
-            let combined = answers.join("\n\n");
-            if self.codec.count_text(&combined) >= self.codec.count_text(&source) {
+            previous = None;
+            // The last text only has to be shorter than all it stands for.
+            // Each step before it has to get nearer to one.
+            let limit = if parts.len() == 1 { whole } else { before };
+            if self.size(&parts) >= limit {
                 return Err(AgentError::CompactionFailed(
                     "The summary did not shorten the conversation.".into(),
                 ));
             }
-            if answers.len() == 1 {
-                return Ok(combined);
+            if parts.len() == 1 {
+                return Ok(parts.remove(0).text);
             }
-            source = combined;
+            pieces = parts;
         }
+    }
+
+    /// As many whole pieces as `budget` holds. One that is too large by
+    /// itself can span requests.
+    fn portion(
+        &self,
+        remaining: &mut VecDeque<Piece>,
+        budget: usize,
+    ) -> Result<Vec<Piece>, AgentError> {
+        let mut portion = Vec::new();
+        let mut left = budget;
+        while let Some(piece) = remaining.pop_front() {
+            // Bound the text tokenised here, for a very large old message.
+            let cost = (piece.text.len() <= budget.saturating_mul(8)).then(|| self.cost(&piece));
+            // One that needs several requests anyway can start in this one.
+            let starts_here =
+                portion.is_empty() || (cost.is_none_or(|cost| cost > budget) && left > budget / 2);
+            match cost {
+                Some(cost) if cost <= left => {
+                    left -= cost;
+                    portion.push(piece);
+                }
+                _ if !starts_here => {
+                    remaining.push_front(piece);
+                    break;
+                }
+                _ => {
+                    let (head, tail) = split(&piece.text, left.saturating_sub(16), &self.codec)?;
+                    if !tail.is_empty() {
+                        remaining.push_front(Piece {
+                            text: tail.to_owned(),
+                            kind: piece.kind,
+                        });
+                    }
+                    portion.push(Piece {
+                        text: head.to_owned(),
+                        kind: piece.kind,
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(portion)
     }
 
     async fn ask(&mut self, request: CompletionRequest) -> Result<String, AgentError> {
@@ -194,9 +338,9 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Prefer a complete entry. A single large entry can itself span requests.
-/// Bound the text tokenised at each probe, including for a large old store.
-fn portion<'a>(
+/// The start of `text` that `budget` holds, and the rest. Prefer the end of
+/// a paragraph. Bound the text tokenised at each probe.
+fn split<'a>(
     text: &'a str,
     budget: usize,
     codec: &dyn Tokeniser,
