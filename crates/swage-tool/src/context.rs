@@ -287,6 +287,13 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// How many images of its tools' results the model that made the call is
+    /// sent, the newest first. Absent where the context was not built for a
+    /// model's call, or reached here from another machine.
+    fn result_images_carried(&self) -> Option<usize> {
+        None
+    }
+
     /// The LLM's call_id for the current tool invocation.
     ///
     /// Available when the tool is dispatched as part of an LLM tool-use round.

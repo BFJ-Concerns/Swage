@@ -147,6 +147,8 @@ pub struct GatewayToolContext {
     /// Where the call reports what it has done, shared with the context
     /// the agent settles the call from.
     call_progress: Option<swage_tool::context::CallProgress>,
+    /// How many tool-result images the turn's model is sent, where known.
+    result_images_carried: Option<usize>,
 }
 
 /// A registered secret's value as resolved for one call, and the one site
@@ -200,6 +202,7 @@ impl GatewayToolContext {
                 .downcast_ref::<Self>()
                 .and_then(|parent| parent.calling_dispatcher.clone()),
             call_progress: ctx.call_progress().cloned(),
+            result_images_carried: ctx.result_images_carried(),
         }
     }
 
@@ -417,6 +420,10 @@ impl ToolContext for GatewayToolContext {
 
     fn tool_output_directory(&self) -> Option<&std::path::Path> {
         self.base.tool_output_directory()
+    }
+
+    fn result_images_carried(&self) -> Option<usize> {
+        self.result_images_carried
     }
 
     fn user_info(&self) -> Option<&swage_tool::context::UserInfo> {

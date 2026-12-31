@@ -5275,6 +5275,7 @@ impl Agent {
             admission: admission.clone(),
             allowed_paths: self.config.standing_paths(),
             tool_output_directory: self.config.tool_output_directory.clone(),
+            result_images_carried: Some(self.result_images_carried()),
             ..ctx
         }
     }

@@ -3806,7 +3806,8 @@ its name:
   line with its number, and read on like any long text. `page` and
   `page_count` choose the pages. `as_pictures` returns them as pictures
   instead: one, or up to three in a result where `page_count` asks for more,
-  with a `follow_up` for the next. Pages that hold no text, as in a scan, come
+  with a `follow_up` for the next. Where `recent_result_images` is one or two,
+  a result has no more than that. Pages that hold no text, as in a scan, come
   as pictures without being asked for, and `pages_without_text` lists those
   met among pages that do. A PDF that needs a password isn't opened.
 

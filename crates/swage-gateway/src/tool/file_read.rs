@@ -140,7 +140,11 @@ impl Tool for FileReadTool {
                 message: "Missing required argument: path".to_owned(),
             })?
             .to_string();
-        let selection = ReadSelection::parse(&params)?;
+        let mut selection = ReadSelection::parse(&params)?;
+        // A model that is sent none still has the pages where they are saved.
+        if let Some(carried) = ctx.result_images_carried().filter(|&count| count > 0) {
+            selection.most_pictures = carried.min(MOST_PAGES_DRAWN);
+        }
 
         let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
             location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, false)
@@ -198,6 +202,8 @@ struct ReadSelection {
     page: Option<usize>,
     page_count: Option<usize>,
     as_pictures: bool,
+    /// The most pages returned as pictures at once.
+    most_pictures: usize,
 }
 
 impl ReadSelection {
@@ -235,6 +241,7 @@ impl ReadSelection {
             page: positive("page")?,
             page_count: positive("page_count")?,
             as_pictures,
+            most_pictures: MOST_PAGES_DRAWN,
         })
     }
 
@@ -260,13 +267,25 @@ fn read_failed(message: impl std::fmt::Display) -> ToolError {
     .after_execution()
 }
 
-/// A call refused for what the file turned out to be.
+/// A call whose arguments do not suit what the file turned out to be. The
+/// model is told to correct them, so a file that no arguments open is a
+/// [`read_failed`].
 fn refused_after_reading(message: String) -> ToolError {
     ToolError::InvalidParameters {
         name: "file_read".into(),
         message,
     }
     .after_execution()
+}
+
+/// The last part of `path`, for a refusal that goes on to say what can still
+/// be read: a model is given only so much of an error, and a long path would
+/// take the room of its end.
+fn file_name(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(path)
 }
 
 /// Read an opened file as what its first bytes say it is.
@@ -294,8 +313,8 @@ fn read_opened(
     }
     if selection.as_pictures || selection.page.is_some_and(|page| page > 1) {
         let refusal = match read_text_sample(&mut file).map_err(read_failed)? {
-            Some(_) => wording::has_no_pages(path),
-            None => binary_refusal(total_bytes),
+            Some(_) => wording::has_no_pages(file_name(path)),
+            None => return Err(read_failed(binary_refusal(total_bytes))),
         };
         return Err(refused_after_reading(refusal));
     }
@@ -358,14 +377,14 @@ fn read_pdf(
         .map_err(read_failed)?;
     let size = bytes.len() as u64;
     if size > pdf::MOST_PDF_BYTES {
-        return Err(refused_after_reading(wording::pdf_too_large(
-            path,
+        return Err(read_failed(wording::pdf_too_large(
+            file_name(path),
             total_bytes.max(size),
             pdf::MOST_PDF_BYTES,
         )));
     }
     pdf::apart(|| read_pages(bytes, path, selection, max_bytes))
-        .unwrap_or_else(|| Err(read_failed(wording::pdf_unreadable(path))))
+        .unwrap_or_else(|| Err(read_failed(wording::pdf_unreadable(file_name(path)))))
 }
 
 fn read_pages(
@@ -376,18 +395,20 @@ fn read_pages(
 ) -> Result<Value, ToolError> {
     let document = Document::open(bytes).map_err(|why| {
         read_failed(match why {
-            Unopened::Locked => wording::pdf_locked(path),
-            Unopened::Unreadable => wording::pdf_unreadable(path),
+            Unopened::Locked => wording::pdf_locked(file_name(path)),
+            Unopened::Unreadable => wording::pdf_unreadable(file_name(path)),
         })
     })?;
     let pages = document.page_count();
     let first = selection.page.unwrap_or(1);
     if pages == 0 {
-        return Err(read_failed(wording::pdf_unreadable(path)));
+        return Err(read_failed(wording::pdf_unreadable(file_name(path))));
     }
     if first > pages {
         return Err(refused_after_reading(wording::pdf_has_no_such_page(
-            path, first, pages,
+            file_name(path),
+            first,
+            pages,
         )));
     }
     let asked = PagesAsked {
@@ -396,6 +417,7 @@ fn read_pages(
             .page_count
             .map_or(pages, |count| first.saturating_add(count - 1).min(pages)),
         counted: selection.page_count.is_some(),
+        most_pictures: selection.most_pictures,
         of: pages,
     };
     if selection.as_pictures {
@@ -415,6 +437,8 @@ struct PagesAsked {
     last: usize,
     /// Whether the call says how many.
     counted: bool,
+    /// The most of them returned as pictures at once.
+    most_pictures: usize,
     /// How many the PDF has.
     of: usize,
 }
@@ -511,8 +535,8 @@ fn pages_as_text(
     })
 }
 
-/// The most pages one result shows as pictures: no more than a request
-/// carries to a model unless the person has set another number.
+/// The most pages one result shows as pictures, which the tool's description
+/// states. A turn whose model is sent fewer images is shown fewer.
 const MOST_PAGES_DRAWN: usize = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
 
 /// The pages as pictures, one where the call does not say how many.
@@ -531,10 +555,12 @@ fn pages_drawn(
     let mut bytes = 0;
     for picture in document
         .pictures(asked.first)
-        .take(wanted.min(MOST_PAGES_DRAWN))
+        .take(wanted.min(asked.most_pictures))
     {
-        let picture =
-            picture.map_err(|error| read_failed(format!("{path} could not be drawn: {error}")))?;
+        let picture = picture.map_err(|error| {
+            tracing::debug!(%error, "a page of a PDF could not be drawn");
+            read_failed(wording::pdf_unreadable(file_name(path)))
+        })?;
         bytes += picture.len() as u64;
         // One result has to pass between two machines in one message.
         if !images.is_empty() && bytes > MOST_RESULT_IMAGE_BYTES {
@@ -568,7 +594,7 @@ fn read_window(
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
     let Some(sample) = read_text_sample(&mut source).map_err(read_failed)? else {
-        return Err(refused_after_reading(binary_refusal(total_bytes)));
+        return Err(read_failed(binary_refusal(total_bytes)));
     };
     let known_total = if total_bytes == 0 && !sample.is_empty() {
         None
@@ -863,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn detects_binary_file() {
-        use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+        use swage_protocol::client::conversation::ToolExecution;
 
         let dir = TempDir::new().unwrap();
         // Write a file with null bytes — reliably detected as binary.
@@ -874,15 +900,10 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("binary"), "got: {err}");
         let err = err.execution_uncertain();
-        assert_eq!(
-            err.execution(),
-            ToolExecution {
-                outcome: ToolOutcome::Rejected,
-                ..ToolExecution::failed()
-            }
-        );
+        assert_eq!(err.execution(), ToolExecution::failed());
         let rendered = swage_agent::agent::format_tool_error_for_model(&err);
-        assert!(rendered.contains("operation ran before its result was rejected"));
+        // No arguments open it, so the model is not told to correct them.
+        assert!(!rendered.contains("Correct the arguments"), "{rendered}");
         assert!(
             rendered.contains("Cannot display binary content.")
                 && !rendered.contains("Cannot display binary content.."),
@@ -1017,6 +1038,19 @@ mod tests {
             .unwrap();
         assert_eq!(shown + pictures(&rest), 5);
         assert!(rest.get("follow_up").is_none());
+
+        // No more are attached than the turn's model is sent.
+        let mut sent_two = swage_agent::context::AgentToolContext::new("a", "s", dir.path());
+        sent_two.result_images_carried = Some(2);
+        let two = tool
+            .execute(
+                json!({"path": "report.pdf", "as_pictures": true, "page_count": 5}),
+                &sent_two,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pictures(&two), 2);
+        assert_eq!(two["follow_up"]["arguments"]["page"], 3);
 
         write_pdf(&dir, &[BLUE_SQUARE, BLUE_SQUARE]);
         let scan = tool

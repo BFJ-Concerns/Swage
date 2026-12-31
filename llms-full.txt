@@ -6854,7 +6854,8 @@ the start of the `page` it names, and the result has `total_pages` and
 `pages_without_text` in place of the byte counts. Pages asked for that hold
 no text at all come drawn. A drawn result has one page, or up to three where
 `page_count` asks for more, together ≤ 5 MiB past the first, and a
-`follow_up` for the next. Every other binary file is refused.
+`follow_up` for the next. It has no more than the turn's model is sent
+(`ToolContext::result_images_carried`), which a paired machine is not told. Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
