@@ -44,10 +44,10 @@ pub const IMAGES_NOT_SHOWN_FIELD: &str = "images_not_shown";
 
 /// What that field says. It stays with the result in the conversation, where
 /// a model that is shown images may read it later.
-const IMAGES_NOT_SHOWN: &str = "The model that made this call is sent no images, so it did not see the ones this \
-     result lists and can say nothing of what they show from looking. What it has to work from \
-     is the rest of this result's text, and the saved copy that each entry of `images` gives a \
-     `path` to, which the person, a program or a model that is sent images can open.";
+const IMAGES_NOT_SHOWN: &str = "The images listed in `images` were not sent to the model that made this call, so it \
+     did not see them. What there is to work from without them is the rest of this result's \
+     text, and the copy of each image saved at its entry's `path`, which the person, a program \
+     or a model that is sent images can open.";
 
 /// Say in `result`, whose images are settled, that the model was not shown
 /// them.

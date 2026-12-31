@@ -66,15 +66,15 @@ impl Tool for FileReadTool {
          `output` gives its format, its size in pixels and its size in bytes. One too \
          large to attach is described in the same way.\n\n\
          A PDF comes back as the text of its pages, each under a line that gives its \
-         number, with the number of pages it has in `total_pages`. Text is the light way \
-         to read one: a long one is continued with `follow_up` like any long text, and \
-         `page` and `page_count` go straight to the pages wanted. `as_pictures` returns \
-         pages as pictures instead, for what their text cannot show, at most three in a \
-         result with `follow_up` for the next. A picture takes far more room than a page \
-         of text, and only the most recent pictures stay in view as later results arrive, \
-         so take what you need from the pages you have before reading on. A page with no \
-         text that can be read, such as a scan, is listed in `pages_without_text`, and \
-         where none of the pages asked for has any, they come as pictures unasked."
+         number, with the number of pages it has in `total_pages`. A long one is continued \
+         with `follow_up` like any long text, and `page` and `page_count` go straight to \
+         the pages wanted. `as_pictures` returns pages as pictures instead, for what their \
+         text cannot show, at most three in a result with `follow_up` for the next. A \
+         picture takes far more room than a page of text, and only the most recent \
+         pictures stay in view as later results arrive, so take what you need from the \
+         pages you have before reading on. A page with no text that can be read, such as \
+         a scan, is listed in `pages_without_text` and can be read as a picture; where \
+         none of the pages asked for has any, they come as pictures unasked."
     }
 
     fn parameters(&self) -> Value {
