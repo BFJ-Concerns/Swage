@@ -86,6 +86,12 @@ pub(super) async fn execute(
             .await
             .map_err(|error| error.to_string()),
         BoardAction::TakeRequest(request) => take_request(run, entry_id, request).await,
+        BoardAction::OutstandingRequests => run
+            .state
+            .storage
+            .outstanding_board_requests(run.run_id, entry_id)
+            .await
+            .map_err(|error| error.to_string()),
         BoardAction::SettleRequest(reply) => settle_request(run, entry_id, reply)
             .await
             .map_err(|error| error.to_string()),

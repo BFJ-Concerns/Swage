@@ -1439,6 +1439,16 @@ const HOST_SHIM: &str = r#"
                         const createBoard = boardCall("openBoard");
                         const takeRequest = boardCall("takeRequest");
                         const settleRequest = boardCall("settleRequest");
+                        const outstandingRequests = async () =>
+                            unwrapHostResponse(await __call("outstandingRequests"));
+                        // While true, requests are being taken up.
+                        let serving = false;
+                        // Requests that failed without a reply. No other
+                        // attempt is made, so nothing may wait for them.
+                        const unanswerable = new Set();
+                        const requestKey = ({ post_id, member_id }) => `${post_id} ${member_id}`;
+                        let onProgress = [];
+                        const progressed = () => { for (const wake of onProgress.splice(0)) wake(); };
                         const specialistRequested = "board.specialist_requested";
                         const stopped = error => error?.name === "WorkflowCancelledError";
                         const specialistResult = found => {
@@ -1489,11 +1499,14 @@ const HOST_SHIM: &str = r#"
                                 } catch (error) {
                                     if (stopped(error)) return;
                                     __log(`a request to a specialist was not taken up: ${error.message}`);
+                                    unanswerable.add(requestKey(event.payload));
+                                    progressed();
                                     continue;
                                 }
                                 answerRequest(runs.get(request.address), request).catch(error => {
+                                    unanswerable.add(requestKey(request));
                                     if (!stopped(error)) __log(`no reply was posted for @${request.address}: ${error?.message}`);
-                                });
+                                }).finally(progressed);
                             }
                         };
                         globalThis.openBoard = async options => {
@@ -1510,11 +1523,28 @@ const HOST_SHIM: &str = r#"
                             });
                             const board = await createBoard({ ...options, specialists });
                             if (runs.size > 0) {
+                                serving = true;
                                 serveSpecialists(runs).catch(error => {
                                     if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${error?.message}`);
+                                }).finally(() => {
+                                    serving = false;
+                                    progressed();
                                 });
                             }
                             return board;
+                        };
+                        // The board is asked, since a request can be on it
+                        // before the loop above has heard of it. A script
+                        // that counted its own jobs would miss that one.
+                        globalThis.specialistsFinished = async () => {
+                            while (serving) {
+                                // Made before the board is read, so that a
+                                // reply posted meanwhile is not missed.
+                                const progress = new Promise(resolve => { onProgress.push(resolve); });
+                                const { requests } = await outstandingRequests();
+                                if (requests.every(request => unanswerable.has(requestKey(request)))) return;
+                                await progress;
+                            }
                         };
                         globalThis.openDiscussion = boardCall("openDiscussion");
                         // The run's durable pending-event queue: completions,
@@ -4833,6 +4863,8 @@ mod tests {
         surface: SurfaceHost,
         setups: Mutex<Vec<swage_protocol::client::workflow::board::BoardSetup>>,
         waiting: Mutex<VecDeque<Value>>,
+        /// The requests still without a reply, taken up or not.
+        outstanding: Mutex<Vec<Value>>,
         replies: Mutex<Vec<crate::SpecialistReply>>,
         records: Mutex<Vec<String>>,
         all_replied: tokio::sync::Notify,
@@ -4841,7 +4873,7 @@ mod tests {
     impl SpecialistBoard {
         /// Requests numbered from one, each with the address it is put to.
         fn with(asked: &[&str]) -> Arc<Self> {
-            let waiting = asked
+            let waiting: VecDeque<Value> = asked
                 .iter()
                 .enumerate()
                 .map(|(index, address)| {
@@ -4859,6 +4891,7 @@ mod tests {
             Arc::new(Self {
                 surface: SurfaceHost::new(),
                 setups: Mutex::default(),
+                outstanding: Mutex::new(waiting.iter().cloned().collect()),
                 waiting: Mutex::new(waiting),
                 replies: Mutex::default(),
                 records: Mutex::default(),
@@ -4954,11 +4987,26 @@ mod tests {
             Ok(asked)
         }
 
+        async fn outstanding_requests(&self, _: CancellationToken) -> Result<Value, String> {
+            let requests: Vec<_> = self
+                .outstanding
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|asked| json!({"post_id": asked["post_id"], "member_id": asked["member_id"]}))
+                .collect();
+            Ok(json!({ "requests": requests }))
+        }
+
         async fn settle_request(
             &self,
             reply: crate::SpecialistReply,
             _: CancellationToken,
         ) -> Result<Value, String> {
+            self.outstanding
+                .lock()
+                .unwrap()
+                .retain(|asked| asked["post_id"] != json!(reply.post_id));
             let mut replies = self.replies.lock().unwrap();
             replies.push(reply);
             // `gone` is refused when it is taken up and gets none.
@@ -5014,6 +5062,34 @@ mod tests {
             );
         }
         assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    /// The script waits from the moment the board opens, when no request has
+    /// been taken up. The refused one gets no reply and holds nothing up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_can_wait_for_every_request_made_so_far() {
+        let host = SpecialistBoard::with(&["research", "gone", "research"]);
+        let output = host
+            .run(
+                r#"
+                await specialistsFinished();
+                let finished = 0;
+                await openBoard({ workers: [], specialists: [{
+                    address: "research",
+                    responsibility: "Looks things up",
+                    run: async ({ task }) => {
+                        const summary = await agent(task);
+                        finished += 1;
+                        return { summary };
+                    },
+                }] });
+                await specialistsFinished();
+                return finished;
+                "#,
+            )
+            .await;
+        assert_eq!(output, json!(2));
+        assert_eq!(host.replies.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
