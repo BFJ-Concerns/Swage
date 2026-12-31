@@ -20,7 +20,7 @@ use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAtt
 use crate::attribution::{AttemptId, opening_attempt};
 use crate::is_context_length_refusal;
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, contains_user_visible_content,
+    CallObservation, CallReport, LlmProvider, contains_user_visible_content, is_reply,
     may_forward_before_attempt_commits, spawn_stream_forwarder,
 };
 
@@ -587,6 +587,7 @@ impl LlmProvider for RetryProvider {
                         .to_owned(),
                     provider_id: inner.configured_provider_id().map(str::to_owned),
                     contributed_output: false,
+                    contributed_reply: false,
                     model_id: snapshot["body"]["model"]
                         .as_str()
                         .or(request.model.as_deref())
@@ -756,19 +757,24 @@ impl LlmProvider for RetryProvider {
                         }
                         chunk => {
                             held_text.follow(&chunk);
-                            if output_started {
-                                if tx.send(chunk).is_err() {
-                                    return;
-                                }
-                            } else if contains_user_visible_content(&chunk) {
-                                output_started = true;
+                            let commits = !output_started && contains_user_visible_content(&chunk);
+                            let replies = !attempt_record.contributed_reply && is_reply(&chunk);
+                            if commits || replies {
                                 attempt_record.contributed_output = true;
+                                attempt_record.contributed_reply |= replies;
                                 if tx
                                     .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
                                     .is_err()
                                 {
                                     return;
                                 }
+                            }
+                            if output_started {
+                                if tx.send(chunk).is_err() {
+                                    return;
+                                }
+                            } else if commits {
+                                output_started = true;
                                 if let Some(retry_attempt) = active_retry.take()
                                     && tx
                                         .send(StreamChunk::ProviderRetrySettled {
@@ -2158,6 +2164,53 @@ mod tests {
         assert_eq!(usage.cache_read_input_tokens, Some(800));
         assert_eq!(usage.cache_write_input_tokens, Some(150));
         assert_eq!(usage.cache_write_long_input_tokens, Some(50));
+    }
+
+    /// Reasoning reaches the person and commits the attempt, but it is not
+    /// yet a reply to what the request carried.
+    #[tokio::test]
+    async fn an_attempts_record_tells_reasoning_alone_from_a_reply() {
+        let reasoning = StreamChunk::Reasoning {
+            content: "Let me see.".into(),
+            details: None,
+        };
+        let reply = StreamChunk::Delta {
+            content: "answer".into(),
+        };
+        for (chunks, replied) in [
+            (vec![reasoning.clone()], false),
+            (vec![reasoning, reply], true),
+        ] {
+            let retry = RetryProvider::new(
+                SequencedStreamProvider {
+                    call_count: Arc::new(Mutex::new(0)),
+                    attempts: Mutex::new(vec![
+                        chunks
+                            .into_iter()
+                            .chain([StreamChunk::Error {
+                                message: "overloaded".into(),
+                            }])
+                            .collect(),
+                    ]),
+                },
+                RetryConfig {
+                    max_retries: 0,
+                    initial_backoff: Duration::ZERO,
+                    max_backoff: Duration::ZERO,
+                },
+            );
+            let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+            let settled = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(record) => Some(record),
+                    _ => None,
+                })
+                .next_back()
+                .expect("the attempt is recorded");
+            assert!(settled.contributed_output);
+            assert_eq!(settled.contributed_reply, replied);
+        }
     }
 
     #[tokio::test]

@@ -136,6 +136,11 @@ impl ToolBlocks {
     }
 }
 
+/// Whether a chunk is something the model said or did, and not its reasoning.
+pub(crate) fn is_reply(chunk: &StreamChunk) -> bool {
+    !matches!(chunk, StreamChunk::Reasoning { .. }) && contains_user_visible_content(chunk)
+}
+
 /// Whether a stream chunk commits the current provider attempt because response
 /// content the user could observe has escaped the reliability wrappers.
 ///

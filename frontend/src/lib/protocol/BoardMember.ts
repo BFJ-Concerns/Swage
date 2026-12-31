@@ -10,4 +10,10 @@ available: boolean,
  * True where a worker given a turn now could not post here, and so could
  * not answer a question. By the settings in force when this was read.
  */
-cannot_post?: boolean, };
+cannot_post?: boolean,
+/**
+ * True while a worker has a turn under way whose next model request, if
+ * it makes one, takes the posts waiting for it. Some installed programs
+ * take no messages while they work, and their workers are never marked.
+ */
+at_work?: boolean, };

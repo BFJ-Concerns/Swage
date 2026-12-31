@@ -3878,6 +3878,7 @@ mod reply_event_tests {
             provider_id: Some("test-provider".into()),
             model_id: "mock".into(),
             contributed_output: false,
+            contributed_reply: false,
             route_id: "direct".into(),
             destination: None,
             request: None,
@@ -3902,6 +3903,7 @@ mod reply_event_tests {
                 round: 0,
                 ended_at_ms: Some(2),
                 contributed_output: true,
+                contributed_reply: false,
                 ..active.clone()
             };
             let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);

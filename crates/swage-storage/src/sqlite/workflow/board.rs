@@ -143,8 +143,10 @@ pub(super) fn directory(
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 },
                 available: row.get(5)?,
-                // The gateway's to say, from the settings of the moment.
+                // The gateway's to say, from the settings and turns of the
+                // moment.
                 cannot_post: false,
+                at_work: false,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -272,6 +274,7 @@ fn delivery_from_row(
                 turn_state.as_deref(),
                 Some("failed" | "cancelled" | "interrupted")
             ),
+            joined: row.get(12)?,
         },
         "missed" => BoardDeliveryState::Missed {
             reason: row.get(8)?,
@@ -325,7 +328,8 @@ fn read_board(
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
+                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
@@ -499,7 +503,8 @@ fn receipt(
         .collect::<rusqlite::Result<_>>()?;
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
+                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          LEFT JOIN turns t ON t.id=d.turn_id
@@ -1127,8 +1132,35 @@ pub(super) fn worker_settings(
     .collect()
 }
 
+pub(in crate::sqlite) mod arrival;
 mod evidence;
+pub(super) use arrival::mail;
 pub(in crate::sqlite) use evidence::record_deliveries;
+
+/// What Swage itself has put before a member so far.
+pub(super) fn carried(
+    conn: &Connection,
+    run_id: Uuid,
+    member_id: Uuid,
+) -> rusqlite::Result<HashMap<Uuid, crate::BoardCarried>> {
+    conn.prepare_cached(
+        "SELECT post_id,carried_turn_id,swage_mask(carried_body),carried_whole,joined_round IS NOT NULL
+         FROM workflow_board_deliveries
+         WHERE run_id=?1 AND member_id=?2 AND carried_turn_id IS NOT NULL",
+    )?
+    .query_map(params![run_id.to_string(), member_id.to_string()], |row| {
+        Ok((
+            uuid(row.get(0)?)?,
+            crate::BoardCarried {
+                turn_id: uuid(row.get(1)?)?,
+                shown_body: row.get(2)?,
+                whole: row.get(3)?,
+                joined: row.get(4)?,
+            },
+        ))
+    })?
+    .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1206,6 +1238,7 @@ mod tests {
                             role: BoardRole::Operator,
                             available: true,
                             cannot_post: false,
+                            at_work: false,
                         },
                         BoardMember {
                             id: writer_id,
@@ -1214,6 +1247,7 @@ mod tests {
                             role: BoardRole::Worker { worker_id: w1 },
                             available: true,
                             cannot_post: false,
+                            at_work: false,
                         },
                         BoardMember {
                             id: dev_id,
@@ -1222,6 +1256,7 @@ mod tests {
                             role: BoardRole::Worker { worker_id: w2 },
                             available: true,
                             cannot_post: false,
+                            at_work: false,
                         },
                     ],
                 },

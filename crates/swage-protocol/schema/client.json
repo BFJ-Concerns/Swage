@@ -871,6 +871,10 @@
         {
           "description": "Evidence comes from the actual request, including tool results.",
           "properties": {
+            "joined": {
+              "description": "True when the post joined that turn once it was under way, and\ndid not come with the turn's task.",
+              "type": "boolean"
+            },
             "kind": {
               "const": "sent",
               "type": "string"
@@ -1026,6 +1030,10 @@
       "properties": {
         "address": {
           "type": "string"
+        },
+        "at_work": {
+          "description": "True while a worker has a turn under way whose next model request, if\nit makes one, takes the posts waiting for it. Some installed programs\ntake no messages while they work, and their workers are never marked.",
+          "type": "boolean"
         },
         "available": {
           "description": "False once a worker has been closed; kept so earlier posts still name it.",
@@ -10386,6 +10394,10 @@
         },
         "contributed_output": {
           "description": "Model output escaped this attempt into the turn before it ended.",
+          "type": "boolean"
+        },
+        "contributed_reply": {
+          "description": "Some of that output was the model's reply or a call it made, and not\nreasoning alone.",
           "type": "boolean"
         },
         "destination": {

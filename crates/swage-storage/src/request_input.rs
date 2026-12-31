@@ -103,6 +103,24 @@ impl AnsweredRequest<'_> {
         !self.generic && self.record["outcome"] != "succeeded"
     }
 
+    /// Whether some of that was the model's reply or a call it made.
+    pub fn contributed_reply(&self) -> bool {
+        self.record["contributed_reply"] == true
+    }
+
+    pub fn round(&self) -> u64 {
+        self.record["round"].as_u64().unwrap_or_default()
+    }
+
+    pub fn received_by(&self) -> Option<ReceivedBy> {
+        if self.generic {
+            return Some(ReceivedBy::Generic);
+        }
+        Some(ReceivedBy::Attempt {
+            id: self.record["id"].as_str()?.to_owned(),
+        })
+    }
+
     /// Match the offered item against the actual body in this provider's
     /// format. Ambiguous matches (for example, the same words in an older
     /// message) leave the offer pending.
@@ -135,16 +153,9 @@ impl AnsweredRequest<'_> {
         {
             return None;
         }
-        let request = if self.generic {
-            ReceivedBy::Generic
-        } else {
-            ReceivedBy::Attempt {
-                id: self.record["id"].as_str()?.to_owned(),
-            }
-        };
         Some(InputReceipt {
             offer: offer.clone(),
-            request,
+            request: self.received_by()?,
         })
     }
 }

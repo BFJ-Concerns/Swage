@@ -43,7 +43,12 @@ pub(super) fn recipients<'a>(
             let member = listed(directory, d.member_id);
             let mut value = json!({"address": member.address});
             let status = match &d.delivery {
-                BoardDeliveryState::Waiting => "waiting",
+                BoardDeliveryState::Waiting => {
+                    if member.at_work {
+                        value["at_work"] = json!(true);
+                    }
+                    "waiting"
+                }
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
                 BoardDeliveryState::Sent {
                     turn_failed: true, ..

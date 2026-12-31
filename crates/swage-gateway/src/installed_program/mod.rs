@@ -42,7 +42,7 @@ use swage_agent::context::TurnExecutionContext;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
-use swage_agent::request_input::{InputOffer, InputReceipt, ReceivedBy};
+use swage_agent::request_input::{InputOffer, InputOrigin, InputReceipt, ReceivedBy};
 use swage_agent::schema_contract::{output_correction, output_requirements};
 use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role};
@@ -836,12 +836,18 @@ struct Round {
     inputs: Vec<(InputOffer, Option<i32>)>,
     sent: HashSet<Uuid>,
     unconfirmed_inputs: usize,
+    /// Posts of a board handed to a program that will not say which request
+    /// took them, until its model says something more.
+    submitted: Vec<(InputOffer, Option<i32>)>,
+    results: requests::Results,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
     /// The last model anything has come of, which has served the turn.
     served: Option<TurnServingModel>,
     /// Whether anything of a model's has reached the turn.
     contributed: bool,
+    /// Whether that was more than reasoning.
+    replied: bool,
     reasoning: String,
     /// Whether anything has come of the round: the prompt taken up, words, an
     /// action, a finished call of the model or a call of a tool.
@@ -877,6 +883,7 @@ impl<'a> Attempt<'a> {
                 provider_id: Some(request.provider_id.clone()),
                 model_id: request.model.clone(),
                 contributed_output: false,
+                contributed_reply: false,
                 route_id: ATTEMPT_ROUTE.to_owned(),
                 destination: None,
                 request: Some(body),
@@ -909,6 +916,7 @@ impl<'a> Attempt<'a> {
     fn settle(mut self, now: &Round, outcome: &Result<(), Ended>) {
         self.record.ended_at_ms = Some(now_ms());
         self.record.contributed_output = now.contributed;
+        self.record.contributed_reply = now.replied;
         if let Some(model) = &now.served {
             self.record.model_id.clone_from(&model.model_id);
         }
@@ -1003,12 +1011,13 @@ impl Work<'_> {
             asks,
             heard,
         };
-        let mut now = Round {
-            number: round,
-            ..Round::default()
-        };
         let closing = CancellationToken::new();
         let taken_up = TakenUp::default();
+        let mut now = Round {
+            number: round,
+            results: taken_up.results.clone(),
+            ..Round::default()
+        };
         let serving = requests::serve(
             self.state,
             turn,
@@ -1095,13 +1104,16 @@ impl Work<'_> {
         }
         let calls = taken_up.calls.load(Ordering::Relaxed);
         // The program tells of no call of the session's tools.
-        if calls > 0 && !now.contributed {
-            now.credit(request);
+        if calls > 0 {
+            now.replied = true;
+            if !now.contributed {
+                now.credit(request);
+            }
         }
         self.calls = self.calls.saturating_add(calls);
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
         self.own_calls.extend(std::mem::take(&mut now.own_calls));
-        let outcome = match (outcome, rest) {
+        let mut outcome = match (outcome, rest) {
             // A fatal tool error stops sibling calls first. The turn can
             // hear that stop before the last sibling has settled.
             (Ok(()) | Err(Ended::Turn(AgentError::Cancelled)), Err(error)) => {
@@ -1121,12 +1133,12 @@ impl Work<'_> {
                 details: None,
             });
         }
-        let tool_results = std::mem::take(
-            &mut *taken_up
-                .tool_results
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        if outcome.is_ok()
+            && let Err(error) = now.answered_so_far(self.state, request).await
+        {
+            outcome = Err(Ended::Turn(error));
+        }
+        let tool_results = taken_up.results.take();
         if !tool_results.is_empty()
             && let Some(body) = &mut attempt.record.request
         {
@@ -1262,18 +1274,17 @@ impl Round {
             Heard::InputSubmitted(offer) => {
                 self.began = true;
                 self.sent.insert(offer.origin.message_id());
-                let after_call_position = last_finished_call(state, &offer).await?;
-                state
-                    .storage
-                    .confirm_program_steering(InputReceipt {
-                        offer,
-                        request: ReceivedBy::SentToProgram {
-                            program: request.program.name().to_owned(),
-                            after_call_position,
-                        },
-                    })
-                    .await?;
-                request.turn.send(AgentEvent::RequestInputsSettled);
+                let after = last_finished_call(state, &offer).await?;
+                self.submitted.push((offer, after));
+                self.unconfirmed_inputs += 1;
+                // The person's own message must never be acted on twice, so
+                // the hand-off settles it. A post that turns out never to
+                // have been read is owed to its reader, and one read twice
+                // does no harm.
+                self.settle_submitted(state, request, |origin| {
+                    matches!(origin, InputOrigin::Person { .. })
+                })
+                .await?;
             }
             Heard::InputsAnswered {
                 request_id,
@@ -1307,6 +1318,7 @@ impl Round {
             }
             Heard::Text { message, text } => {
                 self.credit(request);
+                self.answered_so_far(state, request).await?;
                 reply.push(message, &text);
             }
             Heard::Reasoning(text) => {
@@ -1337,12 +1349,55 @@ impl Round {
                 }
                 if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
                     self.credit(request);
+                    self.replied = true;
                     self.own_calls.insert(call.id.clone());
                 }
                 let calls = &mut CallsOf::the(request);
                 record_work(state, request, calls, self.number, heard).await?;
             }
         }
+        Ok(())
+    }
+
+    /// The model has spoken, or ended the round, with everything handed to
+    /// the program so far behind it.
+    async fn answered_so_far(
+        &mut self,
+        state: &AppState,
+        request: &ProgramTurn,
+    ) -> Result<(), AgentError> {
+        self.replied = true;
+        self.results.read();
+        self.settle_submitted(state, request, |_| true).await
+    }
+
+    async fn settle_submitted(
+        &mut self,
+        state: &AppState,
+        request: &ProgramTurn,
+        settles: fn(&InputOrigin) -> bool,
+    ) -> Result<(), AgentError> {
+        let (settled, waiting) = std::mem::take(&mut self.submitted)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(offer, _)| settles(&offer.origin));
+        self.submitted = waiting;
+        if settled.is_empty() {
+            return Ok(());
+        }
+        for (offer, after_call_position) in settled {
+            state
+                .storage
+                .confirm_program_steering(InputReceipt {
+                    offer,
+                    request: ReceivedBy::SentToProgram {
+                        program: request.program.name().to_owned(),
+                        after_call_position,
+                    },
+                })
+                .await?;
+            self.unconfirmed_inputs -= 1;
+        }
+        request.turn.send(AgentEvent::RequestInputsSettled);
         Ok(())
     }
 

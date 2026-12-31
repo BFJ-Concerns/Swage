@@ -56,6 +56,12 @@ pub struct BoardMember {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub cannot_post: bool,
+    /// True while a worker has a turn under way whose next model request, if
+    /// it makes one, takes the posts waiting for it. Some installed programs
+    /// take no messages while they work, and their workers are never marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub at_work: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -159,6 +165,11 @@ pub enum BoardDeliveryState {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(optional, as = "Option<_>")]
         turn_failed: bool,
+        /// True when the post joined that turn once it was under way, and
+        /// did not come with the turn's task.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        joined: bool,
     },
     Missed {
         reason: String,

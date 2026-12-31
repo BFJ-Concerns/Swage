@@ -276,11 +276,11 @@ impl swage_storage::WorkflowStore for MockStorage {
         unimplemented!()
     }
 
-    async fn board_prefixes(
+    async fn board_carried(
         &self,
         _: Uuid,
         _: Uuid,
-    ) -> Result<std::collections::HashMap<Uuid, swage_storage::BoardPrefix>, StorageError> {
+    ) -> Result<std::collections::HashMap<Uuid, swage_storage::BoardCarried>, StorageError> {
         unimplemented!()
     }
 

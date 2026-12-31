@@ -230,7 +230,8 @@ pub(super) fn installed_program(
 /// where the coordinator keeps using a value afterwards, owned where the
 /// runtime takes it over.
 pub(super) struct RuntimeLaunch<'a> {
-    pub(super) corrections: Option<Arc<super::steering::Corrections>>,
+    /// What can join the turn's next request while it runs.
+    pub(super) inputs: Vec<Arc<dyn swage_agent::request_input::RequestInputs>>,
     pub(super) config: &'a swage_config::ResolvedConfig,
     pub(super) session_id: Uuid,
     pub(super) thread_id: Uuid,
@@ -280,7 +281,7 @@ pub(super) async fn launch_turn_runtime(
     launch: RuntimeLaunch<'_>,
 ) -> Result<JoinHandle<Result<OutboundMessage, AgentError>>, GatewayError> {
     let RuntimeLaunch {
-        corrections,
+        inputs,
         config,
         session_id,
         thread_id,
@@ -336,7 +337,7 @@ pub(super) async fn launch_turn_runtime(
         .interruption(Arc::clone(&state.turn_interruption))
         .restart_completing_turn(Arc::clone(&state.restart_completing_turn))
         .context_transfer_config(config.runtime.communication.context_transfer.clone());
-    if let Some(inputs) = corrections {
+    for inputs in inputs {
         agent_builder = agent_builder.request_inputs(inputs);
     }
     if let Some(hook_registry) = state.hook_registry.clone() {

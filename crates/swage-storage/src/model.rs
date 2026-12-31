@@ -4593,11 +4593,21 @@ pub enum BoardRefusal {
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
 
-/// The part of one board post that came with a worker's task.
-pub struct BoardPrefix {
+/// How much of one board post Swage put before a worker, and in which turn.
+pub struct BoardCarried {
     pub turn_id: Uuid,
     pub shown_body: String,
     pub whole: bool,
+    /// Whether it joined the turn once that was under way, as a message of
+    /// its own, or came with the turn's task.
+    pub joined: bool,
+}
+
+/// A post about to go into the next request of a turn already under way,
+/// and how much of its text is in it.
+pub struct BoardOffer {
+    pub offer: crate::request_input::InputOffer,
+    pub shown_body: String,
 }
 
 /// What settles what one worker on a board may call at its next turn.

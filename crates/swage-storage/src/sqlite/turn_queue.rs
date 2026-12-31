@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::message::encode_attachments;
+use crate::sqlite::workflow::arrival;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
@@ -417,14 +418,17 @@ impl TurnQueueStore for SqliteStorage {
             ReceivedBy::SentToProgram { program, .. } => !program.trim().is_empty(),
             _ => false,
         };
-        if !identified || !matches!(receipt.offer.origin, InputOrigin::Person { .. }) {
+        if !identified {
             return Err(StorageError::ConstraintViolation(
-                "A person's message needs an identified program hand-off or request.".into(),
+                "A message needs an identified program hand-off or request.".into(),
             ));
         }
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            steering::settle(&tx, &receipt)?;
+            match receipt.offer.origin {
+                InputOrigin::Person { .. } => steering::settle(&tx, &receipt)?,
+                InputOrigin::Board { .. } => arrival::confirm(&tx, &receipt)?,
+            }
             tx.commit()
         })
         .await
@@ -450,8 +454,12 @@ impl TurnQueueStore for SqliteStorage {
         &self,
         turn_ids: &[Uuid],
     ) -> Result<Vec<crate::request_input::InputReceipt>, StorageError> {
-        self.with_conn(move |conn| steering::receipts(conn, turn_ids))
-            .await
+        self.with_conn(move |conn| {
+            let mut receipts = steering::receipts(conn, turn_ids)?;
+            receipts.extend(arrival::receipts(conn, turn_ids)?);
+            Ok(receipts)
+        })
+        .await
     }
 
     async fn enqueue_turn_input(

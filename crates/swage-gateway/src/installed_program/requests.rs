@@ -9,8 +9,8 @@
 //! is given.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesOrdered};
@@ -44,7 +44,7 @@ pub(super) enum Asked {
     /// A call of one of the session's tools.
     Call {
         call: ToolCall,
-        answer: oneshot::Sender<HostedToolResult>,
+        answer: oneshot::Sender<Finished>,
     },
     /// Leave for something the program would carry out itself.
     Action {
@@ -180,35 +180,56 @@ pub(super) struct TakenUp {
     pub(super) any: AtomicBool,
     /// How many were calls of the session's tools.
     pub(super) calls: AtomicU32,
-    /// Tool results that were delivered back to the running program during
-    /// this round, recorded on the attempt so the audit trail and board
-    /// delivery evidence see what reached the program's model.
-    pub(super) tool_results: std::sync::Mutex<Vec<Value>>,
+    pub(super) results: Results,
 }
 
-impl TakenUp {
-    /// Hand a finished call back, and keep what was handed once the program
-    /// has it. One that stopped waiting was given nothing.
-    fn deliver(
-        &self,
-        call_id: String,
-        tool: String,
-        answer: oneshot::Sender<HostedToolResult>,
-        result: HostedToolResult,
-    ) {
-        let delivered = (!result.is_error).then(|| {
+/// The results a program was handed in one round, for the attempt's record.
+/// A program can be handed a result and stop before its model reads it, so
+/// each says whether the model is known to have gone on from it.
+#[derive(Clone, Default)]
+pub(super) struct Results(Arc<Mutex<Vec<Value>>>);
+
+impl Results {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The model has said something, or finished, with these behind it.
+    pub(super) fn read(&self) {
+        for result in self.all().iter_mut() {
+            result["read"] = true.into();
+        }
+    }
+
+    pub(super) fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.all())
+    }
+}
+
+/// A call's result on its way to the program. It is on the record only once
+/// the program has been handed it: one it no longer waits for reaches nobody.
+pub(super) struct Finished {
+    result: HostedToolResult,
+    entry: Option<(Value, Results)>,
+}
+
+impl Finished {
+    fn new(call_id: String, tool: String, result: HostedToolResult, results: &Results) -> Self {
+        let entry = (!result.is_error).then(|| {
             let output = serde_json::from_str::<Value>(&result.content)
                 .unwrap_or_else(|_| Value::String(result.content.clone()));
-            json!({"call_id": call_id, "tool": tool, "output": output})
+            let entry = json!({"call_id": call_id, "tool": tool, "output": output, "read": false});
+            (entry, results.clone())
         });
-        if answer.send(result).is_ok()
-            && let Some(entry) = delivered
-        {
-            self.tool_results
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(entry);
+        Self { result, entry }
+    }
+
+    /// Take the result to write it to the program now.
+    pub(super) fn hand_over(self) -> HostedToolResult {
+        if let Some((entry, results)) = self.entry {
+            results.all().push(entry);
         }
+        self.result
     }
 }
 
@@ -227,7 +248,7 @@ pub(super) async fn serve(
     struct FinishedCall {
         call_id: String,
         tool: String,
-        answer: oneshot::Sender<HostedToolResult>,
+        answer: oneshot::Sender<Finished>,
         result: Result<HostedToolResult, AgentError>,
     }
     let mut running = FuturesOrdered::new();
@@ -252,7 +273,12 @@ pub(super) async fn serve(
                                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
                             }
                             if !turn.is_stopped() {
-                                taken_up.deliver(call_id, tool, answer, result);
+                                let _ = answer.send(Finished::new(
+                                    call_id,
+                                    tool,
+                                    result,
+                                    &taken_up.results,
+                                ));
                             }
                         }
                         Err(error) => {

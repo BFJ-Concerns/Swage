@@ -77,6 +77,56 @@ pub struct IncomingPosts<'a> {
     pub threads: Vec<IncomingThread<'a>>,
 }
 
+/// What a worker can do on the board with the tools of its turn.
+#[derive(Clone, Copy, Default)]
+pub struct BoardTools {
+    /// Read it with `workflow_inspect`.
+    pub reads: bool,
+    /// Reply, follow and leave with `workflow_control`.
+    pub takes_part: bool,
+}
+
+/// One post that reaches a worker while its turn is under way, as a message
+/// of its own among what the turn has said and done so far.
+pub struct ArrivingPost<'a> {
+    pub run_id: Uuid,
+    /// The worker's own address on that board.
+    pub address: &'a str,
+    /// What the worker can do on the board in the turn the post joins, or
+    /// `None` where the turn is over and is only being shown again as it
+    /// went.
+    pub tools: Option<BoardTools>,
+    pub thread: Thread<'a>,
+    pub post: IncomingPost<'a>,
+}
+
+impl ArrivingPost<'_> {
+    /// The message as the worker's model reads it.
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "[A post sent to you on the board of the workflow run you are working in, while \
+             you work.]\n\nRun id: {}\nYour address on this board: {}",
+            self.run_id, self.address
+        );
+        match &self.thread {
+            Thread::Discussion {
+                discussion_id,
+                title,
+                ..
+            } => {
+                let _ = write!(
+                    text,
+                    "\n\nDiscussion: {title}\ndiscussion_id: {discussion_id}"
+                );
+            }
+            Thread::Private => text.push_str("\n\nA private message to you"),
+        }
+        let tools = self.tools.unwrap_or_default();
+        self.post.write(&mut text, tools.reads, tools.takes_part);
+        text
+    }
+}
+
 /// Neighbouring posts made in one place, oldest first.
 pub struct IncomingThread<'a> {
     pub thread: Thread<'a>,

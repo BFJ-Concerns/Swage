@@ -4,4 +4,9 @@ export type BoardDeliveryState = { "kind": "waiting" } | { "kind": "inbox", at: 
 /**
  * True when the turn that carried this post failed or was interrupted.
  */
-turn_failed?: boolean, } | { "kind": "missed", reason: string, };
+turn_failed?: boolean,
+/**
+ * True when the post joined that turn once it was under way, and
+ * did not come with the turn's task.
+ */
+joined?: boolean, } | { "kind": "missed", reason: string, };

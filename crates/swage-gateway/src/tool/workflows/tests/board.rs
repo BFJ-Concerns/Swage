@@ -42,6 +42,7 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
         responsibility: address.into(),
         available: true,
         cannot_post: false,
+        at_work: false,
     };
     let mut members = vec![member("operator", BoardRole::Operator)];
     let mut sessions = Vec::new();
@@ -233,7 +234,9 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     .await;
     let mut page = page;
     let mut contents = String::new();
+    let mut given = Vec::new();
     loop {
+        given.push(json!({"role":"tool","content":page.to_string()}));
         let fragment = page["output"].as_str().unwrap();
         assert!(fragment.len() < body.len());
         let frame = swage_core::DeliveredMaterialFrame::authored();
@@ -253,6 +256,16 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
     assert_eq!(read["body"], body);
     assert_eq!(read["post_id"], sent["post_id"]);
     assert!(page["next_after_post_seq"].is_null());
+    // All its parts together are a read of the post, so it is not sent again.
+    let post = swage_storage::board_evidence::Post {
+        run: page["run_id"].as_str().unwrap(),
+        discussion: Some(id.as_str().unwrap()),
+        id: sent["post_id"].as_str().unwrap(),
+        seq: sent["seq"].as_u64().unwrap(),
+        body: &body,
+    };
+    assert!(post.carried(&json!(given)).whole);
+    assert!(!post.carried(&json!(given[1..])).is_any());
 
     // Exact retries still work when masking changes what the board kept.
     let first = "private-value-one";
@@ -836,14 +849,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             })
             .await
             .unwrap();
-        let record = async |status: &str, output: bool, request: Value| {
-            let report = json!({"provider_attempts":[{
-                "round":0,"outcome":status,"contributed_output":output,"request":request
-            }]});
-            store
-                .store_snapshot(turn.id, &report.to_string())
-                .await
-                .unwrap();
+        let delivery = async || {
             store
                 .board_snapshot(run)
                 .await
@@ -853,6 +859,17 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
                 .find(|d| d.post_id == post)
                 .unwrap()
                 .delivery
+        };
+        let record = async |status: &str, output: bool, reply: bool, request: Value| {
+            let report = json!({"provider_attempts":[{
+                "round":0,"outcome":status,"contributed_output":output,
+                "contributed_reply":reply,"request":request
+            }]});
+            store
+                .store_snapshot(turn.id, &report.to_string())
+                .await
+                .unwrap();
+            delivery().await
         };
         let program = json!({"program":"codex","prompt":input});
         let provider = json!({"provider":"generic","body":{"messages":[input]}});
@@ -871,20 +888,26 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             ),
         ] {
             assert!(matches!(
-                record(status, false, request).await,
+                record(status, false, false, request).await,
                 BoardDeliveryState::Waiting
             ));
             assert!(prompt().await.contains(&correction));
         }
         let request = if contributed { provider } else { program };
+        let sent = |state: BoardDeliveryState| {
+            matches!(state, BoardDeliveryState::Sent{turn_id,notice_only:false,..}
+                if turn_id == turn.id)
+        };
         if contributed {
             // Without surviving reply text or tool calls (e.g. reasoning-only
             // failure before a fallback takes over), a failed/interrupted
             // attempt must not consume the delivery.
             assert!(matches!(
-                record(outcome, contributed, request.clone()).await,
+                record(outcome, true, true, request.clone()).await,
                 BoardDeliveryState::Waiting
             ));
+            let of_this_request = outcome == "failed";
+            record(outcome, true, of_this_request, request.clone()).await;
             store
                 .append_message(swage_storage::model::AppendMessage {
                     client_id: None,
@@ -899,9 +922,13 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
                 })
                 .await
                 .unwrap();
+            // Keeping what the request said settles it, whichever is on
+            // record first. Words of an earlier request do not.
+            assert_eq!(sent(delivery().await), of_this_request);
         }
-        assert!(matches!(record(outcome,contributed,request).await,
-            BoardDeliveryState::Sent{turn_id,notice_only:false,..} if turn_id==turn.id));
+        assert!(sent(
+            record(outcome, contributed, contributed, request).await
+        ));
         assert!(prompt().await.is_empty());
         store
             .update_turn_state(turn.id, TurnState::Completed)

@@ -64,6 +64,7 @@ export function readBoard(board: WorkflowBoard) {
     members.map((member) => [member.id, member.id === person ? "You" : member.address]),
   );
   const cannotPost = new Set(members.flatMap((member) => (member.cannot_post ? [member.id] : [])));
+  const atWork = new Set(members.flatMap((member) => (member.at_work ? [member.id] : [])));
   const workers = members.filter((member) => member.role.kind === "worker");
   const discussions = new Map<string, Discussion>();
   const posts = new Map<string, BoardPost>();
@@ -143,7 +144,10 @@ export function readBoard(board: WorkflowBoard) {
     ),
     asked: asked.reverse(),
     name: (id: string) => names.get(id) ?? "Unknown member",
+    status: (record: BoardDelivery) =>
+      deliveryStatus(record, cannotPost.has(record.member_id), atWork.has(record.member_id)),
     cannotPost: (id: string) => cannotPost.has(id),
+    atWork: (id: string) => atWork.has(id),
     reasonForPerson(post: BoardPost) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
@@ -165,19 +169,21 @@ export function didNotArrive({ delivery }: BoardDelivery) {
   return delivery.kind === "missed" || (delivery.kind === "sent" && !!delivery.turn_failed);
 }
 
-function arrivalStatus({ delivery }: BoardDelivery) {
+function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
   switch (delivery.kind) {
-    case "waiting": return "Waiting for the next turn";
+    case "waiting": return atWork ? "Waiting for their next step" : "Waiting for the next turn";
     case "inbox": return "In your inbox";
-    case "sent":
+    case "sent": {
+      const what = delivery.notice_only ? "Notice sent" : "Full post sent";
       if (delivery.turn_failed) return "Sent in a turn that didn’t finish";
-      return delivery.notice_only ? "Notice sent in a turn" : "Full post sent in a turn";
+      return delivery.joined ? `${what} while they worked` : `${what} in a turn`;
+    }
     case "missed": return `Not delivered — ${delivery.reason}`;
   }
 }
 
-export function deliveryStatus(record: BoardDelivery, cannotPost = false) {
-  if (record.reason !== "question") return arrivalStatus(record);
+function deliveryStatus(record: BoardDelivery, cannotPost: boolean, atWork: boolean) {
+  if (record.reason !== "question") return arrivalStatus(record, atWork);
   if (record.answer_post_id) return "Answered";
-  return `${arrivalStatus(record)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
+  return `${arrivalStatus(record, atWork)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
 }

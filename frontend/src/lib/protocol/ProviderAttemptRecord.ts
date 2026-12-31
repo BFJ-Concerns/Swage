@@ -20,6 +20,11 @@ provider_id?: string | null, model_id: string,
  */
 contributed_output?: boolean,
 /**
+ * Some of that output was the model's reply or a call it made, and not
+ * reasoning alone.
+ */
+contributed_reply?: boolean,
+/**
  * Stable position in the provider chain, independent of retry number and
  * cooldown order. A standalone provider uses `direct`.
  */

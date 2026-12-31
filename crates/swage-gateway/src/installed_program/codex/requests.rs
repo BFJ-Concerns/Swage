@@ -57,6 +57,7 @@ pub(super) fn ask(
         });
         return Box::pin(async move {
             if let Ok(result) = answered.await {
+                let result = result.hand_over();
                 let response = ToolCallResponse {
                     success: !result.is_error,
                     content_items: vec![ContentItem::text(result.content)],

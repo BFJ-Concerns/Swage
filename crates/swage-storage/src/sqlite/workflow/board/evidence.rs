@@ -2,96 +2,37 @@
 //! preview alone is insufficient. An adapter can refuse the request or a
 //! wrapper can remove the material before the call leaves.
 //!
-//! One rule decides whether a post reached a worker's model:
-//! - The attempt must have completed (`succeeded`), or failed/interrupted
-//!   after producing surviving turn output (an assistant message or a tool
-//!   call, never reasoning alone).
-//! - Inside a confirmed attempt's request, a structured `workflow_inspect`
-//!   result (object or JSON string) is matched solely by its structured post
-//!   fields, never as delivery prose; delivery prose is split at top-level
-//!   `<post id>` boundaries so quoted headings or marks inside another post's
-//!   body cannot forge delivery of an unrelated post.
-use super::WORKER_CALL;
+//! A post reached a worker's model when a request that was answered carried
+//! it. A request that broke off was answered where the turn kept something
+//! the model said or did in that same round: reasoning alone is no answer,
+//! and nor is what an earlier round of the turn produced.
+//! [`crate::board_evidence`] says what it is for a request to carry a post.
+use super::{WORKER_CALL, arrival};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use swage_core::board_post::{heading, scan_delivery};
+use crate::board_evidence::Post;
+use crate::request_input::{AnsweredRequest, answered_requests};
 
-#[derive(Default)]
-struct Receipt<'a> {
-    whole: bool,
-    // None for a tool read alone; Some("") for a withheld notice; Some(slice)
-    // for the exact beginning shown in the task delivery block.
-    prefix_body: Option<&'a str>,
-}
-
-struct Post<'a> {
-    run: &'a str,
-    discussion: Option<&'a str>,
-    id: &'a str,
-    seq: u64,
-    body: &'a str,
-}
-
-impl Post<'_> {
-    // workflow_inspect returns one post or a page of them, from one
-    // discussion or from the reader's private messages. A listing, an
-    // excerpt, a reply_to or a read whose result never went out is no proof.
-    fn read_whole(&self, result: &Value) -> bool {
-        let matches = |post: &Value| post["post_id"] == self.id && post["body"] == self.body;
-        result["run_id"] == self.run
-            && result["discussion_id"].as_str() == self.discussion
-            && (matches(&result["post"])
-                || result["posts"]
-                    .as_array()
-                    .is_some_and(|posts| posts.iter().any(matches)))
+/// Whether the turn still has what a broken-off request produced. Its calls
+/// are kept by round. Its words are the turn's last, so any reply is theirs.
+fn kept_its_output(
+    conn: &Connection,
+    turn: &str,
+    answer: &AnsweredRequest<'_>,
+) -> rusqlite::Result<bool> {
+    if !answer.broke_off() {
+        return Ok(true);
     }
-
-    fn evidence<'a>(&self, value: &'a Value, receipt: &mut Receipt<'a>) {
-        match value {
-            Value::String(text)
-                if text.contains(self.id)
-                    && text.contains(self.run)
-                    && self
-                        .discussion
-                        .is_none_or(|discussion| text.contains(discussion)) =>
-            {
-                if text.trim_start().starts_with('{')
-                    && let Ok(result @ Value::Object(_)) = serde_json::from_str::<Value>(text)
-                {
-                    receipt.whole |= self.read_whole(&result);
-                    return;
-                }
-                let (frame, bodies) = scan_delivery(text);
-                if frame.contains(&heading(self.id, self.seq)) {
-                    let shown = bodies
-                        .into_iter()
-                        .find_map(|(id, body)| (id == self.id).then_some(body))
-                        .filter(|shown| self.body.starts_with(shown))
-                        .unwrap_or_default();
-                    let replace = receipt
-                        .prefix_body
-                        .is_none_or(|prev| shown.len() > prev.len());
-                    if replace {
-                        receipt.prefix_body = Some(shown);
-                    }
-                    receipt.whole |= shown == self.body;
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    self.evidence(item, receipt);
-                }
-            }
-            Value::Object(_) if self.read_whole(value) => receipt.whole = true,
-            Value::Object(obj) => {
-                for item in obj.values() {
-                    self.evidence(item, receipt);
-                }
-            }
-            _ => {}
-        }
+    if !answer.contributed_reply() {
+        return Ok(false);
     }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant')
+             OR EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1 AND provider_round=?2)",
+        params![turn, answer.round() as i64],
+        |row| row.get(0),
+    )
 }
 
 pub(in crate::sqlite) fn record_deliveries(
@@ -140,17 +81,13 @@ pub(in crate::sqlite) fn record_deliveries(
     let snapshot: Value = serde_json::from_str(text).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    let mut requests = crate::request_input::answered_requests(turn_id, &snapshot, answered);
-    // A request that broke off counts only when the turn kept something it
-    // produced (a reply or a tool call). A model that streamed only reasoning
-    // before it failed must not take the post from the one tried next.
-    let turn_has_output: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant')
-             OR EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1)",
-        [turn],
-        |row| row.get(0),
-    )?;
-    requests.retain(|answer| turn_has_output || !answer.broke_off());
+    let mut requests = Vec::new();
+    for answer in answered_requests(turn_id, &snapshot, answered) {
+        if kept_its_output(conn, turn, &answer)? {
+            requests.push(answer);
+        }
+    }
+    requests.sort_by_key(AnsweredRequest::round);
     for (run, member, id, discussion, body, seq) in pending {
         let post = Post {
             run: &run,
@@ -159,30 +96,48 @@ pub(in crate::sqlite) fn record_deliveries(
             seq,
             body: &body,
         };
-        let mut receipt = Receipt::default();
+        let mut whole = false;
+        // Later requests carry the same delivery again, as history.
+        let mut delivered = None;
         for answer in &requests {
-            post.evidence(answer.request, &mut receipt);
+            let carried = post.carried(answer.request);
+            whole |= carried.whole;
+            if let (None, Some(shown)) = (&delivered, carried.delivered) {
+                delivered = Some((shown, answer));
+            }
         }
-        if receipt.whole || receipt.prefix_body.is_some() {
-            let prefix_whole = receipt.prefix_body.map(|shown| shown == body.as_str());
-            conn.execute(
-                "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,
-                 prefix_turn_id=CASE WHEN state='waiting' AND ?6 IS NOT NULL THEN ?4 ELSE prefix_turn_id END,
-                 prefix_body=CASE WHEN state='waiting' THEN ?6 ELSE prefix_body END,
-                 prefix_whole=CASE WHEN state='waiting' THEN ?7 ELSE prefix_whole END
-                WHERE run_id=?1 AND member_id=?2 AND post_id=?3
-                  AND (state='waiting' OR (notice_only=1 AND NOT ?5))",
-                params![
-                    run,
-                    member,
-                    id,
-                    turn,
-                    !receipt.whole,
-                    receipt.prefix_body,
-                    prefix_whole
-                ],
-            )?;
+        if !whole && delivered.is_none() {
+            continue;
         }
+        let joined = match &delivered {
+            Some((_, answer)) => arrival::place(conn, &run, &id, &member, turn, answer)?,
+            None => None,
+        };
+        let shown = delivered.map(|(shown, _)| shown);
+        conn.execute(
+            "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,
+             carried_turn_id=CASE WHEN state='waiting' AND ?6 IS NOT NULL THEN ?4 ELSE carried_turn_id END,
+             carried_body=CASE WHEN state='waiting' THEN ?6 ELSE carried_body END,
+             carried_whole=CASE WHEN state='waiting' THEN ?7 ELSE carried_whole END,
+             joined_round=CASE WHEN state='waiting' THEN ?8 ELSE joined_round END,
+             joined_position=CASE WHEN state='waiting' THEN ?9 ELSE joined_position END,
+             joined_request=CASE WHEN state='waiting' THEN ?10 ELSE joined_request END
+            WHERE run_id=?1 AND member_id=?2 AND post_id=?3
+              AND (state='waiting' OR (notice_only=1 AND NOT ?5))",
+            params![
+                run,
+                member,
+                id,
+                turn,
+                !whole,
+                shown,
+                shown.map(|shown| shown == body),
+                joined.as_ref().map(|j| j.round),
+                joined.as_ref().map(|j| j.position),
+                joined.as_ref().map(|j| &j.request),
+            ],
+        )?;
+        arrival::forget(conn, &run, &id, &member)?;
     }
     Ok(())
 }

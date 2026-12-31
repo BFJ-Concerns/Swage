@@ -1,5 +1,6 @@
 //! Storage layer with SQLite persistence.
 
+pub mod board_evidence;
 pub mod branch_copy;
 mod context_report;
 pub(crate) use context_report::mask_context_report_changed;
@@ -29,7 +30,7 @@ pub use model::{
     AGENT_SUPPLIED_EXTRACTOR, ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage,
     ApprovalRequest, ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind,
     AttachmentStatus, AuditCursor, AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind,
-    BackgroundJobState, BoardPrefix, BoardPublication, BoardRefusal, BoardResult,
+    BackgroundJobState, BoardCarried, BoardOffer, BoardPublication, BoardRefusal, BoardResult,
     BoardWorkerSettings, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
     ChatDeliveryStatus, ChatQuestionDelivery, ContextSnapshotRecord, ConversationStretch,
     CurationAssertion, CurationAssertionKind, DeliveryRecord, DrainedTurnQueue,

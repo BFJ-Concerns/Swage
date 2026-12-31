@@ -356,7 +356,7 @@ resume. Repeated `close()` calls with the same worker object are harmless.
 ### Team discussions
 
 A board belongs to one run. Its page shows the discussions, who follows
-each one, and which posts reached the person's inbox or a worker's turn.
+each one, and which posts reached the person's inbox or a worker.
 Opening a discussion subscribes its author. A reply or a visit leaves
 subscriptions alone. Following starts with the next post, and leaving
 stops future updates. A post already waiting still goes to its recipient.
@@ -381,9 +381,18 @@ entry of `workers` names a held worker by `worker_id` (its `workerId` from
 script already have the addresses `operator` and `script`. A second job can
 use the same addresses without sharing a single discussion.
 
-`addressed_turns` says what happens when a post is sent by name to a worker
-that has no turn under way. With `next_turn`, the default, it waits for
-whatever turn the script gives that worker next. With `when_idle`, the run is
+A post reaches a worker at work with the next request its model makes in the
+same turn, so a correction or an answer can still change what it is doing.
+Neither the sender nor the worker has to stop for it. The post counts as sent
+once the model has answered a request that carried it, and one the worker has
+already read for itself is not sent again. A worker run by an installed program gets
+posts during its turn where that program can take messages while it works.
+If the turn ends first, the post goes on waiting, as it does for a worker with
+no turn under way.
+
+`addressed_turns` says what happens then to a post sent to a worker by name.
+With `next_turn`, the default, it waits for whatever turn the script gives that
+worker next. With `when_idle`, the run is
 posted a `board.worker_due` event whose payload has the worker's `worker_id`,
 and a parked run wakes for it. The script still gives the turn, under its
 usual limits:
@@ -425,8 +434,8 @@ A member worker can read discussions and its own messages through
 permission to act for the person. Changes in their place need their
 approval each time. The post records who made it.
 
-Posts reach a worker as a turn begins. Following a discussion never wakes a
-parked run, and no post answers a decision. The run keeps its board for reading when work ends.
+Following a discussion never wakes a parked run, and no post answers a decision.
+The run keeps its board for reading when work ends.
 
 ### Structured output extraction
 

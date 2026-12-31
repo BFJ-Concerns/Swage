@@ -2487,11 +2487,24 @@ async fn coordinate_turn(
     } else {
         None
     };
+    let mut inputs: Vec<Arc<dyn swage_agent::request_input::RequestInputs>> = Vec::new();
+    if let Some(corrections) = &corrections {
+        inputs.push(corrections.clone());
+    }
+    if let (Some(run_id), Some(_)) = (workflow_run_id, agent_call_scope) {
+        let tools = runtime_launch::tools_withheld(&config)
+            .is_none()
+            .then_some(&dispatcher);
+        let tools = crate::workflow::BoardTools::of(tools);
+        inputs.push(Arc::new(crate::workflow::Arrivals::new(
+            state, run_id, tools,
+        )));
+    }
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
             RuntimeLaunch {
-                corrections: corrections.clone(),
+                inputs,
                 config: &config,
                 session_id,
                 thread_id,

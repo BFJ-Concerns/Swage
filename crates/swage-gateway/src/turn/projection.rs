@@ -486,6 +486,7 @@ pub(super) async fn project_agent_events<T>(
                     &mut announced,
                 )
                 .await;
+                notify_workflow();
             }
             AgentEvent::ProviderRoundSettled {
                 turn_id: round_turn_id,

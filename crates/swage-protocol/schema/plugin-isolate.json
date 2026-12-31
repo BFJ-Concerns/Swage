@@ -1693,6 +1693,10 @@
           "description": "Model output escaped this attempt into the turn before it ended.",
           "type": "boolean"
         },
+        "contributed_reply": {
+          "description": "Some of that output was the model's reply or a call it made, and not\nreasoning alone.",
+          "type": "boolean"
+        },
         "destination": {
           "anyOf": [
             {

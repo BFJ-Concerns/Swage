@@ -347,6 +347,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         attempt: 1,
         provider_id: None,
         contributed_output: false,
+        contributed_reply: false,
         provider: "anthropic".into(),
         model_id: format!("served-{secret}"),
         route_id: "direct".into(),

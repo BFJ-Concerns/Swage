@@ -379,3 +379,35 @@ it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes 
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].addressed).toEqual([]);
 });
+
+// A post can still change what somebody at work is doing. Once they stop,
+// only the workflow can give them another turn for it.
+it("tells a worker at work from one that waits for another turn, and says which way a post arrived", async () => {
+  const working = (atWork: boolean, copy: WorkflowBoard["deliveries"][number]["delivery"]): WorkflowBoard => ({
+    ...team,
+    directory: {
+      ...team.directory,
+      members: team.directory.members.map(member => member.id === "copy" ? { ...member, at_work: atWork } : member),
+    },
+    deliveries: team.deliveries.map(record => record.member_id === "copy" ? { ...record, delivery: copy } : record),
+  });
+  let served = working(true, { kind: "waiting" });
+  vi.stubGlobal("fetch", async () => Response.json(served));
+  const status = () => [...document.querySelectorAll("article .meta")]
+    .find(line => line.textContent?.includes("writer"))?.textContent;
+  page = show();
+  await vi.waitFor(() => expect(status()).toBeTruthy());
+  const atWork = status();
+
+  const seen = [atWork];
+  for (const next of [
+    working(false, { kind: "waiting" }),
+    working(true, { kind: "sent", turn_id: "t2", notice_only: false, joined: true }),
+    working(true, { kind: "sent", turn_id: "t2", notice_only: false }),
+  ]) {
+    served = next;
+    signal();
+    await vi.waitFor(() => expect(seen).not.toContain(status()));
+    seen.push(status());
+  }
+});

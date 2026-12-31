@@ -434,6 +434,15 @@ impl Conversation {
             }
             stored.insert(row.id);
         }
+        // A post that joined an earlier turn has no row of its own, and is
+        // rebuilt from its receipt under the same id each time.
+        let turns = agent
+            .storage
+            .list_turn_ids_in_written_order(execution.thread_id)
+            .await?;
+        for receipt in agent.storage.steering_receipts(&turns).await? {
+            stored.insert(receipt.offer.origin.message_id());
+        }
         let groups = rounds(messages).collect::<Vec<_>>();
         let latest = groups
             .iter()

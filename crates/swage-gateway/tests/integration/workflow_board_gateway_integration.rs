@@ -66,10 +66,20 @@ impl Gateway {
         config: swage_config::ResolvedConfig,
     ) -> Self {
         let (provider, requests) = CapturingProvider::new("board-writer", rounds);
+        Self::serving(root, storage, Arc::new(provider), requests, config).await
+    }
+
+    async fn serving(
+        root: &Path,
+        storage: Arc<SqliteStorage>,
+        provider: Arc<dyn swage_provider::LlmProvider>,
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        config: swage_config::ResolvedConfig,
+    ) -> Self {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            Arc::new(provider),
+            provider,
             config,
             ToolDispatcher::allow_all(vec![
                 Arc::new(workflows::INSPECT) as Arc<dyn Tool>,
@@ -1173,6 +1183,369 @@ async fn a_post_whose_turns_keep_failing_stops_waking_its_worker() {
         let inputs = gateway.take_inputs(1);
         assert!(inputs[0].contains("Which ink have you chosen?"));
         assert!(inputs[0].contains("And which paper?"));
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Holds each request until the test says what the model answers, so that
+/// several workers can be at work at once.
+struct HeldModel(tokio::sync::mpsc::UnboundedSender<Held>);
+
+struct Held {
+    request: CompletionRequest,
+    answer: tokio::sync::oneshot::Sender<Vec<StreamChunk>>,
+}
+
+impl Held {
+    fn text(&self) -> String {
+        serde_json::to_string(&self.request.messages).unwrap()
+    }
+
+    fn answer(self, chunks: Vec<StreamChunk>) {
+        assert!(self.answer.send(chunks).is_ok());
+    }
+}
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for HeldModel {
+    fn model_id(&self) -> &str {
+        "held"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        unreachable!("turns stream")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unreachable!("turns stream")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        use futures::StreamExt;
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let _ = self.0.send(Held { request, answer });
+        Box::pin(
+            futures::stream::once(async move {
+                futures::stream::iter(answered.await.unwrap_or_default())
+            })
+            .flatten(),
+        )
+    }
+}
+
+/// The requests of each worker in the order they left, whichever came first.
+struct Desk {
+    arriving: tokio::sync::mpsc::UnboundedReceiver<Held>,
+    waiting: Vec<(&'static str, Held)>,
+}
+
+impl Desk {
+    /// Every worker's task names it.
+    const WORKERS: [&'static str; 3] = ["writer", "checker", "printer"];
+
+    async fn next(&mut self, worker: &str) -> Held {
+        loop {
+            if let Some(at) = self.waiting.iter().position(|(of, _)| *of == worker) {
+                return self.waiting.remove(at).1;
+            }
+            let held = self.arriving.recv().await.unwrap();
+            let text = held.text();
+            let of = Self::WORKERS
+                .into_iter()
+                .find(|name| text.contains(&format!("You are the {name}")))
+                .unwrap();
+            self.waiting.push((of, held));
+        }
+    }
+}
+
+async fn held_gateway(root: &Path, storage: Arc<SqliteStorage>) -> (Gateway, Desk) {
+    let (asked, arriving) = tokio::sync::mpsc::unbounded_channel();
+    let gateway = Gateway::serving(
+        root,
+        storage,
+        Arc::new(HeldModel(asked)),
+        Arc::default(),
+        Default::default(),
+    )
+    .await;
+    let desk = Desk {
+        arriving,
+        waiting: Vec::new(),
+    };
+    (gateway, desk)
+}
+
+/// Three workers at work side by side, then one given a further turn, and
+/// one more whenever its mail leaves it due one.
+const SIDE_BY_SIDE: &str = r#"
+    const names = ["writer", "checker", "printer"];
+    const tools = ["workflow_board_read", "workflow_board_post"];
+    const workers = {};
+    for (const name of names) {
+        workers[name] = await session({agent: "editor", label: name, tools});
+    }
+    await openBoard({addressed_turns: "when_idle", workers: names.map((name) => ({
+        worker_id: workers[name].workerId, address: name, responsibility: `The ${name}`
+    }))});
+    await parallel(names.map((name) => () => send(workers[name], `You are the ${name}.`, {maxAttempts: 1})));
+    for (;;) {
+        const event = await awaitEvent({kinds: ["stage.next", "board.worker_due", "stage.finish"]});
+        if (event.kind === "stage.finish") break;
+        await send(workers.writer, "Go on with the page.", {maxAttempts: 1});
+    }
+    return "done";
+"#;
+
+async fn side_by_side(gateway: &Gateway, storage: &SqliteStorage) -> Uuid {
+    let topic = storage.general_scope().await.unwrap().id;
+    let started = gateway
+        .request(
+            &format!("/api/topics/{topic}/workflow-runs"),
+            Some(json!({"source": SIDE_BY_SIDE, "args": {}, "budget": null})),
+        )
+        .await;
+    started["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// Any call will do for a worker that is busy with its own work.
+fn look_around(id: &str) -> Vec<StreamChunk> {
+    call(id, "workflow_inspect", json!({"view": "discussions"}))
+}
+
+fn message(id: &str, to: &str, body: &str, needs_answer: bool) -> Vec<StreamChunk> {
+    call(
+        id,
+        "workflow_control",
+        json!({
+            "action": "message_member", "to": to, "body": body,
+            "needs_answer": needs_answer, "send_id": id
+        }),
+    )
+}
+
+async fn all_of(storage: &SqliteStorage, run: Uuid) -> WorkflowBoard {
+    swage_storage::WorkflowStore::board_snapshot(storage, run)
+        .await
+        .unwrap()
+}
+
+fn post_with(board: &WorkflowBoard, body: &str) -> Uuid {
+    let posts = &board.posts;
+    posts.iter().find(|p| p.post.body == body).unwrap().id
+}
+
+fn delivery_to(board: &WorkflowBoard, body: &str, address: &str) -> BoardDeliveryState {
+    let (post, to) = (post_with(board, body), member(board, address));
+    let found = board
+        .deliveries
+        .iter()
+        .find(|d| d.post_id == post && d.member_id == to);
+    found.unwrap().delivery.clone()
+}
+
+fn at_work(board: &WorkflowBoard, address: &str) -> bool {
+    let id = member(board, address);
+    let members = &board.directory.members;
+    members.iter().find(|m| m.id == id).unwrap().at_work
+}
+
+/// Two workers at work: one asks, the other is told with its next request
+/// and answers, and the first uses the answer, all before either turn ends.
+/// Neither is told twice, the third hears nothing of it, and a later turn
+/// after a restart is sent the conversation as it went.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
+    journey(async {
+        const QUESTION: &str = "May the caption run over two lines?";
+        const ANSWER: &str = "Two lines fit, three do not.";
+
+        let root = scratch_tempdir();
+        let db = root.path().join("board-busy.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        register_agent(storage.as_ref(), "editor").await;
+        let (gateway, mut desk) = held_gateway(root.path(), storage.clone()).await;
+        let run = side_by_side(&gateway, &storage).await;
+
+        let checking = desk.next("checker").await;
+        let printing = desk.next("printer").await;
+        desk.next("writer")
+            .await
+            .answer(message("ask", "checker", QUESTION, true));
+        // The writer has sent the question and is at work again.
+        let drafting = desk.next("writer").await;
+        assert!(drafting.text().contains("at_work"), "{}", drafting.text());
+        assert!(at_work(&gateway.board(run).await, "checker"));
+        let board = all_of(&storage, run).await;
+        assert!(matches!(
+            delivery_to(&board, QUESTION, "checker"),
+            BoardDeliveryState::Waiting
+        ));
+        let question = post_with(&board, QUESTION);
+
+        checking.answer(look_around("proofs"));
+        let checking = desk.next("checker").await;
+        let asked = checking.text();
+        assert_eq!(asked.matches(QUESTION).count(), 1);
+        assert!(asked.contains("From writer (The writer)"), "{asked}");
+        assert!(asked.contains(&question.to_string()));
+        let arrived = checking.request.messages.last().unwrap();
+        assert!(!arrived.is_from_person() && arrived.text_content().contains(QUESTION));
+        // A request that nothing has come of yet proves nothing.
+        assert!(matches!(
+            delivery_to(&all_of(&storage, run).await, QUESTION, "checker"),
+            BoardDeliveryState::Waiting
+        ));
+        checking.answer(call(
+            "answer",
+            "workflow_control",
+            json!({
+                "action": "answer_member", "reply_to": question, "body": ANSWER,
+                "send_id": "answer"
+            }),
+        ));
+        let checking = desk.next("checker").await;
+        assert_eq!(checking.text().matches(QUESTION).count(), 1);
+
+        drafting.answer(look_around("page"));
+        let drafting = desk.next("writer").await;
+        assert_eq!(drafting.text().matches(ANSWER).count(), 1);
+        assert!(drafting.text().contains("From checker (The checker)"));
+        drafting.answer(text_round("The caption takes two lines."));
+        checking.answer(text_round("Proofs checked."));
+        printing.answer(look_around("press"));
+        let printing = desk.next("printer").await;
+        for private in [QUESTION, ANSWER] {
+            assert!(!printing.text().contains(private));
+        }
+        printing.answer(text_round("Press ready."));
+        gateway.wait(run, "stage.next").await;
+
+        let board = all_of(&storage, run).await;
+        assert!(!at_work(&gateway.board(run).await, "checker"));
+        let mut turns = Vec::new();
+        for (body, to) in [(QUESTION, "checker"), (ANSWER, "writer")] {
+            let BoardDeliveryState::Sent {
+                turn_id,
+                notice_only: false,
+                turn_failed: false,
+                joined: true,
+            } = delivery_to(&board, body, to)
+            else {
+                panic!("{board:?}")
+            };
+            turns.push(turn_id);
+        }
+        assert_ne!(turns[0], turns[1]);
+        // Each worker has had the one turn the script gave it.
+        let author = |body| {
+            let id = post_with(&board, body);
+            let post = board.posts.iter().find(|p| p.id == id).unwrap();
+            post.source.turn_id.unwrap()
+        };
+        assert_eq!([author(ANSWER), author(QUESTION)], turns[..]);
+
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let (gateway, mut desk) = held_gateway(root.path(), storage.clone()).await;
+        let event = json!({"kind": "stage.next", "payload": null});
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/events"), Some(event))
+            .await;
+        let later = desk.next("writer").await;
+        let text = later.text();
+        assert_eq!(text.matches(ANSWER).count(), 1, "{text}");
+        // In its place: after the call the request before it answered, and
+        // ahead of the reply that used it.
+        let page = text.find("\"page\"").unwrap();
+        let answer = text.find(ANSWER).unwrap();
+        let used = text.find("The caption takes two lines.").unwrap();
+        assert!(page < answer && answer < used, "{text}");
+        later.answer(text_round("Page done."));
+        gateway.wait(run, "stage.next").await;
+        gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A post that a worker finds for itself is not announced to it as well, and
+/// one that comes too late for any request of the turn waits for the run's
+/// own choice about waking an idle worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_read_by_hand_is_not_repeated_and_a_late_one_waits() {
+    journey(async {
+        const READ: &str = "The margin is ten millimetres.";
+        const LATE: &str = "Make that twelve.";
+
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        register_agent(storage.as_ref(), "editor").await;
+        let (gateway, mut desk) = held_gateway(root.path(), storage.clone()).await;
+        let run = side_by_side(&gateway, &storage).await;
+
+        let drafting = desk.next("writer").await;
+        desk.next("checker")
+            .await
+            .answer(message("margin", "writer", READ, false));
+        let checking = desk.next("checker").await;
+        drafting.answer(call(
+            "read",
+            "workflow_inspect",
+            json!({"view": "messages"}),
+        ));
+        let drafting = desk.next("writer").await;
+        assert_eq!(drafting.text().matches(READ).count(), 1);
+        assert!(
+            drafting
+                .request
+                .messages
+                .last()
+                .unwrap()
+                .carries_tool_result()
+        );
+        drafting.answer(look_around("page"));
+        let drafting = desk.next("writer").await;
+        assert_eq!(drafting.text().matches(READ).count(), 1);
+
+        // The writer's last request has gone.
+        checking.answer(message("late", "writer", LATE, false));
+        let checking = desk.next("checker").await;
+        assert!(!drafting.text().contains(LATE));
+        drafting.answer(text_round("Drafted."));
+        checking.answer(text_round("Checked."));
+        desk.next("printer").await.answer(text_round("Printed."));
+
+        // The run said that it is to be told of a worker with mail.
+        let woken = desk.next("writer").await;
+        assert_eq!(woken.text().matches(LATE).count(), 1);
+        assert_eq!(woken.text().matches(READ).count(), 1);
+        woken.answer(text_round("Redrafted."));
+        gateway.wait(run, "stage.next").await;
+        let board = all_of(&storage, run).await;
+        for body in [READ, LATE] {
+            assert!(matches!(
+                delivery_to(&board, body, "writer"),
+                BoardDeliveryState::Sent {
+                    notice_only: false,
+                    joined: false,
+                    ..
+                }
+            ));
+        }
+        gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
     .await;
