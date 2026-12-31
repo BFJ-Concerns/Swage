@@ -946,30 +946,40 @@ mod tests {
     /// its text says what it is.
     #[tokio::test]
     async fn a_picture_is_returned_as_the_results_image() {
+        use image::ImageFormat;
+
         let dir = TempDir::new().unwrap();
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend(640u32.to_be_bytes());
-        png.extend(480u32.to_be_bytes());
-        png.extend([0; 16]);
-        std::fs::write(dir.path().join("screenshot"), &png).unwrap();
+        let picture = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, 90]));
+        for (format, name) in [
+            (ImageFormat::Png, "PNG"),
+            (ImageFormat::Jpeg, "JPEG"),
+            (ImageFormat::Gif, "GIF"),
+            (ImageFormat::WebP, "WebP"),
+        ] {
+            let path = dir.path().join("screenshot");
+            picture.save_with_format(&path, format).unwrap();
+            let shown = tool(&dir)
+                .execute(json!({"path": "screenshot", "start_line": 1}), &ctx(&dir))
+                .await
+                .unwrap();
+            assert_eq!(
+                BASE64
+                    .decode(shown["images"][0]["data"].as_str().unwrap())
+                    .unwrap(),
+                std::fs::read(&path).unwrap()
+            );
+            assert_eq!(shown["images"][0]["media_type"], format.to_mime_type());
+            let told = shown["output"].as_str().unwrap();
+            assert!(told.contains(name) && told.contains("64"), "{told}");
+        }
 
-        let shown = tool(&dir)
-            .execute(json!({"path": "screenshot", "start_line": 1}), &ctx(&dir))
-            .await
-            .unwrap();
-        assert_eq!(
-            BASE64
-                .decode(shown["images"][0]["data"].as_str().unwrap())
-                .unwrap(),
-            png
-        );
-        let told = shown["output"].as_str().unwrap();
-        assert!(told.contains("PNG") && told.contains("640"), "{told}");
-
-        // One too large to send that cannot be made smaller is told of and
-        // not refused.
-        png.resize(usize::try_from(MOST_RESULT_IMAGE_BYTES).unwrap() + 1, 0);
-        std::fs::write(dir.path().join("large.png"), &png).unwrap();
+        // One too large to send that cannot be made smaller, since nothing
+        // follows its header, is told of and not refused.
+        let mut damaged = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        damaged.extend(640u32.to_be_bytes());
+        damaged.extend(480u32.to_be_bytes());
+        damaged.resize(usize::try_from(MOST_RESULT_IMAGE_BYTES).unwrap() + 1, 0);
+        std::fs::write(dir.path().join("large.png"), &damaged).unwrap();
         let large = tool(&dir)
             .execute(json!({"path": "large.png"}), &ctx(&dir))
             .await
