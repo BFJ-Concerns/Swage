@@ -5,6 +5,7 @@
 //! the other file tools; relative paths resolve from the current workspace.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -15,7 +16,9 @@ use swage_tool::context::ToolContext;
 
 use super::reading_definitions as wording;
 use crate::tool::Tool;
-use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
+use crate::tool::exact_text_replacement::{
+    ReplacementError, in_the_endings_of, plain_line_endings, replace_every_text, replace_exact_text,
+};
 use crate::tool::workspace::{
     FileContent, WholeWrite, WriteOpening, binary_size_description, location_approval_error,
     open_beneath_for_write, read_file_content, require_workspace_write_access,
@@ -408,8 +411,7 @@ fn parse_edit_operation(edit: &Value, tool_name: &str) -> Result<FileEditOperati
     let old_text = edit
         .get("old_text")
         .and_then(Value::as_str)
-        .filter(|old_text| !old_text.trim().is_empty())
-        .ok_or_else(|| invalid(tool_name, "edit.old_text must be a non-empty string"))?
+        .ok_or_else(|| invalid(tool_name, "edit.old_text must be a string"))?
         .to_string();
     let new_text = edit
         .get("new_text")
@@ -419,6 +421,14 @@ fn parse_edit_operation(edit: &Value, tool_name: &str) -> Result<FileEditOperati
 
     match edit_type {
         "replace" => {
+            // Empty text stands nowhere in particular. A section can be
+            // empty, and its edits say so with empty text.
+            if old_text.is_empty() {
+                return Err(invalid(
+                    tool_name,
+                    "edit.old_text must be a non-empty string",
+                ));
+            }
             let replace_all = edit
                 .get("replace_all")
                 .map(|value| {
@@ -530,12 +540,7 @@ fn replace_text(
     read_with: Option<&str>,
 ) -> Result<AppliedEdit, ToolError> {
     let (content, replacements) = if replace_all {
-        let count = content.match_indices(old_text).count();
-        if count == 0 {
-            Err(ReplacementError::Missing)
-        } else {
-            Ok((content.replace(old_text, new_text), count))
-        }
+        replace_every_text(content, old_text, new_text)
     } else {
         replace_exact_text(content, old_text, new_text).map(|content| (content, 1))
     }
@@ -566,7 +571,7 @@ fn replace_section(
     ensure_current_section_matches_old_text(current_section, heading, old_text, read_with)?;
     let replacement = normalise_section_replacement_for_heading(current_section, heading, new_text);
     Ok(AppliedEdit {
-        content: join_section_edit(&content[..start], &replacement, &content[end..]),
+        content: join_section_edit(content, start..end, &replacement),
         replacements: 1,
     })
 }
@@ -581,9 +586,9 @@ fn append_to_section(
     let (start, end) = find_unique_section_range(content, heading, read_with)?;
     ensure_current_section_matches_old_text(&content[start..end], heading, old_text, read_with)?;
     let insertion = format!("\n\n{}", normalise_section_text(new_text));
-    let edited_section = format!("{}{}", content[..end].trim_end(), insertion);
+    let written = content[..end].trim_end().len();
     Ok(AppliedEdit {
-        content: join_section_edit("", &edited_section, &content[end..]),
+        content: join_section_edit(content, written..end, &insertion),
         replacements: 1,
     })
 }
@@ -594,7 +599,11 @@ fn ensure_current_section_matches_old_text(
     old_text: &str,
     read_with: Option<&str>,
 ) -> Result<(), ToolError> {
-    let supplied = old_text.trim();
+    let (supplied, current_section) = (
+        plain_line_endings(old_text),
+        plain_line_endings(current_section),
+    );
+    let supplied = supplied.trim();
     let full_section = current_section.trim();
     let section_body = current_section
         .split_once('\n')
@@ -707,13 +716,16 @@ fn normalise_section_text(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn join_section_edit(prefix: &str, edited_section: &str, tail: &str) -> String {
-    let edited_section = edited_section.trim_end();
-    if tail.is_empty() {
-        format!("{prefix}{edited_section}")
-    } else {
-        format!("{prefix}{edited_section}\n\n{tail}")
+/// `content` with `edited` in place of what stands at `place`, a blank line
+/// between it and what follows, and the line endings `place` had.
+fn join_section_edit(content: &str, place: Range<usize>, edited: &str) -> String {
+    let (before, after) = (&content[..place.start], &content[place.end..]);
+    let mut edited = edited.trim_end().to_owned();
+    if !after.is_empty() {
+        edited.push_str("\n\n");
     }
+    let edited = in_the_endings_of(content, &place, &edited);
+    format!("{before}{edited}{after}")
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +935,84 @@ mod tests {
             "two fish, two dish"
         );
         assert_eq!(val["files"][0]["replacements"], json!(2));
+    }
+
+    /// A stretch of white space is text like any other: found exactly, and
+    /// in one place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn white_space_can_be_replaced() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "one\n\n\n\ntwo\tthree\n").unwrap();
+        let replace = async |old: &str, new: &str| {
+            tool()
+                .execute(
+                    edit(
+                        "note.txt",
+                        vec![json!({"type": "replace", "old_text": old, "new_text": new})],
+                    ),
+                    &ctx(&dir),
+                )
+                .await
+        };
+
+        replace("\n\n\n\n", "\n\n").await.unwrap();
+        replace("\t", " ").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\n\ntwo three\n"
+        );
+
+        let twice = replace("\n", "").await.unwrap_err();
+        assert!(twice.to_string().contains("3 places"), "{twice}");
+        assert!(replace("", "x").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\n\ntwo three\n"
+        );
+    }
+
+    /// Plain line endings, as a model writes them, reach a file with
+    /// Windows ones, and every line of it still ends as it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn edits_keep_a_files_line_endings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(
+            &path,
+            "# Note\r\n\r\none\r\ntwo\r\n\r\n## Plan\r\n\r\nOld.\r\nPlan.\r\n\r\n## Empty\r\n\r\n## Log\r\n\r\nFirst.\r\n",
+        )
+        .unwrap();
+
+        tool()
+            .execute(
+                edit(
+                    "note.md",
+                    vec![
+                        json!({"type": "replace", "old_text": "one\ntwo", "new_text": "1\n2\n3"}),
+                        json!({
+                            "type": "replace_section", "heading": "Plan",
+                            "old_text": "Old.\nPlan.", "new_text": "New.\nPlan."
+                        }),
+                        json!({
+                            "type": "replace_section", "heading": "Empty",
+                            "old_text": "", "new_text": "Filled."
+                        }),
+                        json!({
+                            "type": "append_to_section", "heading": "Log",
+                            "old_text": "First.", "new_text": "Second.\nThird."
+                        }),
+                    ],
+                ),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Note\r\n\r\n1\r\n2\r\n3\r\n\r\n## Plan\r\n\r\nNew.\r\nPlan.\r\n\r\n## Empty\r\n\r\nFilled.\r\n\r\n## Log\r\n\r\nFirst.\r\n\r\nSecond.\r\nThird."
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
