@@ -8503,6 +8503,49 @@ mod conversation_compaction {
         run_invoices(five, Some(NOTE_SPEAKERS[0]), 1, Varied).await;
     }
 
+    fn check_copy_statuses(text: &str, completed: usize) {
+        let status = |words: &str| {
+            (
+                words.contains("copy delivered") || words.contains("already received"),
+                words.contains("copy outstanding") || words.contains("still needs"),
+            )
+        };
+        let separator = |c: char| !c.is_alphanumeric();
+        let words = text
+            .split(separator)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        for number in 1..=completed.min(INVOICE_RUN) {
+            let receipt = format!("invoice-{number:02}-paid");
+            let line = text
+                .lines()
+                .find(|line| line.contains(&receipt))
+                .expect("invoice");
+            // Either read the outcome directly or find the name shared
+            // by the result and its description in this same input.
+            let mut outcome = status(line);
+            if outcome == (false, false) {
+                let (before, _) = line.split_once(&receipt).expect("receipt");
+                let label = before
+                    .split(separator)
+                    .find(|word| !word.is_empty())
+                    .expect("an outcome reference for this receipt");
+                let mut mentions = words.split(|word| *word == label);
+                let definition = mentions.nth(1).expect("named description");
+                assert!(
+                    mentions.next().is_some(),
+                    "undefined reference for {receipt}"
+                );
+                outcome = status(&definition.join(" "));
+            }
+            assert_eq!(
+                outcome,
+                (number % 3 == 0, number % 3 != 0),
+                "after {completed} invoices: {receipt} in {line}"
+            );
+        }
+    }
+
     async fn run_invoices(
         threshold: swage_agent::CompactionThreshold,
         notes: Option<(TextRole, bool)>,
@@ -8679,34 +8722,7 @@ mod conversation_compaction {
                 }
             }
             if matches!(list, ReceiptList::Copies { .. }) {
-                for number in 1..=completed.min(INVOICE_RUN) {
-                    let receipt = format!("invoice-{number:02}-paid");
-                    let line = text
-                        .lines()
-                        .find(|line| line.contains(&receipt))
-                        .expect("invoice");
-                    // The result may cite an earlier definition. Resolve
-                    // it from this very input, with its own argument.
-                    let detail = line
-                        .split_once('(')
-                        .and_then(|(name, value)| {
-                            let value = value.strip_suffix(')')?;
-                            let (_, definition) = text.split_once(&format!("{name}(□) = "))?;
-                            let (report, _) = definition.split_once(&format!("\n{name}("))?;
-                            Some(report.replace('□', value))
-                        })
-                        .unwrap_or_else(|| line.to_owned());
-                    assert!(detail.contains(&receipt));
-                    let delivered =
-                        detail.contains("copy delivered") || detail.contains("already received");
-                    let outstanding =
-                        detail.contains("copy outstanding") || detail.contains("still needs");
-                    assert_eq!(
-                        (delivered, outstanding),
-                        (number % 3 == 0, number % 3 != 0),
-                        "after {completed} invoices: {receipt} in {line}"
-                    );
-                }
+                check_copy_statuses(&text, completed);
             }
             let after_request = text.split_once(task).expect("original task").1;
             let (before, after) = after_request
