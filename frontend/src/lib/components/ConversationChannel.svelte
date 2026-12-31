@@ -182,29 +182,36 @@
     browserError = null;
   }
 
-  // The delete question says what a yes will do as things stand when it is
-  // asked: the work it stops, and the schedules it deletes. Those are the
-  // schedules that run in this session, each named by the message it sends,
-  // read as the question is put and undefined until that read has ended.
+  // Refresh the branch count alongside the schedules. Another view may
+  // have made a branch since this one last heard from the gateway.
   let schedulesHere = $state<string[] | undefined>(undefined);
-  let schedulesAsked = 0;
+  let branchReadFailed = $state(false);
+  let deletionAsked = 0;
 
   function askToDelete(): void {
     const id = activeConversation?.id;
     if (!id) return;
     confirmingDelete = true;
+    deleteError = null;
     schedulesHere = undefined;
-    const asked = ++schedulesAsked;
-    listSchedules().then(
+    branchReadFailed = false;
+    const asked = ++deletionAsked;
+    const names = listSchedules().then(
       ({ schedules }) => schedules
         .filter(({ session }) => session.policy === "continuation" && session.session_id === id)
         .map((schedule) => scheduleName(schedule.message)),
       // Unread, the question cannot name them; whichever are deleted are
       // named once the session is gone.
       () => [],
-    ).then((names) => {
-      if (asked === schedulesAsked) schedulesHere = names;
-    });
+    );
+    Promise.all([names, conversationStore.refreshBranches?.()]).then(
+      ([schedules]) => {
+        if (asked === deletionAsked) schedulesHere = schedules;
+      },
+      () => {
+        if (asked === deletionAsked) branchReadFailed = true;
+      },
+    );
   }
 
   // The record of every model call the session in view caused.
@@ -444,6 +451,11 @@
               {#if confirmingDelete}
                 <div class="menu-question">
                   <p>Delete this session and its messages? Its workspace folder is deleted too unless something else uses it. Attached folders are not touched. This cannot be undone.</p>
+                  {#if branchReadFailed}
+                    <p role="alert">Couldn’t check how many branches would be deleted. Nothing has been deleted.</p>
+                  {:else if schedulesHere !== undefined && branches.length > 0}
+                    <p>{branches.length === 1 ? "1 branch" : `All ${branches.length} branches`} will be deleted with this session.</p>
+                  {/if}
                   {#if activeStream?.isStreaming}
                     <p>The work running in it now will be stopped.</p>
                   {/if}
@@ -454,8 +466,11 @@
                   {/if}
                 </div>
                 <div class="menu-actions">
-                  <!-- Waits for the schedules to be read, so that a yes is to the whole question. -->
-                  <button type="button" class="btn small danger" disabled={schedulesHere === undefined} onclick={() => void deleteSession()}>Delete session</button>
+                  {#if branchReadFailed}
+                    <button type="button" class="btn small" onclick={askToDelete}>Try again</button>
+                  {:else}
+                    <button type="button" class="btn small danger" disabled={schedulesHere === undefined} onclick={() => void deleteSession()}>Delete session</button>
+                  {/if}
                   <button type="button" class="btn small quiet" onclick={closeMenu}>Cancel</button>
                 </div>
                 {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}

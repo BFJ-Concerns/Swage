@@ -630,7 +630,9 @@ transcript…** saves the thread in view, the main one or a branch, as Markdown,
 PDF or plain text. It holds the messages Swage has saved, with pictures only
 marked, and leaves out reasoning, tool calls and what helpers were asked
 unless you add them under **Customise what to include**. **Delete session…**
-in the same menu removes the session, and any schedule that continues it.
+in the same menu removes the session, all its branches and any schedule
+that continues it. The confirmation counts the branches, including any
+you abandoned.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with

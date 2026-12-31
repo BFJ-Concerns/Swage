@@ -770,6 +770,7 @@ describe("ConversationChannel session header controls", () => {
     // Nothing runs in it and no schedule does, so neither is spoken of.
     expect(question.textContent).not.toContain("stopped");
     expect(question.textContent).not.toContain("schedule");
+    expect(question.textContent).not.toContain("branch");
     expect(deleteConversation).not.toHaveBeenCalled();
     flushSync(() => buttonWithText("Cancel")!.click());
     expect(deleteConversation).not.toHaveBeenCalled();
@@ -780,6 +781,36 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Delete session")!.click());
     expect(deleteConversation).toHaveBeenCalledExactlyOnceWith(store.activeConversation!.id);
     await vi.waitFor(() => expect(actions.getAttribute("aria-expanded")).toBe("false"));
+  });
+
+  it("counts every branch before deletion, including an abandoned branch of a branch", async () => {
+    const read = Promise.withResolvers<void>();
+    const store = makeConversationStore([
+      makeBranch(),
+      makeBranch({ child_thread_id: "branch-2", parent_thread_id: "branch-1", state: "abandoned" }),
+    ], "branch-1");
+    store.refreshBranches = () => read.promise;
+    component = mountChannel(store);
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    expect(buttonWithText("Delete session")!.disabled).toBe(true);
+    read.resolve();
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+    expect(document.querySelector(".menu-question")!.textContent).toContain("2 branches will be deleted");
+  });
+
+  it("lets the person retry a failed branch count before confirming deletion", async () => {
+    const store = makeConversationStore([makeBranch()], null);
+    store.refreshBranches = vi.fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(undefined);
+    component = mountChannel(store);
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Try again")).toBeDefined());
+    expect(buttonWithText("Delete session")).toBeUndefined();
+    flushSync(() => buttonWithText("Try again")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+    expect(document.querySelector(".menu-question")!.textContent).toContain("1 branch will be deleted");
   });
 
   it("says in the delete question that work running in the session will be stopped", () => {

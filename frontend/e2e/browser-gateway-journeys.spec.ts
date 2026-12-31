@@ -392,15 +392,30 @@ test("opens the remaining session and then a draft when deleting active conversa
   const second = "Second session in the deletion topic";
   await sendNewConversation(page, second);
 
+  // A branch made outside this page goes with the session too.
+  const conversation = `/api${new URL(page.url()).pathname}`;
+  const detail = await (await page.request.get(conversation)).json();
+  const created = await page.request.post(`${conversation}/branches`, {
+    data: { thread_id: detail.root_thread_id, from_message_id: detail.messages[0].id },
+  });
+  expect(created.ok()).toBe(true);
+  const branch = await created.json();
+
   async function deleteActiveSession(label: string) {
     await expect(page.getByRole("heading", { name: label, exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Session actions", exact: true }).click();
     await page.getByRole("button", { name: "Delete session…", exact: true }).click();
-    await page.getByRole("button", { name: "Delete session", exact: true }).click();
+    const confirm = page.getByRole("button", { name: "Delete session", exact: true });
+    await expect(confirm).toBeEnabled();
+    const warning = page.getByText(/branch(?:es)? will be deleted with this session/);
+    if (label === second) await expect(warning).toContainText("1 branch");
+    else await expect(warning).toHaveCount(0);
+    await confirm.click();
   }
 
   await deleteActiveSession(second);
   await expect(page).toHaveURL(firstPath);
+  expect((await page.request.get(`/api/threads/${branch.child_thread_id}`)).status()).toBe(404);
   await expect(page.getByLabel("Your message").getByText(first, { exact: true })).toBeVisible();
   await sendNewConversation(page, "Still able to reply after deleting the other session");
 
