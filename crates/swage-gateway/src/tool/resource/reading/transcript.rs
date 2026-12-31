@@ -140,17 +140,18 @@ impl View for Thread {
         fields["detail"] = json!({"enum":["outline","speech","message","queued"],
             "description":"`outline`: a short row for each message. `speech`: the messages \
                 whole, as sending one again needs, with their calls only counted. \
-                `queued`: the messages waiting to be sent."});
+                `queued`, sent alone: the messages waiting to be sent."});
         fields["message_id"] = json!({"type":"string","format":"uuid",
             "description":"A message's `id`: reads that message whole, with its calls listed \
-                by `number`. With `detail`: the messages from that one on."});
+                by `number`. With `detail` `outline` or `speech`: the messages from that \
+                one on."});
         fields["call"] = json!({"type":"integer","minimum":1,
             "description":"With `message_id`: one of that message's calls by its `number`, \
                 with its arguments and result. The `number` tells calls apart, since a \
                 `call_id` can repeat."});
         fields["find"] = json!({"type":"string","minLength":1,"maxLength":512,
             "description":"Text to look for, as one exact phrase, ignoring case. Alone: \
-                lists where the conversation holds it, in messages and in call results, \
+                lists where the thread read holds it, in messages and in call results, \
                 each with `open`, the call that reads it there. With `message_id`, and \
                 `call` for a result: reads that one from the match."});
         schema

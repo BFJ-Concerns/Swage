@@ -19,7 +19,7 @@ pub(super) const READINGS: &[Reading] = &[
     Reading {
         operation: "get_thread",
         summary: Some(
-            "Read one branch of a conversation, by its `thread_id` as `path.id`. With no \
+            "Read one thread of a conversation, by its `thread_id` as `path.id`. With no \
              `view` the answer is a short first read, which says what it leaves out. `view` \
              finds text and opens one message, one call's result or one summarised stretch.",
         ),
@@ -28,7 +28,7 @@ pub(super) const READINGS: &[Reading] = &[
     Reading {
         operation: "get_conversation",
         summary: Some(
-            "Read the branch a conversation began on, by the conversation's id as `path.id`. \
+            "Read the thread a conversation began on, by the conversation's id as `path.id`. \
              With no `view` the answer is a short first read, which says what it leaves out, \
              and `view` reads further, as for `get_thread`.",
         ),
@@ -45,10 +45,9 @@ pub(super) const READINGS: &[Reading] = &[
             "Find `query.text` (required; one exact phrase, ignoring case) in what people, \
              agents and tools said in every conversation, archived ones and branches \
              included, but not in what an earlier search or reading of a conversation \
-             returned. Each match has an excerpt, its time and speaker, the conversation's \
-             opening words in `opening_message`, and `open`, the call that reads the \
-             conversation at that match. Where an answer has `next_cursor`, repeat the \
-             search with it as `query.cursor` for later matches.",
+             returned. Each match's `open` is the call that reads its conversation there. \
+             Where an answer has `next_cursor`, repeat the search with it as `query.cursor` \
+             for later matches.",
         ),
         present: Presentation::Read(&transcript::Search),
     },

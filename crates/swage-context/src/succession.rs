@@ -81,11 +81,12 @@ apply. The most recent part of the conversation follows the notes unchanged.";
 
 /// What follows [`SUCCESSOR_FRAME`], in its paragraph, for an assistant that
 /// holds the `conversation` tool: where the messages behind the notes can
-/// still be read. `{thread_id}` stands for the branch the turn runs on.
-pub const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, and when the notes are \
-    not enough you can read them: `conversation`'s `get_thread` with `path.id` \
-    `{thread_id}` lists each summarised stretch, and its answer says how to read that \
-    stretch's own summary or the messages behind it.";
+/// still be read. `{thread_id}` stands for the thread the turn runs on.
+pub const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when you need \
+    something the notes do not give, look for it there before saying it was never said: \
+    `conversation`'s `get_thread` with `path.id` `{thread_id}` lists each summarised \
+    stretch, and its answer says how to search those messages and how to read one \
+    stretch's own summary or its messages.";
 
 /// The summary of the conversation's earlier part, as an element.
 #[derive(Debug, Clone)]
