@@ -11,6 +11,7 @@ use swage_agent::AgentError;
 use swage_agent::context::TurnExecutionContext;
 use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, InputReceipt, RequestInputs};
 use swage_core::{ChatMessage, ContentPart, GatewayError};
+use swage_protocol::client::conversation::MessagePart;
 use swage_protocol::client::workflow::board::{BoardDirectory, BoardPost, BoardRole};
 use swage_storage::{BoardOffer, Storage, board_evidence};
 use tokio::sync::Mutex;
@@ -219,12 +220,18 @@ impl RequestInputs for Arrivals {
     }
 }
 
+pub(crate) struct JoinedPost {
+    pub receipt: InputReceipt,
+    pub message: ChatMessage,
+    pub transcript: MessagePart,
+}
+
 /// The posts that joined `turns` while they ran, each with the receipt that
 /// says where, for rebuilding what those turns were sent.
 pub(crate) async fn joined_posts(
     storage: &dyn Storage,
     turns: &[Uuid],
-) -> Result<Vec<(InputReceipt, ChatMessage)>, GatewayError> {
+) -> Result<Vec<JoinedPost>, GatewayError> {
     let mut by_member: HashMap<_, Vec<_>> = HashMap::new();
     for receipt in storage.steering_receipts(turns).await? {
         if let InputOrigin::Board {
@@ -253,7 +260,12 @@ pub(crate) async fn joined_posts(
                 continue;
             };
             let message = arrival(run_id, member_id, post, text).message().clone();
-            joined.push((receipt, message));
+            let transcript = mailbox.transcript(post, carried);
+            joined.push(JoinedPost {
+                receipt,
+                message,
+                transcript,
+            });
         }
     }
     Ok(joined)

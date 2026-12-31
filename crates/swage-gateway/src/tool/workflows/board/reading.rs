@@ -50,13 +50,40 @@ pub(super) fn recipients<'a>(
                     "waiting"
                 }
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
+                BoardDeliveryState::Unconfirmed {
+                    via, turn_state, ..
+                } => {
+                    value["via"] = json!(via);
+                    value["turn_state"] = json!(turn_state);
+                    "unconfirmed"
+                }
                 BoardDeliveryState::Sent {
-                    turn_failed: true, ..
-                } => "turn_failed",
-                BoardDeliveryState::Sent {
-                    notice_only: true, ..
-                } => "sent_in_part",
-                BoardDeliveryState::Sent { .. } => "sent",
+                    turn_state,
+                    notice_only,
+                    joined,
+                    ..
+                } => {
+                    use swage_protocol::client::conversation::TurnState;
+                    value["turn_state"] = json!(turn_state);
+                    if *joined {
+                        value["joined"] = json!(true);
+                    }
+                    if matches!(
+                        turn_state,
+                        TurnState::Failed
+                            | TurnState::Interrupted
+                            | TurnState::Cancelled
+                            | TurnState::Incomplete
+                            | TurnState::Refused
+                    ) {
+                        value["notice_only"] = json!(notice_only);
+                        "turn_failed"
+                    } else if *notice_only {
+                        "sent_in_part"
+                    } else {
+                        "sent"
+                    }
+                }
                 BoardDeliveryState::Missed { reason } => {
                     value["missed_because"] = json!(reason);
                     "missed"

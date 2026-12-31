@@ -2791,3 +2791,19 @@ it("copies each message as written, including a partial reply, without tool or r
   buttons[0].click();
   await vi.waitFor(() => expect(buttons[0].parentElement?.textContent).toContain("Could not copy"));
 });
+
+
+it("keeps a private correction attributed and separate from the worker’s own reply", () => {
+  const reply = makeAssistantMessage("Before. After.");
+  reply.parts = [
+    { type: "text", text: "Before." },
+    { type: "board_post", author: "checker", run_id: "r", post_id: "p", private: true,
+      partial: false, unconfirmed: false, text: "Use <b>two</b> lines." },
+    { type: "text", text: "After." },
+  ];
+  component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([reply]) } });
+  flushSync();
+  const article = document.querySelector("article")!;
+  expect(article.textContent).toMatch(/Before\..*Private message from checker.*Use <b>two<\/b> lines\..*After\./s);
+  expect(article.querySelector("aside b")).toBeNull();
+});

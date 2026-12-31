@@ -78,6 +78,7 @@ impl Running {
             provider_id: None,
             model_id: "model".into(),
             contributed_output: false,
+            contributed_reply: false,
             route_id: "direct".into(),
             destination: None,
             request: Some(request),

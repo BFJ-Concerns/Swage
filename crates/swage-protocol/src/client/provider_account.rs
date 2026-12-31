@@ -91,6 +91,11 @@ pub enum ProviderCaptureErrorKind {
 /// body is supplied by the translator, and it stays in the endpoint's format.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct TranslatedRequestEnvelope {
+    /// Posts in the input handed to the translator. Only the outgoing
+    /// body can prove delivery to the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub board_handover: Vec<uuid::Uuid>,
     pub provider: String,
     pub model_id: String,
     pub stream: bool,

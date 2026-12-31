@@ -338,6 +338,7 @@ pub struct IncomingPost<'a> {
     pub posted_at: DateTime<Utc>,
     /// Why it was sent to this worker.
     pub reason: BoardDeliveryReason,
+    pub answer_post_id: Option<Uuid>,
     /// The post this one replies to, where it replies to one in particular.
     pub reply_to: Option<Uuid>,
     /// The question this post is its author's answer to.
@@ -359,8 +360,8 @@ pub enum PostBody<'a> {
 impl IncomingPosts<'_> {
     /// The delivery as the worker's model reads it.
     pub fn text(&self) -> String {
-        // An earlier turn's posts are told nothing of what the worker can
-        // call now.
+        // An earlier opening still says whether the worker can post now,
+        // but leaves out the directions for calling particular tools.
         let tools = (!self.replayed).then_some(BoardTools {
             reads: self.reads,
             takes_part: self.takes_part,
@@ -476,15 +477,19 @@ impl IncomingPost<'_> {
         if let Some(parent) = self.reply_to.filter(|parent| Some(*parent) != self.answers) {
             let _ = write!(text, ", in reply to post_id {parent}");
         }
-        text.push_str(match self.reason {
-            BoardDeliveryReason::Question => "\nA question to you.",
-            BoardDeliveryReason::Mention => "\nSent to you in particular.",
-            // The heading over a private message says what it is, and a
-            // followed post is what the opening says an unmarked one is.
-            BoardDeliveryReason::Following
-            | BoardDeliveryReason::Direct
-            | BoardDeliveryReason::Specialist => "",
-        });
+        if let Some(answer) = self.answer_post_id {
+            let _ = write!(text, "\nYour answer to this question is post_id {answer}.");
+        } else {
+            text.push_str(match self.reason {
+                BoardDeliveryReason::Question => "\nA question to you.",
+                BoardDeliveryReason::Mention => "\nSent to you in particular.",
+                // The heading over a private message says what it is, and a
+                // followed post is what the opening says an unmarked one is.
+                BoardDeliveryReason::Following
+                | BoardDeliveryReason::Direct
+                | BoardDeliveryReason::Specialist => "",
+            });
+        }
         if let Some(question) = self.answers {
             let _ = write!(
                 text,
@@ -637,6 +642,7 @@ mod tests {
                     sent_by: Some("Assistant"),
                     posted_at: at(0),
                     reason: BoardDeliveryReason::Question,
+                    answer_post_id: None,
                     reply_to: Some(Uuid::from_u128(4)),
                     answers: Some(Uuid::from_u128(5)),
                     body,
@@ -785,6 +791,7 @@ mod tests {
                 sent_by: None,
                 posted_at: at(0),
                 reason,
+                answer_post_id: None,
                 reply_to: None,
                 answers: None,
                 body,

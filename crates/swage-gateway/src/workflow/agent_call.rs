@@ -1740,6 +1740,19 @@ struct CallConfig {
     unmatched_refusal: Option<String>,
 }
 
+/// A continued worker keeps the catalogue it opened on, including when
+/// its right to post on a board is checked between turns.
+pub(super) fn continued_catalogue(
+    session: &swage_storage::Session,
+) -> Option<swage_storage::WorkflowCatalogueScope> {
+    crate::turn::recorded_catalogue_scope(session).map(|scope| {
+        swage_storage::WorkflowCatalogueScope {
+            topic_id: scope.topic_id,
+            agent_id: Some(scope.agent_id),
+        }
+    })
+}
+
 /// Read a call's configuration in `catalogue_scope`'s catalogue (or, for a
 /// continued worker, the one it was created on). `task_model` applies the
 /// model the call's task names, except for a continued worker whose session
@@ -1768,12 +1781,7 @@ async fn resolve_agent_call_config(
                 );
                 // A continued worker keeps the catalogue its model was read in
                 // when it was created.
-                let recorded = crate::turn::recorded_catalogue_scope(&session).map(|scope| {
-                    swage_storage::WorkflowCatalogueScope {
-                        topic_id: scope.topic_id,
-                        agent_id: Some(scope.agent_id),
-                    }
-                });
+                let recorded = continued_catalogue(&session);
                 let created_on = crate::turn::recorded_worker_model(&session);
                 (
                     session.agent_id,

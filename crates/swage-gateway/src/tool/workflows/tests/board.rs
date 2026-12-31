@@ -814,6 +814,8 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             .waiting
             .unwrap_or_default()
     };
+    use swage_protocol::client::conversation::TurnState as WireState;
+    let mut endings = Vec::new();
     for (outcome, contributed) in [
         ("succeeded", false),
         ("interrupted", true),
@@ -893,6 +895,20 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             ));
             assert!(prompt().await.contains(&correction));
         }
+        if !contributed {
+            // An adapter that encodes the entire request may have passed
+            // the post on. Do not claim a read or tell the worker again.
+            let opaque = json!({"provider":"plugin/catalogue", "board_handover":[post],
+                                "body":{"encoded":"opaque"}});
+            assert!(matches!(
+                record("not_sent", false, false, opaque.clone()).await,
+                BoardDeliveryState::Waiting
+            ));
+            assert!(matches!(record("succeeded",false,false,opaque).await,
+                BoardDeliveryState::Unconfirmed {via,..} if via == "plugin/catalogue"));
+            assert!(prompt().await.is_empty());
+        }
+        // A later request with evidence can still establish full delivery.
         let request = if contributed { provider } else { program };
         let sent = |state: BoardDeliveryState| {
             matches!(state, BoardDeliveryState::Sent{turn_id,notice_only:false,..}
@@ -930,10 +946,27 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             record(outcome, contributed, contributed, request).await
         ));
         assert!(prompt().await.is_empty());
-        store
-            .update_turn_state(turn.id, TurnState::Completed)
-            .await
-            .unwrap();
+        let (ending, expected) = match outcome {
+            "succeeded" => (TurnState::Refused, WireState::Refused),
+            "interrupted" => (TurnState::Incomplete, WireState::Incomplete),
+            _ => (TurnState::Failed, WireState::Failed),
+        };
+        endings.push((post, expected));
+        store.update_turn_state(turn.id, ending).await.unwrap();
+    }
+    assert!(store.delete_session(writer).await.unwrap());
+    let board = store.board_snapshot(run).await.unwrap();
+    for (post, expected) in endings {
+        let delivery = &board
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == post)
+            .unwrap()
+            .delivery;
+        assert!(
+            matches!(delivery, BoardDeliveryState::Sent { turn_state, .. } if *turn_state == expected),
+            "{delivery:?}"
+        );
     }
 }
 

@@ -1712,3 +1712,66 @@ async fn a_replayed_held_worker_opening_reads_its_names_where_it_opened() {
         catalogues.assert_only_the_childs_catalogue_served(case);
     }
 }
+
+/// The same key on the worker's own agent permits tools. The model
+/// inherited from the starting conversation does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn board_checks_the_inherited_catalogue_before_and_after_a_worker_turn() {
+    use crate::workflow::{BoardAccess, BoardCaller};
+
+    for continued in [false, true] {
+        let catalogues = SharedKeyCatalogues::answering().await;
+        let state = &catalogues.state;
+        state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            crate::tool::workflows::CONTROL,
+        )
+            as Arc<dyn crate::tool::Tool>]));
+        let layer = |supports_tools| {
+            format!(
+                "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {:?}\n\n\
+             [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n\n\
+             [models.entries.handed]\nprovider_id = \"own\"\nmodel_id = \"handed-wire\"\n\
+             [models.entries.handed.capabilities]\nsupports_tools = {supports_tools}\n",
+                catalogues.root_url()
+            )
+        };
+        catalogues.agent_layer("root", &layer(false));
+        catalogues.agent_layer(
+            super::super::agent_call::BARE_WORKFLOW_AGENT_ID,
+            &layer(true),
+        );
+        let source = format!(
+            r#"
+            const w = await session({{tools:["workflow_board_post"]}});
+            await openBoard({{workers:[{{worker_id:w.workerId,address:"writer",responsibility:"Write"}}]}});
+            if ({continued}) await send(w, "Draft");
+            await hold({{content:"Finish?",verdicts:["ship","stop"]}});
+        "#
+        );
+        GatewayWorkflowLauncher::new(state.clone())
+            .start_inline(catalogues.child.id, &source, Value::Null, None, false)
+            .await
+            .expect("start");
+        let run = catalogues.latest_run().await;
+        wait_for_run_state(&catalogues.storage, run.id, "parked").await;
+        let board =
+            BoardAccess::resolve(catalogues.storage.as_ref(), run.id, BoardCaller::Operator)
+                .await
+                .expect("board");
+        let cannot_post = async || {
+            board
+                .directory_now(state)
+                .await
+                .members
+                .iter()
+                .find(|m| m.address == "writer")
+                .expect("writer")
+                .cannot_post
+        };
+        assert!(cannot_post().await, "continued={continued}");
+        catalogues.agent_layer("root", &layer(true));
+        assert!(!cannot_post().await, "continued={continued}");
+        answer_open_hold(state, wait_for_open_hold(&catalogues.storage, run.id).await).await;
+        wait_for_run_state(&catalogues.storage, run.id, "completed").await;
+    }
+}

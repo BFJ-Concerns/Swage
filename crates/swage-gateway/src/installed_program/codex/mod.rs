@@ -404,6 +404,12 @@ impl Thread {
         let told = self.work.note(notification);
         match told.and_then(|told| items::heard(&told, &self.id)) {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
+            Some(Heard::Began(call)) if turns.is_asked_for(params) => {
+                if let Some(said) = &mut self.said {
+                    said.requested(Some(&call.id));
+                }
+                tell(Heard::Began(call));
+            }
             Some(heard) => tell(heard),
             None => {}
         }
@@ -848,7 +854,7 @@ impl<'a> Codex<'a> {
 
     async fn work_to_the_end(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
         let starting = self.begin(task, thread);
-        thread.said = Some(Said::on(&thread.opened, task.model));
+        thread.said = Some(Said::on(&thread.opened, task));
         let begun = tokio::time::timeout(thread.client.time_limit(), starting);
         let turn_id = match begun.await.unwrap_or_else(|_| {
             Err(NotStarted::Unsure(
@@ -893,8 +899,9 @@ impl<'a> Codex<'a> {
                     }
                     if request.method == "item/tool/call"
                         && self.turns.is_asked_for(&request.params)
-                        && let Some(said) = &thread.said
+                        && let Some(said) = &mut thread.said
                     {
+                        said.requested(request.params["callId"].as_str());
                         said.served(&mut |heard| task.hear(heard));
                     }
                     // The item was announced before the request about it.
@@ -1086,16 +1093,30 @@ struct Said {
     rerouted_to: Option<String>,
     /// The messages whose text has arrived piece by piece.
     streamed: HashSet<String>,
+    requested: HashSet<String>,
+    results: super::requests::Results,
 }
 
 impl Said {
-    /// On a thread that Codex `opened`, asked of `model`.
-    fn on(opened: &Value, model: &str) -> Self {
+    /// On a thread that Codex `opened` for this task.
+    fn on(opened: &Value, task: &Task<'_>) -> Self {
         Self {
-            model: model.to_owned(),
+            model: task.model.to_owned(),
+            results: task.results.clone(),
+            requested: HashSet::new(),
             provider: opened["modelProvider"].as_str().map(str::to_owned),
             rerouted_to: None,
             streamed: HashSet::new(),
+        }
+    }
+
+    // The raw call and the request to run it can both arrive. Count only
+    // the first, on this turn's own thread, never a delayed completion.
+    fn requested(&mut self, id: Option<&str>) {
+        if let Some(id) = id.filter(|id| !id.is_empty())
+            && self.requested.insert(id.to_owned())
+        {
+            self.results.read();
         }
     }
 
@@ -1125,11 +1146,20 @@ impl Said {
                     self.rerouted_to = Some(to.to_owned());
                 }
             }
+            "rawResponseItem/completed"
+                if matches!(
+                    params["item"]["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                ) =>
+            {
+                self.requested(params["item"]["call_id"].as_str());
+            }
             "item/agentMessage/delta" => {
                 if let Some(delta) = delta() {
                     self.served(tell);
                     let message = params["itemId"].as_str().unwrap_or_default().to_owned();
                     self.streamed.insert(message.clone());
+                    self.results.read();
                     tell(Heard::Text {
                         message,
                         text: delta.to_owned(),
@@ -1150,6 +1180,7 @@ impl Said {
                     && let Some(text) = item["text"].as_str()
                 {
                     self.served(tell);
+                    self.results.read();
                     tell(Heard::Text {
                         message: id.to_owned(),
                         text: text.to_owned(),

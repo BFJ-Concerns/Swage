@@ -821,7 +821,7 @@ async fn when_idle_question_wakes_worker_once_and_unanswered_request_survives_re
             first_delivery.delivery,
             BoardDeliveryState::Sent {
                 notice_only: false,
-                turn_failed: false,
+                turn_state: swage_protocol::client::conversation::TurnState::Completed,
                 ..
             }
         ));
@@ -971,6 +971,7 @@ async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
                 text_round("Checked"),
                 answer("ink", asked, FROM_WRITER_TO_PERSON),
                 text_round("Answered"),
+                text_round("Done"),
             ],
         )
         .await;
@@ -1010,6 +1011,36 @@ async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
             .find(|d| d.post_id == between)
             .unwrap();
         assert!(checked.answer_post_id.is_some());
+
+        // A later task still carries the original opening, with the
+        // question linked to its answer instead of left outstanding.
+        gateway
+            .post(
+                run,
+                json!({
+                    "request_id": Uuid::new_v4(), "destination": {"kind":"direct"},
+                    "body":"Thank you. Carry on.",
+                    "addressed":[{"kind":"mention","member_id":member(&theirs, "writer")}]
+                }),
+            )
+            .await;
+        while gateway.requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        gateway.wait(run, "board.worker_due").await;
+        let requests = gateway.requests.lock().unwrap().clone();
+        let previous = requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|input| input.text_content().contains(FROM_PERSON))
+            .unwrap();
+        assert!(
+            previous
+                .text_content()
+                .contains(&theirs.posts[1].id.to_string())
+        );
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
@@ -1438,7 +1469,7 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
             let BoardDeliveryState::Sent {
                 turn_id,
                 notice_only: false,
-                turn_failed: false,
+                turn_state: swage_protocol::client::conversation::TurnState::Completed,
                 joined: true,
             } = delivery_to(&board, body, to)
             else {
@@ -1447,6 +1478,40 @@ async fn two_busy_workers_ask_and_answer_before_either_turn_ends() {
             turns.push(turn_id);
         }
         assert_ne!(turns[0], turns[1]);
+        // A person opening either worker's transcript can trace exactly
+        // what arrived between the work already done and the reply.
+        for (body, author) in [(QUESTION, "writer"), (ANSWER, "checker")] {
+            let other = if body == QUESTION { ANSWER } else { QUESTION };
+            let sending_session = board
+                .posts
+                .iter()
+                .find(|p| p.post.body == other)
+                .unwrap()
+                .source
+                .session_id
+                .unwrap();
+            let transcript = gateway
+                .request(&format!("/api/conversations/{sending_session}"), None)
+                .await;
+            let parts: Vec<_> = transcript["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|m| m["parts"].as_array().into_iter().flatten())
+                .collect();
+            let posts: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p["type"] == "board_post")
+                .collect();
+            assert_eq!(posts.len(), 1, "{parts:?}");
+            let (at, post) = posts[0];
+            assert_eq!(post["author"], author);
+            assert_eq!(post["text"], body);
+            assert_eq!(post["private"], true);
+            assert!(parts[..at].iter().any(|p| p["type"] == "tool_call"));
+            assert!(parts[at + 1..].iter().any(|p| p["type"] == "text"));
+        }
         // Each worker has had the one turn the script gave it.
         let author = |body| {
             let id = post_with(&board, body);
@@ -1545,6 +1610,92 @@ async fn a_post_read_by_hand_is_not_repeated_and_a_late_one_waits() {
                 }
             ));
         }
+        gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// An adapter may turn every message into something the record cannot
+/// recognise. An answered request is then evidence of handover only.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
+    journey(async {
+        use swage_provider::retry::RetryProvider;
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        register_agent(storage.as_ref(), "editor").await;
+        let (asked, arriving) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = Gateway::serving(
+            root.path(),
+            storage.clone(),
+            Arc::new(RetryProvider::new(HeldModel(asked), Default::default())),
+            Arc::default(),
+            Default::default(),
+        )
+        .await;
+        let mut desk = Desk {
+            arriving,
+            waiting: Vec::new(),
+        };
+        let run = side_by_side(&gateway, &storage).await;
+        let writer = desk.next("writer").await;
+        let checker = desk.next("checker").await;
+        desk.next("printer").await.answer(text_round("Ready."));
+        let board = gateway.board(run).await;
+        let post = gateway
+            .post(
+                run,
+                json!({
+                    "request_id":Uuid::new_v4(), "destination":{"kind":"direct"},
+                    "body":"Change the title.",
+                    "addressed":[{"kind":"mention","member_id":member(&board,"writer")}]
+                }),
+            )
+            .await
+            .post;
+        writer.answer(look_around("page"));
+        let writer = desk.next("writer").await;
+        assert_eq!(writer.text().matches(&post.post.body).count(), 1);
+        let mut reply = text_round("Draft ready.");
+        reply.insert(
+            0,
+            StreamChunk::ProviderRequestSent {
+                request: json!({"provider":"test adapter","model_id":"writer","stream":false,
+                "body":{"document":"encoded"},"board_handover":[post.id]}),
+                destination: None,
+            },
+        );
+        writer.answer(reply);
+        checker.answer(text_round("Checked."));
+        gateway.wait(run, "stage.next").await;
+        let board = gateway.board(run).await;
+        let receipt = delivery_to(&board, &post.post.body, "writer");
+        assert!(
+            matches!(&receipt, BoardDeliveryState::Unconfirmed{via,..} if via=="test adapter"),
+            "{receipt:?}"
+        );
+        // A separately requested turn contains the earlier exchange as
+        // history, never a fresh announcement with its task.
+        gateway
+            .request(
+                &format!("/api/workflow-runs/{run}/events"),
+                Some(json!({"kind":"stage.next","payload":null})),
+            )
+            .await;
+        let next = desk.next("writer").await;
+        assert_eq!(next.text().matches(&post.post.body).count(), 1);
+        assert!(
+            !next
+                .request
+                .messages
+                .last()
+                .unwrap()
+                .text_content()
+                .contains(&post.post.body)
+        );
+        next.answer(text_round("Page ready."));
+        gateway.wait(run, "stage.next").await;
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })

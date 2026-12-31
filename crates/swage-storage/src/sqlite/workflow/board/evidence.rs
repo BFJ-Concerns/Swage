@@ -48,7 +48,7 @@ pub(in crate::sqlite) fn record_deliveries(
          SELECT d.run_id,d.member_id,d.post_id,p.discussion_id,swage_mask(p.body),p.seq
          FROM recipient m JOIN workflow_board_deliveries d ON d.run_id=m.run_id AND d.member_id=m.id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
-         WHERE (d.state='waiting' OR d.notice_only=1)
+         WHERE (d.state='waiting' OR d.notice_only=1 OR d.unconfirmed_by IS NOT NULL)
            AND d.reason IN ('following', 'mention', 'direct', 'question')"
     ))?;
     let pending = query
@@ -87,31 +87,54 @@ pub(in crate::sqlite) fn record_deliveries(
         let mut whole = false;
         // Later requests carry the same delivery again, as history.
         let mut delivered = None;
+        let mut handed_to = None;
         for answer in &requests {
-            let carried = post.carried(answer.request);
+            let request = answer.request;
+            // No field of the adapter's local account proves what the
+            // endpoint saw. Only its outgoing document can do that.
+            let carried = post.carried(request.get("body").unwrap_or(request));
+            if request["board_handover"]
+                .as_array()
+                .is_some_and(|posts| posts.iter().any(|post| post == &id))
+                && let Some(provider) = request["provider"].as_str()
+            {
+                handed_to.get_or_insert((provider, answer));
+            }
             whole |= carried.whole;
             if let (None, Some(shown)) = (&delivered, carried.delivered) {
                 delivered = Some((shown, answer));
             }
         }
-        if !whole && delivered.is_none() {
+        // An answered, opaque translation establishes only that the
+        // adapter took the post. Keep its place in the transcript without
+        // advertising it as delivered or announcing it again. A later
+        // evidenced request (including a manual read) can still settle it.
+        let (via, request) = if let Some((_, answer)) = delivered {
+            (None, Some(answer))
+        } else if whole {
+            (None, None)
+        } else if let Some((provider, answer)) = handed_to {
+            (Some(provider), Some(answer))
+        } else {
             continue;
-        }
-        let joined = match &delivered {
-            Some((_, answer)) => arrival::place(conn, &run, &id, &member, turn, answer)?,
+        };
+        let joined = match request {
+            Some(answer) => arrival::place(conn, &run, &id, &member, turn, answer)?,
             None => None,
         };
-        let shown = delivered.map(|(shown, _)| shown);
+        let shown = delivered
+            .map(|(shown, _)| shown)
+            .or_else(|| joined.as_ref().map(|j| j.shown_body.as_str()));
         conn.execute(
-            "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,
-             carried_turn_id=CASE WHEN state='waiting' AND ?6 IS NOT NULL THEN ?4 ELSE carried_turn_id END,
-             carried_body=CASE WHEN state='waiting' THEN ?6 ELSE carried_body END,
-             carried_whole=CASE WHEN state='waiting' THEN ?7 ELSE carried_whole END,
-             joined_round=CASE WHEN state='waiting' THEN ?8 ELSE joined_round END,
-             joined_position=CASE WHEN state='waiting' THEN ?9 ELSE joined_position END,
-             joined_request=CASE WHEN state='waiting' THEN ?10 ELSE joined_request END
+            "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,unconfirmed_by=?11,
+             carried_turn_id=CASE WHEN carried_turn_id IS NULL AND ?6 IS NOT NULL THEN ?4 ELSE carried_turn_id END,
+             carried_body=CASE WHEN carried_turn_id IS NULL THEN ?6 ELSE carried_body END,
+             carried_whole=CASE WHEN carried_turn_id IS NULL THEN ?7 ELSE carried_whole END,
+             joined_round=CASE WHEN carried_turn_id IS NULL THEN ?8 ELSE joined_round END,
+             joined_position=CASE WHEN carried_turn_id IS NULL THEN ?9 ELSE joined_position END,
+             joined_request=CASE WHEN carried_turn_id IS NULL THEN ?10 ELSE joined_request END
             WHERE run_id=?1 AND member_id=?2 AND post_id=?3
-              AND (state='waiting' OR (notice_only=1 AND NOT ?5))",
+              AND (state='waiting' OR (?11 IS NULL AND ((notice_only=1 AND NOT ?5) OR unconfirmed_by IS NOT NULL)))",
             params![
                 run,
                 member,
@@ -123,6 +146,7 @@ pub(in crate::sqlite) fn record_deliveries(
                 joined.as_ref().map(|j| j.round),
                 joined.as_ref().map(|j| j.position),
                 joined.as_ref().map(|j| &j.request),
+                via,
             ],
         )?;
         arrival::forget(conn, &run, &id, &member)?;

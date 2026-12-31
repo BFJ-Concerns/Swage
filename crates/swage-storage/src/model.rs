@@ -4616,6 +4616,8 @@ pub struct BoardWorkerSettings {
     pub worker_id: Uuid,
     /// What the worker was opened with, as the opening recorded it.
     pub creation: serde_json::Value,
+    /// Who selected the pinned model determines which catalogue owns it.
+    pub model_choice: Option<String>,
     /// The session its next turn continues, once one of its turns has ended.
     pub session_id: Option<Uuid>,
 }

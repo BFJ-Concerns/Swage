@@ -164,7 +164,8 @@
 //!   person's inbox, which does not say they have read it), `sent` (whole, in
 //!   a request the worker's model answered), `sent_in_part` (the model was
 //!   shown its beginning or its size alone), `turn_failed` (the turn that
-//!   carried it failed or was stopped) or `missed`, with `missed_because`.
+//!   carried it failed, stopped, refused or ended incomplete), `unconfirmed`
+//!   (a handover without proof of receipt) or `missed`, with `missed_because`.
 //!   A post is given to a worker once: with the next request its model makes
 //!   in a turn already under way, or else at the opening of its next turn.
 //!   One that is `waiting` has `at_work` true where its worker has a turn
@@ -769,7 +770,9 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and no request to that wo
      carried it yet), `in_inbox` (in the person's inbox, which does not say they have read it), \
      `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
      beginning or only its size, with the id to read it by), `turn_failed` (the turn that \
-     carried it failed or was stopped) or `missed` (it will not arrive, and `missed_because` \
+     carried it failed, stopped, refused or ended incomplete, as `turn_state` says), \
+     `unconfirmed` (the program or adapter named in `via` took the post but cannot confirm \
+     the model received it, so it will not be sent again automatically) or `missed` (it will not arrive, and `missed_because` \
      says why)";
 
 /// What `at_work` says of a worker among `recipients` that a post still waits

@@ -168,7 +168,14 @@ fn whole_in(ran: &Ran, delivery: &BoardDeliveryState, during_the_turn: bool) -> 
 /// program that stops first has read nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_board_read_counts_once_the_programs_model_goes_on_from_it() {
-    for goes_on in [true, false] {
+    #[derive(Clone, Copy)]
+    enum After {
+        Text,
+        Tool,
+        Sibling,
+        Stop,
+    }
+    for after in [After::Text, After::Tool, After::Sibling, After::Stop] {
         let (team, mut session) = Team::with(Program::ClaudeCode).await;
         // Only the read can bring this post.
         session.inputs = None;
@@ -184,7 +191,11 @@ async fn a_board_read_counts_once_the_programs_model_goes_on_from_it() {
                 "Continue.",
                 [part(move |mut stage: Stage| async move {
                     stage.say(claude_opens("conv-board")).await;
-                    claude_says(&mut stage, "m0", "Looking.").await;
+                    if matches!(after, After::Sibling) {
+                        claude_begins(&mut stage, "m0", "Looking.").await;
+                    } else {
+                        claude_says(&mut stage, "m0", "Looking.").await;
+                    }
                     let config: Value =
                         serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
                     let server = &config["mcpServers"]["session"];
@@ -199,16 +210,33 @@ async fn a_board_read_counts_once_the_programs_model_goes_on_from_it() {
                     )
                     .await;
                     assert_eq!(called["isError"], false);
-                    if goes_on {
-                        claude_says(&mut stage, "m1", "Read the board post.").await;
-                        stage.say(claude_done()).await;
+                    match after {
+                        After::Text => {
+                            claude_says(&mut stage, "m1", "Read the board post.").await;
+                            stage.say(claude_done()).await;
+                        }
+                        After::Tool | After::Sibling => {
+                            // A second block of the first response cannot
+                            // have seen the result. A new response can.
+                            if matches!(after, After::Tool) {
+                                stage.say(claude_starts("m1")).await;
+                            }
+                            stage
+                                .say(json!({"type":"stream_event","event":{
+                                    "type":"content_block_start","index":1,
+                                    "content_block":{"type":"tool_use","id":"toolu_next",
+                                        "name":"mcp__session__note","input":{}}
+                                }}))
+                                .await;
+                        }
+                        After::Stop => {}
                     }
                 })],
             )
             .await;
-        assert_eq!(ran.result.is_ok(), goes_on);
+        assert_eq!(ran.result.is_ok(), matches!(after, After::Text));
         let delivery = team.delivery(&ran).await;
-        if goes_on {
+        if matches!(after, After::Text | After::Tool) {
             assert!(whole_in(&ran, &delivery, false), "{delivery:?}");
         } else {
             assert!(
@@ -261,10 +289,10 @@ async fn a_post_joins_the_request_claude_code_says_it_went_into() {
     assert!(whole_in(&ran, &delivery, true), "{delivery:?}");
 }
 
-/// Antigravity never says which request took a prompt. A post it was handed
-/// counts once its model has said something after it.
+/// Antigravity never says which request took a prompt. Even after its
+/// model speaks, the board can only report the handover.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_post_handed_to_antigravity_counts_once_its_model_says_more() {
+async fn a_post_handed_to_antigravity_is_unconfirmed_even_when_its_model_says_more() {
     for says_more in [true, false] {
         let (team, mut session) = Team::with(Program::Antigravity).await;
         session.stops_once_shown = (!says_more).then_some("Before");
@@ -293,7 +321,10 @@ async fn a_post_handed_to_antigravity_counts_once_its_model_says_more() {
         assert_eq!(ran.result.is_ok(), says_more);
         let delivery = team.delivery(&ran).await;
         if says_more {
-            assert!(whole_in(&ran, &delivery, true), "{delivery:?}");
+            assert!(
+                matches!(&delivery, BoardDeliveryState::Unconfirmed { via, .. } if via == "Antigravity"),
+                "{delivery:?}"
+            );
         } else {
             assert!(
                 matches!(delivery, BoardDeliveryState::Waiting),
@@ -309,4 +340,58 @@ async fn antigravity_text(stage: &mut Stage, text: &str) {
             "sessionUpdate":"agent_message_chunk","content":{"text":text}
         }}}))
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
+    for goes_on in [false, true] {
+        let (team, mut session) = Team::with(Program::Antigravity).await;
+        session.inputs = None;
+        let post = team.post("Use wide gutters.").await;
+        let read = json!({"run_id":team.run,"post":{"post_id":post.id,"body":post.post.body}});
+        let ran = session
+            .run(
+                vec![user("Continue.")],
+                "Continue.",
+                [part(move |mut stage| async move {
+                    let (_, opening) = antigravity_opens(&mut stage).await;
+                    let note = |id: &str, args: &Value| {
+                        json!({
+                            "toolCallId": id, "name":"call_mcp_tool","kind":"other",
+                            "rawInput":{"ServerName":"session","ToolName":"note","Arguments":args}
+                        })
+                    };
+                    assert!(leave_for(&mut stage, note("read", &read)).await);
+                    let server = &opening["mcpServers"][0];
+                    let called = over_the_link(
+                        server["url"].as_str().unwrap(),
+                        server["headers"][0]["value"].as_str().unwrap(),
+                        "tools/call",
+                        json!({"name":"note","arguments":read}),
+                    )
+                    .await;
+                    assert_eq!(called["isError"], false);
+                    if goes_on {
+                        assert!(
+                            leave_for(
+                                &mut stage,
+                                note("next", &json!({"text":"Check the margins"}))
+                            )
+                            .await
+                        );
+                    }
+                })],
+            )
+            .await;
+        assert!(ran.result.is_err());
+        let delivery = team.delivery(&ran).await;
+        if goes_on {
+            assert!(whole_in(&ran, &delivery, false), "{delivery:?}");
+        } else {
+            assert!(
+                matches!(delivery, BoardDeliveryState::Waiting),
+                "{delivery:?}"
+            );
+        }
+    }
 }

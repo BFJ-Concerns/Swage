@@ -262,18 +262,31 @@ fn delivery_from_row(
     let reason = parse_reason(&row.get::<_, String>(2)?)?;
     let task: Option<String> = row.get(3)?;
     let closed_by: Option<String> = row.get(10)?;
-    let turn_state: Option<String> = row.get(11)?;
+    let turn_state = || {
+        let state: String = row.get(11)?;
+        serde_json::from_value(serde_json::Value::String(state)).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                11,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+    };
     let delivery = match row.get::<_, String>(4)?.as_str() {
         "inbox" => BoardDeliveryState::Inbox {
             at: time(row.get(5)?)?,
         },
+        "sent" if row.get_ref(13)?.data_type() != rusqlite::types::Type::Null => {
+            BoardDeliveryState::Unconfirmed {
+                turn_id: uuid(row.get(6)?)?,
+                via: row.get(13)?,
+                turn_state: turn_state()?,
+            }
+        }
         "sent" => BoardDeliveryState::Sent {
             turn_id: uuid(row.get(6)?)?,
             notice_only: row.get(7)?,
-            turn_failed: matches!(
-                turn_state.as_deref(),
-                Some("failed" | "cancelled" | "interrupted")
-            ),
+            turn_state: turn_state()?,
             joined: row.get(12)?,
         },
         "missed" => BoardDeliveryState::Missed {
@@ -328,12 +341,11 @@ fn read_board(
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
-                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, d.turn_state,
+                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id, d.unconfirmed_by
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
-         LEFT JOIN turns t ON t.id=d.turn_id
          WHERE d.run_id=?1
          ORDER BY p.seq, m.address"
     );
@@ -503,11 +515,10 @@ fn receipt(
         .collect::<rusqlite::Result<_>>()?;
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
-                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, d.turn_state,
+                d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id, d.unconfirmed_by
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
-         LEFT JOIN turns t ON t.id=d.turn_id
          WHERE d.run_id=?1 AND d.post_id=?2
          ORDER BY m.address"
     );
@@ -1107,7 +1118,7 @@ pub(super) fn worker_settings(
     run_id: Uuid,
 ) -> rusqlite::Result<Vec<BoardWorkerSettings>> {
     conn.prepare_cached(&format!(
-        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),
+        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),json_extract(o.request_json,'$.model_choice'),
                 (SELECT json_extract(j.result_json,'$.session_id') FROM workflow_journal j
                  WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='completed'
                    AND json_extract(j.request_json,'$.worker')=m.worker_id
@@ -1126,7 +1137,8 @@ pub(super) fn worker_settings(
                     Box::new(error),
                 )
             })?,
-            session_id: row.get::<_, Option<String>>(2)?.map(uuid).transpose()?,
+            model_choice: row.get(2)?,
+            session_id: row.get::<_, Option<String>>(3)?.map(uuid).transpose()?,
         })
     })?
     .collect()

@@ -839,7 +839,6 @@ struct Round {
     /// Posts of a board handed to a program that will not say which request
     /// took them, until its model says something more.
     submitted: Vec<(InputOffer, Option<i32>)>,
-    results: requests::Results,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
     /// The last model anything has come of, which has served the turn.
@@ -993,7 +992,9 @@ impl Work<'_> {
         let mut attempt = Attempt::open(request, round, body);
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
+        let taken_up = TakenUp::default();
         let task = Task {
+            results: taken_up.results.clone(),
             turn,
             previous: &self.sent,
             round,
@@ -1013,10 +1014,8 @@ impl Work<'_> {
             heard,
         };
         let closing = CancellationToken::new();
-        let taken_up = TakenUp::default();
         let mut now = Round {
             number: round,
-            results: taken_up.results.clone(),
             ..Round::default()
         };
         let serving = requests::serve(
@@ -1134,10 +1133,11 @@ impl Work<'_> {
                 details: None,
             });
         }
-        if outcome.is_ok()
-            && let Err(error) = now.answered_so_far(self.state, request).await
-        {
-            outcome = Err(Ended::Turn(error));
+        if outcome.is_ok() {
+            taken_up.results.read();
+            if let Err(error) = now.answered_so_far(self.state, request).await {
+                outcome = Err(Ended::Turn(error));
+            }
         }
         let tool_results = taken_up.results.take();
         if !tool_results.is_empty()
@@ -1369,7 +1369,6 @@ impl Round {
         request: &ProgramTurn,
     ) -> Result<(), AgentError> {
         self.replied = true;
-        self.results.read();
         self.settle_submitted(state, request, |_| true).await
     }
 

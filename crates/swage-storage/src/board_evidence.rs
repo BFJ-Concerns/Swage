@@ -12,7 +12,7 @@
 //!   for one answer comes in parts, which count once all of them are there.
 
 use serde_json::Value;
-use swage_core::board_post::{heading, scan_delivery};
+use swage_core::board_post::{heading, scan_delivery, structured};
 
 pub struct Post<'a> {
     pub run: &'a str,
@@ -212,19 +212,6 @@ fn is_tool_result(value: &Value) -> bool {
             value["type"].as_str(),
             Some("tool_result" | "function_call_output" | "custom_tool_call_output")
         )
-}
-
-/// A tool's result, which Swage may have headed with bracketed lines saying
-/// how the person allowed the call.
-fn structured(text: &str) -> Option<Value> {
-    let mut text = text.trim_start();
-    while text.starts_with('[') {
-        text = text.split_once("]\n")?.1.trim_start();
-    }
-    if !text.starts_with('{') {
-        return None;
-    }
-    serde_json::from_str(text).ok()
 }
 
 #[cfg(test)]

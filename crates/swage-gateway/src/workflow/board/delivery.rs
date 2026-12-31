@@ -154,6 +154,7 @@ impl<'a> Mailbox<'a> {
             },
             posted_at: post.posted_at,
             reason: self.mine[&post.id].reason,
+            answer_post_id: self.mine[&post.id].answer_post_id,
             reply_to: post.post.reply_to,
             answers: post.post.answers,
             body,
@@ -197,6 +198,34 @@ impl<'a> Mailbox<'a> {
                 (post, self.joining(post, body, Some(tools)), shown)
             })
             .collect()
+    }
+
+    /// A transcript shows the excerpt the worker got, without the directions
+    /// surrounding it or any of the rest of a private exchange.
+    pub(super) fn transcript(
+        &self,
+        post: &BoardPost,
+        carried: &swage_storage::BoardCarried,
+    ) -> swage_protocol::client::conversation::MessagePart {
+        let author = self.members[&post.author_id];
+        let mut name = author.address.clone();
+        if matches!(author.role, BoardRole::Operator)
+            && let Some(agent) = &post.source.agent_display_name
+        {
+            name.push_str(&format!(" via {agent}"));
+        }
+        swage_protocol::client::conversation::MessagePart::BoardPost {
+            run_id: self.board.directory.run_id,
+            post_id: post.id,
+            author: name,
+            text: carried.shown_body.clone(),
+            private: Self::discussion_of(post).is_none(),
+            partial: !carried.whole,
+            unconfirmed: matches!(
+                self.mine[&post.id].delivery,
+                BoardDeliveryState::Unconfirmed { .. }
+            ),
+        }
     }
 
     /// A post that joined an earlier turn, as that turn was sent it.

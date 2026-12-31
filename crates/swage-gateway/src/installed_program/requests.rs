@@ -194,9 +194,19 @@ impl Results {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// The model has said something, or finished, with these behind it.
+    pub(super) fn handed_over(&self) -> usize {
+        self.all().len()
+    }
+
+    /// The model has said something, called a tool or finished.
     pub(super) fn read(&self) {
-        for result in self.all().iter_mut() {
+        self.read_through(usize::MAX);
+    }
+
+    /// A streamed response can still be making calls as results come in.
+    /// Only results handed over before that response could be in its input.
+    pub(super) fn read_through(&self, count: usize) {
+        for result in self.all().iter_mut().take(count) {
             result["read"] = true.into();
         }
     }

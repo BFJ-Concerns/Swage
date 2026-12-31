@@ -12,13 +12,13 @@ import type { ServerEvent, ToolCallView } from "./types";
 
 import type { MessagePart as WirePart } from "./protocol/MessagePart";
 
-type Passage = Extract<WirePart, { text: string }>;
+type Passage = Extract<WirePart, { type: "text" | "reasoning" }>;
 export type MessagePart = Exclude<WirePart, { type: "tool_call" }> | { type: "tool_call"; call: ToolCallView };
 
 /** Skills, calls and reasoning share a fold, with an entry for each in arrival order. */
-export type RunEntry = Exclude<MessagePart, { type: "text" }>;
+export type RunEntry = Exclude<MessagePart, { type: "text" | "board_post" }>;
 export type DrawnPart =
-  | Extract<Passage, { type: "text" }>
+  | Extract<WirePart, { type: "text" | "board_post" }>
   | { type: "tool_calls"; entries: RunEntry[] };
 
 type ToolStart = Extract<ServerEvent, { type: "tool_start" }>;
@@ -182,8 +182,8 @@ export function drawingOf(parts: readonly MessagePart[]): DrawnPart[] {
     run = [];
   };
   for (const part of parts) {
-    if ("text" in part && !/\S/.test(part.text)) continue;
-    if (part.type === "text") {
+    if (part.type !== "board_post" && "text" in part && !/\S/.test(part.text)) continue;
+    if (part.type === "text" || part.type === "board_post") {
       endRun();
       drawn.push(part);
     } else {

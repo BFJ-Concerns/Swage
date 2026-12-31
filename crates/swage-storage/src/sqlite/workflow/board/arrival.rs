@@ -69,6 +69,7 @@ pub(super) struct Joined {
     pub round: i64,
     pub position: i64,
     pub request: String,
+    pub shown_body: String,
 }
 
 /// Where a delivery joined the turn, unless it came with the turn's task.
@@ -85,13 +86,14 @@ pub(super) fn place(
     };
     let request = serde_json::to_string(&request).map_err(json_error)?;
     conn.query_row(
-        "SELECT round,position FROM workflow_board_offers
+        "SELECT round,position,swage_mask(shown_body) FROM workflow_board_offers
          WHERE run_id=?1 AND post_id=?2 AND member_id=?3 AND turn_id=?4 AND round=?5",
         params![run, post, member, turn, answer.round() as i64],
         |row| {
             Ok(Joined {
                 round: row.get(0)?,
                 position: row.get(1)?,
+                shown_body: row.get(2)?,
                 request,
             })
         },
@@ -132,12 +134,16 @@ pub(in crate::sqlite) fn confirm(
         post_id.to_string(),
         member_id.to_string(),
     );
+    let unconfirmed = match &receipt.request {
+        ReceivedBy::SentToProgram { program, .. } => Some(program.as_str()),
+        _ => None,
+    };
     let request = serde_json::to_string(&receipt.request).map_err(json_error)?;
     let settled = tx.execute(
         "UPDATE workflow_board_deliveries AS d SET state='sent',turn_id=o.turn_id,
             notice_only=NOT (o.shown_body=swage_mask(p.body)),carried_turn_id=o.turn_id,
             carried_body=o.shown_body,carried_whole=(o.shown_body=swage_mask(p.body)),
-            joined_round=o.round,joined_position=o.position,joined_request=?7
+            joined_round=o.round,joined_position=o.position,joined_request=?7,unconfirmed_by=?8
          FROM workflow_board_offers o JOIN workflow_board_posts p
            ON p.run_id=o.run_id AND p.id=o.post_id
          WHERE o.run_id=?1 AND o.post_id=?2 AND o.member_id=?3 AND o.turn_id=?4
@@ -151,7 +157,8 @@ pub(in crate::sqlite) fn confirm(
             receipt.offer.turn_id.to_string(),
             receipt.offer.round as i64,
             receipt.offer.position as i64,
-            request
+            request,
+            unconfirmed
         ],
     )?;
     if settled > 0 {

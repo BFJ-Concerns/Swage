@@ -52,6 +52,61 @@ pub fn scan_delivery(text: &str) -> (String, Vec<(&str, &str)>) {
     (frame, bodies)
 }
 
+/// The headings in a delivery, including notices with no body. A quotation
+/// inside another post is never a separate handover.
+pub fn delivery_ids(text: &str) -> Vec<Uuid> {
+    if !text.contains("post_id: ") {
+        return Vec::new();
+    }
+    let (frame, _) = scan_delivery(text);
+    frame
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.strip_prefix("post_id: ")?.split_once(", seq ")?;
+            rest.split(',').next()?.parse::<u64>().ok()?;
+            Uuid::try_parse(id).ok()
+        })
+        .collect()
+}
+
+/// A tool's result, which Swage may have headed with bracketed lines saying
+/// how the person allowed the call.
+pub fn structured(text: &str) -> Option<serde_json::Value> {
+    let mut text = text.trim_start();
+    while text.starts_with('[') {
+        text = text.split_once("]\n")?.1.trim_start();
+    }
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// Post ids returned with their bodies in a board read. A list of questions
+/// only has excerpts, and a post's own text may quote any number of ids.
+pub fn read_ids(text: &str) -> Vec<Uuid> {
+    if !text.contains("post_id") {
+        return Vec::new();
+    }
+    let Some(result) = structured(text) else {
+        return Vec::new();
+    };
+    if result["run_id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())
+        .is_none()
+    {
+        return Vec::new();
+    }
+    result
+        .get("post")
+        .into_iter()
+        .chain(result["posts"].as_array().into_iter().flatten())
+        .filter(|post| post["body"].is_string())
+        .filter_map(|post| Uuid::try_parse(post["post_id"].as_str()?).ok())
+        .collect()
+}
+
 /// Only replay a beginning that was actually between the post's own top-level marks.
 pub fn shown_body(id: impl Display, text: &str) -> Option<&str> {
     let wanted = id.to_string();

@@ -383,12 +383,21 @@ use the same addresses without sharing a single discussion.
 
 A post reaches a worker at work with the next request its model makes in the
 same turn, so a correction or an answer can still change what it is doing.
-Neither the sender nor the worker has to stop for it. The post counts as sent
-once the model has answered a request that carried it, and one the worker has
-already read for itself is not sent again. A worker run by an installed program gets
-posts during its turn where that program can take messages while it works.
-If the turn ends first, the post goes on waiting, as it does for a worker with
-no turn under way.
+Neither the sender nor the worker has to stop for it. The worker's transcript
+shows who sent the post and where it arrived among the worker's calls. A post
+the worker has already read for itself is not announced again.
+
+The board shows whether the model received the full post or just a notice
+or excerpt. A reply to the request carrying it confirms delivery, as can
+a receipt from an installed program. The board keeps the outcome of that
+turn even after its conversation is gone. A refusal, failure or cut-off reply
+may mean you need to ask someone else.
+
+Some installed programs only take posts when a turn starts. If there is
+no further request that can take a post, it waits for a later turn. If a
+program or plugin took a post but cannot show that the model received it,
+the board says delivery is unconfirmed. Swage does not automatically send
+it again. Check for an answer before following up.
 
 `addressed_turns` says what happens then to a post sent to a worker by name.
 With `next_turn`, the default, it waits for whatever turn the script gives that
@@ -413,7 +422,7 @@ in the run's journal, so keep private messages out of it. A worker needs
 `workflow_board_post`, and a model that can call tools, to answer. A question
 to one without them is still sent and stays open. The page and the tools tell
 whoever asks that no answer can come, going by the worker's settings at that
-moment.
+moment, including the model catalogue its conversation inherited.
 
 One event covers all that waits for a worker. If a turn the script had
 already planned carries those posts first, the event is withdrawn. If a turn ends without

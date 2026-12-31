@@ -252,14 +252,14 @@ async fn rebuild_thread_history(
     turns.sort_by_key(|turn| written.get(&turn.id).copied().unwrap_or(usize::MAX));
     // Posts that reached a workflow worker while it worked.
     let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
-    for (receipt, message) in crate::workflow::joined_posts(storage, &ids).await? {
-        let turn_id = receipt.offer.turn_id;
-        let (place, _) = steering::place_of(receipt);
+    for post in crate::workflow::joined_posts(storage, &ids).await? {
+        let turn_id = post.receipt.offer.turn_id;
+        let (place, _) = steering::place_of(post.receipt);
         replay
             .steers
             .entry(turn_id)
             .or_default()
-            .push((place, message));
+            .push((place, post.message));
     }
     for inputs in replay.steers.values_mut() {
         inputs.sort_by_key(|(place, _)| *place);

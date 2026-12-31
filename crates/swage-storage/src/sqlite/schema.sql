@@ -1964,6 +1964,8 @@ CREATE TABLE workflow_board_deliveries (
     inbox_at TEXT,
     turn_id TEXT,
     notice_only INTEGER CHECK (notice_only IN (0, 1)),
+    turn_state TEXT,
+    unconfirmed_by TEXT,
     -- What Swage itself put before the worker. A later tool read may upgrade
     -- the receipt without changing what belongs in that earlier turn.
     carried_turn_id TEXT,
@@ -2001,6 +2003,23 @@ CREATE INDEX idx_workflow_board_waiting ON workflow_board_deliveries(run_id, mem
     WHERE state = 'waiting';
 CREATE INDEX idx_workflow_board_joined ON workflow_board_deliveries(carried_turn_id)
     WHERE joined_round IS NOT NULL;
+
+-- The receipt and the turn can settle in either order. Keep the ending
+-- even if the run later removes its temporary worker conversations.
+CREATE INDEX idx_board_delivery_turn ON workflow_board_deliveries(turn_id)
+    WHERE turn_id IS NOT NULL;
+CREATE TRIGGER trg_board_delivery_turn
+    AFTER UPDATE OF turn_id ON workflow_board_deliveries
+    WHEN NEW.turn_id IS NOT NULL
+    BEGIN
+        UPDATE workflow_board_deliveries SET turn_state=(SELECT state FROM turns WHERE id=NEW.turn_id)
+        WHERE run_id=NEW.run_id AND post_id=NEW.post_id AND member_id=NEW.member_id;
+    END;
+CREATE TRIGGER trg_board_turn_ending
+    AFTER UPDATE OF state ON turns WHEN OLD.state <> NEW.state
+    BEGIN
+        UPDATE workflow_board_deliveries SET turn_state=NEW.state WHERE turn_id=NEW.id;
+    END;
 
 -- A waiting post put into a request of a turn under way, before the request
 -- leaves. It proves nothing: a later round may offer the same post again,

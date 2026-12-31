@@ -176,6 +176,9 @@ pub(super) struct Task<'a> {
     /// The shape the reply is to have, which the instructions say too.
     pub(super) output_schema: Option<&'a Value>,
     pub(super) asks: mpsc::UnboundedSender<Asked>,
+    /// Mark earlier results as read at the model's reply or tool request.
+    /// By the time the turn processes events, later results may be in.
+    pub(super) results: super::requests::Results,
     pub(super) heard: mpsc::UnboundedSender<Heard>,
 }
 

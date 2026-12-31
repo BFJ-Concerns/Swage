@@ -22,4 +22,4 @@ import type { ToolCallView } from "./ToolCallView";
  *
  * A new kind of thing a message shows in its place is a new variant.
  */
-export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "skills_loaded", names: Array<string>, } | { "type": "tool_call", call: ToolCallView, };
+export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "board_post", run_id: string, post_id: string, author: string, text: string, private: boolean, partial: boolean, unconfirmed: boolean, } | { "type": "skills_loaded", names: Array<string>, } | { "type": "tool_call", call: ToolCallView, };

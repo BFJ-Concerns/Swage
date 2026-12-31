@@ -53,7 +53,7 @@ const team: WorkflowBoard = {
     },
   ],
   deliveries: [
-    { run_id: "run", post_id: "proof", member_id: "press", reason: "question", delivery: { kind: "sent", turn_id: "t1", notice_only: false }, answer_post_id: "yes" },
+    { run_id: "run", post_id: "proof", member_id: "press", reason: "question", delivery: { kind: "sent", turn_state: "completed", turn_id: "t1", notice_only: false }, answer_post_id: "yes" },
     { run_id: "run", post_id: "proof", member_id: "copy", reason: "question", delivery: { kind: "waiting" } },
     { run_id: "run", post_id: "yes", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:01:00Z" } },
     { run_id: "run", post_id: "aside", member_id: "me", reason: "question", delivery: { kind: "inbox", at: "2026-12-30T00:02:00Z" } },
@@ -402,12 +402,23 @@ it("tells a worker at work from one that waits for another turn, and says which 
   const seen = [atWork];
   for (const next of [
     working(false, { kind: "waiting" }),
-    working(true, { kind: "sent", turn_id: "t2", notice_only: false, joined: true }),
-    working(true, { kind: "sent", turn_id: "t2", notice_only: false }),
+    working(true, { kind: "sent", turn_state: "completed", turn_id: "t2", notice_only: false, joined: true }),
+    working(true, { kind: "sent", turn_state: "completed", turn_id: "t2", notice_only: false }),
   ]) {
     served = next;
     signal();
     await vi.waitFor(() => expect(seen).not.toContain(status()));
     seen.push(status());
   }
+});
+
+
+it.each([
+  [{kind: "sent", turn_id: "t", turn_state: "refused", notice_only: false}, "refused"],
+  [{kind: "sent", turn_id: "t", turn_state: "incomplete", notice_only: true}, "cut short"],
+  [{kind: "unconfirmed", turn_id: "t", turn_state: "completed", via: "adapter"}, "wasn’t confirmed"],
+] as const)("shows how far the recipient got for %j", async (delivery, ending) => {
+  await visit("asked", { ...team, deliveries: team.deliveries.map(record =>
+    record.member_id === "copy" ? { ...record, delivery } : record) });
+  expect(all("p").find(item => item.textContent?.includes("writer"))?.textContent).toContain(ending);
 });

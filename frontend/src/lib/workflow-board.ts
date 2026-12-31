@@ -166,17 +166,30 @@ export function reasonLabel(post: BoardPost, { reason }: BoardDelivery) {
 }
 
 export function didNotArrive({ delivery }: BoardDelivery) {
-  return delivery.kind === "missed" || (delivery.kind === "sent" && !!delivery.turn_failed);
+  return delivery.kind === "missed" || delivery.kind === "unconfirmed"
+    || (delivery.kind === "sent" && !!ending(delivery.turn_state));
+}
+
+function ending(state: string) {
+  switch (state) {
+    case "refused": return "The model refused the request";
+    case "incomplete": return "The reply was cut short";
+    case "cancelled": return "The turn was stopped";
+    case "interrupted": return "The turn was interrupted";
+    case "failed": return "The turn failed";
+    default: return "";
+  }
 }
 
 function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
   switch (delivery.kind) {
     case "waiting": return atWork ? "Waiting for their next step" : "Waiting for the next turn";
     case "inbox": return "In your inbox";
+    case "unconfirmed": return [`Passed to ${delivery.via}. Delivery to the model wasn’t confirmed`, ending(delivery.turn_state)].filter(Boolean).join(" · ");
     case "sent": {
       const what = delivery.notice_only ? "Notice sent" : "Full post sent";
-      if (delivery.turn_failed) return "Sent in a turn that didn’t finish";
-      return delivery.joined ? `${what} while they worked` : `${what} in a turn`;
+      const sent = delivery.joined ? `${what} while they worked` : `${what} in a turn`;
+      return [sent, ending(delivery.turn_state)].filter(Boolean).join(" · ");
     }
     case "missed": return `Not delivered — ${delivery.reason}`;
   }
@@ -184,6 +197,6 @@ function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
 
 function deliveryStatus(record: BoardDelivery, cannotPost: boolean, atWork: boolean) {
   if (record.reason !== "question") return arrivalStatus(record, atWork);
-  if (record.answer_post_id) return "Answered";
+  if (record.answer_post_id) return `Answered · ${arrivalStatus(record, atWork)}`;
   return `${arrivalStatus(record, atWork)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
 }

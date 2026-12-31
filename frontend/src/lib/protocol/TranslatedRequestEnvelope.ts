@@ -4,4 +4,9 @@
  * The request envelope Swage records for a translated endpoint. Only the
  * body is supplied by the translator, and it stays in the endpoint's format.
  */
-export type TranslatedRequestEnvelope = { provider: string, model_id: string, stream: boolean, body: unknown, };
+export type TranslatedRequestEnvelope = {
+/**
+ * Posts in the input handed to the translator. Only the outgoing
+ * body can prove delivery to the model.
+ */
+board_handover?: Array<string>, provider: string, model_id: string, stream: boolean, body: unknown, };

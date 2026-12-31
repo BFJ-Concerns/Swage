@@ -161,15 +161,20 @@ pub enum BoardDeliveryState {
     Sent {
         turn_id: Uuid,
         notice_only: bool,
-        /// True when the turn that carried this post failed or was interrupted.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[ts(optional, as = "Option<_>")]
-        turn_failed: bool,
+        /// Kept with the receipt even after the worker conversation goes.
+        turn_state: crate::client::conversation::TurnState,
         /// True when the post joined that turn once it was under way, and
         /// did not come with the turn's task.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(optional, as = "Option<_>")]
         joined: bool,
+    },
+    /// The program or adapter took the post but cannot show that the model
+    /// received it. A manual read can still establish delivery.
+    Unconfirmed {
+        turn_id: Uuid,
+        via: String,
+        turn_state: crate::client::conversation::TurnState,
     },
     Missed {
         reason: String,

@@ -537,6 +537,16 @@ pub enum MessagePart {
     Text { text: String },
     /// Readable reasoning supplied by the provider. Never part of `content`.
     Reasoning { text: String },
+    /// A board post that reached a workflow worker during this turn.
+    BoardPost {
+        run_id: Uuid,
+        post_id: Uuid,
+        author: String,
+        text: String,
+        private: bool,
+        partial: bool,
+        unconfirmed: bool,
+    },
     /// The skills loaded into the turn's opening context.
     SkillsLoaded { names: Vec<String> },
     /// A tool call the message carries.
@@ -707,6 +717,7 @@ impl MessageView {
             MessagePart::ToolCall { call } => Some(call.as_ref()),
             MessagePart::Text { .. }
             | MessagePart::Reasoning { .. }
+            | MessagePart::BoardPost { .. }
             | MessagePart::SkillsLoaded { .. } => None,
         })
     }

@@ -882,19 +882,46 @@
             "notice_only": {
               "type": "boolean"
             },
-            "turn_failed": {
-              "description": "True when the turn that carried this post failed or was interrupted.",
-              "type": "boolean"
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn_state": {
+              "$ref": "#/$defs/TurnState",
+              "description": "Kept with the receipt even after the worker conversation goes."
+            }
+          },
+          "required": [
+            "kind",
+            "turn_id",
+            "notice_only",
+            "turn_state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The program or adapter took the post but cannot show that the model\nreceived it. A manual read can still establish delivery.",
+          "properties": {
+            "kind": {
+              "const": "unconfirmed",
+              "type": "string"
             },
             "turn_id": {
               "format": "uuid",
+              "type": "string"
+            },
+            "turn_state": {
+              "$ref": "#/$defs/TurnState"
+            },
+            "via": {
               "type": "string"
             }
           },
           "required": [
             "kind",
             "turn_id",
-            "notice_only"
+            "via",
+            "turn_state"
           ],
           "type": "object"
         },
@@ -7848,6 +7875,49 @@
           "required": [
             "type",
             "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A board post that reached a workflow worker during this turn.",
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "post_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "board_post",
+              "type": "string"
+            },
+            "unconfirmed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "post_id",
+            "author",
+            "text",
+            "private",
+            "partial",
+            "unconfirmed"
           ],
           "type": "object"
         },
@@ -18829,6 +18899,14 @@
     "TranslatedRequestEnvelope": {
       "description": "The request envelope Swage records for a translated endpoint. Only the\nbody is supplied by the translator, and it stays in the endpoint's format.",
       "properties": {
+        "board_handover": {
+          "description": "Posts in the input handed to the translator. Only the outgoing\nbody can prove delivery to the model.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "body": true,
         "model_id": {
           "type": "string"
