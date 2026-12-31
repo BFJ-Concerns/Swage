@@ -1,6 +1,7 @@
 import type { BoardDelivery } from "./protocol/BoardDelivery";
 import type { BoardMember } from "./protocol/BoardMember";
 import type { BoardPost } from "./protocol/BoardPost";
+import type { TurnState } from "./protocol/TurnState";
 import type { WorkflowBoard } from "./protocol/WorkflowBoard";
 
 export interface Discussion {
@@ -165,31 +166,34 @@ export function reasonLabel(post: BoardPost, { reason }: BoardDelivery) {
   return reason === "mention" && !post.post.answers ? " · Mentioned" : "";
 }
 
+const turnProgress: Record<TurnState, { text: string; warning?: boolean }> = {
+  pending: { text: "Waiting to start" },
+  processing: { text: "Still working" },
+  awaiting_approval: { text: "Waiting for approval" },
+  delegating: { text: "Waiting for a helper" },
+  completed: { text: "Turn finished" },
+  refused: { text: "The model refused the request", warning: true },
+  incomplete: { text: "The reply was cut short", warning: true },
+  cancelled: { text: "The turn was stopped", warning: true },
+  interrupted: { text: "The turn was interrupted", warning: true },
+  failed: { text: "The turn failed", warning: true },
+};
+
 export function didNotArrive({ delivery }: BoardDelivery) {
   return delivery.kind === "missed" || delivery.kind === "unconfirmed"
-    || (delivery.kind === "sent" && !!ending(delivery.turn_state));
-}
-
-function ending(state: string) {
-  switch (state) {
-    case "refused": return "The model refused the request";
-    case "incomplete": return "The reply was cut short";
-    case "cancelled": return "The turn was stopped";
-    case "interrupted": return "The turn was interrupted";
-    case "failed": return "The turn failed";
-    default: return "";
-  }
+    || (delivery.kind === "sent" && turnProgress[delivery.turn_state].warning === true);
 }
 
 function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
   switch (delivery.kind) {
     case "waiting": return atWork ? "Waiting for their next step" : "Waiting for the next turn";
     case "inbox": return "In your inbox";
-    case "unconfirmed": return [`Passed to ${delivery.via}. Delivery to the model wasn’t confirmed`, ending(delivery.turn_state)].filter(Boolean).join(" · ");
+    case "unconfirmed":
+      return `Passed to ${delivery.via}. Delivery to the model wasn’t confirmed · ${turnProgress[delivery.turn_state].text}`;
     case "sent": {
       const what = delivery.notice_only ? "Notice sent" : "Full post sent";
       const sent = delivery.joined ? `${what} while they worked` : `${what} in a turn`;
-      return [sent, ending(delivery.turn_state)].filter(Boolean).join(" · ");
+      return `${sent} · ${turnProgress[delivery.turn_state].text}`;
     }
     case "missed": return `Not delivered — ${delivery.reason}`;
   }
