@@ -6934,6 +6934,77 @@ mod conversation_compaction {
         }]
     }
 
+    struct TellsAgain {
+        told: Vec<String>,
+        now: String,
+    }
+
+    impl swage_agent::compaction::StandingChanges for TellsAgain {
+        fn restate(&self, messages: &mut [ChatMessage], on: usize) {
+            swage_context::opening::restated(messages, on, &self.told, Some(&self.now));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_changes_are_told_again_once_however_often_the_turn_is_cut() {
+        use swage_context::opening::{OpeningChange, change_note, noted};
+        let change = |name: &str| OpeningChange {
+            element: "guidance".into(),
+            key: name.into(),
+            label: name.into(),
+            text: Some(format!("{name}, as it now stands")),
+            earlier: None,
+        };
+        let (first, second) = (change("House rules"), change("Paint list"));
+        let told = [&first, &second]
+            .map(|change| change_note(std::slice::from_ref(change)).unwrap())
+            .to_vec();
+        let now = change_note(&[first, second]).unwrap();
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(12)));
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(Notes::default()))
+            .standing_changes(Arc::new(TellsAgain {
+                told: told.clone(),
+                now,
+            }))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count", None);
+        request.assembled_context = vec![
+            noted(ChatMessage::new(Role::User, "Hello"), &told[0]),
+            noted(ChatMessage::new(Role::User, "Count"), &told[1]),
+        ];
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .conversation_stretches(thread.id)
+                .await
+                .unwrap()
+                .len()
+                > 2
+        );
+        let sent = provider.requests();
+        let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+        for text in [
+            "House rules, as it now stands",
+            "Paint list, as it now stands",
+        ] {
+            assert_eq!(last.matches(text).count(), 1, "{last}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_empty_reply_after_a_length_refusal_is_no_unreported_tool_work() {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;

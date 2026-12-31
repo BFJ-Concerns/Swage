@@ -382,13 +382,14 @@ pub fn noted(message: ChatMessage, note: &str) -> ChatMessage {
 }
 
 /// Tell `note` on `messages[on]`, in place of the notes in `told` wherever
-/// `messages` carry them. A person's own words that read as a note does are
+/// `messages` carry them, and of `note` itself, so that a conversation cut
+/// again is told once. A person's own words that read as a note does are
 /// theirs, and stay.
 pub fn restated(messages: &mut [ChatMessage], on: usize, told: &[String], note: Option<&str>) {
     for (index, message) in messages.iter_mut().enumerate() {
         let told = |part: &ContentPart| {
             matches!(part, ContentPart::Text { text }
-                if told.iter().any(|note| note.trim() == text.trim()))
+                if told.iter().map(String::as_str).chain(note).any(|note| note.trim() == text.trim()))
         };
         if message.role() == Role::User && message.content().iter().any(told) {
             *message = message.clone().without_parts(told);
