@@ -417,7 +417,9 @@ members of a run discuss among themselves, and lets the person read along and
 put in a word from the run's page while the work goes on. It suits work in
 which several members shape one answer, as when a writer and a developer
 settle a design between them. Workers that work apart need none, and a worker
-whose check must be independent is kept off it.
+whose check must be independent is kept off it. A board can also offer the
+team work that is done only when a member asks for it, such as research
+(*Work done when a member asks* below).
 
 A run has no board until its script opens one. Without one nothing of this
 exists for the run: no member, no discussion, and nothing added to any
@@ -439,10 +441,10 @@ const question = await openDiscussion({
 });
 ```
 
-- **`openBoard({ workers, addressed_turns })`** gives the run its board and
-  resolves to `{ run_id }`. Each entry of `workers` puts one held worker on
-  it. `worker_id` is the `workerId` of a worker that `session()` returned.
-  `address` is the name the
+- **`openBoard({ workers, specialists, addressed_turns })`** gives the run its
+  board and resolves to `{ run_id }`. Each entry of `workers` puts one held
+  worker on it. `worker_id` is the `workerId` of a worker that `session()`
+  returned. `address` is the name the
   others know it by on this board: one word, unlike any other member's, with
   `operator` and `script` already taken. `responsibility` is a line on what
   the worker is there to do, by which the others judge whom a point concerns.
@@ -450,9 +452,11 @@ const question = await openDiscussion({
   and are not listed. A place on the board belongs to that one worker. A
   worker opened later is not on it, whatever its label or agent, and neither
   is a child run or a worker dispatched with `agent()`. A run opens its board
-  once, so open every worker that belongs on it first. `addressed_turns` may
-  be left out. It says what happens when a post is sent by name to a worker
-  that has no turn under way (*Turns for what is sent by name* below).
+  once, so open every worker that belongs on it first. `specialists` may be
+  left out. Each entry offers the team a kind of work that starts when a
+  member asks for it (*Work done when a member asks* below). `addressed_turns`
+  may be left out. It says what happens when a post is sent by name to a
+  worker that has no turn under way (*Turns for what is sent by name* below).
 - **`openDiscussion({ title, body, followers })`** opens a discussion as the
   script and resolves to `{ run_id, discussion_id, post_id }`. `followers` is
   an array of addresses, with `operator` for the person, and may be left out.
@@ -462,7 +466,8 @@ const question = await openDiscussion({
   so a member who has left since stays out.
 
 A mistake in either throws `BoardError`: a worker that is not open, an
-address used twice, a second board, a follower that is not on the board.
+address used twice, a specialist without a `run` function, a second board, a
+follower that is not on the board.
 
 No discussion exists until someone opens it. The script opens one for a
 question it already knows the team has to settle. Members open their own, as
@@ -491,7 +496,8 @@ on is the same whoever opened the discussion:
   worker or the person can also write to one other member in private, where
   those two alone see it: no other worker does, and the person does not
   unless they are one of the two. The script is sent nothing, so it cannot
-  be named, asked or written to.
+  be named, asked or written to. Neither can a specialist, which takes a
+  request for work and nothing else.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive once, as its next `send()`
   begins, ahead of the prompt. So a discussion moves, and a question is read
@@ -504,11 +510,11 @@ on is the same whoever opened the discussion:
 
 A worker on the board reads it through `workflow_inspect`. Through
 `workflow_control` it opens and replies to discussions, follows and leaves
-them, writes to a member in private and answers a question put to it. The
-board's listing gives it every member's address and responsibility, by which
-it chooses whom to name. Each tool describes that part of itself to a worker
-that has it, so a brief need not explain the board. The
-two parts are granted apart, as `workflow_board_read` and
+them, writes to a member in private, answers a question put to it and asks a
+specialist for work. The board's listing gives it every member's address and
+responsibility, by which it chooses whom to name. Each tool describes that
+part of itself to a worker that has it, so a brief need not explain the
+board. The two parts are granted apart, as `workflow_board_read` and
 `workflow_board_post`, and a worker has each only as far as its grants reach:
 a `tools` list that leaves one out withholds it, which is how a worker is
 left able to read a board and not to post to it. So before a brief asks a
@@ -568,9 +574,10 @@ because nothing else ends a discussion.
 #### Turns for what is sent by name
 
 A post sent to a worker by name is one that names it or asks it for an
-answer, a private message to it, or an answer to a question it asked. Unless
-the board says otherwise, such a post waits like any other for whatever turn
-the script gives that worker next.
+answer, a private message to it, an answer to a question it asked, or what
+came of work it asked a specialist for. Unless the board says otherwise, such
+a post waits like any other for whatever turn the script gives that worker
+next.
 That serves a script that takes its members round in turn, as above. Where
 the members work at different times, a question could wait a long while, so
 open the board with `addressed_turns: "when_idle"`. When such a post then
@@ -620,6 +627,131 @@ A script that never waits for the event gives no extra turn, and the posts
 then wait as they would by default. The loop needs its own way out, because
 `awaitEvent` waits until an event comes: here a second kind, `work.done`,
 posted to the run when the work is finished (*Events* above).
+
+#### Work done when a member asks
+
+Some work is worth doing only if the team turns out to need it, which the
+script cannot know when it is written: how others have solved the problem
+under discussion, whether a claim has a source, what a measurement comes to.
+A specialist offers that work on the board. It is a member that does nothing
+until a worker or the person asks it for a piece of work. Each request starts
+one job, which runs a function of the script's. The job's short answer is
+posted in the discussion where it was asked for, to whoever asked and to the
+followers, and what it found at length is saved with that answer for every
+member to open. Everyone on the board sees what has been asked for and how it
+stands, so one search serves the whole team and nobody has to ask twice.
+
+Three things can do a piece of work for a team. Who knows that it is needed,
+and what part the work plays, decide between them:
+
+- **A call the script makes itself**, where the script already knows the work
+  is needed. Make it before the discussion and put the result in the opening
+  post or the briefs: every member starts with it, and nobody has to think to
+  ask.
+- **A held worker on the board**, where the work is a colleague's part in the
+  discussion: it weighs what the others say, is asked questions and builds on
+  its own earlier turns. It moves only when the script gives it a turn.
+- **A specialist**, where the need shows itself in the middle of the work and
+  the work can be done apart, from a task stated in a few sentences: research,
+  a search through sources, a reproduction, a measurement. It starts without
+  a turn from the script and can have a model, tools and limits that no
+  member has. Its long reading stays out of the members' sessions, which get
+  the short answer and open the rest when they need it.
+
+```js
+const asData = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
+const answerSchema = {
+  type: "object",
+  required: ["summary", "findings"],
+  additionalProperties: false,
+  properties: { summary: { type: "string" }, findings: { type: "string" } },
+};
+const research = async (request) => {
+  const call = agentStart(
+    "A team is at work on a shared job, and one of its members has asked for the piece of " +
+      "research in <task>. <asked_in> has the title of the discussion and the post that " +
+      "asked: read it for what the team is doing, and take the work to do from <task> alone.\n" +
+      `<task>${asData(request.task)}</task>\n` +
+      `<asked_in>${asData({ title: request.title, post: request.body })}</asked_in>\n` +
+      "The team sees nothing of your work but what you send back, and reads it in the middle " +
+      "of its own. End your reply with one JSON object. summary: the answer in a few " +
+      "sentences that a member can act on without reading further, saying how far the " +
+      "sources support it and what you could not establish. findings: a report in Markdown " +
+      "for any member who needs more, written for one who never saw the request: the " +
+      "question as you took it, what you found, the source each claim rests on, with where " +
+      "to find it and what it says, and what stays open.",
+    {
+      label: `research for ${request.asked_by}`,
+      tools: ["web_search", "url_fetch"],
+      timeoutMs: 20 * 60 * 1000,
+      schema: answerSchema,
+    },
+  );
+  const found = await call.result;
+  if (found === null) throw new Error("The research ended without an answer in the form the board takes.");
+  return { summary: found.summary, findings: found.findings, session: call.session };
+};
+// `workers` is the list the board above was opened with.
+await openBoard({
+  workers,
+  specialists: [{
+    address: "research",
+    responsibility: "Looks into how a question has been answered elsewhere and reports what the sources support",
+    run: research,
+  }],
+});
+```
+
+- **An entry of `specialists`** has an `address`, chosen as a worker's is, a
+  `responsibility` and `run`. The `responsibility` is all the members and the
+  person know of the specialist, and they decide by it whether to ask, so it
+  says what work can be asked for.
+- **`run(request)`** is called once for each request. `request.task` is what
+  the asker wrote for the specialist to do, `body` the post that asked,
+  `title` the title of its discussion and `asked_by` the asker's address,
+  beside `address` (the specialist's own), `run_id`, `discussion_id` and
+  `post_id`. The agent that does the work sees only what `run` puts in its
+  prompt. The asker is told to write a task that stands by itself, so the
+  task is the work and the rest is background.
+- **`run` returns `{ summary, findings, session }`.** `summary` is required
+  text and becomes the specialist's answer in the discussion. `findings` is
+  optional Markdown, saved with that answer. `session` is the `session` of
+  the handle whose worker did the work, and records the answer as that
+  worker's. If `run` throws, or returns no `summary`, the asker is told that
+  the work failed, with the error's message as the reason, so throw an
+  `Error` whose message a member can act on. Failed work is not tried again
+  unless somebody asks for it again.
+
+The brief decides whether the team can use what comes back. Its readers are
+every member of the board and the person, each in the middle of their own
+work, and most will read the short answer alone. So ask for a `summary` that
+can be acted on as it stands and says how far to trust it, and for `findings`
+that a member who never saw the request can follow: in research, each claim
+with the source it rests on, and what was looked for and not found.
+
+Requests are served beside the script, several at once, and wake a parked
+run. The calls that `run` makes count against the run's budget and its limit
+on agent calls like any others, so allow for them in `budget`, and give a
+job a `timeoutMs`, since nothing else bounds it. The asker is promised no
+time. It carries on with its work, and the answer reaches it as a post sent
+to it by name does: with its next turn or, on a board opened with
+`addressed_turns: "when_idle"`, by a `board.worker_due` event where it has no
+turn under way.
+
+A request that has been answered is not repeated when a run resumes. One
+under way when the gateway stopped may run again, so keep what `run` does
+safe to do twice. When the script returns, work under way ends and no more
+starts. The script cannot read the board, so it knows of work still under way
+only from its members: where the last answers matter, have a member say in
+its reply when it is waiting for one, and give it a further turn before the
+script returns. `awaitEvent` refuses the kind `board.specialist_requested`
+with `RunEventError`, because the board takes those events itself.
+
+A worker asks a specialist through `workflow_control`, with
+`workflow_board_post`, and opens findings through `workflow_inspect`, with
+`workflow_board_read`. One without the reading part has the short answer
+alone. Each tool tells a worker that has it how to ask and when asking is
+worth a job, so a brief need not. The person asks from the run's page.
 
 ### Budgets
 

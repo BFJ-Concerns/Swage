@@ -424,7 +424,7 @@ await openBoard({
     responsibility: "Finds sources and says what they support",
     run: async (request) => {
       const call = agentStart(`Research this for the team: ${request.task}`, {
-        tools: ["web_search", "web_fetch"],
+        tools: ["web_search", "url_fetch"],
         timeoutMs: 600000,
         schema: {
           type: "object",
