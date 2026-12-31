@@ -249,6 +249,7 @@ impl Gateway {
                 named,
                 Default::default(),
                 &Uuid::new_v4().to_string(),
+                None,
                 "gateway",
                 turn,
                 self.topic,

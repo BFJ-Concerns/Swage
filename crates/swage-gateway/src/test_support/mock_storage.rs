@@ -7555,7 +7555,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         &self,
         _: Uuid,
         _: Vec<swage_storage::model::ResultInAnswer>,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<swage_storage::model::HelperDeliveries, StorageError> {
         unimplemented!()
     }
 

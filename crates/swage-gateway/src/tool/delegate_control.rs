@@ -163,8 +163,10 @@ impl Tool for DelegateWaitTool {
          the children carry on, and their results still reach you by themselves.\n\n\
          The answer gives `results`, each finished child's answer with the ids and name \
          that say which child it is; `still_running`, the chosen children still at work; \
-         and `timed_out`. A result given here is not brought to you again. An id you gave \
-         that is in neither list matched no child at work and no result waiting. It is in \
+         and `timed_out`. A result given here is not brought to you again. \
+         `in_conversation` lists finished children whose answers come as messages in \
+         this conversation instead. An id you gave \
+         that is in none of these lists matched no child at work and no result waiting. It is in \
          `already_delivered` where its result is found to have reached this conversation \
          before the call, and otherwise in `not_found`."
     }
@@ -326,13 +328,17 @@ impl Tool for DelegateWaitTool {
             stop.answered();
         }
 
-        let results = give_in_answer(&state, thread_id, ctx.tool_call_record_id(), finished)
+        let answer = give_in_answer(&state, thread_id, ctx.tool_call_record_id(), finished)
             .await
             .map_err(failed)?;
+        let results = answer.results;
+        let in_conversation = answer.in_conversation;
         still_running.retain(|helper| {
             !results
                 .iter()
-                .any(|(result, _)| result.correlation_id == Some(helper.delegate_message_id))
+                .map(|(result, _)| result)
+                .chain(&in_conversation)
+                .any(|result| result.correlation_id == Some(helper.delegate_message_id))
         });
 
         let mut already_delivered = Vec::new();
@@ -340,7 +346,9 @@ impl Tool for DelegateWaitTool {
         for id in &requested_ids {
             let matched = results
                 .iter()
-                .any(|(result, _)| result_matches_id(result, id))
+                .map(|(result, _)| result)
+                .chain(&in_conversation)
+                .any(|result| result_matches_id(result, id))
                 || still_running
                     .iter()
                     .any(|helper| helper_matches_id(helper, id));
@@ -365,6 +373,14 @@ impl Tool for DelegateWaitTool {
             "still_running": still_running.iter().map(active_helper_json).collect::<Vec<_>>(),
             "timed_out": timed_out,
         });
+        if !in_conversation.is_empty() {
+            response["in_conversation"] = json!(
+                in_conversation
+                    .iter()
+                    .map(helper_of_json)
+                    .collect::<Vec<_>>()
+            );
+        }
         if !already_delivered.is_empty() {
             response["already_delivered"] = json!(already_delivered);
         }

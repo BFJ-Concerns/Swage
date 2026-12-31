@@ -6402,6 +6402,7 @@ mod concurrent_calls {
                 _child: Option<&str>,
                 _composition: swage_core::DispatchContextComposition,
                 delegate_call_id: &str,
+                _: Option<uuid::Uuid>,
                 _sender_agent_id: &str,
                 _sender_turn_id: Uuid,
                 _topic_id: Uuid,

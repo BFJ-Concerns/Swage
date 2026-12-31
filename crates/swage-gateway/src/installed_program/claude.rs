@@ -601,7 +601,7 @@ async fn listen(
                 if between.is_some() => return Ok(()),
             // The CLI reports at most 64 ids per request.
             Some(candidate) = offers.next(), if ready && between.is_none() && waiting.len() < 63 && !task.turn.is_closing() => {
-                if task.turn.is_closing() { continue; }
+                if !candidate.begin_sending(task).await { continue; }
                 let id = candidate.offer.origin.message_id();
                 running.send(&user_message(id, &candidate.parts)?).await.map_err(|_| Failure::closed(&running))?;
                 task.hear(Heard::InputSent(id));

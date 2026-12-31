@@ -68,7 +68,9 @@ pub(super) fn offer_delegation(
              JOIN turns t ON t.id = ?2
              WHERE a.id = ?1 AND a.kind = 'result' AND a.status = 'pending'
                AND t.state IN {LIVE_TURN_STATES}
-             ON CONFLICT DO NOTHING"
+               AND a.id NOT IN ({})
+             ON CONFLICT DO NOTHING",
+            crate::sqlite::agent_message::results_being_answered()
         ),
         params![
             message_id.to_string(),

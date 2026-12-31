@@ -329,7 +329,7 @@ impl Work<'_> {
                         tracing::warn!("Antigravity could not take a picture, leaving the message queued");
                         continue;
                     };
-                    if task.turn.is_closing() { continue; }
+                    if !candidate.begin_sending(task).await { continue; }
                     self.send("session/prompt", params).await?;
                     submitted.offer = Some(candidate.offer);
                     continue;
@@ -355,7 +355,9 @@ impl Work<'_> {
                     if message.get("error").is_some() {
                         // A question crossed our write. The original
                         // prompt is still running and owns its answer.
-                        submitted.offer = None;
+                        if let Some(offer) = submitted.offer.take() {
+                            inputs::refused(task.storage.as_ref(), &offer).await;
+                        }
                         continue;
                     }
                     // The successor itself has finished.

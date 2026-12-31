@@ -41,12 +41,13 @@ impl Steering {
         }
     }
 
-    pub(super) fn send(
+    pub(super) async fn send(
         &mut self,
         client: &AppServerClient,
         thread: &str,
         turn: &str,
         candidate: Candidate,
+        storage: &std::sync::Arc<dyn swage_storage::Storage>,
     ) -> Option<BoxFuture<'static, ()>> {
         let id = candidate.offer.origin.message_id();
         let candidate = Sent {
@@ -67,14 +68,23 @@ impl Steering {
         // Queue the frames in source order. A refusal, timeout or a lost
         // reply must never lead to resubmission on this turn.
         let Ok(asked) = client.ask("turn/steer", params) else {
+            super::super::inputs::refused(storage.as_ref(), &candidate.offer).await;
             tracing::warn!("Codex could not be sent a correction");
             return None;
         };
+        let storage = storage.clone();
+        let offer = candidate.offer.clone();
         self.waiting.insert(id, candidate);
         let expected = turn.to_owned();
         Some(Box::pin(async move {
-            if !matches!(asked.answered().await, Ok(answer) if answer["turnId"] == expected) {
-                tracing::debug!("Codex did not acknowledge the correction for the running turn");
+            match asked.answered().await {
+                Ok(answer) if answer["turnId"] == expected => {}
+                Err(swage_codex::ClientError::Rpc { .. } | swage_codex::ClientError::Withdrawn) => {
+                    super::super::inputs::refused(storage.as_ref(), &offer).await;
+                }
+                _ => {
+                    tracing::debug!("Codex did not acknowledge the correction for the running turn")
+                }
             }
         }))
     }

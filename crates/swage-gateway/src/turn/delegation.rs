@@ -1821,6 +1821,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         child: Option<&str>,
         composition: DispatchContextComposition,
         delegate_call_id: &str,
+        delegate_record_id: Option<uuid::Uuid>,
         sender_agent_id: &str,
         sender_turn_id: Uuid,
         topic_id: Uuid,
@@ -2556,6 +2557,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         }
         payload["parent_thread_id"] = serde_json::json!(sender_filesystem_authority.thread_id);
         payload["completion_mode"] = serde_json::json!(completion_mode);
+        if matches!(completion_mode, DelegateCompletionMode::Wait)
+            && let Some(record) = delegate_record_id
+        {
+            payload["wait_call_id"] = serde_json::json!(record);
+        }
         if let Some(name) = child {
             payload["child_name"] = serde_json::json!(name);
         }
@@ -2682,7 +2688,16 @@ impl DelegationHandler for GatewayDelegationHandler {
                     self.state.worktree_host.cleanup_owner(owner_id).await;
                 }
 
-                if let Err(error) = router.deliver_message(&result_msg).await {
+                // A recorded call takes the result out of the mailbox in the
+                // write that records its answer, including a child's error.
+                // A stopped child is already accounted for by the Stop.
+                let delivery =
+                    if delegate_record_id.is_some() && result_msg.payload["stopped"] != true {
+                        router.check_delivery(&result_msg).await
+                    } else {
+                        router.deliver_message(&result_msg).await
+                    };
+                if let Err(error) = delivery {
                     shutdown_sandbox_guard(
                         &target_sandbox_guard,
                         "failed to shut down delegated sandbox after result delivery error",

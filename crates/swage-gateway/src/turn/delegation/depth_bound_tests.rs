@@ -73,6 +73,7 @@ async fn exercise_delegation_bound(
             None,
             DispatchContextComposition::default(),
             "root-call",
+            None,
             "root",
             parent_turn,
             topic,

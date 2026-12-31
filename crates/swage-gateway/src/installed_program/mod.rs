@@ -662,23 +662,30 @@ async fn run_model<'a>(
             results = turn.results_of_helpers() => results?,
         };
         if !results.is_empty() && conversation.is_some() {
-            handed.images.clear();
-            handed.prompt = results
+            // The program can call delegate_wait while answering this
+            // prompt too. Keep the same claim as for a mid-reply message.
+            let candidates: Vec<_> = results
                 .iter()
-                .map(|result| result.message().text_content())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            helped = results
-                .into_iter()
+                .cloned()
                 .enumerate()
                 .map(|(position, result)| result.offer(turn.execution(), round + 1, position))
                 .collect();
             for source in turn.request_inputs() {
-                source.offered(helped.clone()).await?;
+                source.offered(candidates.clone()).await?;
             }
-            work.sent
-                .extend(helped.iter().map(|offer| offer.origin.message_id()));
-            continue;
+            let mut prompt = Vec::new();
+            for (result, offer) in results.into_iter().zip(candidates) {
+                if storage.begin_sending_result(&offer).await? {
+                    work.sent.insert(offer.origin.message_id());
+                    prompt.push(result.message().text_content());
+                    helped.push(offer);
+                }
+            }
+            if !helped.is_empty() {
+                handed.images.clear();
+                handed.prompt = prompt.join("\n\n");
+                continue;
+            }
         }
         if let Some(steps) = request
             .model_call_steps
@@ -1031,6 +1038,7 @@ impl Work<'_> {
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
+            storage: &self.state.storage,
             turn,
             previous: &self.sent,
             round,
@@ -1065,47 +1073,46 @@ impl Work<'_> {
             &mut asked,
         );
         let program_loop = async {
-            let mut outcome = {
-                // Dropped with this block where the turn stops first, which
-                // stops the program. What it still waited for leave to do goes
-                // with it.
-                let mut working = self.worker.run(&task);
-                let mut holds_too_much = self.worker.holds_too_much();
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
-                        error = &mut holds_too_much => break Err(Ended::Turn(error)),
-                        Some(heard) = hearing.recv() => {
-                            if let Err(error) = now
-                                .hear(self.state, request, heard, &mut attempt, conversation, reply)
-                                .await
-                            {
-                                break Err(Ended::Turn(error));
-                            }
-                        }
-                        done = &mut working => break done.map_err(|failure| Ended::Program {
-                            failure,
-                            began: false,
-                        }),
+            // Both the driver and the record of what it reports need the
+            // store. Keep polling both: the driver can already be next in
+            // line for the connection when a receipt needs it too.
+            let working = async {
+                let outcome = tokio::select! {
+                    biased;
+                    () = turn.stopped() => Err(Ended::Turn(AgentError::Cancelled)),
+                    error = self.worker.holds_too_much() => Err(Ended::Turn(error)),
+                    done = self.worker.run(&task) => done.map_err(|failure| Ended::Program {
+                        failure,
+                        began: false,
+                    }),
+                };
+                // The driver has stopped. Drain its last reports, including
+                // any input it submitted just as the turn was stopped.
+                drop(task);
+                outcome
+            };
+            let recording = async {
+                let mut result = Ok(());
+                while let Some(heard) = hearing.recv().await {
+                    if let Err(error) = now
+                        .hear(
+                            self.state,
+                            request,
+                            heard,
+                            &mut attempt,
+                            conversation,
+                            reply,
+                        )
+                        .await
+                    {
+                        turn.stop();
+                        result = Err(Ended::Turn(error));
                     }
                 }
+                result
             };
-            while let Ok(heard) = hearing.try_recv() {
-                if let Err(error) = now
-                    .hear(
-                        self.state,
-                        request,
-                        heard,
-                        &mut attempt,
-                        conversation,
-                        reply,
-                    )
-                    .await
-                {
-                    outcome = Err(Ended::Turn(error));
-                }
-            }
+            let (recorded, worked) = tokio::join!(biased; recording, working);
+            let outcome = recorded.and(worked);
             // What is still being served is seen to its end: heard out where the
             // round completed, and stopped where the turn is ending, which it is
             // once a program has failed with anything of it taken up.

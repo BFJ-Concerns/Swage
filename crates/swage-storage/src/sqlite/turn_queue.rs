@@ -422,6 +422,54 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn begin_sending_result(
+        &self,
+        offer: &crate::request_input::InputOffer,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            // A wait deletes unsent offers in the write that reserves its
+            // answers. Even a candidate held across a permission question
+            // must win this write before the program can be sent it.
+            let changed = conn.execute(
+                &format!(
+                    "UPDATE delegation_offers SET sending = 1
+                 WHERE agent_message_id = ?1 AND turn_id = ?2 AND round = ?3 AND position = ?4
+                   AND NOT sending AND EXISTS (SELECT 1 FROM turns WHERE id = ?2 AND state IN {})
+                   AND EXISTS (SELECT 1 FROM agent_messages WHERE id = ?1 AND status = 'pending')",
+                    super::turn::LIVE_TURN_STATES
+                ),
+                params![
+                    offer.origin.message_id().to_string(),
+                    offer.turn_id.to_string(),
+                    offer.round as i64,
+                    offer.position as i64
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn refuse_result_offer(
+        &self,
+        offer: &crate::request_input::InputOffer,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM delegation_offers
+                 WHERE agent_message_id = ?1 AND turn_id = ?2 AND round = ?3 AND position = ?4",
+                params![
+                    offer.origin.message_id().to_string(),
+                    offer.turn_id.to_string(),
+                    offer.round as i64,
+                    offer.position as i64
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn enqueue_helper_result(
         &self,
         result_id: Uuid,

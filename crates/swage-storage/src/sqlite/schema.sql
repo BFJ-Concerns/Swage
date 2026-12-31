@@ -2037,6 +2037,8 @@ CREATE TABLE delegation_offers (
     position INTEGER NOT NULL CHECK (position >= 0),
     rendered_content TEXT NOT NULL,
     framed_content TEXT NOT NULL,
+    -- The program may have this message, but has yet to report a receipt.
+    sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
     preview_count INTEGER,
     PRIMARY KEY (agent_message_id, turn_id, round)
 );

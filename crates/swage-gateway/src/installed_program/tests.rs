@@ -228,6 +228,8 @@ struct Session<S = MockStorage> {
     inputs: Option<Arc<dyn swage_agent::request_input::RequestInputs>>,
     /// What the turn waits for before it ends.
     helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>>,
+    /// Whether the turn has the tools that send helpers off and wait for them.
+    sends_helpers: bool,
     folder: tempfile::TempDir,
     storage: Arc<S>,
     state: AppState,
@@ -389,6 +391,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             program,
             inputs: None,
             helpers: None,
+            sends_helpers: false,
             sign_in: Some(match program {
                 Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
                 Program::ClaudeCode => {
@@ -472,7 +475,12 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         message: &str,
         parts: impl IntoIterator<Item = Part>,
     ) -> Ran {
-        self.run_with_dispatcher(context, message, parts, Self::dispatcher(self.discover))
+        let tools = if self.sends_helpers {
+            crate::test_support::helper_tools(&self.state)
+        } else {
+            Self::dispatcher(self.discover)
+        };
+        self.run_with_dispatcher(context, message, parts, tools)
             .await
     }
 
@@ -540,6 +548,13 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         if let Some(helpers) = self.helpers.clone() {
             agent = agent.pending_helpers(helpers);
         }
+        let mut topic_id = None;
+        if self.sends_helpers {
+            topic_id = Some(self.storage.general_scope().await.unwrap().id);
+            agent = agent.delegation_handler(Arc::new(
+                crate::turn::GatewayDelegationHandler::unlimited_for_tests(self.state.clone()),
+            ));
+        }
         let agent = agent.build().unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let cancellation = CancellationToken::new();
@@ -550,7 +565,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
                     session_id: self.session_id,
                     thread_id: self.thread_id,
                     turn_id: turn.id,
-                    topic_id: None,
+                    topic_id,
                 },
                 context,
                 event_tx,
@@ -3360,4 +3375,5 @@ async fn installed_program_board_read_counts_as_delivered() {
     );
 }
 
+mod one_way;
 mod steering;

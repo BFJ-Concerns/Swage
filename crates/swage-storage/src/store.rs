@@ -708,6 +708,27 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(())
     }
 
+    /// Reserve an offered result just before writing to an installed program.
+    /// False if a wait or another delivery has taken it since it was offered.
+    async fn begin_sending_result(
+        &self,
+        _offer: &crate::request_input::InputOffer,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
+    /// Release only this offer when the program explicitly declines the input.
+    async fn refuse_result_offer(
+        &self,
+        _offer: &crate::request_input::InputOffer,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
     /// Take a helper's result out of the mailbox as the input that sets its
     /// conversation going again, both in one write. The input takes the
     /// result's ID. Empty where the result was taken already, or where the
@@ -2860,15 +2881,15 @@ pub trait AgentMessageStore: Send + Sync {
     ) -> Result<Option<AgentMessage>, StorageError>;
 
     /// Keep pending `results` for the answer of the call `tool_call_id`, which
-    /// is still running, and say which it took: not one another running call
-    /// gives already. No turn is given them meanwhile. The write that records
+    /// is still running. Set apart those already being sent to a program.
+    /// No turn is given those held for the call. The write that records
     /// the call's success takes them out of the mailbox; where the call ends
     /// any other way, or never does, they wait as before.
     async fn give_results_in_answer(
         &self,
         tool_call_id: Uuid,
         results: Vec<crate::model::ResultInAnswer>,
-    ) -> Result<Vec<Uuid>, StorageError>;
+    ) -> Result<crate::model::HelperDeliveries, StorageError>;
 
     /// The delegations sent off to work beside their conversation whose child
     /// began and that have no result, oldest first.
@@ -5994,7 +6015,7 @@ mod tests {
             &self,
             _: Uuid,
             _: Vec<crate::model::ResultInAnswer>,
-        ) -> Result<Vec<Uuid>, StorageError> {
+        ) -> Result<crate::model::HelperDeliveries, StorageError> {
             unimplemented!()
         }
 

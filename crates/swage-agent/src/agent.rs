@@ -1347,6 +1347,7 @@ mod approval_tests {
             _: Option<&str>,
             _: swage_core::DispatchContextComposition,
             _: &str,
+            _: Option<uuid::Uuid>,
             _: &str,
             _: Uuid,
             _: Uuid,
@@ -3060,7 +3061,19 @@ impl Agent {
                         arrivals.clone(),
                     );
                     if !offers.is_empty() {
-                        inputs.offered(offers).await?;
+                        // A streamed delegate_wait can run before the
+                        // receipt for this very request is recorded.
+                        inputs.offered(offers.clone()).await?;
+                        for offer in &offers {
+                            if matches!(
+                                offer.origin,
+                                crate::request_input::InputOrigin::Delegation { .. }
+                            ) {
+                                // A provider with no receipts may already
+                                // have settled it when it was offered.
+                                self.storage.begin_sending_result(offer).await?;
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -5580,7 +5593,7 @@ impl Agent {
                             return self
                                 .run_delegation(
                                     *request,
-                                    call,
+                                    (&call.call_id, ctx.tool_call_record_id),
                                     execution,
                                     current_context,
                                     event_tx,
@@ -5670,7 +5683,7 @@ impl Agent {
                             Err(swage_core::ToolError::RequiresDelegation { request }) => {
                                 self.run_delegation(
                                     *request,
-                                    call,
+                                    (&call.call_id, ctx.tool_call_record_id),
                                     execution,
                                     current_context,
                                     event_tx,
@@ -5744,7 +5757,7 @@ impl Agent {
             Err(swage_core::ToolError::RequiresDelegation { request }) => {
                 self.run_delegation(
                     *request,
-                    call,
+                    (&call.call_id, ctx.tool_call_record_id),
                     execution,
                     current_context,
                     event_tx,
@@ -5762,7 +5775,7 @@ impl Agent {
     async fn run_delegation(
         &self,
         request: swage_core::DelegationRequest,
-        call: &ToolCall,
+        (call_id, record_id): (&str, Option<Uuid>),
         execution: &TurnExecutionContext,
         current_context: &[ChatMessage],
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
@@ -5854,7 +5867,8 @@ impl Agent {
                 skills,
                 child.as_deref(),
                 *composition,
-                &call.call_id,
+                call_id,
+                record_id,
                 &self.config.agent_id,
                 execution.turn_id,
                 topic_id,

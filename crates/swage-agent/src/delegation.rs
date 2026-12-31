@@ -1205,6 +1205,7 @@ pub trait DelegationHandler: Send + Sync {
         child: Option<&str>,
         composition: DispatchContextComposition,
         delegate_call_id: &str,
+        delegate_record_id: Option<uuid::Uuid>,
         sender_agent_id: &str,
         sender_turn_id: Uuid,
         topic_id: Uuid,

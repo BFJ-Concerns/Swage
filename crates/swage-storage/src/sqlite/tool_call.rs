@@ -59,7 +59,7 @@ pub(super) fn write_call_settlement(
     if updated != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    super::agent_message::settle_answer(conn, settlement.id, settlement.status == "success")
+    super::agent_message::settle_answer(conn, settlement.id, &settlement.status)
 }
 
 /// Settle every started call of `turn_id` that has no recorded result with

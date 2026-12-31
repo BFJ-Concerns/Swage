@@ -308,8 +308,10 @@ impl RequestInputs for HelperEnds {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
+/// A turn in which a helper ends as Codex works. Codex is sent the result as
+/// `framed`, and then goes on with `then`, which may call the tools that wait
+/// for helpers.
+async fn codex_is_sent_a_result(then: impl FnOnce(&str) -> Vec<Value>) -> Ran<SqliteStorage> {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let (state, _) = crate::test_support::make_state_with_storage_and_root(
         Vec::new(),
@@ -335,26 +337,134 @@ async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
         crate::test_support::helper_finishes(&elsewhere, Uuid::nil(), Uuid::nil(), "32 wide").await;
     let framed = swage_core::DeliveredMaterialFrame::default()
         .wrap(&crate::turn::render_delegation_result(&result));
-    let read = json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
-        "id":"result", "type":"userMessage","clientId":"$client_user_message_id",
-        "content":[{"type":"text","text":framed,"text_elements":[]}]
-    }}});
+    let mut steps = vec![
+        opening(),
+        turn_sending([user_item("opening", "scripted turn"), response("initial")]),
+    ];
+    steps.extend(then(&framed));
+    steps.push(commands_stopped("fake-thread"));
+    let scripted = Scripted {
+        dispatcher: crate::test_support::helper_tools(&state),
+        ..Scripted::new(json!({ "steps": steps }))
+    };
+    scripted.run_on(storage, Some(source)).await
+}
+
+/// Codex is sent `framed`, and then says `then`.
+fn sent_a_result(framed: &str, then: Vec<Value>) -> Value {
+    json!({"receive":{"method":"turn/steer","params":{
+        "threadId":"fake-thread","expectedTurnId":"fake-turn",
+        "input":[{"type":"text","text":framed}]
+    }},"send":then})
+}
+
+/// The request that read `framed` is answered, and the turn ends.
+fn reads_it(framed: &str) -> Vec<Value> {
     let mut end = vec![
-        json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}}),
-        read,
+        json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
+            "id":"result", "type":"userMessage","clientId":"$client_user_message_id",
+            "content":[{"type":"text","text":framed,"text_elements":[]}]
+        }}}),
         response("read-it"),
     ];
     end.extend(successful_turn_notifications());
-    let scripted = Scripted::new(json!({"steps":[
-        opening(),
-        turn_sending([user_item("opening", "scripted turn"), response("initial")]),
-        {"receive":{"method":"turn/steer","params":{
-            "threadId":"fake-thread","expectedTurnId":"fake-turn",
-            "input":[{"type":"text","text":framed}]
-        }},"send":end},
-        commands_stopped("fake-thread"),
-    ]}));
-    let ran = scripted.run_on(storage, Some(source)).await;
+    end
+}
+
+/// Codex waits for its helpers.
+fn waits_for_helpers() -> Value {
+    json!({"jsonrpc":"2.0","id":"wait","method":"item/tool/call","params":{
+        "tool":"delegate_wait","callId":"wait","arguments":{}
+    }})
+}
+
+fn told_by_the_wait(ran: &Ran<SqliteStorage>) -> String {
+    let told = ran.frames.iter().find(|frame| frame["id"] == "wait");
+    let told = &told.expect("the wait answers")["result"];
+    assert_eq!(told["success"], true, "{told}");
+    told.to_string()
+}
+
+/// Codex has taken the result, and has yet to say that a request of its model
+/// read it, when it waits for the helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_does_not_repeat_what_codex_has_been_sent() {
+    let ran = codex_is_sent_a_result(|framed| {
+        let mut read = reads_it(framed);
+        // The script knows the message's id only in the step that is sent it.
+        let taken = read.remove(0);
+        vec![
+            sent_a_result(
+                framed,
+                vec![
+                    json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}}),
+                    waits_for_helpers(),
+                    json!({"wait_ms": 500}),
+                    taken,
+                ],
+            ),
+            json!({"receive": {"id": "wait"}, "send": read}),
+        ]
+    })
+    .await;
+    assert_eq!(
+        ran.result.as_ref().expect("Codex finishes").response,
+        "done"
+    );
+    let told = told_by_the_wait(&ran);
+    assert!(!told.contains("32 wide"), "it is given twice: {told}");
+    assert!(told.contains("gauge"), "it is not said to come: {told}");
+
+    let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(
+        matches!(&receipts[0].request, ReceivedBy::Program { request_id, .. } if request_id == "read-it"),
+        "{receipts:?}"
+    );
+}
+
+/// Codex refuses the message a result is sent in. The wait that follows gives
+/// it, and it is kept as nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_gives_what_codex_refused() {
+    let ran = codex_is_sent_a_result(|framed| {
+        vec![
+            sent_a_result(
+                framed,
+                vec![
+                    json!({"jsonrpc":"2.0","id":"$request_id","error":{
+                        "code":-32600,"message":"no active turn to steer"
+                    }}),
+                    json!({"wait_ms": 300}),
+                    waits_for_helpers(),
+                ],
+            ),
+            json!({"receive": {"id": "wait"}, "send": successful_turn_notifications()}),
+        ]
+    })
+    .await;
+    assert_eq!(
+        ran.result.as_ref().expect("Codex finishes").response,
+        "done"
+    );
+    let told = told_by_the_wait(&ran);
+    assert!(told.contains("32 wide"), "{told}");
+    use swage_storage::AgentMessageStore;
+    let waiting = ran.storage.list_waiting_helper_results().await.unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
+    let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert!(receipts.is_empty(), "{receipts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
+    let ran = codex_is_sent_a_result(|framed| {
+        let mut then =
+            vec![json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}})];
+        then.extend(reads_it(framed));
+        vec![sent_a_result(framed, then)]
+    })
+    .await;
     assert_eq!(
         ran.result.as_ref().expect("Codex finishes").response,
         "done"

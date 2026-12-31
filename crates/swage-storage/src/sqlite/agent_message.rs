@@ -124,7 +124,7 @@ fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessag
 // ---------------------------------------------------------------------------
 
 /// The results that a call still running is to give in its answer.
-fn results_being_answered() -> String {
+pub(super) fn results_being_answered() -> String {
     format!(
         "SELECT g.agent_message_id FROM delegation_answers g
          JOIN tool_calls c ON c.id = g.tool_call_id AND c.status IS NULL
@@ -140,10 +140,24 @@ fn results_being_answered() -> String {
 pub(super) fn settle_answer(
     conn: &rusqlite::Connection,
     tool_call_id: Uuid,
-    answered: bool,
+    status: &str,
 ) -> rusqlite::Result<()> {
     let id = tool_call_id.to_string();
-    if answered {
+    // A waiting delegate gives a child's failure as its own error.
+    // A failed wait or enclosing script, in contrast, gave no answers.
+    let child_error = status == "error"
+        && conn.query_row(
+            "SELECT EXISTS (
+             SELECT 1 FROM delegation_answers g
+             JOIN agent_messages a ON a.id = g.agent_message_id
+             JOIN agent_messages d ON d.id = a.correlation_id
+             WHERE g.tool_call_id = ?1 AND json_extract(d.payload, '$.wait_call_id') = ?1
+               AND json_extract(a.payload, '$.error') IS NOT NULL
+         )",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if status == "success" || child_error {
         let passed_on = conn.execute(
             "UPDATE delegation_answers SET tool_call_id = parent.id
              FROM tool_calls own JOIN tool_calls parent
@@ -194,7 +208,8 @@ impl AgentMessageStore for SqliteStorage {
             let correlation_str = msg.correlation_id.map(|c| c.to_string());
             let kind_str = msg.kind.to_string();
 
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO agent_messages
                     (id, sender_agent_id, recipient_agent_id, kind, correlation_id,
                      payload, status, created_at, topic_id, expires_at_ms)
@@ -211,6 +226,21 @@ impl AgentMessageStore for SqliteStorage {
                     expires_at_ms,
                 ],
             )?;
+
+            // The child writes its result before its end hooks run. Bind
+            // it to the waiting delegate call in the same write, so a poll
+            // during the hooks cannot also send it as a message. A call
+            // that ends without answering releases it like any other wait.
+            if msg.kind == swage_core::MessageKind::Result {
+                tx.execute(
+                    "INSERT INTO delegation_answers (agent_message_id, tool_call_id)
+                     SELECT ?1, c.id FROM agent_messages d
+                     JOIN tool_calls c ON c.id = json_extract(d.payload, '$.wait_call_id')
+                     WHERE d.id = ?2 AND d.kind = 'delegate' AND c.status IS NULL",
+                    params![id.to_string(), correlation_str],
+                )?;
+            }
+            tx.commit()?;
 
             Ok(AgentMessage {
                 id,
@@ -443,11 +473,11 @@ impl AgentMessageStore for SqliteStorage {
         &self,
         tool_call_id: Uuid,
         results: Vec<ResultInAnswer>,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<crate::model::HelperDeliveries, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let being_answered = results_being_answered();
-            let mut taken = Vec::new();
+            let mut taken = crate::model::HelperDeliveries::default();
             for ResultInAnswer {
                 message_id,
                 mut refused,
@@ -455,6 +485,24 @@ impl AgentMessageStore for SqliteStorage {
             {
                 self.mask_option(&mut refused);
                 let id = message_id.to_string();
+                // A transport write and its receipt can be a whole model
+                // request apart. A turn that ended without a receipt leaves
+                // the message available again.
+                let sending: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS (
+                         SELECT 1 FROM delegation_offers o JOIN turns t ON t.id = o.turn_id
+                         WHERE o.agent_message_id = ?1 AND o.sending AND t.state IN {}
+                     )",
+                        super::turn::LIVE_TURN_STATES
+                    ),
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if sending {
+                    taken.in_conversation.push(message_id);
+                    continue;
+                }
                 let added = tx.execute(
                     &format!(
                         "INSERT INTO delegation_answers (agent_message_id, tool_call_id, refused)
@@ -474,7 +522,7 @@ impl AgentMessageStore for SqliteStorage {
                         "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
                         [&id],
                     )?;
-                    taken.push(message_id);
+                    taken.in_answer.push(message_id);
                 }
             }
             tx.commit()?;

@@ -461,6 +461,24 @@ impl Agent {
         self.dispatch_post_tool_use(&call.name, &call.arguments, &result_value)
             .await;
 
+        // A Stop or a program withdrawing its wait can cross the child's
+        // end hooks or this call's own hooks. Settling an undelivered
+        // answer as given would take it out of the mailbox for good.
+        if dispatch_result.delivered
+            && matches!(
+                call.name.as_str(),
+                swage_tool::delegate::DELEGATE_TOOL_NAME
+                    | swage_tool::delegate::DELEGATE_WAIT_TOOL_NAME
+            )
+        {
+            if let Some(error) = self.required_step_error() {
+                return Err(error);
+            }
+            if cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+        }
+
         // Leak detection on tool result before feeding back to the model.
         let scanned_result = self.scan_output(result_content);
         let reference = tool_result_reference(

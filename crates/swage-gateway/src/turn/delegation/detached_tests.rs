@@ -530,6 +530,7 @@ async fn only_a_pressed_stop_is_given_as_the_delegated_agents_ending() {
                         None,
                         DispatchContextComposition::default(),
                         "cut-short",
+                        None,
                         "gateway",
                         asking,
                         topic_id,
@@ -675,6 +676,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
             None,
             DispatchContextComposition::default(),
             "detached-placement-delegate",
+            None,
             "gateway",
             parent_turn.id,
             topic.id,
@@ -716,6 +718,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
             None,
             DispatchContextComposition::default(),
             "denied-placement-delegate",
+            None,
             "gateway",
             parent_turn.id,
             topic.id,
@@ -1050,46 +1053,11 @@ impl DetachFixture {
     /// Attach a `turn_end` hook that, for every turn but the parent's, runs
     /// until its plugin's limit stops it and leaves `plugin_hook_failed`.
     async fn attach_slow_end_hook(&self) {
-        use swage_protocol::client::turn_graph::{
-            HookAttachment, HookMode, HookPoint, StepFiller, TurnGraph,
-        };
-        let package = self._home.path().join("slow-end-hook");
-        std::fs::create_dir(&package).unwrap();
-        std::fs::write(
-            package.join("plugin.toml"),
-            "name = \"slow-end-hook\"\nversion = \"1\"\ndescription = \"Takes its time over a child's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[limits]\ncontinuous_execution_secs = 5\n",
-        )
-        .unwrap();
-        std::fs::write(
-            package.join("plugin.js"),
-            format!(
-                r#"swage.provide.hook("turn_end", (event) => {{ while (event.sessionId !== "{}") {{}} }});"#,
-                self.session_id
-            ),
-        )
-        .unwrap();
-        self.state
-            .plugins
-            .install(&package, &[], None)
-            .await
-            .unwrap();
-        self.state
-            .plugins
-            .set_enablement("slow-end-hook", None, true, None)
-            .await
-            .unwrap();
-        let mut graph = TurnGraph::shipped();
-        for step in &mut graph.steps {
-            step.filler = StepFiller::Builtin;
-        }
-        graph.hooks = vec![HookAttachment {
-            plugin: "slow-end-hook".into(),
-            point: HookPoint::TurnEnd,
-            mode: HookMode::Observe,
-            function: None,
-            placed_by: None,
-        }];
-        self.state.turn_graph.propose(graph, None).await.unwrap();
+        let script = format!(
+            r#"swage.provide.hook("turn_end", (event) => {{ while (event.sessionId !== "{}") {{}} }});"#,
+            self.session_id
+        );
+        crate::test_support::attach_end_hook(&self.state, self._home.path(), &script).await;
     }
 
     /// Start a parent turn on its own task; it runs until `parent_release`.
@@ -1536,6 +1504,7 @@ async fn exercise_nested_detached_ending(mode: DelegateCompletionMode) {
                 None,
                 DispatchContextComposition::default(),
                 "outer-delegate",
+                None,
                 "gateway",
                 parent_turn.id,
                 topic.id,

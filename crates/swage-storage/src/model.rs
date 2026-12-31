@@ -3527,6 +3527,14 @@ pub struct ResultInAnswer {
     pub refused: Option<String>,
 }
 
+/// Which of a wait's results it can give, and which are already on their
+/// way to the agent as messages in the conversation.
+#[derive(Default, Debug)]
+pub struct HelperDeliveries {
+    pub in_answer: Vec<Uuid>,
+    pub in_conversation: Vec<Uuid>,
+}
+
 /// A persisted inter-agent message — one row in the `agent_messages` table.
 ///
 /// Created by the sending agent and held in the storage layer until the

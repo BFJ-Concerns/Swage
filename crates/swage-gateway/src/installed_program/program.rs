@@ -155,6 +155,7 @@ pub(super) trait Worker: Send + Sync {
 
 /// One prompt for a program to work on.
 pub(super) struct Task<'a> {
+    pub(super) storage: &'a std::sync::Arc<dyn swage_storage::Storage>,
     pub(super) round: usize,
     pub(super) turn: &'a swage_agent::HostedTurn,
     pub(super) previous: &'a std::collections::HashSet<uuid::Uuid>,

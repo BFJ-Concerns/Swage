@@ -10,7 +10,7 @@ use swage_storage::{
 
 const PICTURE: &str = "data:image/png;base64,YWJj";
 
-struct Inbox {
+pub(super) struct Inbox {
     events: mpsc::UnboundedReceiver<ServerEvent>,
     storage: Arc<SqliteStorage>,
     session: Uuid,
@@ -50,7 +50,7 @@ impl Inbox {
     }
 }
 
-async fn conversation(program: Program) -> (Session<SqliteStorage>, Inbox) {
+pub(super) async fn conversation(program: Program) -> (Session<SqliteStorage>, Inbox) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let mut session = Session::on(program, storage.clone()).await;
     let mut config = swage_config::ResolvedConfig::default();
@@ -86,7 +86,7 @@ async fn conversation(program: Program) -> (Session<SqliteStorage>, Inbox) {
     (session, inbox)
 }
 
-fn opening() -> Vec<ChatMessage> {
+pub(super) fn opening() -> Vec<ChatMessage> {
     vec![ChatMessage::new_parts(
         Role::User,
         vec![
@@ -100,11 +100,11 @@ fn opening() -> Vec<ChatMessage> {
     )]
 }
 
-fn requesting(ids: &[&Value]) -> Value {
+pub(super) fn requesting(ids: &[&Value]) -> Value {
     json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":ids})
 }
 
-async fn start_claude(stage: &mut Stage) -> Value {
+pub(super) async fn start_claude(stage: &mut Stage) -> Value {
     claude_version(stage, "2.1.358").await
 }
 
@@ -394,7 +394,7 @@ async fn antigravity_waits_for_the_persons_decision_before_forwarding_a_correcti
 /// `given` is what the helper found, framed so that its words are not taken for
 /// the person's.
 #[track_caller]
-fn assert_framed(given: &serde_json::Value, found: &str) {
+pub(super) fn assert_framed(given: &serde_json::Value, found: &str) {
     let frame = swage_core::DeliveredMaterialFrame::default();
     let given = given.as_str().expect("the program is given text");
     assert!(given.contains(found), "{given}");
@@ -405,21 +405,29 @@ fn assert_framed(given: &serde_json::Value, found: &str) {
 }
 
 /// The helper that a turn has sent off.
-struct Helper {
+pub(super) struct Helper {
     storage: Arc<SqliteStorage>,
     session: Uuid,
     thread: Uuid,
 }
 
 impl Helper {
-    async fn ends(&self, found: &str) {
+    pub(super) fn of(session: &Session<SqliteStorage>) -> Self {
+        Self {
+            storage: session.storage.clone(),
+            session: session.session_id,
+            thread: session.thread_id,
+        }
+    }
+
+    pub(super) async fn ends(&self, found: &str) {
         crate::test_support::helper_finishes(&self.storage, self.session, self.thread, found).await;
     }
 }
 
 /// A turn of `program` that sent a helper off, and is one of those that give
 /// a single answer where `waits`.
-async fn with_helper(program: Program, waits: bool) -> (Session<SqliteStorage>, Helper) {
+pub(super) async fn with_helper(program: Program, waits: bool) -> (Session<SqliteStorage>, Helper) {
     use crate::turn::steering::{HelperResults, PendingTurnHelpers};
     let (mut session, _inbox) = conversation(program).await;
     let results = HelperResults::for_turn(
@@ -433,17 +441,16 @@ async fn with_helper(program: Program, waits: bool) -> (Session<SqliteStorage>, 
     if waits {
         session.helpers = Some(PendingTurnHelpers::new(results));
     }
-    let helper = Helper {
-        storage: session.storage.clone(),
-        session: session.session_id,
-        thread: session.thread_id,
-    };
+    let helper = Helper::of(&session);
     (session, helper)
 }
 
 /// What the conversation keeps of its helpers' results, and what is known of
 /// how each arrived. None may be left to be given again.
-async fn arrived(session: &Session<SqliteStorage>, turn: Uuid) -> Vec<(String, ReceivedBy)> {
+pub(super) async fn arrived(
+    session: &Session<SqliteStorage>,
+    turn: Uuid,
+) -> Vec<(String, ReceivedBy)> {
     use swage_storage::{AgentMessageStore, MessageStore};
     assert!(
         session
@@ -555,7 +562,8 @@ async fn antigravity_is_given_a_helpers_result_while_it_works_and_is_known_to_ha
 /// of it, whatever its version can take in while it works.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_reply() {
-    let (session, helper) = with_helper(Program::ClaudeCode, true).await;
+    let (mut session, helper) = with_helper(Program::ClaudeCode, true).await;
+    session.sends_helpers = true;
     let ran = session
         .run(
             opening(),
@@ -570,6 +578,8 @@ async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_r
                 part(move |mut stage| async move {
                     assert_framed(&stage.claude_prompt().await.into(), "32 wide");
                     stage.say(claude_opens("one")).await;
+                    let told = super::one_way::Tools::of_claude(&stage).wait().await;
+                    super::one_way::assert_comes_as_a_message(&told, "32 wide");
                     claude_says(&mut stage, "two", "It fits.").await;
                     stage.say(claude_done()).await;
                 }),

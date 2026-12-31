@@ -587,6 +587,13 @@ pub(crate) async fn results_waiting_for(
     Ok(waiting)
 }
 
+/// The paths taken by the helpers that had finished when a wait answered.
+#[derive(Default)]
+pub(crate) struct WaitAnswer {
+    pub(crate) results: Vec<(swage_storage::AgentMessage, String)>,
+    pub(crate) in_conversation: Vec<swage_storage::AgentMessage>,
+}
+
 /// Give `results`, which wait for `thread_id`, in the answer of the call
 /// `call_id`, each with the text the agent is given. Those taken elsewhere
 /// since are left out. They stay in the mailbox until the call's answer is
@@ -596,7 +603,7 @@ pub(crate) async fn give_in_answer(
     thread_id: Uuid,
     call_id: Option<Uuid>,
     results: Vec<swage_storage::AgentMessage>,
-) -> Result<Vec<(swage_storage::AgentMessage, String)>, AgentError> {
+) -> Result<WaitAnswer, AgentError> {
     let gate = state.thread_deliveries.gate(thread_id);
     let given = {
         let _one_at_a_time = gate.lock().await;
@@ -616,11 +623,15 @@ pub(crate) async fn give_in_answer(
         take_for_answer(state, call_id, &offered)
             .await
             .map(|taken| {
-                offered
-                    .into_iter()
-                    .filter(|(result, ..)| taken.contains(&result.id))
-                    .map(|(result, text, _)| (result, text))
-                    .collect()
+                let mut answer = WaitAnswer::default();
+                for (result, text, _) in offered {
+                    if taken.in_answer.contains(&result.id) {
+                        answer.results.push((result, text));
+                    } else if taken.in_conversation.contains(&result.id) {
+                        answer.in_conversation.push(result);
+                    }
+                }
+                answer
             })
     };
     state.thread_deliveries.release(thread_id, gate);
@@ -631,7 +642,7 @@ async fn take_for_answer(
     state: &AppState,
     call_id: Option<Uuid>,
     offered: &[(swage_storage::AgentMessage, String, Option<String>)],
-) -> Result<Vec<Uuid>, AgentError> {
+) -> Result<swage_storage::model::HelperDeliveries, AgentError> {
     if let Some(call_id) = call_id {
         let results = offered
             .iter()
@@ -648,7 +659,7 @@ async fn take_for_answer(
             .await?);
     }
     // A call that keeps no record has no later write to take them out.
-    let mut taken = Vec::new();
+    let mut taken = swage_storage::model::HelperDeliveries::default();
     for (result, _, refused) in offered {
         let status = match refused {
             Some(_) => MessageStatus::Failed,
@@ -659,7 +670,7 @@ async fn take_for_answer(
             .update_agent_message_status(result.id, status, refused.as_deref())
             .await?
         {
-            taken.push(result.id);
+            taken.in_answer.push(result.id);
         }
     }
     Ok(taken)

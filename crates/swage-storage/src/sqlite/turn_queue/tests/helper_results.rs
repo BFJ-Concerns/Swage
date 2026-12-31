@@ -29,6 +29,14 @@ async fn turn(
 }
 
 async fn result(storage: &SqliteStorage, payload: serde_json::Value) -> Uuid {
+    child_result(storage, json!({"task": "look"}), payload).await
+}
+
+async fn child_result(
+    storage: &SqliteStorage,
+    task: serde_json::Value,
+    payload: serde_json::Value,
+) -> Uuid {
     let message = |kind, correlation_id, payload| NewAgentMessage {
         topic_id: None,
         lifetime_secs: if kind == MessageKind::Result { 0 } else { 3600 },
@@ -39,11 +47,7 @@ async fn result(storage: &SqliteStorage, payload: serde_json::Value) -> Uuid {
         payload,
     };
     let task = storage
-        .create_agent_message(message(
-            MessageKind::Delegate,
-            None,
-            json!({"task": "look"}),
-        ))
+        .create_agent_message(message(MessageKind::Delegate, None, task))
         .await
         .unwrap()
         .id;
@@ -369,6 +373,7 @@ async fn a_result_leaves_the_mailbox_with_the_answer_that_gives_it() {
                 .give_results_in_answer(call, as_they_are(&[id]))
                 .await
                 .unwrap()
+                .in_answer
         };
         assert_eq!(give(cut_short).await, [id]);
         assert!(give(beside).await.is_empty());
@@ -430,4 +435,85 @@ async fn a_result_given_to_a_program_goes_with_the_programs_answer() {
         assert_eq!(waiting(&storage).await, left);
     }
     assert_eq!(status(&storage, id).await, MessageStatus::Delivered);
+}
+
+/// The program can hold an unsent candidate across a permission question.
+/// A wait can still take it. Neither an old candidate nor a fresh poll can
+/// then send it, even before the wait's answer is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_can_take_a_result_until_the_program_starts_sending_it() {
+    let (storage, _, thread) = session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    let id = result(&storage, json!({"response": "found it"})).await;
+    let offer = InputOffer {
+        turn_id: running,
+        round: 1,
+        position: 0,
+        origin: InputOrigin::Delegation { message_id: id },
+    };
+    let poll = async || {
+        storage
+            .offer_delegation_results(vec![DelegationOffer {
+                offer: offer.clone(),
+                rendered_content: "found it".into(),
+                framed_content: "framed".into(),
+            }])
+            .await
+            .unwrap();
+    };
+    poll().await;
+    let first = call(&storage, running, "first", None).await;
+    let give = async |call| {
+        storage
+            .give_results_in_answer(call, as_they_are(&[id]))
+            .await
+            .unwrap()
+    };
+    assert_eq!(give(first).await.in_answer, [id]);
+    assert!(!storage.begin_sending_result(&offer).await.unwrap());
+    poll().await;
+    assert!(!storage.begin_sending_result(&offer).await.unwrap());
+    settle(&storage, first, "cancelled").await;
+    assert_eq!(waiting(&storage).await, [id]);
+
+    poll().await;
+    assert!(storage.begin_sending_result(&offer).await.unwrap());
+    let second = call(&storage, running, "second", None).await;
+    let answer = give(second).await;
+    assert!(answer.in_answer.is_empty());
+    assert_eq!(answer.in_conversation, [id]);
+    settle(&storage, second, "success").await;
+    // No receipt before the turn ended. A later wait can still give it.
+    storage
+        .update_turn_state(running, TurnState::Completed)
+        .await
+        .unwrap();
+    let next = turn(&storage, thread, TurnState::Processing, None).await;
+    let last = call(&storage, next, "last", None).await;
+    assert_eq!(give(last).await.in_answer, [id]);
+    settle(&storage, last, "success").await;
+    assert_eq!(status(&storage, id).await, MessageStatus::Delivered);
+}
+
+/// A child's failure is the waiting delegate's answer. A call that is
+/// taken back before giving it must leave that failure for the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_delegate_gives_its_childs_error_only_when_it_answers() {
+    let (storage, _, thread) = session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    for (ending, expected) in [
+        ("error", MessageStatus::Delivered),
+        ("cancelled", MessageStatus::Pending),
+    ] {
+        let delegate = call(&storage, running, ending, None).await;
+        let id = child_result(
+            &storage,
+            json!({"task":"look", "wait_call_id":delegate}),
+            json!({"error":"no reply"}),
+        )
+        .await;
+        assert!(waiting(&storage).await.is_empty());
+        settle(&storage, delegate, ending).await;
+        assert_eq!(status(&storage, id).await, expected);
+    }
 }

@@ -8,13 +8,41 @@ use std::time::Duration;
 use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use swage_agent::HostedTurn;
-use swage_agent::request_input::InputOffer;
+use swage_agent::request_input::{InputOffer, InputOrigin};
 use swage_core::ContentPart;
 use uuid::Uuid;
 
 pub(super) struct Candidate {
     pub offer: InputOffer,
     pub parts: Vec<ContentPart>,
+}
+
+impl Candidate {
+    /// Only a helper can be taken by a waiting call between polling and
+    /// writing. Reserve it at the last opportunity, even for a held prompt.
+    pub(super) async fn begin_sending(&self, task: &super::program::Task<'_>) -> bool {
+        if matches!(self.offer.origin, InputOrigin::Delegation { .. }) {
+            match task.storage.begin_sending_result(&self.offer).await {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    tracing::warn!(%error, "could not reserve a helper's result for the program");
+                    return false;
+                }
+            }
+        }
+        !task.turn.is_closing()
+    }
+}
+
+/// An explicit refusal releases the answer for a wait. Silence leaves it
+/// with the program until the turn ends or a receipt arrives.
+pub(super) async fn refused(storage: &dyn swage_storage::Storage, offer: &InputOffer) {
+    if matches!(offer.origin, InputOrigin::Delegation { .. })
+        && let Err(error) = storage.refuse_result_offer(offer).await
+    {
+        tracing::warn!(%error, "could not release a refused result until the turn ends");
+    }
 }
 
 pub(super) fn supports(version: &Value, minimum: semver::Version) -> bool {

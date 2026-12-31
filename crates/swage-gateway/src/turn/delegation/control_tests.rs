@@ -586,6 +586,42 @@ async fn an_answer_a_wait_had_in_hand_outlives_swage_closing() {
     }
 }
 
+/// The request that the agent's reply answers may be the one that brought it a
+/// helper's result. Waiting for that helper gives the result no second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_does_not_repeat_what_the_request_before_it_brought() {
+    let replies = vec![
+        vec![sends(0), sends(1)],
+        vec![("delegate_stop", json!({"id": "gauge"}))],
+        vec![("delegate_wait", json!({"ids": ["scout"]}))],
+    ];
+    let sent = Sent::new(None, false, replies).await;
+    sent.is_asked_again().await;
+    sent.finishes(0).await;
+    sent.model.may_go_on.add_permits(1);
+    sent.is_asked_again().await;
+    let brought = sent
+        .model
+        .given
+        .lock()
+        .unwrap()
+        .matches(HELPERS[0].2)
+        .count();
+    assert_eq!(brought, 1, "the request brings the result");
+    sent.model.may_go_on.add_permits(1);
+    sent.ended(1).await;
+    let answer = sent.nth_answer(1).await;
+    assert_eq!(answer["results"], json!([]), "{answer}");
+    // A streamed call can start before the round's receipt is recorded.
+    let route = if answer.get("in_conversation").is_some() {
+        "in_conversation"
+    } else {
+        "already_delivered"
+    };
+    assert_eq!(named(&answer, route), ["scout"]);
+    assert_eq!(sent.given(0).await, 1);
+}
+
 /// The person's Stop ends the wait with everything else. What had come in by
 /// then is there when they write again.
 #[tokio::test(flavor = "multi_thread")]
@@ -595,16 +631,65 @@ async fn an_answer_a_wait_had_in_hand_outlives_a_stop() {
         crate::turn::cancel_turn(&sent.state, sent.session)
             .await
             .unwrap();
-        let turns = sent.ended(1).await;
-        assert_eq!(turns[0].state, TurnState::Cancelled);
-
-        // What is sent while the stopped turn still lets go would wait in the
-        // queue.
-        sent.is_let_go().await;
-        sent.starts("What do you know so far?");
-        sent.ended(2).await;
-        assert_eq!(sent.given(0).await, 1);
+        check_answer_after_stop(&sent).await;
     }
+}
+
+/// The helper has answered and the wait is about to give the answer when
+/// the person stops the turn. The next turn must still get that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_waits_last_hook_leaves_its_answer_for_later() {
+    #[derive(Default)]
+    struct AfterWait {
+        ready: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Hook for AfterWait {
+        fn name(&self) -> &str {
+            "after-wait"
+        }
+
+        async fn execute(&self, event: &HookEvent) -> HookOutcome {
+            if matches!(event, HookEvent::PostToolUse { tool_name, .. } if tool_name == "delegate_wait")
+            {
+                self.ready.notify_one();
+                self.resume.notified().await;
+            }
+            HookOutcome::Continue
+        }
+    }
+
+    let hook = Arc::new(AfterWait::default());
+    let sent = Sent::under(
+        Some(hook.clone()),
+        "delegate_wait",
+        json!({"ids": ["scout"]}),
+    )
+    .await;
+    sent.waits().await;
+    sent.finishes(0).await;
+    tokio::time::timeout(HANG_BOUND, hook.ready.notified())
+        .await
+        .expect("the wait has an answer");
+    crate::turn::cancel_turn(&sent.state, sent.session)
+        .await
+        .unwrap();
+    hook.resume.notify_one();
+    check_answer_after_stop(&sent).await;
+}
+
+async fn check_answer_after_stop(sent: &Sent) {
+    let turns = sent.ended(1).await;
+    assert_eq!(turns[0].state, TurnState::Cancelled);
+
+    // What is sent while the stopped turn still lets go would wait in the
+    // queue.
+    sent.is_let_go().await;
+    sent.starts("What do you know so far?");
+    sent.ended(2).await;
+    assert_eq!(sent.given(0).await, 1);
 }
 
 /// An agent may send helpers off and wait for them, or stop one, in a single
@@ -676,6 +761,11 @@ async fn a_branch_waits_for_its_own_helpers_and_leaves_the_others_alone() {
     let answer = second.nth_answer(0).await;
     assert_eq!(answer["not_found"], json!(["scout"]), "{answer}");
     assert_eq!(answer["still_running"], json!([]));
+    // A result offered to the request that asks to wait would
+    // already be in the conversation by the time the call runs.
+    observe_until(async || second.state.active_helpers.is_waited_for().then_some(()))
+        .await
+        .expect("the branch waits for its own helper");
     second.finishes(1).await;
     let answer = second.nth_answer(2).await;
     assert_eq!(named(&answer, "results"), ["gauge"]);
@@ -817,6 +907,7 @@ async fn a_wait_that_is_taken_back_leaves_the_other_waiting() {
             _: Option<&str>,
             _: swage_core::DispatchContextComposition,
             _: &str,
+            _: Option<uuid::Uuid>,
             _: &str,
             _: Uuid,
             _: Uuid,

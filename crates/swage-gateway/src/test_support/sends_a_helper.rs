@@ -33,7 +33,7 @@ pub(crate) struct SendsAHelper {
 }
 
 impl SendsAHelper {
-    const TASK: &str = "Measure the sample";
+    pub(crate) const TASK: &str = "Measure the sample";
     pub(crate) const FOUND: &str = "32 millimetres";
     pub(crate) const MEANWHILE: &str = "A helper is measuring it.";
     pub(crate) const ANSWER: &str = "It fits, at 32 millimetres.";
@@ -160,4 +160,62 @@ pub(crate) async fn helper_finishes(
         .create_agent_message(message(MessageKind::Result, Some(task.id), result))
         .await
         .unwrap()
+}
+
+/// The tools an agent sends helpers with and waits for them by, as Swage runs
+/// them for a program that keeps its own loop.
+pub(crate) fn helper_tools(state: &crate::state::AppState) -> crate::tool::ToolDispatcher {
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    crate::tool::ToolDispatcher::allow_all(vec![
+        Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>,
+        Arc::new(crate::tool::delegate_control::DelegateWaitTool),
+    ])
+    .with_execution_strategy(Arc::new(
+        crate::tool_executor::GatewayExecutionStrategy::new(
+            None,
+            events,
+            None,
+            Arc::new(crate::secret::SecretManager::new(state.storage.clone())),
+            state.storage.clone(),
+            Some(state.clone()),
+        ),
+    ))
+}
+
+/// Install a plugin kept in `folder` whose `script` provides a `turn_end`
+/// hook, and attach that to every turn.
+pub(crate) async fn attach_end_hook(
+    state: &crate::state::AppState,
+    folder: &std::path::Path,
+    script: &str,
+) {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, StepFiller, TurnGraph,
+    };
+    let package = folder.join("slow-end-hook");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        "name = \"slow-end-hook\"\nversion = \"1\"\ndescription = \"Takes its time over a child's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[limits]\ncontinuous_execution_secs = 5\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("plugin.js"), script).unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("slow-end-hook", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = vec![HookAttachment {
+        plugin: "slow-end-hook".into(),
+        point: HookPoint::TurnEnd,
+        mode: HookMode::Observe,
+        function: None,
+        placed_by: None,
+    }];
+    state.turn_graph.propose(graph, None).await.unwrap();
 }
