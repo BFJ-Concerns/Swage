@@ -234,6 +234,26 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "BoardError"),
                 }
             }
+            "takeRequest" => {
+                let request = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(request) => request,
+                    Err(refusal) => return refusal,
+                };
+                match self.host.take_request(request, cancellation).await {
+                    Ok(value) => ok(value),
+                    Err(error) => host_failure(&error, "BoardError"),
+                }
+            }
+            "settleRequest" => {
+                let reply = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(reply) => reply,
+                    Err(refusal) => return refusal,
+                };
+                match self.host.settle_request(reply, cancellation).await {
+                    Ok(value) => ok(value),
+                    Err(error) => host_failure(&error, "BoardError"),
+                }
+            }
             "postEvent" => {
                 let kind = string_argument(&arguments, 0);
                 let payload: Value = match parse_argument(&arguments, 1, "RunEventError") {

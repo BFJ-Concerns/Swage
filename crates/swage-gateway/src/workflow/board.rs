@@ -7,10 +7,12 @@ use std::collections::HashSet;
 
 use swage_protocol::client::workflow::WorkflowRunEventSource;
 use swage_protocol::client::workflow::board::{
-    BoardDestination, BoardDirectory, BoardFollowRequest, BoardMember, BoardPost, BoardPostRequest,
-    BoardReceipt, BoardRole, BoardSetup, WorkflowBoard,
+    BoardDestination, BoardDirectory, BoardFindings, BoardFollowRequest, BoardMember, BoardPost,
+    BoardPostRequest, BoardReceipt, BoardRole, BoardSetup, BoardTarget, WorkflowBoard,
 };
-use swage_storage::{ActingAgent, BoardPublication, BoardRefusal, NewBoardPost, WorkflowStore};
+use swage_storage::{
+    ActingAgent, BoardPublication, BoardRefusal, NewBoardPost, SpecialistOutcome, WorkflowStore,
+};
 use uuid::Uuid;
 
 use super::internal;
@@ -64,6 +66,16 @@ pub(super) fn opening_directory(
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
+    let mut admit = |address: &str| {
+        let address = member_address(address);
+        if address.is_empty()
+            || address.contains(char::is_whitespace)
+            || !addresses.insert(address.to_ascii_lowercase())
+        {
+            return Err("Give each member a distinct address without spaces.".to_owned());
+        }
+        Ok(address.to_owned())
+    };
     let mut workers = HashSet::new();
     for worker in setup.workers {
         let worker_id = worker.worker_id;
@@ -73,18 +85,21 @@ pub(super) fn opening_directory(
         if !workers.insert(worker_id) {
             return Err(format!("Worker {worker_id} already has an address."));
         }
-        let address = member_address(&worker.address);
-        if address.is_empty()
-            || address.contains(char::is_whitespace)
-            || !addresses.insert(address.to_ascii_lowercase())
-        {
-            return Err("Give each member a distinct address without spaces.".into());
-        }
         members.push(BoardMember {
             id: Uuid::new_v4(),
-            address: address.into(),
+            address: admit(&worker.address)?,
             responsibility: worker.responsibility,
             role: BoardRole::Worker { worker_id },
+            available: true,
+            cannot_post: false,
+        });
+    }
+    for specialist in setup.specialists {
+        members.push(BoardMember {
+            id: Uuid::new_v4(),
+            address: admit(&specialist.address)?,
+            responsibility: specialist.responsibility,
+            role: BoardRole::Specialist,
             available: true,
             cannot_post: false,
         });
@@ -110,6 +125,14 @@ pub enum BoardCaller {
     Script {
         run_id: Uuid,
         entry_id: Uuid,
+    },
+    /// The script posting what one of its specialists came to, with the
+    /// agent of this run that did the work, where the script names one.
+    Specialist {
+        run_id: Uuid,
+        entry_id: Uuid,
+        member_id: Uuid,
+        agent: Option<ActingAgent>,
     },
 }
 
@@ -148,6 +171,14 @@ impl BoardAccess {
                     },
                     BoardRole::Worker { worker_id: id },
                 ) => *own == run_id && worker_id == id,
+                (
+                    BoardCaller::Specialist {
+                        run_id: own,
+                        member_id,
+                        ..
+                    },
+                    BoardRole::Specialist,
+                ) => *own == run_id && *member_id == member.id,
                 _ => false,
             })
             .ok_or_else(unavailable)?
@@ -170,10 +201,14 @@ impl BoardAccess {
     async fn source(&self, state: &AppState) -> Result<WorkflowRunEventSource, ApiError> {
         let (surface, agent) = match &self.caller {
             BoardCaller::Operator => ("operator", None),
-            BoardCaller::Script { .. } => ("script", None),
-            BoardCaller::ForOperator(agent) | BoardCaller::Worker { agent, .. } => {
-                ("agent", Some(agent))
+            BoardCaller::Script { .. } | BoardCaller::Specialist { agent: None, .. } => {
+                ("script", None)
             }
+            BoardCaller::ForOperator(agent)
+            | BoardCaller::Worker { agent, .. }
+            | BoardCaller::Specialist {
+                agent: Some(agent), ..
+            } => ("agent", Some(agent)),
         };
         let agent_display_name = if let Some(agent) = agent {
             let session = state
@@ -272,12 +307,60 @@ impl BoardAccess {
             .iter()
             .map(|a| member_address(a).to_owned())
             .collect();
-        let mut publication = state
+        let publication = state
             .storage
             .send_board_post(post, followers)
             .await
             .map_err(internal)?
             .map_err(|error| refusal(run_id, error))?;
+        Ok(self.published(state, publication).await)
+    }
+
+    /// Post a specialist's reply under the request it was asked for. It goes
+    /// out as any reply does, and to whoever asked.
+    pub(super) async fn reply_as_specialist(
+        &self,
+        state: &AppState,
+        discussion_id: Uuid,
+        request: Uuid,
+        body: String,
+        outcome: SpecialistOutcome,
+    ) -> Result<BoardPublication, ApiError> {
+        let BoardCaller::Specialist { entry_id, .. } = self.caller else {
+            return Err(internal("only a specialist replies to a request for work"));
+        };
+        let run_id = self.directory.run_id;
+        let post = NewBoardPost {
+            run_id,
+            journal_entry_id: Some(entry_id),
+            author_id: self.member_id,
+            source: self.source(state).await?,
+            request: BoardPostRequest {
+                request_id: entry_id,
+                destination: BoardDestination::Discussion { discussion_id },
+                body,
+                addressed: Vec::new(),
+                reply_to: Some(request),
+                answers: matches!(outcome, SpecialistOutcome::Answered { .. }).then_some(request),
+            },
+        };
+        let publication = state
+            .storage
+            .reply_as_specialist(post, outcome)
+            .await
+            .map_err(internal)?
+            .map_err(|error| refusal(run_id, error))?;
+        Ok(self.published(state, publication).await)
+    }
+
+    /// Tell everyone looking of a post the store has taken, and wake the run
+    /// where the post gives it something to do.
+    async fn published(
+        &self,
+        state: &AppState,
+        mut publication: BoardPublication,
+    ) -> BoardPublication {
+        let run_id = self.directory.run_id;
         let receipt = &mut publication.receipt;
         if !receipt.already_sent {
             let _ = state
@@ -292,7 +375,21 @@ impl BoardAccess {
         for address in &mut receipt.goes_to {
             mask_record_text(address, &secrets);
         }
-        Ok(publication)
+        publication
+    }
+
+    /// What a specialist found, for any member: only a post in a discussion
+    /// has findings, and every member may read those.
+    pub async fn findings(
+        &self,
+        state: &AppState,
+        post_id: Uuid,
+    ) -> Result<Option<String>, ApiError> {
+        state
+            .storage
+            .board_findings(self.directory.run_id, post_id)
+            .await
+            .map_err(internal)
     }
 
     pub async fn follow(
@@ -335,9 +432,6 @@ fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
         }
         BoardRefusal::InvalidTarget(reason) => ApiError::validation(reason.into()),
         BoardRefusal::AlreadyAnswered => ApiError::conflict(QUESTION_ANSWERED.into()),
-        BoardRefusal::Unsupported(kind) => {
-            ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))
-        }
     }
 }
 
@@ -348,6 +442,11 @@ fn mask_post(post: &mut BoardPost, secrets: &[String]) {
     }
     if let Some(name) = &mut post.source.agent_display_name {
         mask_record_text(name, secrets);
+    }
+    for target in &mut post.post.addressed {
+        if let BoardTarget::Specialist { task, .. } = target {
+            mask_record_text(task, secrets);
+        }
     }
 }
 
@@ -423,6 +522,22 @@ pub(crate) async fn post_board(
         .send(&state, request, vec![])
         .await
         .map(Json)
+}
+pub(crate) async fn get_findings(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path((id, post_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<BoardFindings>, ApiError> {
+    let body = operator(&state, caller, id)
+        .await?
+        .findings(&state, post_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("findings of post", post_id))?;
+    Ok(Json(BoardFindings {
+        run_id: id,
+        post_id,
+        body,
+    }))
 }
 pub(crate) async fn follow_discussion(
     State(state): State<AppState>,

@@ -102,8 +102,8 @@ mod test_support;
 
 pub use board::{BoardAccess, BoardCaller};
 pub(crate) use board::{
-    QUESTION_ANSWERED, board_posts, board_worker, follow_discussion, get_board, member_address,
-    no_longer_available, post_board,
+    QUESTION_ANSWERED, board_posts, board_worker, follow_discussion, get_board, get_findings,
+    member_address, no_longer_available, post_board,
 };
 pub use cancellation::cancel_run;
 pub(crate) use cancellation::cancel_workflow_run;

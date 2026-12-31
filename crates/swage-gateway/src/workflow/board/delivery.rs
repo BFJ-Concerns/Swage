@@ -154,6 +154,7 @@ pub(super) fn worker_posts(
                 reason,
                 reply_to: post.post.reply_to,
                 answers: post.post.answers,
+                findings_chars: post.findings_chars,
                 body,
             });
     }

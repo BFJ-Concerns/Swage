@@ -14,7 +14,8 @@ use swage_protocol::client::workflow::board::BoardSetup;
 use swage_workflow::{
     AgentCallRequest, AgentCallResult, AwaitEventRequest, DiscussionOpen, EffectPayload,
     EffectReceipt, EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest,
-    ResolvedWorkerPlacement, RunEventPost, WorkflowCallRequest, WorkflowHost, WorkflowHostError,
+    ResolvedWorkerPlacement, RunEventPost, SpecialistReply, SpecialistRequest, WorkflowCallRequest,
+    WorkflowHost, WorkflowHostError,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -25,6 +26,8 @@ use uuid::Uuid;
 pub(super) enum BoardAction {
     Open { setup: BoardSetup },
     OpenDiscussion(DiscussionOpen),
+    TakeRequest(SpecialistRequest),
+    SettleRequest(SpecialistReply),
 }
 
 pub(super) enum HostCommand {
@@ -449,6 +452,24 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         self.board(BoardAction::OpenDiscussion(discussion), cancellation)
+            .await
+    }
+
+    async fn take_request(
+        &self,
+        request: SpecialistRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        self.board(BoardAction::TakeRequest(request), cancellation)
+            .await
+    }
+
+    async fn settle_request(
+        &self,
+        reply: SpecialistReply,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        self.board(BoardAction::SettleRequest(reply), cancellation)
             .await
     }
 

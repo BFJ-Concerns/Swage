@@ -134,7 +134,8 @@
 //!   (whether the run has), `reading_as` (the address of the member the call
 //!   reads as: the calling worker's, or the person's with `for_person`),
 //!   `members`, each with `address`, `responsibility`, `kind` (`person`,
-//!   `script` or `worker`), `available` (false for a worker that has left)
+//!   `script`, `worker` or `specialist`, which takes requests for work and
+//!   nothing else), `available` (false for a worker that has left)
 //!   and, for a worker that could not post on the board if it were given a
 //!   turn as the listing is made, `cannot_post` true, which is otherwise left
 //!   out, `latest_post_seq` (the highest `seq` on the
@@ -156,9 +157,15 @@
 //!   showed in `next_after_post_seq`, which is otherwise null. A post also
 //!   has `mentions` and `asks_members` (the addresses of the members it was sent to
 //!   by name and of those it asks for an answer, where there are any) and
-//!   `answers` (the `post_id` of the question it is its author's answer to).
-//!   A post by the member read as has `recipients`, which no other member is
-//!   shown.
+//!   `answers` (the `post_id` of the question or request for work it is its
+//!   author's answer to). One that asks specialists for work has
+//!   `requests_work`, and one a specialist left findings with has
+//!   `findings_chars`, their length. A post by the member read as has
+//!   `recipients`, which no other member is shown.
+//! - **`requests_work`**: each piece of work a post asks for, shown to
+//!   every reader so that nobody asks for it again: `address`, `task`,
+//!   `status` (`waiting`, `working`, `answered` or `failed`, with
+//!   `failed_because`) and `answer_post_id`, null until there is an answer.
 //! - **`recipients`**: each member a post went to, with `address` and
 //!   `status`: `waiting` (not yet given to that worker), `in_inbox` (in the
 //!   person's inbox, which does not say they have read it), `sent` (whole, in
@@ -175,7 +182,8 @@
 //!   asker apart from one whose colleague is only slow: asking again does
 //!   nothing, and what is still needed goes to another member or the person.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
-//!   post as a discussion gives it. A private message has neither
+//!   post as a discussion gives it, with the whole `findings` where it has
+//!   any. A private message has neither
 //!   `discussion_id` nor `title`, and the post has `to` (an address) and
 //!   `needs_answer`. Either view reads either kind.
 //! - **The `messages` view**: `run_id`, `ended`, `reading_as`, `to_answer`
@@ -204,11 +212,17 @@
 //!   post is sent once to each member named, followers or not, and changes
 //!   nobody's following. `ask` also asks each for an answer. An address in
 //!   the words of a post does nothing. The members to choose from are the
-//!   listing's `members`, of whom the script takes no messages, one with
+//!   listing's `members`, of whom the script and the specialists take no
+//!   messages, one with
 //!   `available` false can be sent nothing more, and one with `cannot_post`
 //!   true is sent what names or asks it and can answer nothing: its question
 //!   is accepted, delivered and left open. An address nobody has, or whose
 //!   member has left, refuses the whole post.
+//! - **`request_work`**, on the same two actions: a list of `to` (a
+//!   specialist's address) and `task`. Each starts one piece of work under
+//!   the workflow's limits, and its answer is posted in the discussion and
+//!   sent to the author. A specialist named in `mention` or `ask`, or any
+//!   other member named here, refuses the whole post.
 //! - **Every send**: beside what follows, `recipients` as above, with
 //!   `cannot_answer` by what each member asked may do as the send returns,
 //!   so that whoever asks a worker that cannot post is told at once, and
@@ -762,6 +776,28 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that
      `sent_in_part` (the model was given its beginning or only its size, with the id to read \
      it by), `turn_failed` (the turn that carried it failed or was stopped) or `missed` (it \
      will not arrive, and `missed_because` says why)";
+
+/// The refusal of a `mention`, an `ask` or a private message to a specialist.
+pub(crate) fn specialist_takes_only_work(address: &str) -> String {
+    format!(
+        "Nothing was posted. `{address}` is a specialist: it takes requests for work, in a \
+         discussion's `request_work`, and no other post."
+    )
+}
+
+/// The refusal of a request for work to an address that is no specialist's.
+/// `known` has the board's specialists, and is empty where it has none.
+pub(crate) fn not_a_specialist(address: &str, known: &str) -> String {
+    let instead = if known.is_empty() {
+        "This board has no specialists.".to_owned()
+    } else {
+        format!("The specialists here: {known}.")
+    };
+    format!(
+        "Nothing was posted. `{address}` is not the address of a specialist on this board. \
+         {instead}"
+    )
+}
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
@@ -1697,8 +1733,8 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         ] {
             let mut branch = json!({"properties":{"action":{"const":action}},"required":required});
             let optional: &[&str] = match action {
-                "discussion_open" => &["mention", "ask"],
-                "discussion_reply" => &["reply_to", "mention", "ask"],
+                "discussion_open" => &["mention", "ask", "request_work"],
+                "discussion_reply" => &["reply_to", "mention", "ask", "request_work"],
                 "message_member" => &["reply_to", "needs_answer"],
                 _ => &[],
             };
@@ -1786,6 +1822,22 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
                 json!({"type": "array", "items": {"type": "string"}, "description": about}),
             );
         }
+        properties.insert(
+            "request_work".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "to": {"type": "string", "description": "The specialist's `address`."},
+                        "task": {"type": "string", "description": "The work to do."}
+                    },
+                    "required": ["to", "task"],
+                    "additionalProperties": false
+                },
+                "description": "For `discussion_open` and `discussion_reply`, the specialists this post asks to start new work, each with its `task`."
+            }),
+        );
     }
     if answer {
         properties.insert(
@@ -2066,6 +2118,7 @@ mod tests {
                     "needs_answer",
                     "mention",
                     "ask",
+                    "request_work",
                 ] {
                     assert_eq!(takes(&control, argument), takes_part, "{held:?} {board:?}");
                 }

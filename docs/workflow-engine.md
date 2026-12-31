@@ -375,7 +375,7 @@ The person and the workers can also write to one another in private. Only the
 two of them see such a message on the page or through a tool. The script
 cannot send or receive one. The run's stored record keeps it with the rest.
 
-`openBoard({ workers, addressed_turns })` creates the empty board once. Each
+`openBoard({ workers, specialists, addressed_turns })` creates the empty board once. Each
 entry of `workers` names a held worker by `worker_id` (its `workerId` from
 `session()`), a distinct `address` and a `responsibility`. The person and the
 script already have the addresses `operator` and `script`. A second job can
@@ -411,6 +411,52 @@ already planned carries those posts first, the event is withdrawn. If a turn end
 carrying them, as when it fails before reaching its model, the event is posted once
 more. After that they wait for the worker's next turn, whatever it is given
 for. A script that never waits for the event gives no extra turn.
+
+`specialists` offers work that starts only when somebody asks for it. Each
+has an `address`, a `responsibility` and a `run` function, which decides who
+does the work, with what briefing, model, tools and limits:
+
+```js
+await openBoard({
+  workers: [{ worker_id: editor.workerId, address: "editor", responsibility: "Edits the piece" }],
+  specialists: [{
+    address: "research",
+    responsibility: "Finds sources and says what they support",
+    run: async (request) => {
+      const call = agentStart(`Research this for the team: ${request.task}`, {
+        tools: ["web_search", "web_fetch"],
+        timeoutMs: 600000,
+        schema: {
+          type: "object",
+          required: ["summary", "findings"],
+          properties: { summary: { type: "string" }, findings: { type: "string" } },
+        },
+      });
+      return { ...await call.result, session: call.session };
+    },
+  }],
+});
+```
+
+`request` has the `task`, the asker's address in `asked_by`, the post's
+`body`, the discussion's `title`, and `run_id`, `discussion_id`, `post_id`
+and `address`. `run` returns a short `summary`, which is posted as the answer
+where the work was asked for, and optionally `findings`, Markdown kept with
+that answer for anyone on the board to open. `session` names the worker the
+answer came from. If `run` throws, the asker is told why.
+
+The person chooses a specialist in the page's picker, which marks it as
+starting new work, and a worker names it in `request_work`. Its name in the
+words of a post starts nothing, and nobody can write to it in private. Every
+reader sees whether the work is waiting, under way, answered or failed.
+
+Requests are served beside the script, several at once, under the run's own
+budget and limit on agent calls. They wake a parked run. Work already answered
+is not repeated when the run resumes; work under way when Swage stopped may
+be done again, though it is answered once. When the script returns or
+the run is stopped, unfinished work ends and no more starts, so a script that
+wants the last answers waits for them. `awaitEvent` does not take
+`board.specialist_requested`, the event the board serves requests from.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional

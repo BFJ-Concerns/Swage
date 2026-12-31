@@ -1425,15 +1425,97 @@ const HOST_SHIM: &str = r#"
                                 }))
                             );
                         }
+                        const boardError = message => {
+                            const error = new TypeError(message);
+                            error.name = "BoardError";
+                            return error;
+                        };
                         const boardCall = name => async options => {
                             if (!options || typeof options !== "object" || Array.isArray(options) || !isJsonValue(options)) {
-                                const error = new TypeError(`${name}() needs an object with JSON values`);
-                                error.name = "BoardError";
-                                throw error;
+                                throw boardError(`${name}() needs an object with JSON values`);
                             }
                             return unwrapHostResponse(await __call(name, JSON.stringify(options)));
                         };
-                        globalThis.openBoard = boardCall("openBoard");
+                        const createBoard = boardCall("openBoard");
+                        const takeRequest = boardCall("takeRequest");
+                        const settleRequest = boardCall("settleRequest");
+                        const specialistRequested = "board.specialist_requested";
+                        const stopped = error => error?.name === "WorkflowCancelledError";
+                        const specialistResult = found => {
+                            const { summary, findings = null, session = null } = found ?? {};
+                            if (typeof summary !== "string" || !summary.trim()) {
+                                throw new Error("The work finished without a short answer to post.");
+                            }
+                            if (findings !== null && typeof findings !== "string") {
+                                throw new Error("The work finished with findings that are not text.");
+                            }
+                            return {
+                                outcome: "answered",
+                                summary,
+                                findings: findings?.trim() ? findings : null,
+                                session_id: typeof session?.session_id === "string" ? session.session_id : null,
+                            };
+                        };
+                        // Every ending of the script's function gives whoever
+                        // asked a reply, so nothing here may reject.
+                        const answerRequest = async (run, { member_id, ...request }) => {
+                            // The script's function is given the request
+                            // itself, and may write to it.
+                            const { post_id, discussion_id } = request;
+                            let result;
+                            try {
+                                if (!run) throw new Error("This workflow has nothing to answer it with.");
+                                result = specialistResult(await run(request));
+                            } catch (error) {
+                                if (stopped(error)) return;
+                                const reason = String(error?.message ?? error).trim();
+                                result = { outcome: "failed", reason: reason || "The work stopped without giving a reason." };
+                            }
+                            await settleRequest({ discussion_id, post_id, member_id, result });
+                        };
+                        // Requests are taken up as they come and worked on
+                        // side by side. The run's own limits decide how many
+                        // agents work at once. A resumed run repeats the
+                        // recorded steps, so a request answered before it
+                        // stopped is not worked on again.
+                        const serveSpecialists = async runs => {
+                            for (;;) {
+                                const event = unwrapHostResponse(
+                                    await __awaitEvent(JSON.stringify({ kinds: [specialistRequested] }))
+                                );
+                                let request;
+                                try {
+                                    request = await takeRequest(event.payload);
+                                } catch (error) {
+                                    if (stopped(error)) return;
+                                    __log(`a request to a specialist was not taken up: ${error.message}`);
+                                    continue;
+                                }
+                                answerRequest(runs.get(request.address), request).catch(error => {
+                                    if (!stopped(error)) __log(`no reply was posted for @${request.address}: ${error?.message}`);
+                                });
+                            }
+                        };
+                        globalThis.openBoard = async options => {
+                            if (!Array.isArray(options?.specialists)) return createBoard(options);
+                            const runs = new Map();
+                            const specialists = options.specialists.map(specialist => {
+                                const { run, ...listed } = specialist ?? {};
+                                if (typeof run !== "function") {
+                                    throw boardError("openBoard() needs a run function for each specialist");
+                                }
+                                // As the board writes it, without its '@'.
+                                runs.set(String(listed.address).trim().replace(/^@+/, ""), run);
+                                return listed;
+                            });
+                            const board = await createBoard({ ...options, specialists });
+                            if (runs.size > 0) {
+                                serveSpecialists(runs).catch(error => {
+                                    if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${error?.message}`);
+                                });
+                            }
+                            return board;
+                        };
                         globalThis.openDiscussion = boardCall("openDiscussion");
                         // The run's durable pending-event queue: completions,
                         // failures, and escalations accumulate as data
@@ -1445,8 +1527,15 @@ const HOST_SHIM: &str = r#"
                         // events delivered once a wake has carried them.
                         globalThis.postEvent = async (kind, payload = null) =>
                             unwrapHostResponse(await __postEvent(String(kind), JSON.stringify(payload ?? null)));
-                        globalThis.awaitEvent = async ({ kinds }) =>
-                            unwrapHostResponse(await __awaitEvent(JSON.stringify({ kinds })));
+                        globalThis.awaitEvent = async ({ kinds }) => {
+                            // Taken here, a request would never be answered.
+                            if (Array.isArray(kinds) && kinds.includes(specialistRequested)) {
+                                const error = new Error(`openBoard() handles ${specialistRequested} with each specialist's run function`);
+                                error.name = "RunEventError";
+                                throw error;
+                            }
+                            return unwrapHostResponse(await __awaitEvent(JSON.stringify({ kinds })));
+                        };
                         // hold() raises a decision the script cannot make
                         // itself and waits for an agent to answer it
                         // through the granted tool; the run parks meanwhile
@@ -4736,6 +4825,250 @@ mod tests {
             host.awaited_events.lock().unwrap()[0].kinds,
             ["operator.decision", "device.reply"]
         );
+    }
+
+    /// A board with requests waiting on it. It gives them out in turn and
+    /// then has no more, as a board where nobody asks for anything else.
+    struct SpecialistBoard {
+        surface: SurfaceHost,
+        setups: Mutex<Vec<swage_protocol::client::workflow::board::BoardSetup>>,
+        waiting: Mutex<VecDeque<Value>>,
+        replies: Mutex<Vec<crate::SpecialistReply>>,
+        records: Mutex<Vec<String>>,
+        all_replied: tokio::sync::Notify,
+    }
+
+    impl SpecialistBoard {
+        /// Requests numbered from one, each with the address it is put to.
+        fn with(asked: &[&str]) -> Arc<Self> {
+            let waiting = asked
+                .iter()
+                .enumerate()
+                .map(|(index, address)| {
+                    json!({
+                        "discussion_id": uuid::Uuid::from_u128(0xD),
+                        "post_id": uuid::Uuid::from_u128(index as u128 + 1),
+                        "member_id": uuid::Uuid::from_u128(0xC),
+                        "address": address,
+                        "task": format!("task {}", index + 1),
+                        "body": "Look into this",
+                        "asked_by": "writer",
+                    })
+                })
+                .collect();
+            Arc::new(Self {
+                surface: SurfaceHost::new(),
+                setups: Mutex::default(),
+                waiting: Mutex::new(waiting),
+                replies: Mutex::default(),
+                records: Mutex::default(),
+                all_replied: tokio::sync::Notify::new(),
+            })
+        }
+
+        /// Runs the script. `awaitEvent` for `test.replied` returns once
+        /// every request has its reply.
+        async fn run(self: &Arc<Self>, source: &str) -> Value {
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                WorkflowEngine::new(EngineLimits::default()).execute_hosted(
+                    source,
+                    "null",
+                    CancellationToken::new(),
+                    Some(Arc::clone(self) as Arc<dyn WorkflowHost>),
+                    ScriptCapabilities::default(),
+                ),
+            )
+            .await
+            .expect("every request gets a reply")
+            .expect("script runs");
+            serde_json::from_str(&output).unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl WorkflowHost for SpecialistBoard {
+        async fn run_agent_call(
+            &self,
+            request: AgentCallRequest,
+            placement: Option<crate::host::ResolvedWorkerPlacement>,
+            cancellation: CancellationToken,
+        ) -> Result<AgentCallResult, WorkflowHostError> {
+            self.surface
+                .run_agent_call(request, placement, cancellation)
+                .await
+        }
+
+        async fn deliver(
+            &self,
+            _: EffectPayload,
+            _: CancellationToken,
+        ) -> Result<EffectReceipt, String> {
+            Err("unused".into())
+        }
+
+        fn record(&self, _: &str, message: String) {
+            self.records.lock().unwrap().push(message);
+        }
+
+        async fn open_board(
+            &self,
+            setup: swage_protocol::client::workflow::board::BoardSetup,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            self.setups.lock().unwrap().push(setup);
+            Ok(json!({"run_id": uuid::Uuid::nil()}))
+        }
+
+        async fn await_run_event(
+            &self,
+            request: AwaitEventRequest,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            if request.kinds == ["test.replied"] {
+                self.all_replied.notified().await;
+                return Ok(json!({"seq": 99, "kind": "test.replied", "payload": null}));
+            }
+            assert_eq!(request.kinds, ["board.specialist_requested"]);
+            let next = self.waiting.lock().unwrap().front().cloned();
+            match next {
+                Some(asked) => Ok(json!({
+                    "seq": 1,
+                    "kind": "board.specialist_requested",
+                    "payload": {"post_id": asked["post_id"], "member_id": asked["member_id"]},
+                })),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn take_request(
+            &self,
+            request: crate::SpecialistRequest,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            let asked = self.waiting.lock().unwrap().pop_front().unwrap();
+            assert_eq!(asked["post_id"], json!(request.post_id));
+            if asked["address"] == "gone" {
+                return Err("BoardError: already answered".into());
+            }
+            Ok(asked)
+        }
+
+        async fn settle_request(
+            &self,
+            reply: crate::SpecialistReply,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            let mut replies = self.replies.lock().unwrap();
+            replies.push(reply);
+            // `gone` is refused when it is taken up and gets none.
+            if replies.len() == 2 {
+                self.all_replied.notify_one();
+            }
+            Ok(json!({"run_id": uuid::Uuid::nil()}))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_answers_each_request_while_the_script_goes_on() {
+        let host = SpecialistBoard::with(&["research", "gone", "research"]);
+        let output = host
+            .run(
+                r##"
+                const order = [];
+                let secondStarted;
+                const second = new Promise(resolve => { secondStarted = resolve; });
+                await openBoard({ workers: [], specialists: [{
+                    address: "@research",
+                    responsibility: "Looks things up",
+                    run: async ({ task, asked_by, ...rest }) => {
+                        order.push(task);
+                        // The first cannot finish until the second has begun.
+                        if (task === "task 1") await second;
+                        else secondStarted();
+                        const call = agentStart(`${asked_by}: ${task}`);
+                        const summary = await call.result;
+                        return { summary, findings: "# Sources", session: call.session };
+                    },
+                }] });
+                order.push("script");
+                await awaitEvent({ kinds: ["test.replied"] });
+                return order;
+                "##,
+            )
+            .await;
+        // The refused request stops neither the script nor the one after it.
+        assert_eq!(output, json!(["script", "task 1", "task 3"]));
+        let setups = host.setups.lock().unwrap();
+        assert_eq!(setups[0].specialists[0].address, "@research");
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        for reply in replies.iter() {
+            assert_eq!(
+                reply.result,
+                crate::SpecialistResult::Answered {
+                    summary: "ok".into(),
+                    findings: Some("# Sources".into()),
+                    session_id: Some(uuid::Uuid::from_u128(0xA).to_string()),
+                }
+            );
+        }
+        assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn whoever_asked_a_specialist_is_told_why_it_failed() {
+        let host = SpecialistBoard::with(&["throws", "silent"]);
+        host.run(
+            r#"
+            const listed = { responsibility: "Looks things up" };
+            await openBoard({ workers: [], specialists: [
+                { ...listed, address: "throws", run: () => { throw new Error("The search site is down."); } },
+                { ...listed, address: "silent", run: async () => ({ findings: "Plenty" }) },
+            ] });
+            return await awaitEvent({ kinds: ["test.replied"] });
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        let reason = |post: u128| {
+            let reply = replies
+                .iter()
+                .find(|reply| reply.post_id == uuid::Uuid::from_u128(post))
+                .unwrap();
+            match &reply.result {
+                crate::SpecialistResult::Failed { reason } => reason.clone(),
+                other => panic!("expected a failure, not {other:?}"),
+            }
+        };
+        assert_eq!(reason(1), "The search site is down.");
+        assert_eq!(
+            reason(2),
+            "The work finished without a short answer to post."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_with_nothing_to_run_opens_no_board() {
+        let host = SpecialistBoard::with(&[]);
+        let output = host
+            .run(
+                r#"
+                const names = [];
+                const refused = async call => {
+                    try { await call(); names.push(null); }
+                    catch (error) { names.push(error.name); }
+                };
+                const listed = { address: "research", responsibility: "Looks things up" };
+                await refused(() => openBoard({ workers: [], specialists: [listed] }));
+                await refused(() => openBoard({ workers: [], specialists: [null] }));
+                await refused(() => awaitEvent({ kinds: ["work.done", "board.specialist_requested"] }));
+                return names;
+                "#,
+            )
+            .await;
+        assert_eq!(output, json!(["BoardError", "BoardError", "RunEventError"]));
+        assert!(host.setups.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

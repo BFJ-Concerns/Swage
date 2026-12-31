@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{BoardPublication, BoardResult, NewBoardPost};
+use crate::{BoardPublication, BoardResult, NewBoardPost, SpecialistOutcome};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::client::workflow::{
@@ -3064,6 +3064,44 @@ pub trait WorkflowStore: Send + Sync {
         post: NewBoardPost,
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError>;
+
+    /// Record that the run's script has taken up one request to a
+    /// specialist, and settle the journal entry with what was asked.
+    async fn take_up_board_request(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
+        let _ = (run_id, entry_id, post_id, member_id);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
+    /// Post a specialist's reply under a request together with what came of
+    /// the work. A repeat of the same request id returns the first reply.
+    async fn reply_as_specialist(
+        &self,
+        post: NewBoardPost,
+        outcome: SpecialistOutcome,
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
+        let _ = (post, outcome);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
+    /// The findings kept beside one post, where it has any.
+    async fn board_findings(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        let _ = (run_id, post_id);
+        Ok(None)
+    }
 
     /// What the workers on a run's board that are still open were opened with.
     async fn board_worker_settings(

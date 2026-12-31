@@ -20,11 +20,12 @@ use swage_protocol::client::workflow::{
 use uuid::Uuid;
 
 use super::{
-    JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry, insert_run_event, journal_row, time, uuid,
+    BOARD_SPECIALIST_REQUESTED_EVENT, JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry,
+    insert_run_event, journal_row, time, uuid,
 };
 use crate::{
     BoardPublication, BoardRefusal, BoardResult, BoardWorkerSettings, NewBoardPost,
-    NewWorkflowRunEvent, WorkflowJournalRecord,
+    NewWorkflowRunEvent, SpecialistOutcome, WorkflowJournalRecord,
 };
 
 pub(super) const BOARD_WORKER_DUE_EVENT: &str = "board.worker_due";
@@ -163,7 +164,7 @@ fn ended(conn: &Connection, run: &str) -> rusqlite::Result<bool> {
     )
 }
 
-const POST_COLUMNS: &str = "p.run_id,p.id,p.seq,p.author_id,p.source_json,p.request_id,p.discussion_id,p.reply_to_id,p.title,p.body,p.posted_at";
+const POST_COLUMNS: &str = "p.run_id,p.id,p.seq,p.author_id,p.source_json,p.request_id,p.discussion_id,p.reply_to_id,p.title,p.body,p.posted_at,length(p.findings)";
 
 fn read_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardPost> {
     let discussion: Option<String> = row.get(6)?;
@@ -188,6 +189,7 @@ fn read_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardPost> {
             )
         })?,
         posted_at: time(row.get(10)?)?,
+        findings_chars: row.get::<_, Option<i64>>(11)?.map(|chars| chars as u64),
         post: BoardPostRequest {
             request_id: uuid(row.get(5)?)?,
             destination,
@@ -261,7 +263,23 @@ fn delivery_from_row(
     let task: Option<String> = row.get(3)?;
     let closed_by: Option<String> = row.get(10)?;
     let turn_state: Option<String> = row.get(11)?;
-    let delivery = match row.get::<_, String>(4)?.as_str() {
+    let state: String = row.get(4)?;
+    let answer_post_id = row.get::<_, Option<String>>(9)?.map(uuid).transpose()?;
+    let delivery = match state.as_str() {
+        // No turn carries a request to a specialist: the script takes it up.
+        "waiting" if reason == BoardDeliveryReason::Specialist => {
+            let taken_up: Option<String> = row.get("taken_up_at")?;
+            match taken_up {
+                Some(_) if ended && answer_post_id.is_none() => BoardDeliveryState::Missed {
+                    reason: "The run ended before this work was finished.".into(),
+                },
+                None if ended && answer_post_id.is_none() => BoardDeliveryState::Missed {
+                    reason: "The run ended before this work was started.".into(),
+                },
+                Some(at) => BoardDeliveryState::TakenUp { at: time(at)? },
+                None => BoardDeliveryState::Waiting,
+            }
+        }
         "inbox" => BoardDeliveryState::Inbox {
             at: time(row.get(5)?)?,
         },
@@ -292,7 +310,7 @@ fn delivery_from_row(
             member_id: uuid(row.get(1)?)?,
             reason,
             delivery,
-            answer_post_id: row.get::<_, Option<String>>(9)?.map(uuid).transpose()?,
+            answer_post_id,
         },
         task,
     ))
@@ -325,7 +343,8 @@ fn read_board(
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
+                d.taken_up_at AS taken_up_at
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
@@ -465,13 +484,6 @@ pub(super) fn follow(
     Ok(Ok(board))
 }
 
-fn unsupported(request: &BoardPostRequest) -> Option<&'static str> {
-    request.addressed.iter().find_map(|target| match target {
-        BoardTarget::Specialist { .. } => Some("Specialist requests"),
-        BoardTarget::Mention { .. } | BoardTarget::Question { .. } => None,
-    })
-}
-
 fn receipt(
     conn: &Connection,
     mut post: BoardPost,
@@ -499,7 +511,8 @@ fn receipt(
         .collect::<rusqlite::Result<_>>()?;
     let sql = format!(
         "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state,
+                d.taken_up_at AS taken_up_at
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          LEFT JOIN turns t ON t.id=d.turn_id
@@ -702,15 +715,112 @@ pub(super) fn reconsider_wakes(
     Ok(woken)
 }
 
+/// The run's script takes a request up, once, and is given what was asked.
+/// The text comes with this step's result and not with the event, since
+/// whoever may read a run sees its events, and only members read its board.
+pub(super) fn take_up(
+    conn: &Connection,
+    run_id: Uuid,
+    entry: Uuid,
+    post_id: Uuid,
+    member_id: Uuid,
+) -> rusqlite::Result<BoardResult<WorkflowJournalRecord>> {
+    let tx = conn.unchecked_transaction()?;
+    let run = run_id.to_string();
+    let request: Option<(serde_json::Value, bool)> = tx
+        .query_row(
+            "SELECT p.discussion_id, swage_mask(opening.title), swage_mask(p.body),
+                    swage_mask(d.task), asker.address, m.address,
+                    d.answer_post_id IS NOT NULL OR d.state='missed'
+             FROM workflow_board_deliveries d
+             JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
+             JOIN workflow_board_posts opening
+               ON opening.run_id=p.run_id AND opening.id=p.discussion_id
+             JOIN workflow_board_members asker ON asker.run_id=p.run_id AND asker.id=p.author_id
+             JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
+             WHERE d.run_id=?1 AND d.post_id=?2 AND d.member_id=?3 AND d.reason='specialist'",
+            params![&run, post_id.to_string(), member_id.to_string()],
+            |row| {
+                Ok((
+                    serde_json::json!({
+                        "run_id": &run, "post_id": post_id, "member_id": member_id,
+                        "discussion_id": row.get::<_, String>(0)?,
+                        "title": row.get::<_, String>(1)?,
+                        "body": row.get::<_, String>(2)?,
+                        "task": row.get::<_, String>(3)?,
+                        "asked_by": row.get::<_, String>(4)?,
+                        "address": row.get::<_, String>(5)?,
+                    }),
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((request, settled)) = request else {
+        return Ok(Err(BoardRefusal::Missing));
+    };
+    if settled {
+        return Ok(Err(BoardRefusal::AlreadyAnswered));
+    }
+    if ended(&tx, &run)? {
+        return Ok(Err(BoardRefusal::Closed));
+    }
+    tx.execute(
+        "UPDATE workflow_board_deliveries SET taken_up_at=COALESCE(taken_up_at,?4)
+         WHERE run_id=?1 AND post_id=?2 AND member_id=?3",
+        params![
+            &run,
+            post_id.to_string(),
+            member_id.to_string(),
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+    let entry = settle(&tx, &run, entry, request)?;
+    tx.commit()?;
+    Ok(Ok(entry))
+}
+
+/// What a specialist found, by the post that gives its short answer. Kept
+/// out of a snapshot, which every change on the board reads again.
+pub(super) fn findings(
+    conn: &Connection,
+    run_id: Uuid,
+    post_id: Uuid,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT swage_mask(findings) FROM workflow_board_posts
+         WHERE run_id=?1 AND id=?2 AND findings IS NOT NULL",
+        params![run_id.to_string(), post_id.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub(super) fn send(
     conn: &Connection,
     post: NewBoardPost,
     enrol: Vec<String>,
 ) -> rusqlite::Result<BoardResult<BoardPublication>> {
+    publish(conn, post, enrol, None)
+}
+
+/// A specialist's reply under a request, with what came of it. Whoever asked
+/// is sent it as they would be any answer.
+pub(super) fn reply_as_specialist(
+    conn: &Connection,
+    post: NewBoardPost,
+    outcome: SpecialistOutcome,
+) -> rusqlite::Result<BoardResult<BoardPublication>> {
+    publish(conn, post, vec![], Some(outcome))
+}
+
+fn publish(
+    conn: &Connection,
+    post: NewBoardPost,
+    enrol: Vec<String>,
+    outcome: Option<SpecialistOutcome>,
+) -> rusqlite::Result<BoardResult<BoardPublication>> {
     let request = &post.request;
-    if let Some(kind) = unsupported(request) {
-        return Ok(Err(BoardRefusal::Unsupported(kind)));
-    }
     let tx = conn.unchecked_transaction()?;
     let run = post.run_id.to_string();
     let author = post.author_id.to_string();
@@ -726,7 +836,7 @@ pub(super) fn send(
         WHERE p.run_id=?1 AND p.author_id=?2 AND p.request_id=?3"
             ),
             params![run, author, key],
-            |r| Ok((read_post(r)?, r.get::<_, Vec<u8>>(11)?)),
+            |r| Ok((read_post(r)?, r.get::<_, Vec<u8>>(12)?)),
         )
     };
     if let Some((original, previous)) = lookup().optional()? {
@@ -764,12 +874,31 @@ pub(super) fn send(
     // and check availability of every recipient before writing anything.
     let mut explicit_order: Vec<Uuid> = Vec::new();
     let mut explicit_is_question: HashMap<Uuid, bool> = HashMap::new();
+    let mut work: Vec<(Uuid, &str)> = Vec::new();
     for target in &request.addressed {
-        let (member_id, is_question) = match *target {
-            BoardTarget::Mention { member_id } => (member_id, false),
-            BoardTarget::Question { member_id } => (member_id, true),
-            BoardTarget::Specialist { .. } => {
-                return Ok(Err(BoardRefusal::Unsupported("Specialist requests")));
+        let (member_id, is_question) = match target {
+            BoardTarget::Mention { member_id } => (*member_id, false),
+            BoardTarget::Question { member_id } => (*member_id, true),
+            BoardTarget::Specialist { member_id, task } => {
+                let specialist: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_board_members
+                     WHERE run_id=?1 AND id=?2 AND role='specialist')",
+                    params![&run, member_id.to_string()],
+                    |r| r.get(0),
+                )?;
+                let refusal = if !specialist {
+                    "Only a specialist can be asked to start work."
+                } else if matches!(request.destination, BoardDestination::Direct) {
+                    "Ask a specialist in a discussion, where everyone on the board can use what it finds."
+                } else if task.trim().is_empty() {
+                    "Say what the specialist should do."
+                } else if work.iter().any(|(asked, _)| asked == member_id) {
+                    "One post can ask a specialist for one piece of work."
+                } else {
+                    work.push((*member_id, task.as_str()));
+                    continue;
+                };
+                return Ok(Err(BoardRefusal::InvalidTarget(refusal)));
             }
         };
         if member_id == post.author_id {
@@ -793,6 +922,11 @@ pub(super) fn send(
                 member_id.to_string(),
             )));
         };
+        if role == "specialist" {
+            return Ok(Err(BoardRefusal::InvalidTarget(
+                "A specialist starts work when asked to. It can't be mentioned or asked a question.",
+            )));
+        }
         if !matches!(role.as_str(), "operator" | "worker") || closed_by.is_some() {
             return Ok(Err(BoardRefusal::UnavailableRecipient(address)));
         }
@@ -872,11 +1006,17 @@ pub(super) fn send(
         _ => return Ok(Err(BoardRefusal::Missing)),
     };
 
-    // Validate explicit answer linkage before writing anything.
-    let answered_asker: Option<Uuid> = if let Some(question_id) = request.answers {
-        let q_row: Option<(String, Option<String>, String, Option<String>)> = tx
+    // Validate explicit answer linkage before writing anything. Work that
+    // failed is settled by a reply that does not claim to be its answer.
+    let settled = match outcome {
+        Some(SpecialistOutcome::Failed) => request.reply_to,
+        _ => request.answers,
+    };
+    let answered_asker: Option<Uuid> = if let Some(question_id) = settled {
+        let q_row: Option<(String, Option<String>, String, bool)> = tx
             .query_row(
-                "SELECT p.author_id, p.discussion_id, d.reason, d.answer_post_id
+                "SELECT p.author_id, p.discussion_id, d.reason,
+                        d.answer_post_id IS NOT NULL OR (d.reason='specialist' AND d.state='missed')
                  FROM workflow_board_posts p
                  JOIN workflow_board_deliveries d
                    ON d.run_id=p.run_id AND d.post_id=p.id AND d.member_id=?3
@@ -885,17 +1025,23 @@ pub(super) fn send(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((q_author, q_discussion, q_reason, existing_answer)) = q_row else {
+        let Some((q_author, q_discussion, q_reason, already_settled)) = q_row else {
             return Ok(Err(BoardRefusal::InvalidTarget(
                 "Only a member a question was put to can answer it.",
             )));
         };
-        if q_reason != "question" {
+        if q_reason
+            != (if outcome.is_some() {
+                "specialist"
+            } else {
+                "question"
+            })
+        {
             return Ok(Err(BoardRefusal::InvalidTarget(
                 "That post does not ask you for an answer.",
             )));
         }
-        if existing_answer.is_some() {
+        if already_settled {
             return Ok(Err(BoardRefusal::AlreadyAnswered));
         }
         let q_author_id = uuid(q_author)?;
@@ -920,8 +1066,8 @@ pub(super) fn send(
     let source = serde_json::json!(post.source).to_string();
     let now = Utc::now().to_rfc3339();
     tx.execute(
-        "INSERT INTO workflow_board_posts(run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at,intent_hash)
-         VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM workflow_board_posts WHERE run_id=?1),?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO workflow_board_posts(run_id,id,seq,author_id,source_json,request_id,discussion_id,reply_to_id,title,body,posted_at,intent_hash,findings)
+         VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM workflow_board_posts WHERE run_id=?1),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             run,
             id,
@@ -933,7 +1079,11 @@ pub(super) fn send(
             title,
             request.body,
             now,
-            &fingerprint[..]
+            &fingerprint[..],
+            match &outcome {
+                Some(SpecialistOutcome::Answered { findings }) => findings.as_deref(),
+                _ => None,
+            }
         ],
     )?;
 
@@ -942,6 +1092,13 @@ pub(super) fn send(
             "UPDATE workflow_board_deliveries SET answer_post_id=?4
              WHERE run_id=?1 AND post_id=?2 AND member_id=?3 AND answer_post_id IS NULL",
             params![&run, question_id.to_string(), &author, &id],
+        )?;
+    }
+    if let (Some(SpecialistOutcome::Failed), Some(request_id)) = (&outcome, settled) {
+        tx.execute(
+            "UPDATE workflow_board_deliveries SET state='missed', missed_reason=?4
+             WHERE run_id=?1 AND post_id=?2 AND member_id=?3",
+            params![&run, request_id.to_string(), &author, &request.body],
         )?;
     }
 
@@ -988,6 +1145,30 @@ pub(super) fn send(
                     CASE role WHEN 'operator' THEN ?5 END
              FROM workflow_board_members WHERE run_id=?1 AND id=?3 AND role IN ('operator','worker')",
             params![&run, &id, member_id.to_string(), reason, &now],
+        )?;
+    }
+
+    // The work due is saved with the post that asks for it, so a restart
+    // finds both or neither, and a repeated send asks for nothing more.
+    for (member_id, task) in &work {
+        delivered.insert(*member_id);
+        tx.execute(
+            "INSERT INTO workflow_board_deliveries(run_id,post_id,member_id,reason,task,state)
+             VALUES(?1,?2,?3,'specialist',?4,'waiting')",
+            params![&run, &id, member_id.to_string(), task],
+        )?;
+        insert_run_event(
+            &tx,
+            NewWorkflowRunEvent {
+                run_id: post.run_id,
+                journal_entry_id: Uuid::new_v4(),
+                kind: BOARD_SPECIALIST_REQUESTED_EVENT.into(),
+                payload: serde_json::json!({"post_id": &id, "member_id": member_id}),
+                source_surface: "board".into(),
+                source_agent_id: post.source.agent_id.clone(),
+                source_session_id: post.source.session_id,
+                source_turn_id: post.source.turn_id,
+            },
         )?;
     }
 
@@ -1052,7 +1233,13 @@ pub(super) fn send(
         }
     }
 
-    let wake_provisioned = provision_wakes_for_run(&tx, post.run_id, None)?;
+    let mut wake_provisioned = provision_wakes_for_run(&tx, post.run_id, None)?;
+    if !work.is_empty() {
+        wake_provisioned |= tx.execute(
+            "UPDATE workflow_runs SET wake_at=?2 WHERE id=?1 AND state='parked'",
+            params![&run, &now],
+        )? == 1;
+    }
     let receipt = receipt(&tx, lookup()?.0, false)?;
     let journal = if let Some(entry) = post.journal_entry_id {
         Some(settle(
@@ -1427,7 +1614,7 @@ mod tests {
         // Neither addressing nor replying enrolled dev as a follower.
         assert!(op_after.followers.is_empty());
 
-        // Specialist targets remain refused.
+        // A worker takes no request meant for a specialist.
         let spec = storage
             .send_board_post(
                 NewBoardPost {
@@ -1453,9 +1640,357 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(matches!(spec, Err(BoardRefusal::InvalidTarget(_))));
+    }
+
+    fn discussion_post(run: Uuid, author: Uuid, discussion_id: Uuid, body: &str) -> NewBoardPost {
+        NewBoardPost {
+            run_id: run,
+            journal_entry_id: None,
+            author_id: author,
+            source: source(),
+            request: BoardPostRequest {
+                request_id: Uuid::new_v4(),
+                destination: BoardDestination::Discussion { discussion_id },
+                body: body.into(),
+                addressed: vec![],
+                reply_to: None,
+                answers: None,
+            },
+        }
+    }
+
+    /// A board with `@research` on it, and a discussion the operator opened
+    /// and has since left, which the writer follows.
+    async fn setup_research(storage: &SqliteStorage) -> (Uuid, Uuid, Uuid, Uuid, Uuid) {
+        let (run, op, writer, _, _, _) = setup_board(storage, AddressedTurns::NextTurn).await;
+        let research = Uuid::new_v4();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO workflow_board_members (run_id,id,address,responsibility,role)
+                     VALUES (?1,?2,'research','Looks things up','specialist')",
+                    params![run.to_string(), research.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        let mut opening = discussion_post(run, op, Uuid::nil(), "Which parser should we use?");
+        opening.request.destination = BoardDestination::Open {
+            title: "Parser".into(),
+        };
+        let discussion = storage
+            .send_board_post(opening, vec!["writer".into()])
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt
+            .post
+            .id;
+        storage
+            .set_board_following(
+                run,
+                op,
+                BoardFollowRequest {
+                    discussion_id: discussion,
+                    following: false,
+                },
+                source(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        (run, op, writer, research, discussion)
+    }
+
+    fn asking(run: Uuid, author: Uuid, discussion: Uuid, research: Uuid) -> NewBoardPost {
+        let mut post = discussion_post(run, author, discussion, "Other implementations?");
+        post.request.addressed = vec![BoardTarget::Specialist {
+            member_id: research,
+            task: "Compare three other parsers".into(),
+        }];
+        post
+    }
+
+    async fn take_entry(storage: &SqliteStorage, run: Uuid, seq: u64) -> Uuid {
+        storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run,
+                seq,
+                kind: "board".into(),
+                args_hash: format!("take-{seq}"),
+                request: serde_json::json!({"action": "take_request"}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_to_a_specialist_is_one_job_with_one_answer_for_everyone() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, research, discussion) = setup_research(&storage).await;
+
+        // Its name in a post, quoted or not, asks for nothing.
+        storage
+            .send_board_post(
+                discussion_post(run, writer, discussion, "> @research look into this"),
+                vec![],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            storage
+                .list_pending_workflow_run_events(run)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Asking wakes a parked run once, however often the send is retried.
+        storage
+            .set_workflow_run_parked(run, Utc::now() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        let post = asking(run, op, discussion, research);
+        let asked = storage
+            .send_board_post(post.clone(), vec![])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(asked.wake_provisioned);
+        let asked = asked.receipt.post.id;
+        assert!(
+            storage
+                .send_board_post(post, vec![])
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt
+                .already_sent
+        );
+        let events = storage.list_pending_workflow_run_events(run).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, BOARD_SPECIALIST_REQUESTED_EVENT);
         assert_eq!(
-            spec.unwrap_err(),
-            BoardRefusal::Unsupported("Specialist requests")
+            events[0].payload,
+            serde_json::json!({"post_id": asked, "member_id": research})
+        );
+        // A wait that clears everything waiting leaves the request for the
+        // loop that serves it.
+        storage
+            .mark_workflow_run_events_delivered(run, events[0].seq, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .list_pending_workflow_run_events(run)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let state = async || {
+            storage
+                .board_snapshot_for(run, Some(writer))
+                .await
+                .unwrap()
+                .deliveries
+                .into_iter()
+                .find(|d| d.post_id == asked && d.member_id == research)
+                .unwrap()
+        };
+        assert!(matches!(
+            state().await.delivery,
+            BoardDeliveryState::Waiting
+        ));
+
+        let entry = take_entry(&storage, run, 10).await;
+        let taken = storage
+            .take_up_board_request(run, entry, asked, research)
+            .await
+            .unwrap()
+            .unwrap();
+        let request = taken.result.unwrap();
+        assert_eq!(request["task"], "Compare three other parsers");
+        assert_eq!(request["asked_by"], "operator");
+        assert_eq!(request["title"], "Parser");
+        assert!(matches!(
+            state().await.delivery,
+            BoardDeliveryState::TakenUp { .. }
+        ));
+
+        let mut reply = discussion_post(run, research, discussion, "Two are worth a look.");
+        reply.request.reply_to = Some(asked);
+        reply.request.answers = Some(asked);
+        let found = SpecialistOutcome::Answered {
+            findings: Some("# Sources\n\nAll of them.".into()),
+        };
+        let answer = storage
+            .reply_as_specialist(reply.clone(), found.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        // The asker left the discussion and is sent the answer all the same.
+        assert_eq!(answer.goes_to, vec!["operator", "writer"]);
+        assert_eq!(answer.post.post.answers, Some(asked));
+        assert_eq!(answer.post.findings_chars, Some(23));
+        assert_eq!(state().await.answer_post_id, Some(answer.post.id));
+        assert_eq!(
+            storage
+                .board_findings(run, answer.post.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("# Sources\n\nAll of them.")
+        );
+        assert_eq!(storage.board_findings(run, asked).await.unwrap(), None);
+
+        // The same reply again is the same reply. Another is refused, and
+        // the finished request cannot be taken up again.
+        assert_eq!(
+            storage
+                .reply_as_specialist(reply.clone(), found.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt
+                .post
+                .id,
+            answer.post.id
+        );
+        reply.request.request_id = Uuid::new_v4();
+        assert_eq!(
+            storage
+                .reply_as_specialist(reply, found)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            BoardRefusal::AlreadyAnswered
+        );
+        let again = take_entry(&storage, run, 11).await;
+        assert!(matches!(
+            storage
+                .take_up_board_request(run, again, asked, research)
+                .await
+                .unwrap(),
+            Err(BoardRefusal::AlreadyAnswered)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_a_specialist_cannot_finish_tells_the_asker_why() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, _, research, discussion) = setup_research(&storage).await;
+        let ask = async || {
+            storage
+                .send_board_post(asking(run, op, discussion, research), vec![])
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt
+                .post
+                .id
+        };
+        let failing = ask().await;
+        let unstarted = ask().await;
+
+        let mut reply = discussion_post(run, research, discussion, "The search site is down.");
+        reply.request.reply_to = Some(failing);
+        let told = storage
+            .reply_as_specialist(reply, SpecialistOutcome::Failed)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt;
+        assert_eq!(told.goes_to, vec!["operator", "writer"]);
+        assert_eq!(told.post.post.answers, None);
+
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE workflow_runs SET state='cancelled' WHERE id=?1",
+                    [run.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        let board = storage.board_snapshot_for(run, Some(op)).await.unwrap();
+        let reason = |post: Uuid| {
+            let delivery = board
+                .deliveries
+                .iter()
+                .find(|d| d.post_id == post && d.member_id == research)
+                .unwrap();
+            match &delivery.delivery {
+                BoardDeliveryState::Missed { reason } => reason.clone(),
+                other => panic!("expected the request to have failed, not {other:?}"),
+            }
+        };
+        assert_eq!(reason(failing), "The search site is down.");
+        assert_eq!(
+            reason(unstarted),
+            "The run ended before this work was started."
+        );
+        // Work that was waiting when the run stopped is not begun.
+        let entry = take_entry(&storage, run, 10).await;
+        assert!(matches!(
+            storage
+                .take_up_board_request(run, entry, unstarted, research)
+                .await
+                .unwrap(),
+            Err(BoardRefusal::Closed)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_specialist_is_asked_for_work_openly_or_not_at_all() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, _, research, discussion) = setup_research(&storage).await;
+        let mut posts = vec![];
+        for target in [
+            BoardTarget::Mention {
+                member_id: research,
+            },
+            BoardTarget::Question {
+                member_id: research,
+            },
+            BoardTarget::Specialist {
+                member_id: research,
+                task: "  ".into(),
+            },
+        ] {
+            let mut post = asking(run, op, discussion, research);
+            post.request.addressed = vec![target];
+            posts.push(post);
+        }
+        let mut private = asking(run, op, discussion, research);
+        private.request.destination = BoardDestination::Direct;
+        posts.push(private);
+        let mut twice = asking(run, op, discussion, research);
+        twice.request.addressed.push(BoardTarget::Specialist {
+            member_id: research,
+            task: "And another".into(),
+        });
+        posts.push(twice);
+        for post in posts {
+            assert!(matches!(
+                storage.send_board_post(post, vec![]).await.unwrap(),
+                Err(BoardRefusal::InvalidTarget(_))
+            ));
+        }
+        assert!(
+            storage
+                .list_pending_workflow_run_events(run)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

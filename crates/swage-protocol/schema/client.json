@@ -852,6 +852,24 @@
           "type": "object"
         },
         {
+          "description": "The work a specialist was asked for has begun.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "const": "taken_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "at": {
               "format": "date-time",
@@ -988,6 +1006,28 @@
       ],
       "type": "object"
     },
+    "BoardFindings": {
+      "description": "What a specialist found, whole. It outlives the work and the run.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "post_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "post_id",
+        "body"
+      ],
+      "type": "object"
+    },
     "BoardFollowRequest": {
       "additionalProperties": false,
       "properties": {
@@ -1061,6 +1101,15 @@
         "author_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "findings_chars": {
+          "description": "The length of the findings kept beside a specialist's short answer.\nRead them by this post's id.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "id": {
           "format": "uuid",
@@ -1245,6 +1294,13 @@
           "$ref": "#/$defs/AddressedTurns",
           "default": "next_turn"
         },
+        "specialists": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BoardSpecialist"
+          },
+          "type": "array"
+        },
         "workers": {
           "items": {
             "$ref": "#/$defs/BoardWorker"
@@ -1254,6 +1310,23 @@
       },
       "required": [
         "workers"
+      ],
+      "type": "object"
+    },
+    "BoardSpecialist": {
+      "additionalProperties": false,
+      "description": "Work the script starts when somebody on the board asks for it. What it\nis briefed with, its model, tools and limits stay in the script.",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "responsibility": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "responsibility"
       ],
       "type": "object"
     },
@@ -24538,6 +24611,9 @@
     "workflow_board_directory": {
       "$ref": "#/$defs/BoardDirectory"
     },
+    "workflow_board_findings": {
+      "$ref": "#/$defs/BoardFindings"
+    },
     "workflow_board_follow": {
       "$ref": "#/$defs/BoardFollowRequest"
     },
@@ -24798,6 +24874,7 @@
     "workflow_decision_event_payload",
     "workflow_board",
     "workflow_board_follow",
+    "workflow_board_findings",
     "workflow_board_receipt",
     "workflow_board_setup",
     "workflow_board_directory",

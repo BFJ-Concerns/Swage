@@ -124,6 +124,9 @@ pub struct IncomingPost<'a> {
     pub reply_to: Option<Uuid>,
     /// The question this post is its author's answer to.
     pub answers: Option<Uuid>,
+    /// The length of what a specialist found, kept on the board beside this
+    /// short answer. Reading the post by its id gives it whole.
+    pub findings_chars: Option<u64>,
     pub body: PostBody<'a>,
 }
 
@@ -253,6 +256,15 @@ impl IncomingPost<'_> {
                 self.author
             );
         }
+        if let Some(chars) = self.findings_chars {
+            let _ = write!(
+                text,
+                "\nThe findings behind this answer are saved with it: {chars} characters."
+            );
+            if reads {
+                text.push_str(" Reading this post by its `post_id` gives them.");
+            }
+        }
         // Where a worker gets what is missing of a post: the board where it
         // can read it, and otherwise the author, where it can post. A
         // question is answered once, so the asking comes before the answer.
@@ -336,6 +348,7 @@ mod tests {
                     reason: BoardDeliveryReason::Question,
                     reply_to: Some(Uuid::from_u128(4)),
                     answers: Some(Uuid::from_u128(5)),
+                    findings_chars: None,
                     body,
                 }],
             }],
@@ -423,6 +436,20 @@ mod tests {
         let private = sent(BoardDeliveryReason::Question, true);
         assert!(!private.contains(&Uuid::from_u128(2).to_string()));
         assert!(private.contains(&Uuid::from_u128(3).to_string()));
+    }
+
+    /// A specialist's short answer says how much more there is to read, and
+    /// points only a worker that can read the board at it.
+    #[test]
+    fn an_answer_with_findings_says_so() {
+        let text = |reads| {
+            let mut delivery = delivery(reads, true, PostBody::Whole("Two are worth a look."));
+            delivery.threads[0].posts[0].findings_chars = Some(8_321);
+            delivery.text()
+        };
+        assert!(text(true).contains("8321"));
+        assert!(text(false).contains("8321"));
+        assert!(!text(false).contains("workflow_inspect"));
     }
 
     /// A worker is pointed only at the tools it has.

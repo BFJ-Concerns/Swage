@@ -94,6 +94,40 @@ pub struct DiscussionOpen {
     pub followers: Vec<String>,
 }
 
+/// One request on the board to one specialist, by the ids its event gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialistRequest {
+    pub post_id: Uuid,
+    pub member_id: Uuid,
+}
+
+/// What a specialist's function came to, to be posted under the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialistReply {
+    pub discussion_id: Uuid,
+    pub post_id: Uuid,
+    pub member_id: Uuid,
+    pub result: SpecialistResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SpecialistResult {
+    Answered {
+        summary: String,
+        /// Kept whole on the board, beside the summary that is posted.
+        findings: Option<String>,
+        /// The session the script says did the work. The host names its
+        /// agent as the author only where the session is one of this run's.
+        session_id: Option<String>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
 /// A journal-stable workflow child dispatch request. This is host-journal
 /// state, not a client wire type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -449,6 +483,25 @@ pub trait WorkflowHost: Send + Sync {
     async fn open_discussion(
         &self,
         _discussion: DiscussionOpen,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Record that the script has begun a request to a specialist, and give
+    /// it what was asked. Journalled, so a resumed run takes each up once.
+    async fn take_request(
+        &self,
+        _request: SpecialistRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Post a specialist's reply under the request it was asked for.
+    async fn settle_request(
+        &self,
+        _reply: SpecialistReply,
         _cancellation: CancellationToken,
     ) -> Result<Value, String> {
         Err("BoardError: this host does not support workflow discussions".into())

@@ -268,6 +268,10 @@ fn api_routes() -> Router<AppState> {
             get(workflow::get_board).post(workflow::post_board),
         )
         .route(
+            swage_protocol::client::routes::WORKFLOW_FINDINGS_PATH,
+            get(workflow::get_findings),
+        )
+        .route(
             swage_protocol::client::routes::WORKFLOW_FOLLOWING_PATH,
             post(workflow::follow_discussion),
         )

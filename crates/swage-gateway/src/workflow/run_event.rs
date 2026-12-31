@@ -10,7 +10,9 @@ use swage_protocol::client::workflow::{
     PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRunEvent,
     WorkflowRunEventSource,
 };
-use swage_storage::{NewWorkflowRunEvent, WorkflowRunEventRecord};
+use swage_storage::{
+    BOARD_SPECIALIST_REQUESTED_EVENT, NewWorkflowRunEvent, WorkflowRunEventRecord,
+};
 use swage_workflow::{EventDelivery, RunEventPost};
 use uuid::Uuid;
 
@@ -116,10 +118,13 @@ pub(crate) async fn post_external_run_event(
     question_seq: Option<u64>,
 ) -> Result<PostWorkflowRunEventResponse, ApiError> {
     let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
-    if kind == "board.worker_due" {
-        return Err(ApiError::validation(
-            "board.worker_due is reserved for the workflow board.".into(),
-        ));
+    if matches!(
+        kind.as_str(),
+        "board.worker_due" | BOARD_SPECIALIST_REQUESTED_EVENT
+    ) {
+        return Err(ApiError::validation(format!(
+            "{kind} is reserved for the workflow board."
+        )));
     }
     let run = state
         .storage

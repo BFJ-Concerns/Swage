@@ -32,7 +32,8 @@ fn listed(directory: &BoardDirectory, id: Uuid) -> &BoardMember {
         .expect("board member")
 }
 
-/// What became of a post for each member it went to.
+/// What became of a post for each member it went to, and of the work it asks
+/// each specialist for.
 pub(super) fn recipients<'a>(
     directory: &BoardDirectory,
     deliveries: impl IntoIterator<Item = &'a BoardDelivery>,
@@ -42,8 +43,22 @@ pub(super) fn recipients<'a>(
         .map(|d| {
             let member = listed(directory, d.member_id);
             let mut value = json!({"address": member.address});
+            if d.reason == BoardDeliveryReason::Specialist {
+                let status = match &d.delivery {
+                    _ if d.answer_post_id.is_some() => "answered",
+                    BoardDeliveryState::TakenUp { .. } => "working",
+                    BoardDeliveryState::Missed { reason } => {
+                        value["failed_because"] = json!(reason);
+                        "failed"
+                    }
+                    _ => "waiting",
+                };
+                value["status"] = json!(status);
+                value["answer_post_id"] = json!(d.answer_post_id);
+                return value;
+            }
             let status = match &d.delivery {
-                BoardDeliveryState::Waiting => "waiting",
+                BoardDeliveryState::Waiting | BoardDeliveryState::TakenUp { .. } => "waiting",
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
                 BoardDeliveryState::Sent {
                     turn_failed: true, ..
@@ -82,13 +97,27 @@ fn post_value(board: &WorkflowBoard, reader: Uuid, post: &BoardPost) -> Value {
     if let Some(question) = post.post.answers {
         value["answers"] = json!(question);
     }
-    let (mut mentions, mut asks) = (vec![], vec![]);
+    if let Some(chars) = post.findings_chars {
+        value["findings_chars"] = json!(chars);
+    }
+    let (mut mentions, mut asks, mut work) = (vec![], vec![], vec![]);
     for target in &post.post.addressed {
         match target {
             BoardTarget::Mention { member_id } => mentions.push(&member(board, *member_id).address),
             BoardTarget::Question { member_id } => asks.push(&member(board, *member_id).address),
-            // Asks for new work, not for a word from a member.
-            BoardTarget::Specialist { .. } => {}
+            // Everyone sees how the work stands, so that nobody has to ask
+            // for it a second time.
+            BoardTarget::Specialist { member_id, task } => {
+                let asked = board.deliveries.iter().filter(|d| {
+                    d.post_id == post.id
+                        && d.member_id == *member_id
+                        && d.reason == BoardDeliveryReason::Specialist
+                });
+                for mut request in recipients(&board.directory, asked) {
+                    request["task"] = json!(task);
+                    work.push(request);
+                }
+            }
         }
     }
     if discussion(post).is_none() {
@@ -101,6 +130,9 @@ fn post_value(board: &WorkflowBoard, reader: Uuid, post: &BoardPost) -> Value {
         if !asks.is_empty() {
             value["asks_members"] = json!(asks);
         }
+    }
+    if !work.is_empty() {
+        value["requests_work"] = json!(work);
     }
     if post.author_id == reader {
         value["recipients"] = json!(recipients(
@@ -164,16 +196,24 @@ fn question(board: &WorkflowBoard, post: &BoardPost) -> Value {
 }
 
 /// What passes to and from the reader: the questions it owes an answer to, those it asked
-/// with what became of each, and its private messages in both directions.
+/// and the work it asked specialists for, with what became of each, and its private messages in both directions.
 pub(super) fn messages(board: &WorkflowBoard, reader: Uuid, after: Option<u64>) -> Value {
+    // A specialist is never the reader, so it owes nobody anything here.
+    let expects_answer = |d: &BoardDelivery| {
+        matches!(
+            d.reason,
+            BoardDeliveryReason::Question | BoardDeliveryReason::Specialist
+        )
+    };
     let questions = |of: &dyn Fn(&BoardDelivery) -> bool| {
         board
             .posts
             .iter()
             .filter(|post| {
-                board.deliveries.iter().any(|d| {
-                    d.post_id == post.id && d.reason == BoardDeliveryReason::Question && of(d)
-                })
+                board
+                    .deliveries
+                    .iter()
+                    .any(|d| d.post_id == post.id && expects_answer(d) && of(d))
             })
             .collect::<Vec<_>>()
     };
@@ -188,9 +228,10 @@ pub(super) fn messages(board: &WorkflowBoard, reader: Uuid, after: Option<u64>) 
             let mut value = question(board, post);
             value["recipients"] = json!(recipients(
                 &board.directory,
-                board.deliveries.iter().filter(|d| {
-                    d.post_id == post.id && d.reason == BoardDeliveryReason::Question
-                }),
+                board
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.post_id == post.id && expects_answer(d)),
             ));
             value
         })
@@ -300,12 +341,12 @@ pub(super) fn read(
             .directory
             .members
             .iter()
-            .filter_map(|m| {
+            .map(|m| {
                 let kind = match m.role {
                     BoardRole::Operator => "person",
                     BoardRole::Workflow => "script",
                     BoardRole::Worker { .. } => "worker",
-                    BoardRole::Specialist => return None,
+                    BoardRole::Specialist => "specialist",
                 };
                 let mut listed = json!({
                     "address": m.address,
@@ -316,7 +357,7 @@ pub(super) fn read(
                 if m.cannot_post {
                     listed["cannot_post"] = json!(true);
                 }
-                Some(listed)
+                listed
             })
             .collect(),
     );

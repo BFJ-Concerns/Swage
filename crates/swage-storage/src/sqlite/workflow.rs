@@ -1,7 +1,10 @@
 mod board;
 pub(super) use board::record_deliveries;
 
-use crate::{BoardPublication, BoardResult, NewBoardPost};
+use crate::{
+    BOARD_SPECIALIST_REQUESTED_EVENT, BoardPublication, BoardResult, NewBoardPost,
+    SpecialistOutcome,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -661,6 +664,35 @@ impl WorkflowStore for SqliteStorage {
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError> {
         self.with_conn(move |conn| board::send(conn, post, followers))
+            .await
+    }
+
+    async fn take_up_board_request(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
+        self.with_conn(move |conn| board::take_up(conn, run_id, entry_id, post_id, member_id))
+            .await
+    }
+
+    async fn reply_as_specialist(
+        &self,
+        post: NewBoardPost,
+        outcome: SpecialistOutcome,
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
+        self.with_conn(move |conn| board::reply_as_specialist(conn, post, outcome))
+            .await
+    }
+
+    async fn board_findings(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        self.with_conn(move |conn| board::findings(conn, run_id, post_id))
             .await
     }
 
@@ -1571,12 +1603,15 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let count = conn.execute(
                 "UPDATE workflow_run_events SET delivered_wake_seq = ?3, delivered_at = ?4 \
-                 WHERE run_id = ?1 AND seq <= ?2 AND delivered_at IS NULL",
+                 WHERE run_id = ?1 AND seq <= ?2 AND delivered_at IS NULL AND kind <> ?5",
                 params![
                     run_id.to_string(),
                     up_to_seq as i64,
                     delivered_wake_seq as i64,
-                    now.to_rfc3339()
+                    now.to_rfc3339(),
+                    // Work somebody asked for is taken up one by one, never
+                    // cleared along with a batch the script has judged.
+                    BOARD_SPECIALIST_REQUESTED_EVENT
                 ],
             )?;
             Ok(count as u64)
