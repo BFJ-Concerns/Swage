@@ -26,6 +26,7 @@ pub(super) struct CallEnding {
 
 /// A call that has settled, as the model is handed it.
 pub(super) struct SettledCall {
+    pub(super) record_id: Option<uuid::Uuid>,
     pub(super) content: String,
     pub(super) is_error: bool,
     pub(super) images: Vec<swage_core::ToolResultImage>,
@@ -199,6 +200,7 @@ impl Agent {
                     duration_ms: Some(0),
                 });
                 return Ok(SettledCall {
+                    record_id: None,
                     content: refusal,
                     is_error: true,
                     images: Vec::new(),
@@ -542,6 +544,7 @@ impl Agent {
             dispatcher.model_answered(&safe_result);
         }
         Ok(SettledCall {
+            record_id: Some(record.id),
             content: safe_result,
             is_error,
             images: result_images,

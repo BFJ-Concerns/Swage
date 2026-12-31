@@ -50,6 +50,7 @@ pub mod retry;
 // Model resolution
 pub mod registry;
 
+mod context_length;
 mod corrections;
 mod inline_thinking;
 mod system_prompt_in_user_message;
@@ -65,6 +66,7 @@ pub use call_wrapper::{
     EndCause, HeldConnection, LeavingRequest, OutgoingCall, PeerTrust, Published, Reached,
     ReplyReader, RewriteTarget,
 };
+pub use context_length::is_context_length_refusal;
 pub use corrections::Corrections;
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{

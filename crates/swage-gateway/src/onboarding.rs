@@ -216,6 +216,34 @@ pub(crate) async fn create_channel_link_with_code(
     request: CreateChannelLinkRequest,
     code: Option<&str>,
 ) -> Result<ChannelLinkResponse, GatewayError> {
+    create_channel_link_inner(
+        state,
+        request,
+        code,
+        None::<(Uuid, fn(Option<Uuid>) -> swage_storage::NewAuditEvent)>,
+    )
+    .await
+}
+
+pub(crate) async fn create_channel_link_for_pending_command(
+    state: &AppState,
+    request: CreateChannelLinkRequest,
+    code: &str,
+    command_id: Uuid,
+    make_audit: impl FnOnce(Option<Uuid>) -> swage_storage::NewAuditEvent,
+) -> Result<ChannelLinkResponse, GatewayError> {
+    create_channel_link_inner(state, request, Some(code), Some((command_id, make_audit))).await
+}
+
+async fn create_channel_link_inner<F>(
+    state: &AppState,
+    request: CreateChannelLinkRequest,
+    code: Option<&str>,
+    command: Option<(Uuid, F)>,
+) -> Result<ChannelLinkResponse, GatewayError>
+where
+    F: FnOnce(Option<Uuid>) -> swage_storage::NewAuditEvent,
+{
     let integration: ExternalChannelIntegration = request
         .integration
         .trim()
@@ -277,10 +305,16 @@ pub(crate) async fn create_channel_link_with_code(
                 ))
             })?,
     };
-    let saved = if let Some(code) = code {
-        state.storage.redeem_channel_link_code(code, input).await
-    } else {
-        state.storage.upsert_channel_link(input).await.map(Some)
+    let saved = match (code, command) {
+        (Some(code), Some((command_id, make_audit))) => {
+            let audit = make_audit(Some(session.id));
+            state
+                .storage
+                .redeem_channel_link_code_for_command(command_id, code, input, audit)
+                .await
+        }
+        (Some(code), None) => state.storage.redeem_channel_link_code(code, input).await,
+        (None, _) => state.storage.upsert_channel_link(input).await.map(Some),
     };
     match saved {
         Ok(Some(link)) => Ok(map_channel_link_response(link)),

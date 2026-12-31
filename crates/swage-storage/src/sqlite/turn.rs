@@ -294,8 +294,8 @@ impl TurnStore for SqliteStorage {
             // queue, which the session's next turn takes first.
             let inserted = conn.execute(
                 &format!("INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
-                                    parent_turn_id, attended, delivery_targets, automation_owned, client_id, limits_handed_on_json)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13
+                                    parent_turn_id, attended, delivery_targets, automation_owned, client_id, limits_handed_on_json, reply_pending)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, CASE WHEN ?9 <> '[]' THEN 'all' END
                  WHERE ?12 OR NOT {}", session_is_taken(TARGET_SESSION)),
                 params![
                     id.to_string(),

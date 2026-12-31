@@ -191,11 +191,7 @@ use swage_context::tool_discovery::{
 };
 
 fn context_window(config: &swage_config::ResolvedConfig) -> usize {
-    config
-        .models
-        .default_model()
-        .and_then(|model| model.context_window_in_force())
-        .map_or(32768, |limit| limit.value as usize)
+    super::configuration::context_window(config) as usize
 }
 
 fn listing_budget(window: usize) -> usize {

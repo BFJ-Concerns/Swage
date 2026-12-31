@@ -273,18 +273,20 @@ export function createConnectionStore(
       // Nothing has dialled for it, so this does, and the message waits for
       // that connection as any other would.
       if (!clients.has(conversationId)) clientFor(conversationId).connect(conversationId);
-      const { content, retry_of, steer_turn_id, queue_only } =
+      const { content, retry_of, steer_turn_id, interrupt_turn_id, queue_only } =
         typeof prompt === "string" ? { content: prompt } : prompt;
       return clientFor(conversationId).send({
         type: "send_message",
         content,
         ...(retry_of ? { retry_of } : {}),
-        ...(steer_turn_id ? { steer_turn_id } : queue_only ? { queue_only } : {}),
+        ...(steer_turn_id ? { steer_turn_id } : {}),
+        ...(interrupt_turn_id ? { interrupt_turn_id } : {}),
+        ...(queue_only ? { queue_only } : {}),
         ...(clientId ? { client_id: clientId } : {}),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(threadId ? { thread_id: threadId } : {}),
         ...(selectedModelId ? { selected_model_id: selectedModelId } : {}),
-        ...(steer_turn_id || queue_only || answeringApprovalId === null
+        ...(steer_turn_id || interrupt_turn_id || queue_only || answeringApprovalId === null
           ? { no_question_shown: true }
           : answeringApprovalId ? { answering_approval_id: answeringApprovalId } : {}),
       });

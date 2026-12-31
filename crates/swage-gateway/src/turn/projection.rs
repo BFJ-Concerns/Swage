@@ -209,10 +209,28 @@ pub(super) struct ProjectedTurn {
     pub(super) record_integrity_lost: Option<String>,
 }
 
-pub(super) fn append_compaction_record(
+pub(super) async fn append_compaction_record(
+    state: &AppState,
     report: &mut serde_json::Value,
-    record: &swage_protocol::client::context::CompactionRecord,
+    record: swage_protocol::client::context::CompactionRecord,
 ) {
+    let secrets = super::provider_record::known_secret_values(state)
+        .await
+        .ok();
+    let mut records = vec![record];
+    swage_storage::mask_succession(&mut records, secrets.as_deref());
+    let Some(record) = records.pop() else { return };
+    if record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+        && let Some(step) = report.pointer_mut("/turn_graph/succession")
+        && let Some(name) = step.get("summariser").cloned()
+    {
+        if record.actual_strategy == swage_context::succession::THRESHOLD_STRATEGY {
+            step["served"] = name;
+        }
+        if record.failure_reason.is_some() {
+            step["summary_failed"] = true.into();
+        }
+    }
     if let Some(records) = report
         .get_mut("compaction_applied")
         .and_then(serde_json::Value::as_array_mut)
@@ -385,7 +403,7 @@ pub(super) async fn project_agent_events<T>(
                 turn_id: snapshot_turn_id,
                 record,
             } => {
-                append_compaction_record(report_json, &record);
+                append_compaction_record(state, report_json, record).await;
                 pending_snapshot_flush = None;
                 if let Err(error) = state
                     .storage

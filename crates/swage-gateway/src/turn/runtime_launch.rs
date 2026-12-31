@@ -435,6 +435,10 @@ pub(super) async fn launch_turn_runtime(
             provider_id,
         )
         .await;
+        let assembled_messages = agent
+            .restored_conversation(thread_id, assembled_messages)
+            .await
+            .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
                 agent,

@@ -240,6 +240,41 @@ describe("messages during a turn", () => {
     expect(sentFrames[2].frame.steer_turn_id).toBeUndefined();
   });
 
+  it("keeps a focused Queue action when the running turn starts accepting corrections", async () => {
+    const { sentFrames, fire, turn, type, button } = await working();
+    type("a separate job");
+    button("Queue")!.focus();
+    fire({ type: "steering_available", ...turn });
+    expect(button("Steer")).toBeDefined();
+    flushSync(() => (document.activeElement as HTMLElement).click());
+    expect(sentFrames[1].frame).toMatchObject({ content: "a separate job", queue_only: true });
+    expect(sentFrames[1].frame.steer_turn_id).toBeUndefined();
+  });
+
+  it("can interrupt a turn that cannot be steered and take back a refused message with its picture", async () => {
+    const { sentFrames, fire, turn, type, button } = await working();
+    expect(button("Steer")).toBeUndefined();
+    paste();
+    const [url] = await previews(1);
+    type("allow");
+    flushSync(() => button("Interrupt and send")!.click());
+    expect(sentFrames[1].frame).toMatchObject({
+      content: "allow", interrupt_turn_id: turn.turn_id, no_question_shown: true,
+      attachments: [{ kind: "image_url", url }],
+    });
+    fire({ type: "turn_complete", turn_id: turn.turn_id });
+    fire({ type: "turn_started", ...turn, turn_id: "another" });
+    fire({ type: "message_refused", client_id: sentFrames[1].frame.client_id as string,
+      code: "request_failed", message: "That turn has ended." });
+    expect(await previews(1)).toEqual([url]);
+    expect(document.querySelector("textarea")!.value).toBe("allow");
+    flushSync(() => button("Queue")!.click());
+    expect(sentFrames[2].frame).toMatchObject({
+      content: "allow", queue_only: true, attachments: [{ kind: "image_url", url }],
+    });
+    expect(sentFrames[2].frame.interrupt_turn_id).toBeUndefined();
+  });
+
   it("queues a skill, but can steer with code, a path and a picture", async () => {
     const { sentFrames, fire, turn, type, button } = await working();
     fire({ type: "steering_available", ...turn });
