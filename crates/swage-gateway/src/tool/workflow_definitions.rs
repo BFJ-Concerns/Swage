@@ -29,14 +29,14 @@
 //! | `workflow_scripts` | `action` `list`, no `topic_id` | `workflow_list` |
 //! | | `action` `list` with `topic_id`; `action` `read` | `workflow` |
 //! | | `action` `save` or `update` | `workflow_save` |
-//! | `workflow_inspect` | `view` `discussions` with `for_person` true | [`BoardUse::ReadForPerson`] |
-//! | | otherwise `view` `discussions` | [`BoardUse::Read`] |
+//! | `workflow_inspect` | `view` `discussions` or `messages` with `for_person` true | [`BoardUse::ReadForPerson`] |
+//! | | otherwise `view` `discussions` or `messages` | [`BoardUse::Read`] |
 //! | | otherwise `topic_id` given, or `any_topic` true | `workflow` |
 //! | | otherwise `view` `ending` | `workflow_run_account` |
 //! | | otherwise `view` `questions` | `workflow_hold` |
 //! | | otherwise | `workflow_run_status` |
-//! | `workflow_control` | `action` beginning `discussion_`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
-//! | | otherwise `action` beginning `discussion_` | [`BoardUse::TakePart`] |
+//! | `workflow_control` | `action` beginning `discussion_`, `message_member` or `answer_member`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
+//! | | otherwise one of those actions | [`BoardUse::TakePart`] |
 //! | | otherwise `action` `stop` or `resume` | `workflow` |
 //! | | otherwise `for_person` true | `workflow_question` |
 //! | | otherwise `action` `answer`, by the form of `question_id` | `workflow_hold` for a hold, `run_event_post` for a question asked by event |
@@ -47,7 +47,8 @@
 //! copies it and never reads it.
 //!
 //! `view` `discussions` takes `run_id`, `discussion_id`, `post_id`,
-//! `after_post_seq` and `for_person`, and no other argument. A call made
+//! `after_post_seq` and `for_person`, and no other argument. `messages`
+//! takes the same but `discussion_id`. A call made
 //! without `for_person` is the caller's own, and its board is that of the run
 //! the calling worker was admitted to, which the gateway knows from the call
 //! and never takes from an argument: a `run_id` given with it is checked
@@ -141,9 +142,57 @@
 //!   post answers one) and `sent_by` (the display name of the agent that
 //!   sent it in the person's place, where one did). A read that cannot hold
 //!   every remaining post stops between posts and gives the last `seq` it
-//!   showed in `next_after_post_seq`, which is otherwise null.
+//!   showed in `next_after_post_seq`, which is otherwise null. A post also
+//!   has `mentions` and `asks` (the addresses of the members it was sent to
+//!   by name and of those it asks for an answer, where there are any) and
+//!   `answers` (the `post_id` of the question it is its author's answer to).
+//!   A post by the member read as has `recipients`, which no other member is
+//!   shown.
+//! - **`recipients`**: each member a post went to, with `address` and
+//!   `status`: `waiting` (not yet given to that worker), `in_inbox` (in the
+//!   person's inbox, which does not say they have read it), `sent` (whole, in
+//!   a request the worker's model answered), `sent_in_part` (the model was
+//!   shown its beginning or its size alone), `turn_failed` (the turn that
+//!   carried it failed or was stopped) or `missed`, with `missed_because`.
+//!   One the post asks has `asked` true and `answer_post_id`, null until that
+//!   member answers.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
-//!   post as a discussion gives it.
+//!   post as a discussion gives it. A private message has neither
+//!   `discussion_id` nor `title`, and the post has `to` (an address) and
+//!   `needs_answer`. Either view reads either kind.
+//! - **The `messages` view**: `run_id`, `ended`, `reading_as`, `to_answer`
+//!   (each question put to the member read as that they have not answered),
+//!   `asked` (each question that member has asked, answered or not, with the
+//!   `recipients` it asks), and `posts`, the private messages that member
+//!   sent or was sent, oldest first, whole, and paged by `after_post_seq` and
+//!   `next_after_post_seq` as a discussion is. An entry of `to_answer` or
+//!   `asked` has `post_id`, `seq`, `author`, `posted_at`, `begins` (the first
+//!   200 characters of the question), `private`, and for a question in a
+//!   discussion its `discussion_id` and `title`. Reading the view leaves
+//!   every question open.
+//! - **`message_member`**: takes `to` (one address), `body`, `send_id`, and
+//!   optionally `needs_answer` true, which makes the message a question, and
+//!   `reply_to`, the `post_id` of an earlier message between the two or of
+//!   any post in a discussion, which stays a private link.
+//! - **`answer_member`**: takes `reply_to` (the question's `post_id`), `body`
+//!   and `send_id`. It goes where the question was asked, in its discussion
+//!   or privately to the asker, who is sent it whether or not they follow the
+//!   discussion. Each member asked answers a question once, and a second
+//!   answer is refused.
+//! - **`mention` and `ask`**, on `discussion_open` and `discussion_reply`:
+//!   lists of addresses, with or without a leading `@` and however cased. The
+//!   post is sent once to each member named, followers or not, and changes
+//!   nobody's following. `ask` also asks each for an answer. An address in
+//!   the words of a post does nothing. The members to choose from are the
+//!   listing's `members`, of whom the script takes no messages and one with
+//!   `available` false can be sent nothing more. An address nobody has, or
+//!   whose member has left, refuses the whole post.
+//! - **Every send**: beside what follows, `recipients` as above and
+//!   `addressed_turns`: `when_idle` where the script is told of an idle
+//!   worker with a post sent to it by name, so that it can give the worker a
+//!   turn, and `next_turn` where the post waits for whatever turn the script
+//!   gives next. Neither promises a turn. A private message has no
+//!   `discussion_id` or `following`.
 //! - **`discussion_open` and `discussion_reply`**: `run_id`, `discussion_id`,
 //!   `post_id`, `seq`, `following` (whether the author follows the
 //!   discussion after the call), `goes_to` (the addresses of the members the
@@ -986,7 +1035,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             about.push("`questions`, with no other argument: open questions in this session's topic that are yours to answer as yourself.");
         }
         if board {
-            views.push("discussions");
+            views.extend(["discussions", "messages"]);
             // A call in the person's place has to name its run, so only an
             // agent with a board of its own is told the view works alone.
             about.push(if board_own {
@@ -1400,10 +1449,18 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             ("discussion_reply", &["discussion_id", "body", "send_id"]),
             ("discussion_follow", &["discussion_id"]),
             ("discussion_leave", &["discussion_id"]),
+            ("message_member", &["to", "body", "send_id"]),
+            ("answer_member", &["reply_to", "body", "send_id"]),
         ] {
             let mut branch = json!({"properties":{"action":{"const":action}},"required":required});
-            if action == "discussion_reply" {
-                branch["properties"]["reply_to"] = json!(true);
+            let optional: &[&str] = match action {
+                "discussion_open" => &["mention", "ask"],
+                "discussion_reply" => &["reply_to", "mention", "ask"],
+                "message_member" => &["reply_to", "needs_answer"],
+                _ => &[],
+            };
+            for argument in optional {
+                branch["properties"][*argument] = json!(true);
             }
             if board_for_person {
                 branch["properties"]["for_person"] = json!(true);
@@ -1457,6 +1514,14 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
                 "description": "For `discussion_open` and `discussion_reply`, a short name you make up for this one post, unlike that of any post you sent before. Repeat it only to repeat the same call when you cannot tell whether the post was made."
             }),
         );
+        properties.insert("to".into(), json!({"type": "string"}));
+        properties.insert("needs_answer".into(), json!({"type": "boolean"}));
+        for argument in ["mention", "ask"] {
+            properties.insert(
+                argument.into(),
+                json!({"type": "array", "items": {"type": "string"}}),
+            );
+        }
     }
     if answer {
         properties.insert(
@@ -1673,11 +1738,13 @@ mod tests {
         })
     }
 
-    const DISCUSSION_ACTIONS: [&str; 4] = [
+    const BOARD_ACTIONS: [&str; 6] = [
         "discussion_open",
         "discussion_reply",
         "discussion_follow",
         "discussion_leave",
+        "message_member",
+        "answer_member",
     ];
 
     /// Reading a board and taking part in one are offered apart, each only
@@ -1698,11 +1765,13 @@ mod tests {
                     })
                 };
 
-                assert_eq!(
-                    offered(&inspect, "view").iter().any(|v| v == "discussions"),
-                    reads,
-                    "{held:?} {board:?}"
-                );
+                for view in ["discussions", "messages"] {
+                    assert_eq!(
+                        offered(&inspect, "view").iter().any(|v| v == view),
+                        reads,
+                        "{view} {held:?} {board:?}"
+                    );
+                }
                 for argument in ["discussion_id", "post_id", "after_post_seq"] {
                     assert_eq!(takes(&inspect, argument), reads, "{held:?} {board:?}");
                 }
@@ -1712,14 +1781,24 @@ mod tests {
                     "{held:?} {board:?}"
                 );
                 let actions = offered(&control, "action");
-                for action in DISCUSSION_ACTIONS {
+                for action in BOARD_ACTIONS {
                     assert_eq!(
                         actions.iter().any(|a| a == action),
                         takes_part,
                         "{held:?} {board:?}"
                     );
                 }
-                for argument in ["title", "body", "send_id", "reply_to", "discussion_id"] {
+                for argument in [
+                    "title",
+                    "body",
+                    "send_id",
+                    "reply_to",
+                    "discussion_id",
+                    "to",
+                    "needs_answer",
+                    "mention",
+                    "ask",
+                ] {
                     assert_eq!(takes(&control, argument), takes_part, "{held:?} {board:?}");
                 }
                 assert_eq!(
@@ -1752,7 +1831,7 @@ mod tests {
                 let about = parameters["properties"]["view"]["description"]
                     .as_str()
                     .unwrap_or_default();
-                for view in ["ending", "journal", "questions", "discussions"] {
+                for view in ["ending", "journal", "questions", "discussions", "messages"] {
                     assert!(
                         views.iter().any(|v| v == view) || !about.contains(&format!("`{view}`")),
                         "{view} {held:?} {board:?}"

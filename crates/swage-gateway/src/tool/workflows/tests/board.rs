@@ -5,18 +5,25 @@ use swage_storage::{NewSession, SessionOrigin, fixtures};
 
 /// A run the person started, with a writer and the person on its board.
 async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
+    let (run, workers) = team_of(state, topic, &["writer"]).await;
+    (run, workers[0])
+}
+
+/// A run the person started, with the person and a worker at each address on
+/// its board. Gives each worker's session, in the order named.
+async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Vec<Uuid>) {
     let run = state
         .storage
         .create_workflow_run(fixtures::new_workflow_run(topic))
         .await
         .unwrap();
     let run_id = run.id;
-    let journal = async |seq, kind: &str, request| {
+    let journal = async |seq: usize, kind: &str, request| {
         state
             .storage
             .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
                 run_id,
-                seq,
+                seq: seq as u64,
                 kind: kind.into(),
                 args_hash: swage_workflow::journal_args_hash(&request),
                 request,
@@ -28,23 +35,6 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
             .unwrap()
             .id
     };
-    let worker_id = journal(1, "worker", json!({"action":"open"})).await;
-    state
-        .storage
-        .complete_workflow_journal_entry(worker_id, json!({"worker_id":worker_id}))
-        .await
-        .unwrap();
-    let opening = journal(2, "board", json!({"action":"open"})).await;
-    let call = journal(3, "agent_call", json!({"worker": worker_id})).await;
-    let writer = state
-        .storage
-        .create_session(NewSession {
-            origin: SessionOrigin::WorkflowWorker { run_id },
-            metadata: Some(json!({"agent_call_scope": call})),
-            ..fixtures::new_session(topic)
-        })
-        .await
-        .unwrap();
     let member = |address: &str, role| BoardMember {
         id: Uuid::new_v4(),
         role,
@@ -52,13 +42,33 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
         responsibility: address.into(),
         available: true,
     };
+    let mut members = vec![member("operator", BoardRole::Operator)];
+    let mut sessions = Vec::new();
+    for (index, address) in addresses.iter().enumerate() {
+        let worker_id = journal(index * 2 + 1, "worker", json!({"action":"open"})).await;
+        state
+            .storage
+            .complete_workflow_journal_entry(worker_id, json!({"worker_id":worker_id}))
+            .await
+            .unwrap();
+        members.push(member(address, BoardRole::Worker { worker_id }));
+        let call = journal(index * 2 + 2, "agent_call", json!({"worker": worker_id})).await;
+        let session = state
+            .storage
+            .create_session(NewSession {
+                origin: SessionOrigin::WorkflowWorker { run_id },
+                metadata: Some(json!({"agent_call_scope": call})),
+                ..fixtures::new_session(topic)
+            })
+            .await
+            .unwrap();
+        sessions.push(session.id);
+    }
+    let opening = journal(addresses.len() * 2 + 1, "board", json!({"action":"open"})).await;
     let directory = BoardDirectory {
         run_id,
         addressed_turns: Default::default(),
-        members: vec![
-            member("writer", BoardRole::Worker { worker_id }),
-            member("operator", BoardRole::Operator),
-        ],
+        members,
     };
     assert!(
         state
@@ -68,7 +78,7 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
             .unwrap()
             .is_some()
     );
-    (run_id, writer.id)
+    (run_id, sessions)
 }
 
 fn open() -> Value {
@@ -1328,4 +1338,280 @@ async fn a_childs_board_inputs_stay_private_in_the_callers_journal_and_run_list(
             assert!(!view.to_string().contains(word), "{view}");
         }
     }
+}
+
+fn member_tools() -> Arc<ToolDispatcher> {
+    Arc::new(ToolDispatcher::allow_all(vec![
+        Arc::new(CONTROL.for_board_member()) as Arc<dyn Tool>,
+        Arc::new(INSPECT.for_board_member()),
+    ]))
+}
+
+/// A question between two workers stays between them, waits for the one it
+/// was put to, and shows its asker the answer that settled it.
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_ask_and_answer_each_other_in_private() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker"]).await;
+    let d = member_tools();
+    let (writer, checker) = (
+        context(&state, sessions[0], &d),
+        context(&state, sessions[1], &d),
+    );
+    let messages = json!({"view":"messages"});
+    let ask = json!({
+        "action":"message_member", "to":"@Checker", "needs_answer":true,
+        "body":"May the last field be missing?", "send_id":"last-field"
+    });
+    let send = async |args: Value, from: &GatewayToolContext| {
+        d.dispatch(WORKFLOW_CONTROL, args, from, "gateway")
+            .await
+            .map(|sent| sent.result)
+    };
+    let read = async |args: Value, by: &GatewayToolContext| {
+        d.dispatch(WORKFLOW_INSPECT, args, by, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+
+    let question = send(ask.clone(), &writer).await.unwrap();
+    assert_eq!(question["goes_to"], json!(["checker"]));
+    assert_eq!(question["recipients"][0]["status"], "waiting");
+    assert!(question.get("discussion_id").is_none());
+    let again = send(ask, &writer).await.unwrap();
+    assert_eq!(again["already_sent"], true);
+    assert_eq!(again["post_id"], question["post_id"]);
+
+    let waiting = read(messages.clone(), &checker).await;
+    assert_eq!(waiting["to_answer"].as_array().unwrap().len(), 1);
+    assert_eq!(waiting["to_answer"][0]["post_id"], question["post_id"]);
+    assert_eq!(
+        waiting["posts"][0]["body"],
+        "May the last field be missing?"
+    );
+    assert_eq!(waiting["posts"][0]["author"], "writer");
+    assert_eq!(waiting["asked"], json!([]));
+    let open = read(messages.clone(), &writer).await;
+    assert_eq!(open["to_answer"], json!([]));
+    assert_eq!(open["asked"][0]["post_id"], question["post_id"]);
+    assert!(open["asked"][0]["recipients"][0]["answer_post_id"].is_null());
+    // The turn the checker is given next opens with the question.
+    let turn = crate::workflow::board_posts(&state, sessions[1], Some(&d))
+        .await
+        .unwrap()
+        .waiting
+        .unwrap();
+    assert!(turn.contains("May the last field be missing?"));
+    assert!(turn.contains(question["post_id"].as_str().unwrap()));
+
+    // The person is on every board, and this is not theirs to see.
+    let directory = store.workflow_board(run).await.unwrap().unwrap();
+    let operator = directory
+        .members
+        .iter()
+        .find(|m| m.address == "operator")
+        .unwrap();
+    let theirs = store
+        .board_snapshot_for(run, Some(operator.id))
+        .await
+        .unwrap();
+    assert!(theirs.posts.is_empty() && theirs.deliveries.is_empty());
+
+    let answer = |send_id: &str| {
+        json!({
+            "action":"answer_member", "reply_to":question["post_id"],
+            "body":"Yes, read it as null.", "send_id":send_id
+        })
+    };
+    // Only the member a question was put to can answer it.
+    assert!(send(answer("own"), &writer).await.is_err());
+    let answered = send(answer("null"), &checker).await.unwrap();
+    assert_eq!(answered["goes_to"], json!(["writer"]));
+    assert!(answered.get("discussion_id").is_none());
+    let refused = send(answer("second"), &checker).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(crate::workflow::QUESTION_ANSWERED)
+    );
+
+    let settled = read(messages.clone(), &writer).await;
+    assert_eq!(
+        settled["asked"][0]["recipients"][0]["answer_post_id"],
+        answered["post_id"]
+    );
+    assert_eq!(settled["posts"][1]["answers"], question["post_id"]);
+    assert_eq!(read(messages, &checker).await["to_answer"], json!([]));
+    let one = read(
+        json!({"view":"messages","post_id":answered["post_id"]}),
+        &writer,
+    )
+    .await;
+    assert_eq!(one["post"]["body"], "Yes, read it as null.");
+}
+
+/// Naming a member in a post reaches them once and leaves what they follow
+/// alone. The words of a post never do, and a name nobody has posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_member_is_sent_a_post_without_following() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker"]).await;
+    let d = member_tools();
+    let (writer, checker) = (
+        context(&state, sessions[0], &d),
+        context(&state, sessions[1], &d),
+    );
+    let send = async |args: Value, from: &GatewayToolContext| {
+        d.dispatch(WORKFLOW_CONTROL, args, from, "gateway")
+            .await
+            .map(|sent| sent.result)
+    };
+    let opened = send(
+        json!({
+            "action":"discussion_open", "title":"Fields", "send_id":"fields",
+            "body":"> @checker wrote: leave it out"
+        }),
+        &writer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["goes_to"], json!([]));
+    let id = &opened["discussion_id"];
+    let reply = |send_id: &str, mention: Value, ask: Value| {
+        json!({
+            "action":"discussion_reply", "discussion_id":id, "send_id":send_id,
+            "body":"Is the last field a date?", "mention":mention, "ask":ask
+        })
+    };
+    let refused = send(
+        reply("typo", json!(["chekcer"]), json!(["checker"])),
+        &writer,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("chekcer") && refused.contains("checker") && refused.contains("operator"),
+        "{refused}"
+    );
+    assert_eq!(store.board_snapshot(run).await.unwrap().posts.len(), 1);
+
+    // Named and asked in one post is still one delivery.
+    let asked = send(
+        reply("date", json!(["checker", "operator"]), json!(["checker"])),
+        &writer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked["goes_to"], json!(["checker", "operator"]));
+    let answered = send(
+        json!({
+            "action":"answer_member", "reply_to":asked["post_id"],
+            "body":"It is a date.", "send_id":"it-is"
+        }),
+        &checker,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&answered["discussion_id"], id);
+    assert_eq!(answered["goes_to"], json!(["writer"]));
+    assert_eq!(answered["following"], false);
+    let read = d
+        .dispatch(
+            WORKFLOW_INSPECT,
+            json!({"view":"discussions","discussion_id":id}),
+            &writer,
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(read["followers"], json!(["writer"]));
+    let checked = read["posts"][1]["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == "checker")
+        .unwrap();
+    assert_eq!(checked["answer_post_id"], answered["post_id"]);
+}
+
+/// A discussion a worker follows can be longer than a turn has room for. A
+/// question put to the worker after it still arrives whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_arrives_whole_behind_a_long_followed_post() {
+    use crate::workflow::{BoardAccess, BoardCaller, board_posts};
+    use swage_protocol::client::workflow::board::{
+        BoardDestination, BoardPostRequest, BoardTarget,
+    };
+
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, writer) = team(&state, topic).await;
+    let d = member_tools();
+    let opening = d
+        .dispatch(
+            WORKFLOW_CONTROL,
+            open(),
+            &context(&state, writer, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    let operator = BoardAccess::resolve(store, run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let member_id = operator
+        .directory()
+        .members
+        .iter()
+        .find(|m| m.address == "writer")
+        .unwrap()
+        .id;
+    let long = "detail ".repeat(5000);
+    let question = "Which ink did the printer confirm?";
+    for (destination, body, addressed) in [
+        (
+            BoardDestination::Discussion {
+                discussion_id: serde_json::from_value(opening["discussion_id"].clone()).unwrap(),
+            },
+            long.as_str(),
+            vec![],
+        ),
+        (
+            BoardDestination::Direct,
+            question,
+            vec![BoardTarget::Question { member_id }],
+        ),
+    ] {
+        operator
+            .send(
+                &state,
+                BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination,
+                    body: body.into(),
+                    addressed,
+                    answers: None,
+                    reply_to: None,
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    let turn = board_posts(&state, writer, Some(&d))
+        .await
+        .unwrap()
+        .waiting
+        .unwrap();
+    assert!(turn.contains(question));
+    assert!(turn.contains("detail detail") && !turn.contains(&long));
 }

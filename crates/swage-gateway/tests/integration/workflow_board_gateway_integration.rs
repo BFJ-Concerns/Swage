@@ -838,3 +838,163 @@ async fn when_idle_question_wakes_worker_once_and_unanswered_request_survives_re
     })
     .await;
 }
+
+/// Gives each worker a turn when mail sent to it by name leaves it due one.
+/// The first wait lets the test learn a question's id before anyone answers.
+const ANSWERING_SCRIPT: &str = r#"
+    const tools = ["workflow_board_read", "workflow_board_post"];
+    const writer = await session({agent: "editor", label: "writer", tools});
+    const checker = await session({agent: "editor", label: "checker", tools});
+    const workers = {[writer.workerId]: writer, [checker.workerId]: checker};
+    await openBoard({
+        addressed_turns: "when_idle",
+        workers: [
+            {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"},
+            {worker_id: checker.workerId, address: "checker", responsibility: "Check the proofs"}
+        ]
+    });
+    await send(writer, "Draft the page", {maxAttempts: 1});
+    await awaitEvent({kinds: ["stage.answers"]});
+    for (;;) {
+        const event = await awaitEvent({kinds: ["board.worker_due", "stage.finish"]});
+        if (event.kind === "stage.finish") break;
+        await send(workers[event.payload.worker_id], "Deal with your messages", {maxAttempts: 1});
+    }
+    await close(writer);
+    await close(checker);
+    return "done";
+"#;
+
+/// Two workers, and the person and a worker, ask and answer in private. Each
+/// question reaches its reader once, across a restart, and each asker can
+/// find the answer to the question they put.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
+    journey(async {
+        const FROM_WRITER: &str = "May the caption run over two lines?";
+        const FROM_CHECKER: &str = "Two lines fit.";
+        const FROM_PERSON: &str = "Which ink have you chosen?";
+        const FROM_WRITER_TO_PERSON: &str = "Indigo, as on the cover.";
+
+        let root = scratch_tempdir();
+        let db = root.path().join("board-private.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(
+            root.path(),
+            storage.clone(),
+            vec![
+                call(
+                    "ask",
+                    "workflow_control",
+                    json!({
+                        "action":"message_member", "to":"checker", "needs_answer":true,
+                        "body":FROM_WRITER, "send_id":"caption"
+                    }),
+                ),
+                text_round("Drafted"),
+            ],
+        )
+        .await;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source":ANSWERING_SCRIPT, "args":{}, "budget":null})),
+            )
+            .await;
+        let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.answers").await;
+        gateway.take_inputs(2);
+        // The person's own view leaves out what the workers say in private.
+        let theirs = gateway.board(run).await;
+        assert!(theirs.posts.is_empty());
+        let asked = gateway
+            .post(
+                run,
+                json!({
+                    "request_id": Uuid::new_v4(), "destination": {"kind": "direct"},
+                    "body": FROM_PERSON,
+                    "addressed": [{"kind": "question", "member_id": member(&theirs, "writer")}]
+                }),
+            )
+            .await
+            .post
+            .id;
+        // The question wakes the run, which goes back to waiting for its cue.
+        gateway.wait(run, "stage.answers").await;
+        let all = swage_storage::WorkflowStore::board_snapshot(storage.as_ref(), run)
+            .await
+            .unwrap();
+        let between = all
+            .posts
+            .iter()
+            .find(|post| post.post.body == FROM_WRITER)
+            .unwrap()
+            .id;
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+
+        let answer = |id: &str, question: Uuid, body: &str| {
+            call(
+                id,
+                "workflow_control",
+                json!({
+                    "action":"answer_member", "reply_to":question, "body":body, "send_id":id
+                }),
+            )
+        };
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway = Gateway::start(
+            root.path(),
+            storage.clone(),
+            vec![
+                answer("two-lines", between, FROM_CHECKER),
+                text_round("Checked"),
+                answer("ink", asked, FROM_WRITER_TO_PERSON),
+                text_round("Answered"),
+            ],
+        )
+        .await;
+        let theirs = gateway
+            .stage(run, "stage.answers", "board.worker_due")
+            .await;
+        // One turn each. The answer that came while the writer was already
+        // due a turn went out with the person's question.
+        let inputs = gateway.take_inputs(4);
+        assert_eq!(inputs[0].matches(FROM_WRITER).count(), 1);
+        assert!(inputs[0].contains(&between.to_string()));
+        assert!(!inputs[0].contains(FROM_PERSON));
+        assert_eq!(inputs[2].matches(FROM_PERSON).count(), 1);
+        assert_eq!(inputs[2].matches(FROM_CHECKER).count(), 1);
+
+        assert_eq!(theirs.posts.len(), 2);
+        assert_eq!(inbox(&theirs), [FROM_WRITER_TO_PERSON]);
+        let settled = theirs
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == asked)
+            .unwrap();
+        assert_eq!(settled.answer_post_id, Some(theirs.posts[1].id));
+        let all = swage_storage::WorkflowStore::board_snapshot(storage.as_ref(), run)
+            .await
+            .unwrap();
+        assert_eq!(all.posts.len(), 4);
+        for delivery in &all.deliveries {
+            assert!(
+                !matches!(delivery.delivery, BoardDeliveryState::Waiting),
+                "{delivery:?}"
+            );
+        }
+        let checked = all
+            .deliveries
+            .iter()
+            .find(|d| d.post_id == between)
+            .unwrap();
+        assert!(checked.answer_post_id.is_some());
+        gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    })
+    .await;
+}

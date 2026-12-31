@@ -25,9 +25,17 @@ use axum::extract::State;
 use swage_core::secret_masking::mask_record_text;
 
 mod delivery;
-pub use delivery::{WorkerAvailability, WorkerDelivery};
 
-fn member_address(address: &str) -> &str {
+/// The refusal of a second answer from one member to one question.
+pub(crate) const QUESTION_ANSWERED: &str = "Your part of this question has already been answered.";
+
+/// The refusal of a post to a member that can no longer be sent any.
+pub(crate) fn no_longer_available(address: &str) -> String {
+    format!("{address} is no longer available on this board. Nothing was posted.")
+}
+
+/// An address as a person or a model writes it, with or without its `@`.
+pub(crate) fn member_address(address: &str) -> &str {
     address.trim().trim_start_matches('@')
 }
 
@@ -308,13 +316,11 @@ fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
         BoardRefusal::UnknownFollower(index) => {
             ApiError::validation(format!("Follower {index} is not an available member."))
         }
-        BoardRefusal::UnavailableRecipient(recipient) => ApiError::validation(format!(
-            "{recipient} is no longer available on this board. Nothing was posted."
-        )),
-        BoardRefusal::InvalidTarget(reason) => ApiError::validation(reason.into()),
-        BoardRefusal::AlreadyAnswered => {
-            ApiError::conflict("Your part of this question has already been answered.".into())
+        BoardRefusal::UnavailableRecipient(recipient) => {
+            ApiError::validation(no_longer_available(&recipient))
         }
+        BoardRefusal::InvalidTarget(reason) => ApiError::validation(reason.into()),
+        BoardRefusal::AlreadyAnswered => ApiError::conflict(QUESTION_ANSWERED.into()),
         BoardRefusal::Unsupported(kind) => {
             ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))
         }

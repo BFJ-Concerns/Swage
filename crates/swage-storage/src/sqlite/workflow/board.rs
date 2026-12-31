@@ -565,7 +565,9 @@ fn receipt(
 }
 
 /// Emit one `board.worker_due` event per idle worker with waiting addressed
-/// mail on a `when_idle` board, waking the run if it is parked.
+/// mail on a `when_idle` board, waking the run if it is parked. An event
+/// still untaken for a worker with no such mail left, or closed since, is
+/// withdrawn.
 fn provision_wakes_for_run(
     tx: &Connection,
     run_id: Uuid,
@@ -585,6 +587,31 @@ fn provision_wakes_for_run(
         return Ok(false);
     }
     let only_worker_str = only_worker.map(|w| w.to_string());
+    // A turn the script had planned may have carried the mail before the
+    // script took this event, or the worker may have closed. Withdraw it, or
+    // the script gives an empty turn or sends to nobody. The event stays in
+    // the run's record with no wait named as taking it.
+    tx.execute(
+        &format!(
+            "UPDATE workflow_run_events AS e SET delivered_at=?4
+         WHERE e.run_id=?1 AND e.kind=?3 AND e.delivered_at IS NULL
+           AND (?2 IS NULL OR json_extract(e.payload_json,'$.worker_id')=?2)
+           AND NOT EXISTS(SELECT 1 FROM workflow_board_members m
+                          JOIN workflow_board_deliveries d
+                            ON d.run_id=m.run_id AND d.member_id=m.id
+                          WHERE m.run_id=e.run_id
+                            AND m.worker_id=json_extract(e.payload_json,'$.worker_id')
+                            AND {WORKER_CLOSED_BY} IS NULL
+                            AND d.state='waiting'
+                            AND d.reason IN ('mention','direct','question'))"
+        ),
+        params![
+            &run,
+            only_worker_str,
+            BOARD_WORKER_DUE_EVENT,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
     let due_workers: Vec<(String, String)> = tx
         .prepare(&format!(
             "SELECT m.id, m.worker_id
@@ -1565,5 +1592,68 @@ mod tests {
         // Nothing was posted to dev either!
         let board = storage.board_snapshot(run).await.unwrap();
         assert!(!board.posts.iter().any(|p| p.post.body == "Ping both"));
+    }
+
+    /// Mail can arrive while the script is busy, and go out with the turn it
+    /// had already planned. The wake it asked for is then not owed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wake_is_withdrawn_once_a_planned_turn_has_carried_the_mail() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, _dev, w1, _w2) =
+            setup_board(&storage, AddressedTurns::WhenIdle).await;
+        let ask = async |body: &str| {
+            storage
+                .send_board_post(
+                    NewBoardPost {
+                        run_id: run,
+                        journal_entry_id: None,
+                        author_id: op,
+                        source: source(),
+                        request: BoardPostRequest {
+                            request_id: Uuid::new_v4(),
+                            destination: BoardDestination::Direct,
+                            body: body.into(),
+                            addressed: vec![BoardTarget::Question { member_id: writer }],
+                            reply_to: None,
+                            answers: None,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt
+                .post
+                .id
+        };
+        let reconsider = async || {
+            storage
+                .reconsider_board_wakes(Some(run), Some(w1))
+                .await
+                .unwrap();
+            storage.list_pending_workflow_run_events(run).await.unwrap()
+        };
+        let first = ask("Is the last field a date?").await;
+        // Still waiting, so the wake stands and is not repeated.
+        assert_eq!(reconsider().await.len(), 1);
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE workflow_board_deliveries SET state='missed',missed_reason='Test'
+                     WHERE post_id=?1",
+                    [first.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(reconsider().await.is_empty());
+        assert_eq!(
+            storage.list_workflow_run_events(run).await.unwrap().len(),
+            1
+        );
+        // The next question is owed a wake of its own.
+        ask("And the first?").await;
+        assert_eq!(reconsider().await.len(), 1);
     }
 }

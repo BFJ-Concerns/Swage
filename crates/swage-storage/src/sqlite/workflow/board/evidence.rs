@@ -34,42 +34,17 @@ struct Post<'a> {
 }
 
 impl Post<'_> {
-    // workflow_inspect returns one post, a page from one discussion, or an
-    // inbox / direct view. A listing, a reply_to or a read whose result never
-    // went out is no proof.
+    // workflow_inspect returns one post or a page of them, from one
+    // discussion or from the reader's private messages. A listing, an
+    // excerpt, a reply_to or a read whose result never went out is no proof.
     fn read_whole(&self, result: &Value) -> bool {
-        if result["run_id"] != self.run {
-            return false;
-        }
         let matches = |post: &Value| post["post_id"] == self.id && post["body"] == self.body;
-        match self.discussion {
-            Some(discussion) => {
-                if result["discussion_id"] == discussion
-                    && (matches(&result["post"])
-                        || result["posts"]
-                            .as_array()
-                            .is_some_and(|posts| posts.iter().any(matches)))
-                {
-                    return true;
-                }
-                // An inbox/question read can also carry the full post directly.
-                result["items"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item["discussion_id"] == discussion && matches(item))
-                })
-            }
-            None => {
-                result["discussion_id"].is_null()
-                    && (matches(&result["post"])
-                        || result["posts"]
-                            .as_array()
-                            .is_some_and(|posts| posts.iter().any(matches))
-                        || result["items"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(matches)))
-            }
-        }
+        result["run_id"] == self.run
+            && result["discussion_id"].as_str() == self.discussion
+            && (matches(&result["post"])
+                || result["posts"]
+                    .as_array()
+                    .is_some_and(|posts| posts.iter().any(matches)))
     }
 
     fn evidence<'a>(&self, value: &'a Value, receipt: &mut Receipt<'a>) {
