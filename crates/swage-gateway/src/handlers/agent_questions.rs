@@ -37,7 +37,9 @@ pub async fn respond(
 ) -> Result<Json<AgentQuestion>, ApiError> {
     if caller.agent().is_some() {
         return Err(ApiError::conflict(
-            "Only you can answer an agent’s question.".into(),
+            "An agent cannot answer a question that was put to the person: the answer has to \
+             be theirs. Nothing was recorded, and the question stays open for them."
+                .into(),
         ));
     }
     let row = state
