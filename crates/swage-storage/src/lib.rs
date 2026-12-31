@@ -3,15 +3,17 @@
 pub mod board_evidence;
 pub mod branch_copy;
 mod context_report;
-pub(crate) use context_report::mask_context_report_changed;
 pub use context_report::{mask_context_report, mask_succession};
+pub(crate) use context_report::{mask_context_report_changed, mask_report_entry};
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+mod report_update;
 pub mod request_input;
+pub use report_update::{ReportEntry, ReportList, ReportUpdate};
 mod resource_decision;
 pub use resource_decision::{DecidedFor, Decision, ResourceDecision};
 mod session_selection;

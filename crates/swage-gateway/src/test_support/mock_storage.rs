@@ -94,6 +94,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        started_at: chrono::DateTime<chrono::Utc>,
         outcome: serde_json::Value,
     ) -> Result<swage_storage::ProviderRoundRecord, swage_core::StorageError> {
         if self.fail_provider_round_writes.load(Ordering::SeqCst) {
@@ -113,7 +114,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             id: Uuid::new_v4(),
             turn_id,
             round,
-            started_at: chrono::Utc::now(),
+            started_at,
             completed_at: None,
             outcome,
         };
@@ -125,6 +126,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        completed_at: chrono::DateTime<chrono::Utc>,
         outcome: serde_json::Value,
     ) -> Result<(), swage_core::StorageError> {
         if self.fail_provider_round_writes.load(Ordering::SeqCst) {
@@ -138,7 +140,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             .iter_mut()
             .find(|record| record.turn_id == turn_id && record.round == round)
         {
-            record.completed_at = Some(chrono::Utc::now());
+            record.completed_at = Some(completed_at);
             record.outcome = outcome;
         }
         Ok(())
@@ -1306,6 +1308,10 @@ impl MockStorage {
 
     pub(crate) fn fail_snapshot_writes(&self) {
         self.fail_snapshot_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn allow_snapshot_writes(&self) {
+        self.fail_snapshot_writes.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn snapshot_write_count(&self) -> usize {

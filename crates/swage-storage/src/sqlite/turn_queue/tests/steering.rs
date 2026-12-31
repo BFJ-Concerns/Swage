@@ -67,7 +67,12 @@ async fn generic_needs_both_the_exact_message_and_a_response_in_either_order() {
     storage.offer_steering(offers.clone()).await.unwrap();
     for round in 1..=2 {
         storage
-            .open_provider_round(turn, round, json!({"outcome":"outstanding"}))
+            .open_provider_round(
+                turn,
+                round,
+                chrono::Utc::now(),
+                json!({"outcome":"outstanding"}),
+            )
             .await
             .unwrap();
     }
@@ -95,7 +100,12 @@ async fn generic_needs_both_the_exact_message_and_a_response_in_either_order() {
     let storage = SqliteStorage::open(&path).unwrap();
     for round in 1..=2 {
         storage
-            .settle_provider_round(turn, round, json!({"outcome":"responded"}))
+            .settle_provider_round(
+                turn,
+                round,
+                chrono::Utc::now(),
+                json!({"outcome":"responded"}),
+            )
             .await
             .unwrap();
     }
@@ -528,5 +538,96 @@ async fn editing_the_first_steer_keeps_the_work_before_it_during_and_after_the_t
         assert_eq!(calls[0].result.as_deref(), Some("32"));
         let rounds = storage.list_provider_round_text(prefix).await.unwrap();
         assert_eq!(rounds.iter().map(|r| r.round).collect::<Vec<_>>(), [1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_is_taken_by_the_request_that_carried_it_when_requests_are_written_singly() {
+    use crate::{ReportEntry, ReportList, ReportUpdate};
+
+    // A provider that reports its attempts, and one that reports none.
+    for reports_attempts in [true, false] {
+        let (storage, session, thread) = session_and_thread().await;
+        let turn = running(&storage, thread).await;
+        let input = storage
+            .enqueue_turn_input(correction(session, thread, turn, "look again"))
+            .await
+            .unwrap();
+        let offered = offer(turn, input.id, 2, 0);
+        storage.offer_steering(vec![offered.clone()]).await.unwrap();
+        snapshot(&storage, turn, json!({})).await;
+        let write = async |list, position, value| {
+            storage
+                .update_snapshot(
+                    turn,
+                    ReportUpdate {
+                        entries: vec![ReportEntry {
+                            list,
+                            position,
+                            value,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        };
+        let body = |text: &str| {
+            json!({"provider":"openai","protocol":"chat_completions",
+                   "body":{"messages":[{"role":"user","content":text}]}})
+        };
+        let attempt = |round: usize, outcome: &str, text: &str| json!({"id":format!("a{round}"),"round":round,"outcome":outcome,"request":body(text)});
+        let untaken = async || {
+            let queued = storage.list_queued_turn_inputs(session).await.unwrap();
+            queued == std::slice::from_ref(&input)
+        };
+        let taken_by = if reports_attempts {
+            write(ReportList::Attempts, 0, attempt(1, "succeeded", "start")).await;
+            let preview = json!({"round":2,"request":body("look again")});
+            write(ReportList::Requests, 0, preview).await;
+            write(ReportList::Attempts, 1, attempt(2, "running", "look again")).await;
+            assert!(untaken().await);
+            write(
+                ReportList::Attempts,
+                1,
+                attempt(2, "succeeded", "look again"),
+            )
+            .await;
+            ReceivedBy::Attempt { id: "a2".into() }
+        } else {
+            let message = ChatMessage::recorded_parts(
+                input.id,
+                input.created_at,
+                Role::User,
+                vec![ContentPart::Text {
+                    text: input.content.clone(),
+                }],
+            );
+            storage
+                .open_provider_round(turn, 2, Utc::now(), json!({"outcome":"outstanding"}))
+                .await
+                .unwrap();
+            let request = json!({"provider":"generic","body":{"messages":[message]}});
+            write(
+                ReportList::Requests,
+                0,
+                json!({"round":2,"request":request}),
+            )
+            .await;
+            assert!(untaken().await);
+            storage
+                .settle_provider_round(turn, 2, Utc::now(), json!({"outcome":"responded"}))
+                .await
+                .unwrap();
+            ReceivedBy::Generic
+        };
+        assert_eq!(
+            storage.steering_receipts(&[turn]).await.unwrap(),
+            [InputReceipt {
+                offer: offered,
+                request: taken_by
+            }]
+        );
+        assert!(!untaken().await);
     }
 }

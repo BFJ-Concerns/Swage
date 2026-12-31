@@ -845,6 +845,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         .open_provider_round(
             turn.id,
             1,
+            chrono::Utc::now(),
             serde_json::to_value(WorkflowProviderRoundOutcome::Outstanding).unwrap(),
         )
         .await

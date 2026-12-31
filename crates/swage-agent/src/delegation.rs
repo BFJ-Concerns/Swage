@@ -201,9 +201,16 @@ pub trait DelegationSnapshotRecorder: Send + Sync {
     /// Persist a diagnostic event emitted while the delegated child runs.
     /// The gateway owns the durable audit format; the agent runtime only
     /// ensures the child's events reach that same persistence boundary.
+    /// What was asked of the child's model and came back is recorded while
+    /// the child runs, and every other event once it has ended.
     async fn record_event(&self, _session_id: Uuid, _event: AgentEvent) -> Result<(), AgentError> {
         Ok(())
     }
+
+    /// The child has ended and the recorder has been given all its events.
+    /// What it still holds of them is recorded here, and a turn whose record
+    /// was lost is failed, never under a child still at work on it.
+    async fn child_settled(&self, _session_id: Uuid, _turn_id: Uuid) {}
 }
 
 /// Assembles model context after the delegated child session has been created.
@@ -287,6 +294,17 @@ pub struct DelegatedAssembly {
 }
 
 impl DelegationExecutor {
+    /// Have the recorder keep `event`. The child's result stands if an
+    /// optional diagnostic write cannot be made: the recorder itself is
+    /// responsible for recording any reconstruction gap.
+    async fn record_child_event(&self, session_id: Uuid, turn_id: Uuid, event: AgentEvent) {
+        if let Some(recorder) = &self.snapshot_recorder
+            && let Err(error) = recorder.record_event(session_id, event).await
+        {
+            tracing::warn!(%turn_id, %error, "failed to persist delegated diagnostic event");
+        }
+    }
+
     async fn record_child_failure(
         &self,
         thread_id: Uuid,
@@ -687,16 +705,30 @@ impl DelegationExecutor {
                 // Execute using the child turn created before context assembly.
                 // Keep the child turn's execution state out of the delegation future.
                 let mut running = Box::pin(agent.process_turn_streaming(turn_request, event_tx));
-                // The child's work is shown as it comes; the diagnostic data
-                // that belongs in its local record waits for it to end.
+                // The child's work is shown as it comes, and what its model is
+                // sent is recorded beside it: a long turn's requests left for
+                // its end would hold that end back, and be lost in a crash.
+                // What the recorder does of a settled turn waits for it.
+                let (to_record, mut recordable) = tokio::sync::mpsc::unbounded_channel();
+                let mut recording = Box::pin(async {
+                    while let Some(event) = recordable.recv().await {
+                        self.record_child_event(session.id, turn_id, event).await;
+                    }
+                });
                 let mut unrecorded = Vec::new();
                 let mut provider_failure = None;
                 let mut show = |event| {
                     if let AgentEvent::ProviderFailure(failure) = &event {
                         provider_failure = Some(failure.clone());
                     }
-                    if let Some(recorder) = &self.snapshot_recorder {
-                        unrecorded.extend(recorder.show(turn_id, event));
+                    let Some(recorder) = &self.snapshot_recorder else {
+                        return;
+                    };
+                    match recorder.show(turn_id, event) {
+                        Some(event) if event.is_of_a_request() => {
+                            let _ = to_record.send(event);
+                        }
+                        event => unrecorded.extend(event),
                     }
                 };
                 let result = loop {
@@ -704,21 +736,19 @@ impl DelegationExecutor {
                         biased;
                         Some(event) = event_rx.recv() => show(event),
                         result = &mut running => break result,
+                        () = &mut recording => unreachable!("events can still be sent to it"),
                     }
                 };
                 while let Ok(event) = event_rx.try_recv() {
                     show(event);
                 }
+                drop(to_record);
+                recording.await;
+                for event in unrecorded {
+                    self.record_child_event(session.id, turn_id, event).await;
+                }
                 if let Some(recorder) = &self.snapshot_recorder {
-                    for event in unrecorded {
-                        // The child has already completed. Preserve that
-                        // result if an optional diagnostic write cannot be
-                        // recorded; the recorder itself is responsible for
-                        // recording any reconstruction gap.
-                        if let Err(error) = recorder.record_event(session.id, event).await {
-                            tracing::warn!(%turn_id, %error, "failed to persist delegated diagnostic event");
-                        }
-                    }
+                    recorder.child_settled(session.id, turn_id).await;
                 }
                 // An error that escaped the child before it ended its turn —
                 // a storage write that failed, say — ends the turn with that

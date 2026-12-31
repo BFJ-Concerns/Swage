@@ -9,10 +9,10 @@
 //! [`crate::board_evidence`] says what it is for a request to carry a post.
 use super::{WORKER_CALL, arrival};
 use rusqlite::{Connection, params};
-use serde_json::Value;
 
 use crate::board_evidence::Post;
 use crate::request_input::{AnsweredRequest, answered_requests};
+use crate::sqlite::context_snapshot::Requests;
 
 /// Whether the turn still has what a broken-off request produced. Its calls
 /// are kept by round. Its words are the turn's last, so any reply is theirs.
@@ -38,8 +38,7 @@ fn kept_its_output(
 pub(in crate::sqlite) fn record_deliveries(
     conn: &Connection,
     turn_id: uuid::Uuid,
-    report: Option<&str>,
-    answered: Option<i64>,
+    source: Requests<'_>,
 ) -> rusqlite::Result<()> {
     let id = turn_id.to_string();
     let turn = id.as_str();
@@ -67,22 +66,11 @@ pub(in crate::sqlite) fn record_deliveries(
     if pending.is_empty() {
         return Ok(());
     }
-    let stored;
-    let text = match report {
-        Some(report) => report,
-        None => {
-            let Some(snapshot) = crate::sqlite::context_snapshot::read_snapshot(conn, turn)? else {
-                return Ok(());
-            };
-            stored = snapshot;
-            &stored
-        }
+    let Some(snapshot) = source.report(conn, turn)? else {
+        return Ok(());
     };
-    let snapshot: Value = serde_json::from_str(text).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
     let mut requests = Vec::new();
-    for answer in answered_requests(turn_id, &snapshot, answered) {
+    for answer in answered_requests(turn_id, &snapshot, source.answered()) {
         if kept_its_output(conn, turn, &answer)? {
             requests.push(answer);
         }

@@ -81,7 +81,7 @@ async fn seed_finished_turn(
         serde_json::json!({"outcome": "responded", "tool_calls": calls.len()})
     };
     storage
-        .open_provider_round(turn.id, 1, outcome)
+        .open_provider_round(turn.id, 1, chrono::Utc::now(), outcome)
         .await
         .expect("seed a provider round");
     (turn.id, call_ids)
