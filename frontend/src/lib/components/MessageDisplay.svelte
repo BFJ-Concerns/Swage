@@ -911,7 +911,11 @@
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
           {@const target = message.id && stream?.steeringTargets?.get(message.id)}
-          {#if target && message.turn_id}
+          {#if message.steering_sent_to}
+            <p class="waiting-note" role="status">
+              Sent to {message.steering_sent_to}. It doesn’t confirm whether the model read this message. Swage won’t send it again.
+            </p>
+          {:else if target && message.turn_id}
             <p class="waiting-note" role="status">
               {target === message.turn_id
                 ? "Steered this turn."

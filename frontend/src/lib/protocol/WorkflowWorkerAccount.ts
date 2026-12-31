@@ -8,8 +8,10 @@ import type { WorkflowWorktreeCompletion } from "./WorkflowWorktreeCompletion";
  */
 export type WorkflowWorkerAccount = { journal_entry_id: string, seq: number, label?: string | null, agent_definition_id?: string | null,
 /**
- * The directory the worker ran in — the worktree kept rather than torn
- * down when the run did not return, so its work is still on disk.
+ * The worker's directory, if kept. A successful worker keeps a Git
+ * worktree with changes or new commits however the run ends, and
+ * removes an unchanged one when it finishes. A run that does not
+ * return also keeps unfinished work for inspection.
  */
 placement?: string | null,
 /**

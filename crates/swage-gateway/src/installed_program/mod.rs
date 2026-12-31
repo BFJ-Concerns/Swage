@@ -23,6 +23,7 @@ pub(crate) mod account;
 mod antigravity;
 mod claude;
 pub(crate) mod codex;
+mod inputs;
 mod link;
 pub(crate) mod process;
 pub(crate) mod program;
@@ -254,14 +255,27 @@ impl ProgramTurn {
 struct Handed {
     instructions: String,
     prompt: String,
+    images: Vec<String>,
 }
 
 impl Handed {
+    fn images(context: &Conversation) -> Vec<String> {
+        context
+            .asked()
+            .flat_map(ChatMessage::content)
+            .filter_map(|part| match part {
+                swage_core::ContentPart::ImageUrl { url } => Some(url.clone()),
+                swage_core::ContentPart::Text { .. } => None,
+            })
+            .collect()
+    }
+
     /// Everything, for a program that knows nothing of the conversation.
     fn whole(context: &Conversation) -> Self {
         let asked: Vec<_> = context.asked().map(ChatMessage::text_content).collect();
         Self {
             instructions: instructions(context.messages(), &context.said_before()),
+            images: Self::images(context),
             prompt: asked.join("\n\n"),
         }
     }
@@ -269,6 +283,7 @@ impl Handed {
     /// What is new to a program that holds the conversation up to its last
     /// reply, all but what was `said_before` it began.
     fn since_last_reply(context: &Conversation, said_before: &str) -> Self {
+        let images = Self::images(context);
         let context = context.messages();
         let since = context
             .iter()
@@ -276,6 +291,7 @@ impl Handed {
             .map_or(0, |at| at + 1);
         Self {
             instructions: instructions(context, said_before),
+            images,
             prompt: texts_by(Role::User, &context[since..]).join("\n\n"),
         }
     }
@@ -544,10 +560,9 @@ async fn run_model<'a>(
     request.required_step_error()?;
     // The steps' word on the request is the last one: what they took out is
     // not put back.
-    if context
-        .asked()
-        .all(|message| message.text_content().trim().is_empty())
-    {
+    if context.asked().flat_map(ChatMessage::content).all(
+        |part| matches!(part, swage_core::ContentPart::Text { text } if text.trim().is_empty()),
+    ) {
         return Err(AgentError::InvalidConfig(
             "a step before the model call left nothing for the model to answer".to_owned(),
         ));
@@ -599,6 +614,7 @@ async fn run_model<'a>(
         request,
         worker,
         has_unconfirmed_input: false,
+        sent: HashSet::new(),
         place: Place::of(request)?,
         calls: 0,
         own_calls: HashSet::new(),
@@ -720,6 +736,7 @@ async fn run_model<'a>(
         // The request and every call already made stay in the program's
         // conversation, so only the correction goes to it: the request again
         // would repeat its side effects.
+        handed.images.clear();
         handed.prompt = output_correction(&errors, requirements);
         turn.send(AgentEvent::OutputSchemaRetry {
             turn_id,
@@ -829,6 +846,8 @@ enum Ended {
 /// The turn's work across the rounds of it.
 struct Work<'a> {
     has_unconfirmed_input: bool,
+    /// A retry must not offer a message again, even while it is pending.
+    sent: HashSet<Uuid>,
     state: &'a AppState,
     request: &'a ProgramTurn,
     worker: &'a dyn Worker,
@@ -852,6 +871,7 @@ struct Round {
     /// Each new message and the last complete call when the program took
     /// it. By the time the response ends, more calls may have finished.
     inputs: Vec<(InputOffer, Option<i32>)>,
+    sent: HashSet<Uuid>,
     unconfirmed_inputs: usize,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
@@ -980,7 +1000,7 @@ impl Work<'_> {
             // No program is given another control (`Protocol::carries_effort`).
             _ => None,
         };
-        let body = json!({
+        let mut body = json!({
             "program": request.program.name(),
             "command": request.command,
             "model": request.model,
@@ -991,6 +1011,9 @@ impl Work<'_> {
             "output_schema": config.output_schema,
             "tools": tools,
         });
+        if !handed.images.is_empty() {
+            body["images"] = json!(handed.images);
+        }
         turn.send(AgentEvent::ProviderRequestPrepared {
             turn_id,
             round,
@@ -1000,6 +1023,8 @@ impl Work<'_> {
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
+            turn,
+            previous: &self.sent,
             round,
             launcher: request.launcher.as_ref(),
             command: &request.command,
@@ -1009,6 +1034,7 @@ impl Work<'_> {
             effort,
             instructions: &handed.instructions,
             prompt: &handed.prompt,
+            images: &handed.images,
             conversation: going_on.as_deref(),
             tools: &tools,
             output_schema: config.output_schema.as_ref(),
@@ -1146,6 +1172,7 @@ impl Work<'_> {
             },
         });
         self.has_unconfirmed_input |= now.unconfirmed_inputs > 0;
+        self.sent.extend(now.sent.drain());
         let whole = now.whole_usage();
         if outcome.is_ok() || now.usage.is_some() || now.unreported {
             self.usage = self.usage.zip(whole).map(|(turn, round)| {
@@ -1220,6 +1247,22 @@ impl Place {
     }
 }
 
+async fn last_finished_call(
+    state: &AppState,
+    offer: &InputOffer,
+) -> Result<Option<i32>, AgentError> {
+    let calls = state.storage.list_tool_calls_by_turn(offer.turn_id).await?;
+    Ok(calls
+        .iter()
+        .filter(|call| {
+            call.parent_call_id.is_none()
+                && usize::try_from(call.provider_round) == Ok(offer.round)
+                && call.status.is_some()
+        })
+        .map(|call| call.position)
+        .max())
+}
+
 impl Round {
     async fn hear(
         &mut self,
@@ -1234,24 +1277,38 @@ impl Round {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),
             Heard::TookUp => self.began = true,
-            Heard::InputSent => self.unconfirmed_inputs += 1,
+            Heard::InputSent(id) => {
+                self.began = true;
+                self.sent.insert(id);
+                self.unconfirmed_inputs += 1;
+            }
             Heard::InputTaken(offer) => {
-                let calls = state.storage.list_tool_calls_by_turn(offer.turn_id).await?;
-                let after = calls
-                    .iter()
-                    .filter(|call| {
-                        call.parent_call_id.is_none()
-                            && usize::try_from(call.provider_round) == Ok(offer.round)
-                            && call.status.is_some()
-                    })
-                    .map(|call| call.position)
-                    .max();
+                let after = last_finished_call(state, &offer).await?;
                 self.inputs.push((offer, after));
+            }
+            Heard::InputSubmitted(offer) => {
+                self.began = true;
+                self.sent.insert(offer.origin.message_id());
+                let after_call_position = last_finished_call(state, &offer).await?;
+                state
+                    .storage
+                    .confirm_program_steering(InputReceipt {
+                        offer,
+                        request: ReceivedBy::SentToProgram {
+                            program: request.program.name().to_owned(),
+                            after_call_position,
+                        },
+                    })
+                    .await?;
+                request.turn.send(AgentEvent::RequestInputsSettled);
             }
             Heard::InputsAnswered {
                 request_id,
                 sequence,
             } => {
+                if self.inputs.is_empty() {
+                    return Ok(());
+                }
                 for (offer, after_call_position) in self.inputs.drain(..) {
                     state
                         .storage
@@ -1266,6 +1323,7 @@ impl Round {
                         .await?;
                     self.unconfirmed_inputs -= 1;
                 }
+                request.turn.send(AgentEvent::RequestInputsSettled);
             }
             Heard::Model { model, provider } => {
                 self.model = Some(TurnServingModel {

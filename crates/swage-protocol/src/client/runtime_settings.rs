@@ -868,6 +868,12 @@ runtime_settings! {
         /// successor: a message count or a token count. Unset, a turn compacts
         /// once its thread holds more than 100 messages.
         compaction_threshold: Option<CompactionThresholdConfig> = None,
+        /// When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.
+        diagnose_failures: bool = true => {
+            label: "Repeated failures",
+            levels: [Global, Topic, Agent],
+            input_label: "Diagnose repeated failures",
+        },
         /// The model entry (a catalogue name or alias) that reads the history
         /// for where things went wrong when a session keeps hitting walls.
         /// Unset, the session's own model reads it.
@@ -986,7 +992,7 @@ runtime_settings! {
     /// fields without a label have no Settings control, and a general save
     /// carries them unchanged.
     section tools in "automation" as ToolConfig / PartialToolConfig {
-        /// Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
+        /// End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.
         max_identical_failures: u32 = 3,
         /// Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
         #[ts(type = "number")]

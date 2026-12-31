@@ -8,6 +8,7 @@ export const settingsLabels = {
   "context": "Context assembly",
   "context.assembly": "Context assembly",
   "context.budget": "Context token budget",
+  "context.diagnose_failures": "Repeated failures",
   "context.timeout": "Context assembly timeout",
   "default_model": "Default model",
   "default_model_automatic": "Default model",

@@ -89,7 +89,10 @@ if args[-1] == "status":
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
                       "apiProvider": "firstParty"}))
     sys.exit()
-asked = sys.stdin.read()
+if "--input-format" in args:
+    asked = json.loads(sys.stdin.readline())["message"]["content"]
+else:
+    asked = sys.stdin.read()
 began = "--resume" not in args
 conversation = str(uuid.uuid4()) if began else args[args.index("--resume") + 1]
 instructions = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()

@@ -4756,7 +4756,7 @@ mod tests {
         let prior_config = std::fs::read_to_string(&path).unwrap();
         let prior_events = storage.list_audit_events().await.unwrap().len();
         let request = succession_settings_request(Some(json!({
-            "assembly": "missing-assembly", "timeout": 5
+            "assembly": "missing-assembly", "timeout": 5, "diagnose_failures": true
         })));
         let error = save_settings(&state, request.clone())
             .await
@@ -6386,7 +6386,7 @@ model_id = "two"
         let error = save_settings(
             &state,
             succession_settings_request(Some(serde_json::json!({
-                "assembly": "default", "timeout": 5,
+                "assembly": "default", "timeout": 5, "diagnose_failures": false,
                 "compaction_threshold": {"tokens": 1000},
                 "diagnosis_reader_model": "removed"
             }))),
@@ -7078,7 +7078,7 @@ max_tokens = 256
             home.path().to_path_buf(),
         );
         let context = serde_json::json!({
-            "assembly": "default", "timeout": 5,
+            "assembly": "default", "timeout": 5, "diagnose_failures": false,
             "compaction_threshold": {"tokens": 1000},
             "diagnosis_reader_model": "kept",
             "diagnosis_synthesis_model": "kept"
@@ -7092,6 +7092,7 @@ max_tokens = 256
             "default",
         )
         .expect("saved config reloads");
+        assert!(!loaded.runtime.context.diagnose_failures);
         assert_eq!(
             loaded.runtime.context.diagnosis_reader_model.as_deref(),
             Some("kept")
@@ -7123,15 +7124,15 @@ max_tokens = 256
         std::fs::write(&path, "# unchanged\n").expect("seed config");
         for (context, field) in [
             (
-                serde_json::json!({"assembly":"default", "timeout":5, "compaction_threshold":{"messages":0}}),
+                serde_json::json!({"assembly":"default", "timeout":5, "diagnose_failures":true, "compaction_threshold":{"messages":0}}),
                 "compaction_threshold",
             ),
             (
-                serde_json::json!({"assembly":"default", "timeout":5, "diagnosis_reader_model":"absent"}),
+                serde_json::json!({"assembly":"default", "timeout":5, "diagnose_failures":true, "diagnosis_reader_model":"absent"}),
                 "diagnosis_reader_model",
             ),
             (
-                serde_json::json!({"assembly":"default", "timeout":5, "diagnosis_synthesis_model":"absent"}),
+                serde_json::json!({"assembly":"default", "timeout":5, "diagnose_failures":true, "diagnosis_synthesis_model":"absent"}),
                 "diagnosis_synthesis_model",
             ),
         ] {
@@ -8722,7 +8723,7 @@ max_tokens = 256
         let mut runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
             serde_json::from_value(json!({
                 "memory": {"curator": true, "curator_idle_minutes": 25},
-                "context": {"assembly": "compact", "timeout": 10, "budget": 8192},
+                "context": {"assembly": "compact", "timeout": 10, "budget": 8192, "diagnose_failures": true},
                 "hitl": {"timeout": 600, "timeout_policy": "interrupt", "site": {"timeout": 1, "timeout_policy": "reject"}}
             }))
             .unwrap();

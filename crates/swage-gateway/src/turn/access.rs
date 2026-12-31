@@ -112,8 +112,8 @@ pub(super) struct SinceItBegan {
     /// The tools the person reviews whose calls went without a question as
     /// the turn began, by an answer they can take back.
     unreviewed: Vec<String>,
-    /// The tools a call named that the turn already had, which its model may
-    /// not have been told of.
+    /// Tools named or used by the turn. A name makes a tool visible to
+    /// the model without giving permission for another call.
     named_tools: Mutex<Vec<String>>,
 }
 
@@ -196,7 +196,7 @@ pub(crate) struct NamingCall<'a> {
 }
 
 impl NamingCall<'_> {
-    fn grant(&self) -> Result<&str, ToolError> {
+    pub(crate) fn grant(&self) -> Result<&str, ToolError> {
         operation::permission_name(self.tool.name(), self.arguments)
     }
 
@@ -842,7 +842,7 @@ impl TurnAccess {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
                     if let ResourceItem::Tool { name } = &resource.item {
-                        self.named_tools().push(name.clone());
+                        self.note_tool_named(name);
                     }
                 }
                 Standing::CanTake | Standing::MustAsk => {
@@ -1133,6 +1133,13 @@ impl TurnAccess {
             .named_tools
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn note_tool_named(&self, grant: &str) {
+        let mut names = self.named_tools();
+        if !names.iter().any(|name| name == grant) {
+            names.push(grant.to_owned());
+        }
     }
 
     /// The tools the turn took since it began, or had and named.

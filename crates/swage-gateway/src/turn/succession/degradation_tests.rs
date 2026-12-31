@@ -144,6 +144,99 @@ async fn rejected_and_interrupted_calls_are_not_walls() {
     );
 }
 
+#[tokio::test]
+async fn repairing_tests_keeps_history_until_a_new_loop_starts() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread = seed_history(&storage, session_id, 8).await;
+    let check = (
+        "shell",
+        serde_json::json!({"command": "make test"}),
+        "error",
+    );
+    for n in 0..3 {
+        seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Failed,
+            &[
+                check.clone(),
+                (
+                    "file_edit",
+                    serde_json::json!({"path": format!("test-{n}")}),
+                    "success",
+                ),
+                check.clone(),
+            ],
+            false,
+        )
+        .await;
+    }
+    run_continue_turn(&state, session_id).await;
+    assert_eq!(provider.completions.load(Ordering::Relaxed), 0);
+    assert!(streamed_text(&provider).contains("history message 0"));
+
+    let (_, ids) = seed_finished_turn(
+        &storage,
+        thread,
+        TurnState::Completed,
+        &[
+            ("shell", check.1.clone(), "success"),
+            check.clone(),
+            check.clone(),
+            check,
+        ],
+        false,
+    )
+    .await;
+    let diagnosis = recent_degradation(storage.as_ref(), thread)
+        .await
+        .expect("a new loop");
+    let mut expected: Vec<_> = ids[1..]
+        .iter()
+        .map(|id| format!("tool_call:{id}"))
+        .collect();
+    expected.sort();
+    assert_eq!(diagnosis.walls, expected);
+    assert_eq!(
+        diagnosis.signal,
+        WallSignal::RepeatedFailingCall {
+            tool: "shell".into(),
+            failures: 3
+        }
+    );
+}
+
+#[tokio::test]
+async fn switching_off_diagnosis_keeps_history_even_for_a_loop() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let mut config = state.active_config();
+    config.runtime.context.diagnose_failures = false;
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let thread = seed_history(&storage, session_id, 8).await;
+    seed_three_failed_reads(&storage, thread).await;
+    run_continue_turn(&state, session_id).await;
+    assert_eq!(provider.completions.load(Ordering::Relaxed), 0);
+    assert!(streamed_text(&provider).contains("history message 0"));
+}
+
 /// Three turns that each failed the same read, so the detector fires;
 /// returns the walls they recorded, as the diagnosis names them.
 pub(super) async fn seed_three_failed_reads(storage: &MockStorage, thread_id: Uuid) -> Vec<String> {

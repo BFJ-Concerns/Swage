@@ -192,15 +192,32 @@ pub(super) struct SavedPage {
 }
 
 impl SavedPage {
-    pub fn result(&self, bytes: &[u8]) -> serde_json::Value {
+    /// Only the requested bytes share the output budget with stderr.
+    pub fn available(&self, bytes: &[u8]) -> usize {
+        bytes
+            .len()
+            .saturating_sub(self.offset.min(super::cut_edges::AROUND))
+            .min(self.limit)
+    }
+
+    pub fn result(&self, bytes: &[u8], limit: usize, interrupted: bool) -> serde_json::Value {
+        let goes_on = interrupted || bytes.len() >= self.wanted;
+        let bytes = if interrupted {
+            swage_core::secret_masking::whole_characters(bytes)
+        } else {
+            bytes
+        };
         super::file_read::page(
-            bytes,
-            self.wanted,
+            super::file_read::Window {
+                bytes,
+                goes_on,
+                stdout: true,
+            },
             &self.path,
             self.offset,
-            self.limit,
+            limit.min(self.limit),
             None,
-            (bytes.len() < self.wanted).then_some(
+            (!goes_on).then_some(
                 (self.offset.saturating_sub(super::cut_edges::AROUND) + bytes.len()) as u64,
             ),
         )

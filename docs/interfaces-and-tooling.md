@@ -740,11 +740,18 @@ or a schedule, goes to the main thread as before.
 
 ## Sending while the agent works
 
-**Steer** gives the agent your correction with its next model request.
-A search or other tool already running can finish first. The agent sees
-its result and then your message. If the agent finishes answering without
-another request, the message goes into the next turn instead. The
-conversation tells you which happened.
+Use **Steer** to correct the agent without stopping its work. You can
+send more than one correction. A search or other tool already running can
+finish before the model sees your message. If the turn ends before Swage
+can pass the message on, it stays in the queue for the next turn.
+
+Claude Code normally reads corrections when its running tools finish.
+If a correction reaches Claude Code just as it finishes, Swage waits for
+its follow-up answer too. Antigravity can finish writing its first answer
+after you send a correction. Swage waits for any permission question to
+be answered before passing your message on. Antigravity doesn’t say
+whether its model read the message. The conversation shows that Swage
+sent it, and Swage won’t send it again, even if you press **Stop**.
 
 Choose **Queue** for a separate job. It waits until this turn ends.
 Neither action answers an open question or gives permission. Use the
@@ -755,10 +762,12 @@ starts with **Steer**. Click the other button or press **Alt+Enter** to
 switch for one message. **Shift+Enter** starts a new line.
 
 The message box shows **Queue** alone when the current turn cannot take
-another message. This includes Claude Code, Antigravity, versions of
-Codex that cannot confirm receipt, and turns where a plugin admits
-messages at the start. Changing models, loading a skill with a slash
-command or sending to another thread also needs a new turn.
+another message. **Steer** needs Antigravity 1.5.0 or later, Claude Code
+2.1.248 or later that identifies the opening message in its request, or
+a version of Codex that echoes the opening message’s identifier. A turn
+where a plugin admits messages at the start offers **Queue** alone.
+Changing models, loading a skill with a slash command or sending to
+another thread also needs a new turn.
 
 ## A message until it is sent
 
@@ -972,7 +981,8 @@ Which protocols' adapters carry images, and which URL forms they accept:
 | OpenAI Responses | Yes | Any `https` or `data:` URL |
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
-| Codex, Antigravity, Claude subscription | No | — |
+| Antigravity, Claude subscription | Yes | Inline base64 image `data:` URLs only. Antigravity must advertise picture support. |
+| Codex | No | — |
 | Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
@@ -1322,7 +1332,8 @@ whether the protocol's adapter can carry an image at all:
 | `anthropic` | Yes | The adapter carries `image` blocks |
 | `google` | Yes | The adapter carries inline data |
 | `openrouter` | Yes | The adapter carries `image_url` parts |
-| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | The adapter carries no images |
+| `antigravity`, `claude-subscription` | Yes | The program takes inline pictures |
+| `codex`, `plugin` | No | The adapter carries no images |
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see [What a model listing
@@ -1336,8 +1347,8 @@ where the listing declares one, **Found by a check** where asking the model
 told, **Not known** where asking it did not (the protocol's default is taken
 meanwhile), else **Protocol default**, with what that rests on. The control
 appears only for a provider whose adapter carries images: the adapter is the
-ceiling, so a model on a `codex`, `antigravity`, `claude-subscription` or
-`plugin` provider reads none whatever its setting says, and configuration
+ceiling, so a model on a `codex` or `plugin` provider reads none whatever
+its setting says, and configuration
 validation refuses `reads_images = true` for one. In `config.toml` the setting
 is `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
@@ -3441,7 +3452,10 @@ three times by default, and its explanation names the tool and the last refusal.
 call that ran and failed counts the same way only in a turn nobody attends,
 such as a scheduled or delegated one: in a conversation you are in, a
 command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. Set
+work it checks has changed, and you can stop the turn. A successful tool
+call, including an edit or a passing test run, starts the count afresh.
+Alternating between failing commands still counts towards each command’s
+limit. Set
 `max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
 
 ## Gateway lifecycle
