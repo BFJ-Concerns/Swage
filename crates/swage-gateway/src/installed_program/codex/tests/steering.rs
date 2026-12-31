@@ -274,3 +274,113 @@ async fn yes_during_an_approval_goes_only_to_the_agent() {
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].id, id);
 }
+
+/// Ends a helper of the turn as Codex first takes messages, and gives its
+/// result by the way every program is given one.
+struct HelperEnds {
+    storage: Arc<SqliteStorage>,
+    results: Arc<crate::turn::steering::HelperResults>,
+    ended: AtomicBool,
+}
+
+#[async_trait]
+impl RequestInputs for HelperEnds {
+    async fn pending(
+        &self,
+        execution: &TurnExecutionContext,
+        round: usize,
+        messages: &[ChatMessage],
+    ) -> Result<Vec<Arrival>, AgentError> {
+        use swage_core::MessageKind;
+        use swage_storage::{AgentMessageStore, NewAgentMessage};
+        if !self.ended.swap(true, Ordering::Relaxed) {
+            let message = |kind, correlation_id, payload| NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-b".into(),
+                recipient_agent_id: "gateway".into(),
+                kind,
+                correlation_id,
+                payload,
+            };
+            let task = message(MessageKind::Delegate, None, json!({ "task": "Measure" }));
+            let task = self.storage.create_agent_message(task).await?;
+            let result = json!({
+                "response": "32 wide",
+                "parent_session_id": execution.session_id,
+                "parent_thread_id": execution.thread_id,
+            });
+            self.storage
+                .create_agent_message(message(MessageKind::Result, Some(task.id), result))
+                .await?;
+        }
+        self.results.pending(execution, round, messages).await
+    }
+
+    async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+        self.results.offered(offers).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_result_is_kept_once_the_request_that_read_it_is_answered() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (state, _) = crate::test_support::make_state_with_storage_and_root(
+        Vec::new(),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let source = Arc::new(HelperEnds {
+        storage: storage.clone(),
+        results: crate::turn::steering::HelperResults::for_turn(
+            &state,
+            &swage_config::ResolvedConfig::default(),
+            "gateway".into(),
+            Default::default(),
+            None,
+        ),
+        ended: AtomicBool::new(false),
+    });
+    let framed = swage_core::DeliveredMaterialFrame::default()
+        .wrap("Delegated agent agent-b completed:\n32 wide");
+    let read = json!({"jsonrpc":"2.0","method":"item/completed","params":{"completedAtMs":1,"item":{
+        "id":"result", "type":"userMessage","clientId":"$client_user_message_id",
+        "content":[{"type":"text","text":framed,"text_elements":[]}]
+    }}});
+    let mut end = vec![
+        json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}}),
+        read,
+        response("read-it"),
+    ];
+    end.extend(successful_turn_notifications());
+    let scripted = Scripted::new(json!({"steps":[
+        opening(),
+        turn_sending([user_item("opening", "scripted turn"), response("initial")]),
+        {"receive":{"method":"turn/steer","params":{
+            "threadId":"fake-thread","expectedTurnId":"fake-turn",
+            "input":[{"type":"text","text":framed}]
+        }},"send":end},
+        commands_stopped("fake-thread"),
+    ]}));
+    let ran = scripted.run_on(storage, Some(source)).await;
+    assert_eq!(
+        ran.result.as_ref().expect("Codex finishes").response,
+        "done"
+    );
+
+    let receipts = ran.storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(
+        matches!(&receipts[0].request, ReceivedBy::Program { request_id, .. } if request_id == "read-it"),
+        "{receipts:?}"
+    );
+    let kept = ran
+        .storage
+        .get_message(receipts[0].offer.origin.message_id())
+        .await
+        .unwrap()
+        .expect("the conversation keeps the result");
+    assert_eq!(kept.origin, MessageOrigin::Delegation);
+    assert_eq!(kept.turn_id, Some(ran.turn_id));
+}

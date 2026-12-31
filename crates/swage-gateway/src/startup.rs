@@ -763,6 +763,9 @@ async fn run_admitted(
         let stopping = background_shutdown.clone();
         tokio::spawn(async move {
             if !stopping.is_cancelled() {
+                if let Err(error) = crate::turn::deliver_waiting_at_startup(&state).await {
+                    warn!(%error, "helpers' results could not be delivered at startup");
+                }
                 match crate::turn_queue::drain_queues_at_startup(&state).await {
                     Ok(0) => {}
                     Ok(count) => info!(count, "draining turn queues left by the previous process"),

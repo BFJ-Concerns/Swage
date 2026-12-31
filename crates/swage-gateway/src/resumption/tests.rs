@@ -419,6 +419,56 @@ async fn an_answer_goes_on_within_the_limits_the_asking_work_came_with() {
     }
 }
 
+/// A helper's result starts its conversation again as the turn that sent it
+/// would have gone on: as held as that was, attended only if that was, and
+/// not at all where that was stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_result_goes_on_as_the_turn_that_sent_it_would_have() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(&*state.storage, conversation, None)
+            .await
+            .unwrap();
+    let limits = Limits::of(swage_tool::run_access::RunAccess::default()).stored();
+    for (limits, attended) in [(limits, false), (None, true)] {
+        let sent_by = state
+            .storage
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: FIXTURE_AGENT_ID.into(),
+                    state: TurnState::Completed,
+                    user_input: Some("work".into()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    limits_handed_on: limits.clone(),
+                    attended,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let next = with_helper_result(&state, conversation, sent_by.id, "It fits.".into())
+            .await
+            .unwrap()
+            .expect("the work goes on");
+        assert_eq!(next.limits_handed_on, limits);
+        assert_eq!(next.attended, attended);
+        assert_eq!(next.thread_id, thread.id);
+        assert_eq!(next.origin, MessageOrigin::Delegation);
+
+        stopped_by_the_person(&state, sent_by.id).await;
+        assert!(
+            with_helper_result(&state, conversation, sent_by.id, "It fits.".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn declining_after_a_helpers_deletion_starts_nothing() {
     let (state, beside) = crate::test_support::sqlite_state_with_session().await;

@@ -403,16 +403,14 @@ impl TurnAccounts {
             if let Some(turn_id) = message.turn_id {
                 if message.role == Role::User && !message.delivered {
                     let previous = previous_input.insert(turn_id, message.id);
-                    if let Some((place, sent_to)) = places.get(&message.id) {
-                        if let Some(owner) = previous {
-                            boundaries.entry(turn_id).or_default().push((*place, owner));
-                        }
-                        if let Some(program) = sent_to {
-                            accounts
-                                .steering_sent_to
-                                .insert(message.id, program.clone());
-                        }
+                    if let (Some((place, _)), Some(owner)) = (places.get(&message.id), previous) {
+                        boundaries.entry(turn_id).or_default().push((*place, owner));
                     }
+                }
+                if let Some((_, Some(program))) = places.get(&message.id) {
+                    accounts
+                        .steering_sent_to
+                        .insert(message.id, program.clone());
                 }
                 accounts.last_message.insert(turn_id, message.id);
                 if message.role == Role::Assistant {

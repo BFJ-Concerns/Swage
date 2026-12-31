@@ -25,7 +25,7 @@ use super::{
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::test_support::{ASKS_BEFORE_CHANGES, NamedTool};
+use crate::test_support::{ASKS_BEFORE_CHANGES, NamedTool, SendsAHelper};
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
 use crate::workflow::engine_supervision::launch_existing_run;
@@ -4802,4 +4802,51 @@ async fn board_delivery_uses_the_serving_models_tools_and_counts_its_request_onc
         "{:?}",
         board.deliveries
     );
+}
+
+/// A worker gives its caller one answer, so the call waits for a helper the
+/// worker left at work and its answer has what the helper found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_answers_with_what_its_helper_found() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    crate::test_support::register_test_agent(storage.as_ref(), "agent-b").await;
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source_hash: source_hash("return null"),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let model = SendsAHelper::default();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(model.clone()),
+        workflow_test_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+    let (commands, _host) = spawn_worker_call_host(state, &run);
+    let request = AgentCallRequest {
+        tools: Some(vec!["delegate".into()]),
+        ..worker_call_request("Does the sample fit?")
+    };
+    let mut call = std::pin::pin!(send_worker_call(&commands, request, None));
+    tokio::select! {
+        early = &mut call => panic!("the worker answered without its helper: {early:?}"),
+        () = async {
+            model.replied.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        } => {}
+    }
+    model.helper_may_finish.notify_one();
+    let answer = tokio::time::timeout(crate::test_support::HANG_BOUND, call)
+        .await
+        .expect("the worker answers")
+        .expect("the call succeeds");
+    let answer = answer.output.as_str().expect("a reply in words");
+    assert!(answer.ends_with(SendsAHelper::ANSWER), "{answer}");
 }

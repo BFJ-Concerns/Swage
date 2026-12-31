@@ -634,10 +634,30 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(())
     }
 
-    /// Remove any unsettled mid-turn offers for a helper Result once another
-    /// path (such as `delegate_wait`) has claimed it.
-    async fn clear_delegation_offers(&self, _agent_message_id: Uuid) -> Result<(), StorageError> {
-        Ok(())
+    /// Take a helper's result out of the mailbox as the input that sets its
+    /// conversation going again, both in one write. The input takes the
+    /// result's ID. Empty where the result was taken already, or where the
+    /// work it belongs to has been stopped, which leaves it waiting.
+    async fn enqueue_helper_result(
+        &self,
+        _result_id: Uuid,
+        _input: NewQueuedTurnInput,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
+    /// Take a helper's result out of the mailbox as a message of its thread,
+    /// both in one write. `None` where the result was taken already.
+    async fn append_helper_result(
+        &self,
+        _result_id: Uuid,
+        _message: crate::model::AppendMessage,
+    ) -> Result<Option<crate::model::Message>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
     }
 
     /// Record either a confirmed request or a hand-off to a program
@@ -2669,7 +2689,26 @@ pub trait AgentMessageStore: Send + Sync {
     /// Fail each pending message whose recorded deadline has arrived with
     /// reason "delivery timeout". Sweeps and restart recovery use this same
     /// transition. Returns the number of rows that changed state.
+    ///
+    /// A helper's result addressed to a conversation has no deadline: the
+    /// conversation takes it when it can, however long Swage was closed.
     async fn expire_due_messages(&self) -> Result<u64, StorageError>;
+
+    /// The results waiting for conversations that sent helpers off, oldest
+    /// first, whichever agent they are for.
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError>;
+
+    /// The delegations sent off to work beside their conversation whose child
+    /// began and that have no result, oldest first.
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError>;
+
+    /// How the helpers of `thread_id` have failed since the last one that got
+    /// something done, or the person's last message there. A helper that was
+    /// stopped counts neither way.
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<crate::model::HelperFailures, StorageError>;
 }
 
 /// Durable schedule and run storage.
@@ -5607,6 +5646,21 @@ mod tests {
             unimplemented!()
         }
         async fn expire_due_messages(&self) -> Result<u64, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn helper_failures_in_a_row(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<crate::model::HelperFailures, StorageError> {
             unimplemented!()
         }
     }

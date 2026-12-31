@@ -162,9 +162,6 @@ async fn finish_handoff(
     if (stopped || !session_is_direct) && state.active_helpers.cancel_for_turn(owner_turn_id) > 0 {
         super::announce_active_helpers(state, session_id);
     }
-    state
-        .active_helpers
-        .forget_turn_wake_generation(owner_turn_id);
     // Whatever ended while this turn held the conversation was left to it.
     await_ending(
         session_id,

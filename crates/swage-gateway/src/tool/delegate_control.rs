@@ -256,6 +256,7 @@ impl Tool for DelegateWaitTool {
                 .clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS),
         };
 
+        let _held = state.active_helpers.hold_for_wait(thread_id);
         let mut attended = super::attend_program(ctx, self.name())?;
         let cancel = CancellationToken::new();
 

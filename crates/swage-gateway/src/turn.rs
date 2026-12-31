@@ -107,8 +107,8 @@ pub(crate) use delegated_model::{
     restore_session_model, selected_model_at, settle_child_model,
 };
 pub(crate) use delegation::*;
-pub(crate) use detached_delivery::ThreadDeliveries;
 use detached_delivery::{DeliveryPoint, deliver_detached_results};
+pub(crate) use detached_delivery::{ThreadDeliveries, deliver_waiting_at_startup};
 pub(crate) use dispatcher::session_runtime_directory;
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
@@ -2500,6 +2500,7 @@ async fn coordinate_turn(
     };
     let helper_results = steering::HelperResults::for_turn(
         state,
+        &config,
         session.agent_id.clone(),
         agent_config.delivered_material_frame.clone(),
         Some(ws_tx.clone()),
@@ -2511,7 +2512,7 @@ async fn coordinate_turn(
         || workflow_run_id.is_some();
     let pending_helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>> =
         settles_own_helpers
-            .then(|| steering::PendingTurnHelpers::new(state, session.agent_id.clone()) as _);
+            .then(|| steering::PendingTurnHelpers::new(Arc::clone(&helper_results)) as _);
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
@@ -2972,35 +2973,47 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
         .map(|_| ())
 }
 
-/// Cancel the active turn for a session and name it. `reason` says who
-/// stopped it, and is what each question it was waiting on is settled with.
+/// What a Stop of a conversation reached.
+pub(crate) struct Stopped {
+    /// The turn it was running, if any.
+    pub(crate) turn: Option<Uuid>,
+    /// The conversations of the helpers working beside it.
+    pub(crate) helpers: Vec<Uuid>,
+}
+
+/// Cancel the active turn for a session, and the helpers working beside it,
+/// and name them. `reason` says who stopped them, and is what each question
+/// they were waiting on is settled with.
 ///
-/// Returns an error if there is no active turn to cancel.
+/// Returns an error if there is nothing running to cancel.
 pub(crate) async fn cancel_turn_for(
     state: &AppState,
     session_id: Uuid,
     reason: std::borrow::Cow<'static, str>,
-) -> Result<Uuid, GatewayError> {
+) -> Result<Stopped, GatewayError> {
     let state = state.clone();
     let stopped = tokio::spawn(async move {
-        let child_sessions = state.active_helpers.cancel_for_session(session_id);
-        for child_session in &child_sessions {
+        let helpers = state.active_helpers.cancel_for_session(session_id);
+        for child_session in &helpers {
             let _ = stop_turn(&state, *child_session, None, reason.clone()).await;
         }
-        if !child_sessions.is_empty() {
+        if !helpers.is_empty() {
             announce_active_helpers(&state, session_id);
         }
-        if let Some(turn_id) = stop_turn(&state, session_id, None, reason).await {
+        let turn = stop_turn(&state, session_id, None, reason).await;
+        if let Some(turn_id) = turn {
             crate::resumption::stop_what_follows(&state, turn_id, None).await;
-            return Some(turn_id);
         }
-        (!child_sessions.is_empty()).then_some(Uuid::nil())
+        Stopped { turn, helpers }
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    stopped.ok_or_else(|| {
-        GatewayError::WebSocketError(format!("no active turn for session {session_id}"))
-    })
+    if stopped.turn.is_none() && stopped.helpers.is_empty() {
+        return Err(GatewayError::WebSocketError(format!(
+            "no active turn for session {session_id}"
+        )));
+    }
+    Ok(stopped)
 }
 
 /// Stop the turn running in a session, where it is `only` or no turn is
@@ -3375,7 +3388,8 @@ mod output_scratch_regressions {
                     name: "delegate".into(),
                     arguments: json!({
                         "target_agent": "artifact-worker",
-                        "task": "Run the command and retain its output"
+                        "task": "Run the command and retain its output",
+                        "completion_mode": "wait"
                     }),
                 },
                 done(),

@@ -226,6 +226,8 @@ impl ModelCallSteps for Steps {
 /// One session's thread, over the turns a test runs in it.
 struct Session<S = MockStorage> {
     inputs: Option<Arc<dyn swage_agent::request_input::RequestInputs>>,
+    /// What the turn waits for before it ends.
+    helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>>,
     folder: tempfile::TempDir,
     storage: Arc<S>,
     state: AppState,
@@ -384,6 +386,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             thread_id,
             program,
             inputs: None,
+            helpers: None,
             sign_in: Some(match program {
                 Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
                 Program::ClaudeCode => {
@@ -529,6 +532,9 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             .interruption(Arc::clone(&self.state.turn_interruption));
         if let Some(inputs) = self.inputs.clone() {
             agent = agent.request_inputs(inputs);
+        }
+        if let Some(helpers) = self.helpers.clone() {
+            agent = agent.pending_helpers(helpers);
         }
         let agent = agent.build().unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();

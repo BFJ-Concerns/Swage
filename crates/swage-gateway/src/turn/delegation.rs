@@ -1,7 +1,6 @@
 pub(crate) mod active_helpers;
 pub(crate) use active_helpers::{
-    ActiveHelper, ActiveHelperGuard, ActiveHelperSnapshot, ActiveHelpers,
-    MAX_HELPER_WAKE_GENERATIONS, announce_active_helpers,
+    ActiveHelper, ActiveHelperGuard, ActiveHelperSnapshot, ActiveHelpers, announce_active_helpers,
 };
 
 use super::{
@@ -132,6 +131,10 @@ async fn record_named_child(
     child_session_id: Uuid,
     child_thread_id: Uuid,
 ) -> Result<(), AgentError> {
+    // Helpers sent off together are each added to what is recorded, so one
+    // is not to write over another.
+    static RECORDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = RECORDING.lock().await;
     let session = state
         .storage
         .get_session(parent_session_id)
@@ -2371,18 +2374,15 @@ impl DelegationHandler for GatewayDelegationHandler {
             .stopped_with(sender_turn_id)
             .await
             .child_token();
-        let parent_wake_generation = self
-            .state
-            .active_helpers
-            .turn_wake_generation(sender_turn_id);
         let child_helper_results = super::steering::HelperResults::for_turn(
             &self.state,
+            &target_resolved,
             target_agent_id.to_string(),
             target_agent_config.delivered_material_frame.clone(),
             None,
         );
         let child_pending_helpers =
-            super::steering::PendingTurnHelpers::new(&self.state, target_agent_id.to_string());
+            super::steering::PendingTurnHelpers::new(Arc::clone(&child_helper_results));
         let slot_state = self.state.clone();
         let concurrency_slot: swage_agent::delegation::AcquireDelegationSlot =
             Arc::new(move |cancel| {
@@ -2476,7 +2476,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             payload["context"] = context;
         }
         payload["parent_thread_id"] = serde_json::json!(sender_filesystem_authority.thread_id);
-        payload["parent_wake_generation"] = serde_json::json!(parent_wake_generation);
+        payload["completion_mode"] = serde_json::json!(completion_mode);
         if let Some(name) = child {
             payload["child_name"] = serde_json::json!(name);
         }
@@ -2756,6 +2756,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                         task_preview,
                         started_at: chrono::Utc::now(),
                         cancel_token: register_cancel,
+                        sender: self.cause.clone(),
                         stopped_token: register_stopped,
                         stopped_by_parent_agent: Arc::new(std::sync::atomic::AtomicBool::new(
                             false,
@@ -3362,6 +3363,8 @@ mod settlement_tests {
     }
 }
 
+#[cfg(test)]
+mod beside_tests;
 #[cfg(test)]
 mod child_model_tests;
 #[cfg(test)]

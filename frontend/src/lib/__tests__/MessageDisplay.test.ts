@@ -2435,6 +2435,26 @@ describe("authorship of platform-written messages", () => {
       "Started a new turn from this helper’s result.",
     ]);
   });
+
+  it("says of a helper's result only that it was sent, where the program tells no more", () => {
+    const store = makeConversationStore([
+      { ...makeUserRoleMessage("user", "Run a helper"), turn_id: "turn-1" },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFound it"),
+        turn_id: "turn-1",
+        steering_sent_to: "Antigravity",
+      },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const note = document.body.querySelector(".waiting-note")?.textContent;
+    expect(note).toContain("Sent to Antigravity");
+    expect(note).toContain("doesn’t confirm whether the model read this result");
+  });
 });
 
 

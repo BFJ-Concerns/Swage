@@ -593,7 +593,7 @@ async fn a_helper_can_list_with_a_file_grant_but_cannot_read_after_a_denial() {
             call(
                 0,
                 "delegate",
-                json!({"target_agent":"gateway", "task":"Check the project"}),
+                json!({"target_agent":"gateway", "task":"Check the project", "completion_mode":"wait"}),
             ),
             call(1, "shell_list_only", json!({"command":"ls src"})),
             call(

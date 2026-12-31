@@ -82,15 +82,20 @@ pub(super) fn offer_delegation(
     Ok(())
 }
 
-pub(super) fn clear_delegation_offers(
-    conn: &Connection,
-    agent_message_id: Uuid,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
-        [agent_message_id.to_string()],
+/// Take a helper's result out of the mailbox, and out of any running turn's
+/// offers. False where it was taken already.
+pub(super) fn take_helper_result(tx: &Transaction<'_>, result_id: Uuid) -> rusqlite::Result<bool> {
+    let id = result_id.to_string();
+    let taken = tx.execute(
+        "UPDATE agent_messages SET status = 'delivered', delivered_at = ?2
+         WHERE id = ?1 AND kind = 'result' AND status = 'pending'",
+        params![id, Utc::now().to_rfc3339()],
     )?;
-    Ok(())
+    tx.execute(
+        "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
+        [id],
+    )?;
+    Ok(taken > 0)
 }
 
 pub(super) fn receipts(
@@ -255,7 +260,7 @@ fn record_delegation_offers(
         .prepare_cached(
             "SELECT o.agent_message_id, o.round, o.position, o.preview_count,
                 json_extract(p.outcome_json, '$.outcome') IS 'responded',
-                swage_mask(o.rendered_content), swage_mask(o.framed_content), a.created_at
+                swage_mask(o.framed_content), a.created_at
              FROM delegation_offers o
              JOIN agent_messages a ON a.id = o.agent_message_id AND a.status = 'pending'
              LEFT JOIN provider_rounds p ON p.turn_id = o.turn_id AND p.round = o.round
@@ -275,8 +280,7 @@ fn record_delegation_offers(
                 row.get::<_, Option<u32>>(3)?.map(|count| count as usize),
                 row.get::<_, bool>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                parse_dt(&row.get::<_, String>(7)?)?,
+                parse_dt(&row.get::<_, String>(6)?)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -295,7 +299,7 @@ fn record_delegation_offers(
         }
     };
     let snapshot: Value = serde_json::from_str(report).map_err(json_error)?;
-    for (offer, mut count, responded, rendered, framed, created_at) in pending {
+    for (offer, mut count, responded, framed, created_at) in pending {
         let msg_id = offer.origin.message_id();
         let msg_id_str = msg_id.to_string();
         let still_pending: bool = tx
@@ -341,7 +345,7 @@ fn record_delegation_offers(
             if let Some(receipt) = answer.receipt(&offer, |request| {
                 evidence::carries(request, &expected, needed)
             }) {
-                settle_delegation(tx, &receipt, &rendered, created_at)?;
+                settle_delegation(tx, &receipt)?;
                 break;
             }
         }
@@ -349,70 +353,41 @@ fn record_delegation_offers(
     Ok(())
 }
 
-fn settle_delegation(
+/// Record a helper's result in the turn that was given it, where the receipt
+/// says, and take it out of the mailbox.
+pub(super) fn settle_delegation(
     tx: &Transaction<'_>,
     receipt: &InputReceipt,
-    rendered_content: &str,
-    created_at: chrono::DateTime<Utc>,
 ) -> rusqlite::Result<()> {
     let offer = &receipt.offer;
     let msg_id = offer.origin.message_id().to_string();
     let turn = offer.turn_id.to_string();
-    let Some((thread_id, agent_id)) = tx
+    let Some((thread_id, agent_id, rendered_content, created_at)) = tx
         .query_row(
-            "SELECT t.thread_id, t.agent_id
+            "SELECT t.thread_id, t.agent_id, swage_mask(o.rendered_content), a.created_at
              FROM delegation_offers o
              JOIN turns t ON t.id = o.turn_id
+             JOIN agent_messages a ON a.id = o.agent_message_id
              WHERE o.agent_message_id = ?1 AND o.turn_id = ?2 AND o.round = ?3 AND o.position = ?4",
             params![msg_id, turn, offer.round as i64, offer.position as i64],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
         )
         .optional()?
     else {
         return Ok(());
     };
-    let claimed = tx.execute(
-        "UPDATE agent_messages SET status = 'delivered', delivered_at = ?2
-         WHERE id = ?1 AND status = 'pending'",
-        params![msg_id, Utc::now().to_rfc3339()],
-    )?;
-    if claimed == 0 {
-        tx.execute(
-            "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
-            [&msg_id],
-        )?;
+    if !take_helper_result(tx, offer.origin.message_id())? {
         return Ok(());
     }
     let request = serde_json::to_string(&receipt.request).map_err(json_write_error)?;
-    let position: i64 = tx.query_row(
-        "SELECT COALESCE(
-            (SELECT MIN(m.position) FROM messages m
-             LEFT JOIN steering_receipts r ON r.message_id = m.id
-             WHERE m.turn_id = ?2 AND (m.role = 'assistant' OR
-                   (r.round, COALESCE(json_extract(r.request, '$.Program.sequence'), 0), r.position) >
-                   (?3, COALESCE(json_extract(?4, '$.Program.sequence'), 0), ?5))),
-            (SELECT MAX(position) + 1 FROM messages WHERE thread_id = ?1), 0)",
-        params![
-            thread_id,
-            turn,
-            offer.round as i64,
-            request,
-            offer.position as i64
-        ],
-        |row| row.get(0),
-    )?;
-    let tail = tx
-        .prepare_cached(
-            "SELECT id FROM messages WHERE thread_id = ?1 AND position >= ?2 ORDER BY position DESC",
-        )?
-        .query_map(params![thread_id, position], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for message in tail {
-        tx.execute(
-            "UPDATE messages SET position = position + 1 WHERE id = ?1",
-            [message],
-        )?;
-    }
+    let position = make_room(tx, &thread_id, offer, &request)?;
     tx.execute(
         "INSERT INTO messages (id, thread_id, turn_id, role, origin, delivered, content, position, agent_id, created_at)
          VALUES (?1, ?2, ?3, 'user', 'delegation', 1, ?4, ?5, ?6, ?7)",
@@ -423,7 +398,7 @@ fn settle_delegation(
             rendered_content,
             position,
             agent_id,
-            created_at.to_rfc3339(),
+            created_at,
         ],
     )?;
     tx.execute(
@@ -437,11 +412,47 @@ fn settle_delegation(
             request
         ],
     )?;
-    tx.execute(
-        "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
-        [&msg_id],
-    )?;
     Ok(())
+}
+
+/// Make room in the thread for a message the running turn was given at
+/// `offer`, and say where: before what the turn wrote or was given after it.
+fn make_room(
+    tx: &Transaction<'_>,
+    thread: &str,
+    offer: &InputOffer,
+    request: &str,
+) -> rusqlite::Result<i64> {
+    // Move the tail from the end down to preserve the unique thread position
+    // at every step. Usually the agent has yet to write its reply.
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(
+            (SELECT MIN(m.position) FROM messages m
+             LEFT JOIN steering_receipts r ON r.message_id = m.id
+             WHERE m.turn_id = ?2 AND (m.role = 'assistant' OR
+                   (r.round, COALESCE(json_extract(r.request, '$.Program.sequence'), 0), r.position) >
+                   (?3, COALESCE(json_extract(?4, '$.Program.sequence'), 0), ?5))),
+            (SELECT MAX(position) + 1 FROM messages WHERE thread_id = ?1), 0)",
+        params![
+            thread,
+            offer.turn_id.to_string(),
+            offer.round as i64,
+            request,
+            offer.position as i64
+        ],
+        |row| row.get(0),
+    )?;
+    let tail = tx.prepare_cached(
+        "SELECT id FROM messages WHERE thread_id = ?1 AND position >= ?2 ORDER BY position DESC",
+    )?.query_map(params![thread, position], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for message in tail {
+        tx.execute(
+            "UPDATE messages SET position = position + 1 WHERE id = ?1",
+            [message],
+        )?;
+    }
+    Ok(position)
 }
 
 pub(super) fn settle(tx: &Transaction<'_>, receipt: &InputReceipt) -> rusqlite::Result<()> {
@@ -461,35 +472,7 @@ pub(super) fn settle(tx: &Transaction<'_>, receipt: &InputReceipt) -> rusqlite::
         return Ok(());
     };
     let request = serde_json::to_string(&receipt.request).map_err(json_write_error)?;
-    // Move the tail from the end down to preserve the unique thread position
-    // at every step. Usually the agent has yet to write its reply.
-    let position: i64 = tx.query_row(
-        "SELECT COALESCE(
-            (SELECT MIN(m.position) FROM messages m
-             LEFT JOIN steering_receipts r ON r.message_id = m.id
-             WHERE m.turn_id = ?2 AND (m.role = 'assistant' OR
-                   (r.round, COALESCE(json_extract(r.request, '$.Program.sequence'), 0), r.position) >
-                   (?3, COALESCE(json_extract(?4, '$.Program.sequence'), 0), ?5))),
-            (SELECT MAX(position) + 1 FROM messages WHERE thread_id = ?1), 0)",
-        params![
-            thread,
-            turn,
-            offer.round as i64,
-            request,
-            offer.position as i64
-        ],
-        |row| row.get(0),
-    )?;
-    let tail = tx.prepare_cached(
-        "SELECT id FROM messages WHERE thread_id = ?1 AND position >= ?2 ORDER BY position DESC",
-    )?.query_map(params![thread, position], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for message in tail {
-        tx.execute(
-            "UPDATE messages SET position = position + 1 WHERE id = ?1",
-            [message],
-        )?;
-    }
+    let position = make_room(tx, &thread, offer, &request)?;
     tx.execute(
         "INSERT INTO messages (id, thread_id, turn_id, role, origin, content, position, agent_id,
                                created_at, attachments, client_id)

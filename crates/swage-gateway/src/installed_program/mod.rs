@@ -601,6 +601,7 @@ async fn run_model<'a>(
         request,
         worker,
         has_unconfirmed_input: false,
+        answered: String::new(),
         sent: HashSet::new(),
         place: Place::of(request)?,
         calls: 0,
@@ -609,11 +610,13 @@ async fn run_model<'a>(
         cached: CachedInput::default(),
     };
     let mut attempt = 0;
+    // The results of the turn's helpers that the round's prompt is.
+    let mut helped: Vec<InputOffer> = Vec::new();
     let structured_output = loop {
         reply.awaits_steps = request.serves_after();
         reply.round += 1;
         let round = reply.round;
-        let kept = conversation.is_some() && attempt == 0;
+        let kept = conversation.is_some() && round == 1;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
         match ended {
             Ok(()) => {}
@@ -637,6 +640,46 @@ async fn run_model<'a>(
             Err(Ended::Turn(error)) => return Err(error),
         }
         request.required_step_error()?;
+        // The words it was handed are the round's prompt, which it answered.
+        for offer in helped.drain(..) {
+            storage
+                .confirm_program_steering(InputReceipt {
+                    offer,
+                    request: ReceivedBy::Program {
+                        request_id: work.answered.clone(),
+                        sequence: 0,
+                        after_call_position: None,
+                    },
+                })
+                .await?;
+            turn.send(AgentEvent::RequestInputsSettled);
+        }
+        // A turn that gives one answer to whoever asked for it takes in what
+        // its helpers bring back, in the program's own conversation.
+        let results = tokio::select! {
+            biased;
+            () = turn.stopped() => return Err(AgentError::Cancelled),
+            results = turn.results_of_helpers() => results?,
+        };
+        if !results.is_empty() && conversation.is_some() {
+            handed.images.clear();
+            handed.prompt = results
+                .iter()
+                .map(|result| result.message().text_content())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            helped = results
+                .into_iter()
+                .enumerate()
+                .map(|(position, result)| result.offer(turn.execution(), round + 1, position))
+                .collect();
+            for source in turn.request_inputs() {
+                source.offered(helped.clone()).await?;
+            }
+            work.sent
+                .extend(helped.iter().map(|offer| offer.origin.message_id()));
+            continue;
+        }
         if let Some(steps) = request
             .model_call_steps
             .as_ref()
@@ -809,6 +852,8 @@ enum Ended {
 /// The turn's work across the rounds of it.
 struct Work<'a> {
     has_unconfirmed_input: bool,
+    /// The last request the program was handed, by its id in the record.
+    answered: String,
     /// A retry must not offer a message again, even while it is pending.
     sent: HashSet<Uuid>,
     state: &'a AppState,
@@ -1121,6 +1166,7 @@ impl Work<'_> {
                 details: None,
             });
         }
+        self.answered.clone_from(&attempt.record.id);
         attempt.settle(&now, &outcome);
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,

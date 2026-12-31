@@ -2153,90 +2153,83 @@ async fn concurrency_limit_queues_excess_helpers_without_refusing() {
     );
 }
 
-/// Autonomous wake-ups stop once `MAX_HELPER_WAKE_GENERATIONS` is exceeded,
-/// preventing an unbounded loop of helpers waking their parent indefinitely.
-#[tokio::test(flavor = "multi_thread")]
-async fn wake_loop_limit_pauses_automatic_follow_ups() {
-    struct LoopProvider {
-        launches: Arc<AtomicUsize>,
-    }
+/// Sends one helper off in each turn until it has sent `sends`, then rests.
+/// A helper answers "pong", or fails where `fails`.
+struct ChainProvider {
+    sends: usize,
+    fails: bool,
+    launches: Arc<AtomicUsize>,
+}
 
-    #[async_trait]
-    impl LlmProvider for LoopProvider {
-        fn model_id(&self) -> &str {
-            "mock-wake-loop"
-        }
-        async fn complete(
-            &self,
-            _: CompletionRequest,
-        ) -> Result<CompletionResponse, ProviderError> {
-            unimplemented!()
-        }
-        async fn complete_with_tools(
-            &self,
-            _: ToolCompletionRequest,
-        ) -> Result<ToolCompletionResponse, ProviderError> {
-            unimplemented!()
-        }
-        fn stream(
-            &self,
-            request: CompletionRequest,
-        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-            let text = request
-                .messages
-                .iter()
-                .map(ChatMessage::text_content)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if text.contains("Delegated Task\n\nPing parent") {
-                return Box::pin(
-                    stream::once(async move {
-                        // Brief delay so the parent finishes its turn before we report back.
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                        stream::iter(vec![
-                            StreamChunk::Delta {
-                                content: "pong".into(),
-                            },
-                            StreamChunk::Done {
-                                finish_reason: None,
-                            },
-                        ])
-                    })
-                    .flatten(),
-                );
-            }
-            // If this request already carries a tool replay for this turn, reply to end the turn.
-            let last_is_tool = request
-                .messages
-                .last()
-                .is_some_and(|m| m.tool_replay().is_some());
-            if last_is_tool {
-                return Box::pin(stream::iter(vec![
-                    StreamChunk::Delta {
-                        content: "Sent helper.".into(),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ]));
-            }
-            let n = self.launches.fetch_add(1, Ordering::SeqCst);
+#[async_trait]
+impl LlmProvider for ChainProvider {
+    fn model_id(&self) -> &str {
+        "mock-chain"
+    }
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!()
+    }
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!()
+    }
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let says = |content: &str| {
             Box::pin(stream::iter(vec![
-                StreamChunk::ToolUse {
-                    call_id: format!("loop-{n}"),
-                    name: "delegate".into(),
-                    arguments: serde_json::json!({
-                        "target_agent": "agent-b",
-                        "task": "Ping parent",
-                    }),
+                StreamChunk::Delta {
+                    content: content.into(),
                 },
                 StreamChunk::Done {
                     finish_reason: None,
                 },
             ]))
+        };
+        let text = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if text.contains("Delegated Task\n\nPing parent") {
+            if self.fails {
+                return Box::pin(stream::iter(vec![StreamChunk::Error {
+                    message: "no such model".into(),
+                }]));
+            }
+            return says("pong");
         }
+        let after_a_call = request
+            .messages
+            .last()
+            .is_some_and(|message| message.tool_replay().is_some());
+        let sent = self.launches.load(Ordering::SeqCst);
+        if after_a_call || sent == self.sends {
+            return says("Resting.");
+        }
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        Box::pin(stream::iter(vec![
+            StreamChunk::ToolUse {
+                call_id: format!("send-{sent}"),
+                name: "delegate".into(),
+                arguments: serde_json::json!({
+                    "target_agent": "agent-b",
+                    "task": "Ping parent",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]))
     }
+}
 
+/// One message from the person to an agent that runs on [`ChainProvider`].
+async fn chain_of_helpers(sends: usize, fails: bool) -> (AppState, Uuid, Uuid, Arc<AtomicUsize>) {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     register_test_agent(storage.as_ref(), "agent-b").await;
@@ -2250,12 +2243,13 @@ async fn wake_loop_limit_pauses_automatic_follow_ups() {
     )
     .await
     .unwrap();
-
     let launches = Arc::new(AtomicUsize::new(0));
     let state = AppState::for_test(
         storage.clone(),
         storage.clone(),
-        Arc::new(LoopProvider {
+        Arc::new(ChainProvider {
+            sends,
+            fails,
             launches: launches.clone(),
         }),
         swage_config::ResolvedConfig::default(),
@@ -2264,39 +2258,76 @@ async fn wake_loop_limit_pauses_automatic_follow_ups() {
         ]),
         None,
     );
-
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
         &state,
         session.id,
         None,
-        "Start loop",
+        "Start",
         tx,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
     )
     .await
-    .expect("initial turn completes");
+    .expect("the first turn completes");
+    (state, session.id, thread.id, launches)
+}
 
-    // Wait until the pause notice appears in the thread.
-    observe_until(async || {
-        storage
-            .list_messages_by_thread(thread.id)
+/// However many follow each other, helpers that get something done keep the
+/// agent going until it has nothing more to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_that_get_something_done_keep_the_agent_going() {
+    let (state, _, thread_id, _) = chain_of_helpers(14, false).await;
+    let turns = observe_until(async || {
+        let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
+        (turns.len() == 15 && turns.iter().all(|turn| turn.state.is_terminal())).then_some(turns)
+    })
+    .await
+    .expect("each result starts the agent again");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.state == swage_storage::TurnState::Completed)
+    );
+}
+
+/// Where nothing the agent sends off works, it is not started for ever, and
+/// the conversation says why it rests. The person's next message goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_that_fail_one_after_another_leave_the_agent_resting() {
+    let (state, session_id, thread_id, launches) = chain_of_helpers(usize::MAX, true).await;
+    let said = observe_until(async || {
+        state
+            .storage
+            .list_messages_by_thread(thread_id)
             .await
             .unwrap()
             .into_iter()
-            .any(|m| m.content.contains("Automatic follow-up paused"))
-            .then_some(())
+            .find(|message| message.content.contains("was not started again"))
     })
     .await
-    .expect("wake loop should pause after reaching MAX_HELPER_WAKE_GENERATIONS");
+    .expect("the conversation says that the agent rests");
+    assert_eq!(said.origin, swage_storage::MessageOrigin::Delegation);
+    assert!(said.content.contains("The last 5 helpers failed"));
+    let sent = launches.load(Ordering::SeqCst);
+    assert_eq!(sent, 5);
 
-    let total_turns = storage.list_turns_by_thread(thread.id).await.unwrap().len();
-    assert!(
-        total_turns <= (MAX_HELPER_WAKE_GENERATIONS as usize) + 1,
-        "expected at most {} turns, got {total_turns}",
-        MAX_HELPER_WAKE_GENERATIONS + 1
-    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        Some(thread_id),
+        "Try once more",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("the person's message runs");
+    observe_until(async || (launches.load(Ordering::SeqCst) > sent + 1).then_some(()))
+        .await
+        .expect("a helper that fails after the person's message starts the agent again");
+    crate::turn::cancel_turn(&state, session_id).await.ok();
 }
 
 /// `delegate_wait` waits for helpers (`any` / `all`), claims their results once

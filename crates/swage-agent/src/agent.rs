@@ -2665,6 +2665,8 @@ impl Agent {
                     {
                         Ok(true) => {
                             if !round_text.is_empty() {
+                                accumulated.push_str("\n\n");
+                                reply_events.show("\n\n");
                                 llm_request
                                     .messages
                                     .push(ChatMessage::new(Role::Assistant, round_text));

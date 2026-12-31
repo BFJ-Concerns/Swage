@@ -51,6 +51,26 @@ pub(crate) async fn append_platform_message(
     record_platform_message(state, message, None).await
 }
 
+/// Take a helper's result out of the mailbox as `message`, in one write.
+/// `None` where something else took it first.
+pub(crate) async fn append_helper_result(
+    state: &AppState,
+    result_id: Uuid,
+    message: PlatformMessage,
+) -> Result<Option<MessageView>, GatewayError> {
+    let session_id = message.session_id;
+    match state
+        .storage
+        .append_helper_result(result_id, platform_row(message)?)
+        .await?
+    {
+        Some(recorded) => announce_recorded(state, session_id, recorded)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Link a workflow notice in the same write as its message. The link is
 /// also the receipt checked when delivery resumes after a restart.
 pub(crate) async fn record_platform_message(
@@ -58,6 +78,16 @@ pub(crate) async fn record_platform_message(
     message: PlatformMessage,
     workflow_run_id: Option<Uuid>,
 ) -> Result<MessageView, GatewayError> {
+    let session_id = message.session_id;
+    let row = platform_row(message)?;
+    let recorded = match workflow_run_id {
+        Some(id) => state.storage.append_workflow_notice(id, row).await?,
+        None => state.storage.append_message(row).await?,
+    };
+    announce_recorded(state, session_id, recorded).await
+}
+
+fn platform_row(message: PlatformMessage) -> Result<AppendMessage, GatewayError> {
     if matches!(
         message.origin,
         MessageOrigin::User | MessageOrigin::Assistant | MessageOrigin::Tool
@@ -68,7 +98,7 @@ pub(crate) async fn record_platform_message(
         )));
     }
 
-    let row = AppendMessage {
+    Ok(AppendMessage {
         client_id: None,
         thread_id: message.thread_id,
         turn_id: message.turn_id,
@@ -78,12 +108,14 @@ pub(crate) async fn record_platform_message(
         content: message.content,
         attachments: Vec::new(),
         agent_id: message.agent_id,
-    };
-    let recorded = match workflow_run_id {
-        Some(id) => state.storage.append_workflow_notice(id, row).await?,
-        None => state.storage.append_message(row).await?,
-    };
+    })
+}
 
+async fn announce_recorded(
+    state: &AppState,
+    session_id: Uuid,
+    recorded: swage_storage::model::Message,
+) -> Result<MessageView, GatewayError> {
     // The message is recorded and is never recorded twice, so it is announced
     // now or not at all. Where its turn cannot be read it goes out without the
     // turn's state, which the open views then read for themselves.
@@ -99,7 +131,7 @@ pub(crate) async fn record_platform_message(
             message_view(recorded, None, Vec::new())?
         }
     };
-    announce_appended_message(state, message.session_id, view.clone());
+    announce_appended_message(state, session_id, view.clone());
     Ok(view)
 }
 

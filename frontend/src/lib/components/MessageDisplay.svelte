@@ -948,7 +948,9 @@
             <p class="waiting-note" role="status">
               {beganItsTurn(message)
                 ? "Started a new turn from this helper’s result."
-                : "Arrived while this turn was running."}
+                : message.steering_sent_to
+                  ? `Sent to ${message.steering_sent_to} while it worked. It doesn’t confirm whether the model read this result. Swage won’t send it again.`
+                  : "Arrived while this turn was running."}
             </p>
           {/if}
           <!-- A reply is drawn as it happened: each passage, and between

@@ -3812,6 +3812,14 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
+/// Helpers of one conversation that failed one after another.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelperFailures {
+    pub helpers: u32,
+    /// The turns that sent them. Several sent together are one attempt.
+    pub turns: u32,
+}
+
 /// Settings kept with an input through queueing, admission and recovery.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
@@ -3822,10 +3830,6 @@ pub struct QueuedTurnOptions {
     /// conversation) rather than instructions written by the person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivered: bool,
-    /// Autonomous helper wake-up generation for this turn (absent/0 for a
-    /// person's turn).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wake_generation: Option<u32>,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,

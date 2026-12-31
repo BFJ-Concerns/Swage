@@ -1111,7 +1111,10 @@ async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {
         async move {
             let mut transition = state.session_authority.transition(session_id).await;
             transition
-                .stop_and_drain(crate::session_authority::AuthorityChange::Permissions)
+                .stop_and_drain(
+                    crate::session_authority::AuthorityChange::Permissions,
+                    &state.active_helpers,
+                )
                 .await;
         }
     });

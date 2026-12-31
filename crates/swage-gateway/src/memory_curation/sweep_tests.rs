@@ -940,7 +940,9 @@ async fn stop_during_preparation(
     let turn_id =
         crate::turn::cancel_turn_for(state, curator, crate::turn::STOPPED_BY_PERSON.into())
             .await
-            .expect("Stop reaches the curator during preparation");
+            .expect("Stop reaches the curator during preparation")
+            .turn
+            .expect("the curator's turn was running");
     let ended = tokio::time::timeout(crate::test_support::HANG_BOUND, first).await;
     assert_eq!(
         ended

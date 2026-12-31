@@ -205,6 +205,13 @@ pub trait PendingHelpers: Send + Sync {
         execution: &TurnExecutionContext,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError>;
+
+    /// Every result that still waits for this turn, one offered to it before
+    /// without a sign that it arrived included.
+    async fn waiting(
+        &self,
+        execution: &TurnExecutionContext,
+    ) -> Result<Vec<crate::request_input::Arrival>, AgentError>;
 }
 
 /// Opaque admission held for the child turn and available to its tool dispatcher.
@@ -849,9 +856,6 @@ impl DelegationExecutor {
                     if let Some(thread_id) = delegate_msg.payload.get("parent_thread_id") {
                         payload["parent_thread_id"] = thread_id.clone();
                     }
-                }
-                if let Some(generation) = delegate_msg.payload.get("parent_wake_generation") {
-                    payload["parent_wake_generation"] = generation.clone();
                 }
                 if let Some(child_name) = delegate_msg.payload.get("child_name") {
                     payload["child_name"] = child_name.clone();

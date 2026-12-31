@@ -321,6 +321,21 @@ mod tests {
         async fn expire_due_messages(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
+
+        async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn helper_failures_in_a_row(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<swage_storage::model::HelperFailures, StorageError> {
+            unimplemented!()
+        }
     }
 
     #[async_trait]

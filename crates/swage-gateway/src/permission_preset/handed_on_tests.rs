@@ -498,7 +498,7 @@ async fn a_helpers_helper_is_held_at_every_depth() {
         [
             vec![calls(
                 "delegate",
-                serde_json::json!({ "target_agent": "deeper", "task": "go on" }),
+                serde_json::json!({ "target_agent": "deeper", "task": "go on", "completion_mode": "wait" }),
             )],
             vec![says("done"), says("done")],
             acting_turns(1),

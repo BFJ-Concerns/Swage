@@ -19,13 +19,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::session_authority::{AuthorityChange, AuthorityStop};
+
 /// Default maximum number of helpers a single parent session runs concurrently.
 /// Additional helpers wait for an open slot and are never refused.
 pub(crate) const DEFAULT_MAX_CONCURRENT_HELPERS_PER_SESSION: usize = 8;
-
-/// Maximum autonomous wake-up generations (helper finishes -> wakes idle parent
-/// -> parent launches helper -> ...) allowed without a person's message.
-pub(crate) const MAX_HELPER_WAKE_GENERATIONS: u32 = 8;
 
 /// Maximum number of agent-stopped helper IDs retained for wake suppression.
 const MAX_REMEMBERED_AGENT_STOPS: usize = 256;
@@ -47,6 +45,8 @@ pub(crate) struct ActiveHelper {
     pub(crate) cancel_token: CancellationToken,
     pub(crate) stopped_token: CancellationToken,
     pub(crate) stopped_by_parent_agent: Arc<AtomicBool>,
+    /// What stopped the turn that sent it, or its conversation since.
+    pub(crate) sender: AuthorityStop,
 }
 
 /// Public snapshot of a live helper for UI projections and tool results.
@@ -125,9 +125,8 @@ struct State {
     person_stopped_sessions: HashSet<Uuid>,
     /// `delegate_message_id`s explicitly stopped via `delegate_stop`.
     agent_stopped_helpers: Vec<Uuid>,
-    /// Per-turn wake generation (0 for a person's turn, g+1 for an autonomous
-    /// wake-up turn started by a helper launched at generation g).
-    turn_wake_generations: HashMap<Uuid, u32>,
+    /// Waits in progress, by the thread whose helpers they are for.
+    waiting: HashMap<Uuid, usize>,
     max_concurrent_per_session: usize,
 }
 
@@ -152,7 +151,7 @@ impl ActiveHelpers {
                 semaphores: HashMap::new(),
                 person_stopped_sessions: HashSet::new(),
                 agent_stopped_helpers: Vec::new(),
-                turn_wake_generations: HashMap::new(),
+                waiting: HashMap::new(),
                 max_concurrent_per_session: max_concurrent_per_session.max(1),
             }),
             changes,
@@ -231,22 +230,18 @@ impl ActiveHelpers {
         }
     }
 
-    pub(crate) fn record_turn_wake_generation(&self, turn_id: Uuid, generation: u32) {
-        self.lock()
-            .turn_wake_generations
-            .insert(turn_id, generation);
+    /// Hold the results of `thread_id`'s helpers for a call that waits for
+    /// them, so a running program is not given them beside its answer.
+    pub(crate) fn hold_for_wait(self: &Arc<Self>, thread_id: Uuid) -> HeldForWait {
+        *self.lock().waiting.entry(thread_id).or_default() += 1;
+        HeldForWait {
+            registry: Arc::clone(self),
+            thread_id,
+        }
     }
 
-    pub(crate) fn turn_wake_generation(&self, turn_id: Uuid) -> u32 {
-        self.lock()
-            .turn_wake_generations
-            .get(&turn_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn forget_turn_wake_generation(&self, turn_id: Uuid) {
-        self.lock().turn_wake_generations.remove(&turn_id);
+    pub(crate) fn is_held_for_wait(&self, thread_id: Uuid) -> bool {
+        self.lock().waiting.contains_key(&thread_id)
     }
 
     /// List currently running helpers belonging to `parent_session_id`, oldest first.
@@ -309,6 +304,28 @@ impl ActiveHelpers {
             .into_iter()
             .map(|(session_id, _, _)| session_id)
             .collect()
+    }
+
+    /// Stop every helper of `parent_session_id` as a change to that session's
+    /// authority supersedes its work, and say how many there were.
+    pub(crate) fn stop_with_session(
+        &self,
+        parent_session_id: Uuid,
+        change: AuthorityChange,
+    ) -> usize {
+        let helpers: Vec<ActiveHelper> = self
+            .lock()
+            .helpers
+            .values()
+            .filter(|helper| helper.parent_session_id == parent_session_id)
+            .cloned()
+            .collect();
+        for helper in &helpers {
+            helper.sender.stopped_by(change);
+            helper.stopped_token.cancel();
+            helper.cancel_token.cancel();
+        }
+        helpers.len()
     }
 
     /// Clear person-stop wake suppression when the person starts a new turn.
@@ -474,6 +491,24 @@ impl ActiveHelpers {
             format!("{preview}…")
         } else {
             preview
+        }
+    }
+}
+
+/// Holds a thread's results for one wait, until dropped.
+pub(crate) struct HeldForWait {
+    registry: Arc<ActiveHelpers>,
+    thread_id: Uuid,
+}
+
+impl Drop for HeldForWait {
+    fn drop(&mut self) {
+        let mut state = self.registry.lock();
+        if let Some(waits) = state.waiting.get_mut(&self.thread_id) {
+            *waits -= 1;
+            if *waits == 0 {
+                state.waiting.remove(&self.thread_id);
+            }
         }
     }
 }

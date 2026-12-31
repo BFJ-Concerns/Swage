@@ -131,32 +131,6 @@ pub(crate) async fn queue_input_with_options(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_queue_input_with_options(
-    state: AppState,
-    session_id: Uuid,
-    thread_id: Uuid,
-    input: TurnInput,
-    requested_model: Option<String>,
-    turn_options: Option<swage_storage::QueuedTurnOptions>,
-    attendance: QueueAttendance,
-    found_holding: Option<Uuid>,
-) -> tokio::task::JoinHandle<Result<QueuedMessageView, GatewayError>> {
-    tokio::spawn(async move {
-        queue_input_with_options(
-            &state,
-            session_id,
-            thread_id,
-            input,
-            requested_model,
-            turn_options,
-            attendance,
-            found_holding,
-        )
-        .await
-    })
-}
-
 /// Join the shared queue with durable automation or inbox attribution, and
 /// with the limits the turn the message becomes is held to.
 /// `found_holding` is the turn the caller found holding the session when it
@@ -389,9 +363,7 @@ pub fn spawn_drain(state: AppState, session_id: Uuid) {
     });
 }
 
-/// Run the queue's drain on its own task once a turn has handed its
-/// session on, so the ending turn's own path is not held open by the next
-/// turn. The drain claims the session only if nothing has since.
+/// Run the queue's drain on its own task under `claim`, already taken.
 fn spawn_drain_claimed(
     state: AppState,
     session_id: Uuid,
@@ -402,6 +374,9 @@ fn spawn_drain_claimed(
     });
 }
 
+/// Run the queue's drain on its own task once a turn has handed its
+/// session on, so the ending turn's own path is not held open by the next
+/// turn. The drain claims the session only if nothing has since.
 pub(crate) fn spawn_drain_after(
     state: AppState,
     permission: crate::turn::ownership::DrainPermission,
@@ -514,20 +489,6 @@ async fn drain_claimed(
         .any(|input| input.origin == MessageOrigin::User);
     if has_person_input {
         state.active_helpers.clear_person_stop(session_id);
-    } else if let Some(wake_generation) = batch
-        .inputs
-        .iter()
-        .filter_map(|input| {
-            input
-                .turn_options
-                .as_ref()
-                .and_then(|options| options.wake_generation)
-        })
-        .max()
-    {
-        state
-            .active_helpers
-            .record_turn_wake_generation(turn_id, wake_generation);
     }
     let request = batch.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());

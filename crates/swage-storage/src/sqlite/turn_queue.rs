@@ -391,9 +391,49 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
-    async fn clear_delegation_offers(&self, agent_message_id: Uuid) -> Result<(), StorageError> {
-        self.with_conn(move |conn| steering::clear_delegation_offers(conn, agent_message_id))
-            .await
+    async fn enqueue_helper_result(
+        &self,
+        result_id: Uuid,
+        mut input: NewQueuedTurnInput,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        self.mask(&mut input.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some(options) = &input.turn_options
+                && resumption_stopped(&tx, options)?
+            {
+                return Ok(Vec::new());
+            }
+            if !steering::take_helper_result(&tx, result_id)? {
+                return Ok(Vec::new());
+            }
+            let queued = enqueue_inputs(&tx, vec![input], Some(result_id))?;
+            tx.commit()?;
+            Ok(queued)
+        })
+        .await
+    }
+
+    async fn append_helper_result(
+        &self,
+        result_id: Uuid,
+        mut message: crate::model::AppendMessage,
+    ) -> Result<Option<crate::model::Message>, StorageError> {
+        self.mask(&mut message.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if !steering::take_helper_result(&tx, result_id)? {
+                return Ok(None);
+            }
+            let row = crate::sqlite::message::append_message_row(
+                &tx,
+                message,
+                crate::model::MessageHistory::Replay,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
+        })
+        .await
     }
 
     async fn confirm_program_steering(
@@ -406,17 +446,26 @@ impl TurnQueueStore for SqliteStorage {
             ReceivedBy::SentToProgram { program, .. } => !program.trim().is_empty(),
             _ => false,
         };
-        if !identified || !matches!(receipt.offer.origin, InputOrigin::Person { .. }) {
+        if !identified {
             return Err(StorageError::ConstraintViolation(
-                "A person's message needs an identified program hand-off or request.".into(),
+                "A message needs an identified program hand-off or request.".into(),
             ));
         }
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            steering::settle(&tx, &receipt)?;
-            tx.commit()
+            match receipt.offer.origin {
+                InputOrigin::Person { .. } => steering::settle(&tx, &receipt)?,
+                InputOrigin::Delegation { .. } => steering::settle_delegation(&tx, &receipt)?,
+                InputOrigin::Board { .. } => {
+                    return Ok(Err(StorageError::ConstraintViolation(
+                        "A board post is not handed to a program.".into(),
+                    )));
+                }
+            }
+            tx.commit()?;
+            Ok(Ok(()))
         })
-        .await
+        .await?
     }
 
     async fn steering_receipts(
@@ -1032,6 +1081,7 @@ impl TurnQueueStore for SqliteStorage {
 
 #[cfg(test)]
 mod tests {
+    mod helper_results;
     mod steering;
     use super::*;
     use crate::fixtures::new_session;

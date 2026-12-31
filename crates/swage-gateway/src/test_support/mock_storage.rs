@@ -6087,6 +6087,52 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(vec![enqueue_mock_turn_input(&mut db, input, id)])
     }
 
+    async fn enqueue_helper_result(
+        &self,
+        result_id: Uuid,
+        input: swage_storage::NewQueuedTurnInput,
+    ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
+        if !swage_storage::store::AgentMessageStore::update_agent_message_status(
+            self,
+            result_id,
+            swage_core::MessageStatus::Delivered,
+            None,
+        )
+        .await?
+        {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            self.enqueue_reserved_turn_input(result_id, input).await?,
+        ])
+    }
+
+    async fn append_helper_result(
+        &self,
+        result_id: Uuid,
+        message: AppendMessage,
+    ) -> Result<Option<Message>, StorageError> {
+        let waiting = self
+            .db
+            .lock()
+            .await
+            .agent_messages
+            .get(&result_id)
+            .is_some_and(|result| result.status == swage_core::MessageStatus::Pending);
+        if !waiting {
+            return Ok(None);
+        }
+        let row = swage_storage::MessageStore::append_message(self, message).await?;
+        swage_storage::store::AgentMessageStore::update_agent_message_status(
+            self,
+            result_id,
+            swage_core::MessageStatus::Delivered,
+            None,
+        )
+        .await?;
+        Ok(Some(row))
+    }
+
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
@@ -7146,7 +7192,8 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         let mut db = self.db.lock().await;
         let mut expired = 0;
         for message in db.agent_messages.values_mut() {
-            if message.status != swage_core::MessageStatus::Pending {
+            if message.status != swage_core::MessageStatus::Pending || is_addressed_result(message)
+            {
                 continue;
             }
             if message
@@ -7161,6 +7208,93 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         }
         Ok(expired)
     }
+
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        let db = self.db.lock().await;
+        let mut waiting: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.status == swage_core::MessageStatus::Pending && is_addressed_result(message)
+            })
+            .cloned()
+            .collect();
+        waiting.sort_by_key(|message| message.created_at);
+        Ok(waiting)
+    }
+
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        let db = self.db.lock().await;
+        let mut unanswered: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Delegate
+                    && message.payload["completion_mode"] == "detach"
+                    && message.payload["_thread_id"].is_string()
+                    && !db.agent_messages.values().any(|answer| {
+                        answer.kind == swage_core::MessageKind::Result
+                            && answer.correlation_id == Some(message.id)
+                    })
+            })
+            .cloned()
+            .collect();
+        unanswered.sort_by_key(|message| message.created_at);
+        Ok(unanswered)
+    }
+
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<swage_storage::model::HelperFailures, StorageError> {
+        let db = self.db.lock().await;
+        let mut results: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Result
+                    && message.payload["parent_thread_id"] == thread_id.to_string()
+                    && message.payload["stopped"] != true
+            })
+            .collect();
+        results.sort_by_key(|message| std::cmp::Reverse(message.created_at));
+        let written = db
+            .messages
+            .iter()
+            .filter(|message| {
+                message.thread_id == thread_id
+                    && message.origin == swage_storage::MessageOrigin::User
+            })
+            .map(|message| message.created_at)
+            .max();
+        let mut turns = std::collections::HashSet::new();
+        let mut helpers = 0;
+        for result in results {
+            if result.payload.get("error").is_none()
+                || written.is_some_and(|written| result.created_at <= written)
+            {
+                break;
+            }
+            let child = result.payload["child_turn_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            turns.insert(
+                child
+                    .and_then(|child| db.turns.get(&child)?.parent_turn_id)
+                    .unwrap_or(result.id),
+            );
+            helpers += 1;
+        }
+        Ok(swage_storage::model::HelperFailures {
+            helpers,
+            turns: turns.len() as u32,
+        })
+    }
+}
+
+fn is_addressed_result(message: &AgentMessage) -> bool {
+    message.kind == swage_core::MessageKind::Result
+        && message.payload["parent_thread_id"].is_string()
 }
 
 #[cfg(test)]

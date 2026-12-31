@@ -1,0 +1,546 @@
+//! A helper that outlives the reply that sent it: across a restart, a Stop,
+//! another message, and in a schedule's run.
+
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewThread, Turn, TurnState};
+use swage_storage::store::{
+    AgentMessageStore, MessageStore, SessionStore, ThreadStore, TopicStore, TurnQueueStore,
+    TurnStore,
+};
+use swage_storage::{MessageOrigin, ScheduleCreator, SessionPolicy, SqliteStorage};
+
+use super::*;
+use crate::subscription::SubscriptionState;
+use crate::test_support::{HANG_BOUND, SendsAHelper, observe_until, register_test_agent};
+use crate::turn::process_turn;
+
+fn gateway(storage: &Arc<SqliteStorage>) -> (AppState, SendsAHelper) {
+    let model = SendsAHelper::default();
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(model.clone()),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+    (state, model)
+}
+
+/// A person's conversation whose agent has replied while its helper works.
+struct Beside {
+    storage: Arc<SqliteStorage>,
+    state: AppState,
+    model: SendsAHelper,
+    session: Uuid,
+    thread: Uuid,
+}
+
+impl Beside {
+    async fn new() -> Self {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        register_test_agent(storage.as_ref(), "agent-b").await;
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            NewThread {
+                session_id: session,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let (state, model) = gateway(&storage);
+        let beside = Self {
+            storage,
+            state,
+            model,
+            session,
+            thread,
+        };
+        beside.says("Does the sample fit?").await;
+        tokio::time::timeout(HANG_BOUND, beside.model.helper_started.notified())
+            .await
+            .expect("the helper is at work");
+        beside
+    }
+
+    async fn says(&self, message: &str) {
+        let (events, _rest) = mpsc::unbounded_channel();
+        process_turn(
+            &self.state,
+            self.session,
+            Some(self.thread),
+            message,
+            events,
+            Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("the message is answered");
+    }
+
+    async fn turns(&self) -> Vec<Turn> {
+        self.storage
+            .list_turns_by_thread(self.thread)
+            .await
+            .unwrap()
+    }
+
+    /// The conversation's `count` turns, once they have all ended.
+    async fn ended(&self, count: usize) -> Vec<Turn> {
+        observe_until(async || {
+            let turns = self.turns().await;
+            (turns.len() == count && turns.iter().all(|turn| turn.state.is_terminal()))
+                .then_some(turns)
+        })
+        .await
+        .expect("the conversation's turns end")
+    }
+
+    /// The words of its helpers that the conversation holds.
+    async fn told(&self) -> Vec<String> {
+        self.storage
+            .list_messages_by_thread(self.thread)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.origin == MessageOrigin::Delegation)
+            .map(|message| message.content)
+            .collect()
+    }
+
+    /// A helper's result waits to be given.
+    async fn keeps_a_result(&self) {
+        observe_until(async || {
+            let waiting = self.storage.list_waiting_helper_results().await.unwrap();
+            (!waiting.is_empty()).then_some(())
+        })
+        .await
+        .expect("the result is kept");
+    }
+
+    /// Swage as it is once it has been started again on the same record.
+    async fn restarted(self) -> Self {
+        let (state, model) = gateway(&self.storage);
+        crate::shutdown::recover_orphaned_turns_at_startup(&state)
+            .await
+            .unwrap();
+        crate::turn::deliver_waiting_at_startup(&state)
+            .await
+            .unwrap();
+        Self {
+            state,
+            model,
+            ..self
+        }
+    }
+}
+
+/// A helper that was at work when Swage closed, in good order or not, is
+/// answered for at the next start: the agent hears that it was cut off, and
+/// can send another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_cut_off_by_swage_closing_is_told_of_at_the_next_start() {
+    for in_good_order in [false, true] {
+        let conversation = Beside::new().await;
+        if in_good_order {
+            crate::shutdown::shutdown_active_turns(&conversation.state).await;
+            conversation.keeps_a_result().await;
+        }
+        assert_eq!(conversation.turns().await.len(), 1);
+
+        let conversation = conversation.restarted().await;
+        let turns = conversation.ended(2).await;
+        assert_eq!(turns[1].state, TurnState::Completed);
+        let told = conversation.told().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("agent-b failed"), "{told:?}");
+        let why = if in_good_order {
+            "shut down"
+        } else {
+            "restart"
+        };
+        assert!(told[0].contains(why), "{told:?}");
+
+        // The agent sent the work off again, and that one finishes.
+        conversation.model.helper_may_finish.notify_one();
+        let turns = conversation.ended(3).await;
+        assert_eq!(
+            turns[2].assistant_response.as_deref(),
+            Some(SendsAHelper::ANSWER)
+        );
+    }
+}
+
+/// A result that comes as Swage closes is kept, and given once by the next
+/// start however often it looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_comes_as_swage_closes_is_given_once_at_the_next_start() {
+    let conversation = Beside::new().await;
+    conversation
+        .state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    conversation.model.helper_may_finish.notify_one();
+    conversation.keeps_a_result().await;
+    observe_until(async || {
+        conversation
+            .state
+            .active_helpers
+            .list_for_session(conversation.session)
+            .is_empty()
+            .then_some(())
+    })
+    .await
+    .expect("the helper is done");
+    assert_eq!(conversation.turns().await.len(), 1);
+    assert!(conversation.told().await.is_empty());
+
+    let conversation = conversation.restarted().await;
+    let turns = conversation.ended(2).await;
+    assert_eq!(
+        turns[1].assistant_response.as_deref(),
+        Some(SendsAHelper::ANSWER)
+    );
+    let conversation = conversation.restarted().await;
+    assert_eq!(conversation.ended(2).await.len(), 2);
+    assert_eq!(conversation.told().await.len(), 1);
+    assert!(
+        conversation
+            .storage
+            .list_queued_turn_inputs(conversation.session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The work a person stopped stays stopped once they have sent something
+/// else: a helper of it that ends afterwards starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_helper_starts_nothing_after_the_persons_next_message() {
+    let conversation = Beside::new().await;
+    crate::turn::cancel_turn(&conversation.state, conversation.session)
+        .await
+        .unwrap();
+    conversation.says("Leave it. What is the time?").await;
+    let told = observe_until(async || {
+        let told = conversation.told().await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await
+    .expect("the conversation says that the helper was stopped");
+    assert!(told[0].contains("was stopped"), "{told:?}");
+    let turns = conversation.ended(2).await;
+    assert_eq!(
+        turns[1].user_input.as_deref(),
+        Some("Leave it. What is the time?")
+    );
+    // The person's message sent a helper of its own, which goes on.
+    conversation.model.helper_may_finish.notify_one();
+    let turns = conversation.ended(3).await;
+    assert_eq!(
+        turns[2].assistant_response.as_deref(),
+        Some(SendsAHelper::ANSWER)
+    );
+}
+
+/// A result never goes ahead of a message the person has waiting: their
+/// message is the next turn, and that turn has the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_goes_with_the_message_that_waits_and_not_before_it() {
+    let conversation = Beside::new().await;
+    let holds = CancellationToken::new();
+    conversation
+        .state
+        .occupy_session(conversation.session, holds)
+        .await;
+    crate::turn_queue::queue_input(
+        &conversation.state,
+        conversation.session,
+        conversation.thread,
+        "And in inches?".to_string().into(),
+        None,
+    )
+    .await
+    .unwrap();
+    conversation.model.helper_may_finish.notify_one();
+    observe_until(async || {
+        conversation
+            .state
+            .active_helpers
+            .list_for_session(conversation.session)
+            .is_empty()
+            .then_some(())
+    })
+    .await
+    .expect("the helper is done");
+    conversation
+        .state
+        .vacate_session(conversation.session)
+        .await;
+    crate::turn_queue::spawn_drain(conversation.state.clone(), conversation.session);
+    let turns = conversation.ended(2).await;
+    assert_eq!(turns[1].user_input.as_deref(), Some("And in inches?"));
+    assert_eq!(
+        turns[1].assistant_response.as_deref(),
+        Some(SendsAHelper::ANSWER)
+    );
+    assert_eq!(conversation.told().await.len(), 1);
+}
+
+/// A schedule's run gives one answer, so it is not over while a helper it
+/// sent off is at work, and the answer has what the helper found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_run_ends_with_what_its_helper_found() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let (state, model) = gateway(&storage);
+    let schedule = crate::schedule::create_schedule(
+        &state,
+        swage_protocol::client::schedule::CreateScheduleRequest {
+            message: "Say whether the sample fits.".into(),
+            spec: swage_protocol::client::schedule::ScheduleSpec::Interval {
+                every: "every 5 minutes".into(),
+            },
+            session: SessionPolicy::Fresh {
+                topic_id: None,
+                agent_id: "gateway".into(),
+            },
+            routing: None,
+            gate: None,
+            script: None,
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap()
+    .id;
+    let running = tokio::spawn({
+        let state = state.clone();
+        async move { crate::schedule::trigger_schedule(&state, schedule).await }
+    });
+    tokio::time::timeout(HANG_BOUND, model.replied.notified())
+        .await
+        .expect("the agent has replied");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let under_way = crate::schedule::list_schedule_runs(&state, schedule)
+        .await
+        .unwrap()
+        .runs;
+    assert!(under_way[0].completed_at.is_none(), "{under_way:?}");
+
+    model.helper_may_finish.notify_one();
+    let run = tokio::time::timeout(HANG_BOUND, running)
+        .await
+        .expect("the run ends")
+        .unwrap()
+        .unwrap()
+        .run;
+    let output = run.output_text.expect("the run has an answer");
+    assert!(output.ends_with(SendsAHelper::ANSWER), "{output}");
+    let threads = storage
+        .list_by_session(run.session_id.unwrap())
+        .await
+        .unwrap();
+    let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+}
+
+/// Two helpers sent off in one reply are both known by their names after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_sent_off_together_keep_their_names() {
+    let conversation = Beside::new().await;
+    let sent_by = conversation.turns().await[0].id;
+    let topic = conversation.storage.general_scope().await.unwrap().id;
+    let names = ["left", "right", "centre", "spare"];
+    let send = |name: &'static str| {
+        let handler = GatewayDelegationHandler::unlimited_for_tests(conversation.state.clone());
+        async move {
+            handler
+                .handle_delegation(
+                    "agent-b",
+                    "Measure the sample",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(name),
+                    DispatchContextComposition::default(),
+                    name,
+                    "gateway",
+                    sent_by,
+                    topic,
+                    CancellationToken::new(),
+                    DelegateCompletionMode::Detach,
+                    false,
+                )
+                .await
+                .map(|_| ())
+        }
+    };
+    let sent = futures::future::join_all(names.map(send)).await;
+    assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+    let known = observe_until(async || {
+        let mut known = Vec::new();
+        for name in names {
+            // One still at work is refused another task, by its name.
+            let child =
+                resolve_named_child(&conversation.state, conversation.session, name, "agent-b")
+                    .await;
+            if !matches!(child, Ok(None)) {
+                known.push(name);
+            }
+        }
+        (known.len() == names.len()).then_some(known)
+    })
+    .await;
+    assert_eq!(known.as_deref(), Some(names.as_slice()));
+}
+
+/// A provider that a plugin serves tells nothing of what its model read. The
+/// result counts as sent once it goes to it, or it would be given for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_provider_is_sent_a_result_once() {
+    use swage_agent::request_input::RequestInputs;
+
+    let conversation = Beside::new().await;
+    conversation
+        .state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    conversation.model.helper_may_finish.notify_one();
+    conversation.keeps_a_result().await;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "a".into();
+    config.models.entries.insert(
+        "a".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "p".into(),
+            model_id: "a".into(),
+            ..Default::default()
+        },
+    );
+    config.providers.entries.insert(
+        "p".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::Plugin,
+            display_name: Some("Acme".into()),
+            ..Default::default()
+        },
+    );
+    let turn = conversation
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: conversation.thread,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("And?".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let execution = swage_agent::context::TurnExecutionContext {
+        session_id: conversation.session,
+        thread_id: conversation.thread,
+        turn_id: turn,
+        topic_id: None,
+    };
+    let results = crate::turn::steering::HelperResults::for_turn(
+        &conversation.state,
+        &config,
+        "gateway".into(),
+        Default::default(),
+        None,
+    );
+    let mut arrivals = results.pending(&execution, 1, &[]).await.unwrap();
+    assert_eq!(arrivals.len(), 1);
+    let offer = arrivals.remove(0).offer(&execution, 1, 0);
+    results.offered(vec![offer]).await.unwrap();
+
+    assert!(
+        results
+            .pending(&execution, 2, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(conversation.told().await.len(), 1);
+    let receipts = conversation
+        .storage
+        .steering_receipts(&[turn])
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &receipts[0].request,
+            swage_agent::request_input::ReceivedBy::SentToProgram { program, .. }
+                if program == "Acme"
+        ),
+        "{receipts:?}"
+    );
+}
+
+/// Tightening what a conversation may do stops the helpers it sent under the
+/// looser permissions, though its agent has finished its reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn narrower_permissions_stop_a_helper_that_works_on_after_the_reply() {
+    use swage_protocol::client::permission::{PermissionPreset, SwitchPermissionPresetRequest};
+
+    let conversation = Beside::new().await;
+    conversation
+        .storage
+        .set_session_permission_preset(
+            conversation.session,
+            PermissionChoice {
+                preset: PermissionPreset::TakesWhatItNeeds,
+                ask_before_changes: false,
+            },
+        )
+        .await
+        .unwrap();
+    let helper = conversation
+        .state
+        .active_helpers
+        .list_for_session(conversation.session)
+        .remove(0);
+    let switched = crate::permission_preset::switch(
+        &conversation.state,
+        &crate::config_change::RouteCaller::PERSON,
+        conversation.session,
+        SwitchPermissionPresetRequest {
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: None,
+        },
+    )
+    .await;
+    assert!(switched.is_ok());
+
+    let told = observe_until(async || {
+        let told = conversation.told().await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await
+    .expect("the conversation says that the helper was stopped");
+    assert!(told[0].contains("was stopped"), "{told:?}");
+    let turn = conversation
+        .storage
+        .get_turn(helper.child_turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(conversation.ended(1).await.len(), 1);
+}

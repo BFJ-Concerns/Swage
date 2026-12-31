@@ -244,6 +244,11 @@ impl AgentMessageStore for SqliteStorage {
                      WHERE id = ?4 AND status = 'pending'",
                 params![&status_str, &failure_reason, &delivered_at, id.to_string(),],
             )?;
+            // Whoever took it, a running turn is no longer being offered it.
+            conn.execute(
+                "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
+                [id.to_string()],
+            )?;
 
             Ok(rows > 0)
         })
@@ -319,11 +324,83 @@ impl AgentMessageStore for SqliteStorage {
             let rows = conn.execute(
                 "UPDATE agent_messages
                      SET status = 'failed', failure_reason = 'delivery timeout'
-                     WHERE status = 'pending' AND expires_at_ms <= ?1",
+                     WHERE status = 'pending' AND expires_at_ms <= ?1
+                       AND NOT (kind = 'result'
+                                AND json_extract(payload, '$.parent_thread_id') IS NOT NULL)",
                 params![Utc::now().timestamp_millis()],
             )?;
 
             Ok(rows as u64)
+        })
+        .await
+    }
+
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(
+                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
+                 FROM agent_messages
+                 WHERE status = 'pending' AND kind = 'result'
+                   AND json_extract(payload, '$.parent_thread_id') IS NOT NULL
+                 ORDER BY created_at ASC",
+            )?
+            .query_map([], row_to_agent_message)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(
+                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
+                 FROM agent_messages d
+                 WHERE kind = 'delegate'
+                   AND json_extract(payload, '$.completion_mode') = 'detach'
+                   AND json_extract(payload, '$._thread_id') IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM agent_messages r
+                                   WHERE r.correlation_id = d.id AND r.kind = 'result')
+                 ORDER BY created_at ASC",
+            )?
+            .query_map([], row_to_agent_message)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<crate::model::HelperFailures, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "WITH results AS (
+                     SELECT a.created_at,
+                            COALESCE(t.parent_turn_id, a.id) AS sent_by,
+                            json_extract(a.payload, '$.error') IS NOT NULL AS failed
+                     FROM agent_messages a
+                     LEFT JOIN turns t ON t.id = json_extract(a.payload, '$.child_turn_id')
+                     WHERE a.kind = 'result'
+                       AND json_extract(a.payload, '$.parent_thread_id') = ?1
+                       AND json_extract(a.payload, '$.stopped') IS NOT 1
+                 )
+                 SELECT COUNT(*), COUNT(DISTINCT sent_by) FROM results
+                 WHERE failed
+                   AND created_at > COALESCE(
+                       (SELECT MAX(created_at) FROM results WHERE NOT failed), '')
+                   AND created_at > COALESCE(
+                       (SELECT MAX(created_at) FROM messages
+                        WHERE thread_id = ?1 AND origin = 'user'), '')",
+                [thread_id.to_string()],
+                |row| {
+                    Ok(crate::model::HelperFailures {
+                        helpers: row.get(0)?,
+                        turns: row.get(1)?,
+                    })
+                },
+            )
         })
         .await
     }

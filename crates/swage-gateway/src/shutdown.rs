@@ -469,6 +469,7 @@ async fn recover_orphaned_turns_with_lifetime(
             .await?;
         settle_recovered_calls(storage, parent.id, &TurnState::Interrupted).await?;
     }
+    answer_for_helpers(storage, topic_store, router, &lifetime).await?;
 
     Ok(recovered_turns)
 }
@@ -554,69 +555,16 @@ async fn resume_delegating_parent(
             continue;
         }
 
-        let mut payload = match child.state {
-            TurnState::Completed => serde_json::json!({
-                "response": child.assistant_response.as_deref().unwrap_or_default(),
-            }),
-            TurnState::Incomplete => serde_json::json!({
-                "response": child.assistant_response.as_deref().unwrap_or_default(),
-                "incomplete_reason": incomplete_account(storage, &child).await?,
-            }),
-            TurnState::Refused => serde_json::json!({
-                "error": "the delegated agent refused the task",
-                "refused": true,
-                "response": child.assistant_response,
-            }),
-            TurnState::Failed => serde_json::json!({
-                "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
-            }),
-            TurnState::Cancelled => serde_json::json!({
-                "error": swage_agent::STOPPED_DELEGATE,
-                "stopped": true,
-            }),
-            _ => serde_json::json!({
-                "error": "cut off by a gateway restart before completing; its work so far is on its thread",
-            }),
-        };
-        if let Some(structured) = child.structured_output {
-            payload["structured_output"] = structured;
-        }
-        payload["child_session_id"] = serde_json::json!(
-            storage
-                .get(child.thread_id)
-                .await?
-                .map(|thread| thread.session_id)
-        );
-        payload["child_thread_id"] = serde_json::json!(child.thread_id);
-        payload["child_turn_id"] = serde_json::json!(child.id);
-        payload["parent_session_id"] = serde_json::json!(session.id);
-        payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
-        payload["parent_turn_id"] = serde_json::json!(parent.id);
-        let scope = match delegate.topic_id {
-            Some(id) => topic_store
-                .get(id)
-                .await?
-                .ok_or_else(|| {
-                    StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
-                })?
-                .location(),
-            None => swage_core::ScopeLocation::General,
-        };
-        router
-            .send_message(NewAgentMessage {
-                topic_id: delegate.topic_id,
-                lifetime_secs: lifetime(&scope, &child.agent_id),
-                sender_agent_id: child.agent_id,
-                recipient_agent_id: parent.agent_id.clone(),
-                kind: MessageKind::Result,
-                correlation_id: Some(delegate.id),
-                payload,
-            })
-            .await
-            .map_err(|error| match error {
-                AgentError::StorageFailed(error) => error,
-                error => StorageError::QueryFailed(error.to_string()),
-            })?;
+        send_child_outcome(
+            storage,
+            topic_store,
+            router,
+            (session.id, parent),
+            &delegate,
+            child,
+            lifetime,
+        )
+        .await?;
     }
 
     if parent.attribution.automation_owned {
@@ -685,6 +633,135 @@ async fn resume_delegating_parent(
             },
         )
         .await?;
+    Ok(())
+}
+
+/// Send the outcome of `child`, which `delegate` started for `parent`, as the
+/// result its running would have sent.
+async fn send_child_outcome(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    (parent_session, parent): (uuid::Uuid, &Turn),
+    delegate: &swage_storage::AgentMessage,
+    child: Turn,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+) -> Result<(), StorageError> {
+    let mut payload = match child.state {
+        TurnState::Completed => serde_json::json!({
+            "response": child.assistant_response.as_deref().unwrap_or_default(),
+        }),
+        TurnState::Incomplete => serde_json::json!({
+            "response": child.assistant_response.as_deref().unwrap_or_default(),
+            "incomplete_reason": incomplete_account(storage, &child).await?,
+        }),
+        TurnState::Refused => serde_json::json!({
+            "error": "the delegated agent refused the task",
+            "refused": true,
+            "response": child.assistant_response,
+        }),
+        TurnState::Failed => serde_json::json!({
+            "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
+        }),
+        TurnState::Cancelled => serde_json::json!({
+            "error": swage_agent::STOPPED_DELEGATE,
+            "stopped": true,
+        }),
+        _ => serde_json::json!({
+            "error": "cut off by a gateway restart before completing; its work so far is on its thread",
+        }),
+    };
+    if let Some(structured) = child.structured_output {
+        payload["structured_output"] = structured;
+    }
+    payload["child_session_id"] = serde_json::json!(
+        storage
+            .get(child.thread_id)
+            .await?
+            .map(|thread| thread.session_id)
+    );
+    payload["child_thread_id"] = serde_json::json!(child.thread_id);
+    payload["child_turn_id"] = serde_json::json!(child.id);
+    payload["parent_session_id"] = serde_json::json!(parent_session);
+    payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
+    payload["parent_turn_id"] = serde_json::json!(parent.id);
+    let scope = match delegate.topic_id {
+        Some(id) => topic_store
+            .get(id)
+            .await?
+            .ok_or_else(|| {
+                StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
+            })?
+            .location(),
+        None => swage_core::ScopeLocation::General,
+    };
+    router
+        .send_message(NewAgentMessage {
+            topic_id: delegate.topic_id,
+            lifetime_secs: lifetime(&scope, &child.agent_id),
+            sender_agent_id: child.agent_id,
+            recipient_agent_id: parent.agent_id.clone(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload,
+        })
+        .await
+        .map_err(|error| match error {
+            AgentError::StorageFailed(error) => error,
+            error => StorageError::QueryFailed(error.to_string()),
+        })?;
+    Ok(())
+}
+
+/// Tell each conversation what became of the helpers it had sent off to work
+/// beside it when Swage closed. Every turn has been settled by now.
+async fn answer_for_helpers(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+) -> Result<(), StorageError> {
+    for delegate in storage.list_unanswered_helpers().await? {
+        let Some(child_thread) = delegate.payload["_thread_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        // A named child's thread holds a turn for each task it was given.
+        let Some(child) = storage
+            .list_turns_by_thread(child_thread)
+            .await?
+            .into_iter()
+            .filter(|turn| turn.parent_turn_id.is_some())
+            .find(|turn| turn.created_at >= delegate.created_at)
+        else {
+            continue;
+        };
+        let Some(parent) = async {
+            match child.parent_turn_id {
+                Some(id) => storage.get_turn(id).await,
+                None => Ok(None),
+            }
+        }
+        .await?
+        else {
+            continue;
+        };
+        let Some(thread) = storage.get(parent.thread_id).await? else {
+            continue;
+        };
+        send_child_outcome(
+            storage,
+            topic_store,
+            router,
+            (thread.session_id, &parent),
+            &delegate,
+            child,
+            lifetime,
+        )
+        .await?;
+    }
     Ok(())
 }
 

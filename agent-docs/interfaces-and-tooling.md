@@ -4293,7 +4293,34 @@ alone does not establish failure.
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. `completion_mode` is `detach` unless the call says `wait`. |
+| `delegate_wait` | `tool/delegate_control.rs` — waits for any or all of the conversation's running helpers, up to a time limit, and answers with their results. Allowed wherever `delegate` is. |
+| `delegate_stop` | `tool/delegate_control.rs` — stops one running helper of the conversation. Allowed wherever `delegate` is. |
+
+How a detached child's result travels (`turn/detached_delivery.rs`). It is an
+`agent_messages` row of kind `result` that names its parent's session and
+thread, has no deadline, and leaves the mailbox in the write that uses it:
+
+- **A turn is running on the thread.** `HelperResults` (`turn/steering.rs`)
+  offers it through `RequestInputs` before each model request, or, for an
+  installed program, as `installed_program/inputs.rs` polls. The receipt that
+  settles a person's correction settles it (`delegation_offers`,
+  `settle_delegation`). A provider served by a plugin reports nothing to settle
+  it by, so there it counts as sent once offered.
+- **A `delegate_wait` is waiting.** It takes the results as its answer.
+- **The thread is idle.** `enqueue_helper_result` queues it as the input of a
+  turn that goes on from the one that sent the helper
+  (`resumption::with_helper_result`): its limits, attendance and destinations.
+  Queued input for the thread goes first. It is only recorded
+  (`append_helper_result`) where the last turn or the sending one was stopped,
+  the helper itself was, or the last `MOST_FAILED_ATTEMPTS` turns that sent
+  helpers had nothing but failures back.
+- **The turn answers to a caller** (a schedule, a workflow, a delegating agent):
+  `PendingTurnHelpers` holds it open until its helpers end. An installed program
+  is then handed their results as the next prompt of its conversation.
+- **Swage was closed.** Startup writes the result of each helper that has none
+  (`shutdown.rs`, `answer_for_helpers`) and then delivers all that wait
+  (`deliver_waiting_at_startup`).
 
 ### External
 

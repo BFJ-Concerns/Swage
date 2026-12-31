@@ -27,7 +27,8 @@ pub use swage_protocol::client::turn::{
     TurnPollResponse, TurnStateView,
 };
 
-/// `POST /api/conversations/:id/cancel` — stop the conversation's running turn.
+/// `POST /api/conversations/:id/cancel` — stop the conversation's running
+/// turn and the helpers working beside it.
 ///
 /// Reaches the turn whichever client holds the conversation's socket, or
 /// none: the conversation socket admits one client, while anyone supervising
@@ -50,22 +51,26 @@ pub async fn cancel_conversation_turn(
         None => crate::turn::STOPPED_BY_PERSON.into(),
     };
     crate::stand_in::to_its_end(async move {
-        let turn_id = crate::turn::cancel_turn_for(&state, id, reason)
+        let stopped = crate::turn::cancel_turn_for(&state, id, reason)
             .await
             .map_err(|_| {
                 ApiError::conflict("Nothing is running in this conversation to stop.".into())
             })?;
+        let (entity_kind, entity_id, what) = match stopped.turn {
+            Some(turn) => ("turn", turn, "turn"),
+            None => ("session", id, "helpers"),
+        };
         crate::stand_in::record(
             &state,
             &caller,
             crate::stand_in::Act {
                 session_id: Some(id),
                 outlasts_session: false,
-                entity_kind: "turn",
-                entity_id: turn_id.to_string(),
+                entity_kind,
+                entity_id: entity_id.to_string(),
                 action: "cancel_conversation_turn",
-                summary: format!("{} stopped the conversation's turn", caller.author()),
-                detail: serde_json::Value::Null,
+                summary: format!("{} stopped the conversation's {what}", caller.author()),
+                detail: serde_json::json!({ "helpers": stopped.helpers }),
             },
         )
         .await?;
