@@ -241,8 +241,14 @@ fn enqueue_inputs(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        // A Stop during admission puts its inputs back in their original
+        // positions. Reserve ahead of those too, even if the queue is empty.
+        let first = input
+            .turn_options
+            .as_ref()
+            .is_some_and(|o| o.interrupt_turn_id.is_some());
         let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM (
+            "SELECT COALESCE(CASE WHEN ?2 THEN MIN(seq) - 1 ELSE MAX(seq) + 1 END, 0) FROM (
                 SELECT seq FROM turn_queue WHERE session_id = ?1
                 UNION ALL
                 SELECT a.seq FROM turn_input_accounts a
@@ -250,7 +256,7 @@ fn enqueue_inputs(
                 JOIN threads th ON th.id = t.thread_id
                 WHERE th.session_id = ?1 AND a.outcome = 'awaiting'
             )",
-            params![input.session_id.to_string()],
+            params![input.session_id.to_string(), first],
             |row| row.get(0),
         )?;
         tx.execute(
@@ -406,11 +412,14 @@ impl TurnQueueStore for SqliteStorage {
         receipt: crate::request_input::InputReceipt,
     ) -> Result<(), StorageError> {
         use crate::request_input::{InputOrigin, ReceivedBy};
-        if !matches!(&receipt.request, ReceivedBy::Program { request_id, .. } if !request_id.trim().is_empty())
-            || !matches!(receipt.offer.origin, InputOrigin::Person { .. })
-        {
+        let identified = match &receipt.request {
+            ReceivedBy::Program { request_id, .. } => !request_id.trim().is_empty(),
+            ReceivedBy::SentToProgram { program, .. } => !program.trim().is_empty(),
+            _ => false,
+        };
+        if !identified || !matches!(receipt.offer.origin, InputOrigin::Person { .. }) {
             return Err(StorageError::ConstraintViolation(
-                "A program must confirm a person's message with its request ID.".into(),
+                "A person's message needs an identified program hand-off or request.".into(),
             ));
         }
         self.with_conn(move |conn| {
@@ -419,6 +428,22 @@ impl TurnQueueStore for SqliteStorage {
             tx.commit()
         })
         .await
+    }
+
+    async fn queued_steering_targets(
+        &self,
+        messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id, json_extract(source, '$.queue.turn_options.steer_turn_id') AS target
+                 FROM turn_input_accounts
+                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND target IS NOT NULL",
+            )?;
+            stmt.query_map([serde_json::to_string(messages).map_err(json_write_error)?], |row| {
+                Ok((parse_uuid(&row.get::<_, String>(0)?)?, parse_uuid(&row.get::<_, String>(1)?)?))
+            })?.collect()
+        }).await
     }
 
     async fn steering_receipts(
@@ -1635,6 +1660,55 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupt_precedes_work_restored_by_the_stop_even_after_reopening() {
+        use crate::model::QueuedTurnOptions;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("queue.sqlite");
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::open(&path).unwrap()).await;
+        let earlier = storage
+            .enqueue_turn_input(queued(session, thread, "Earlier"))
+            .await
+            .unwrap();
+        let taking = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let next = storage
+            .enqueue_turn_input(queued(session, thread, "Later"))
+            .await
+            .unwrap();
+        let urgent = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                turn_options: Some(QueuedTurnOptions {
+                    interrupt_turn_id: Some(taking.turn.id),
+                    ..Default::default()
+                }),
+                ..queued(session, thread, "Urgent")
+            })
+            .await
+            .unwrap();
+        storage
+            .restore_unadmitted_queue(taking.turn.id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(storage);
+        let storage = SqliteStorage::open(&path).unwrap();
+        let first = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.inputs, [urgent]);
+        assert_eq!(
+            storage.list_queued_turn_inputs(session).await.unwrap(),
+            [earlier, next]
         );
     }
 

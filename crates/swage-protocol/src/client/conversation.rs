@@ -357,7 +357,11 @@ pub struct ConversationDetail {
     /// or run on a branch.
     pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
-    /// Messages accepted while a turn was running, waiting in arrival order
+    /// Summaries written on the main thread, for the person reading it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub compactions: Vec<ConversationCompaction>,
+    /// Messages accepted while a turn was running, waiting in delivery order
     /// to be the next turn's input. Empty when nothing waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
@@ -380,6 +384,9 @@ pub struct ConversationDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct QueuedMessageView {
+    /// This message goes first after stopping the named turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_turn_id: Option<Uuid>,
     /// The turn this input should reach if it makes another request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
@@ -440,12 +447,33 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
+    /// Summaries written on this thread, for the person reading it in full.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub compactions: Vec<ConversationCompaction>,
     /// The session queue at the same instant as this thread's messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub queued: Vec<QueuedMessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<ConversationBranchResponse>,
+}
+
+/// What was written when the model needed room to carry on.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationCompaction {
+    /// Numbered from one within this thread.
+    pub sequence: usize,
+    /// The turn and upcoming request when the summary was written.
+    pub turn_id: Uuid,
+    pub round: usize,
+    pub reason: String,
+    /// Only the part newly summarised.
+    pub summary: String,
+    /// The joint account as it stood then, once there were several summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -613,6 +641,9 @@ impl ProviderFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The turn the person tried to steer. A different turn took a late correction from the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn_id: Option<Uuid>,
     /// The run a workflow notice links to, even if its starting call never returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<Uuid>,
@@ -636,6 +667,9 @@ pub struct MessageView {
     /// recorded content was rewritten on admission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submitted_content: Option<String>,
+    /// A correction sent to this program without confirmation that its model read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_sent_to: Option<String>,
     /// Content parts recorded beside the text when the message was
     /// submitted; absent for text-only messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -8,6 +8,10 @@ import type { MessageOrigin } from "./MessageOrigin";
  */
 export type QueuedMessageView = {
 /**
+ * This message goes first after stopping the named turn.
+ */
+interrupt_turn_id?: string | null,
+/**
  * The turn this input should reach if it makes another request.
  */
 steer_turn_id?: string | null,

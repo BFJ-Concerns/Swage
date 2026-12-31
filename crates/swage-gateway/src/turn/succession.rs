@@ -1,20 +1,10 @@
-//! Succession at the turn's assembly step.
+//! Diagnosis at assembly and the turn graph's summariser for the runtime.
 //!
-//! When the assembled context is over the compaction threshold, the turn
-//! runs on a successor: every carried element rendered afresh, the older
-//! history summarised against them, the newer history kept as it was
-//! (`swage_context::succession`). Assembly runs again over the successor's
-//! elements — the same named or built-in assembly as the first pass — so the
-//! report shows the successor exactly as the model received it, with the
-//! pass's record under `compaction_applied`. When the pass cannot run, or
-//! its successor is still over the threshold, the agent runtime's compactor
-//! reduces the context the model receives; the report carries a failed
-//! attempt beside whatever that compactor then records. While the captured
-//! revision carries the succession step, the compactor's summary is written
-//! through that step too, recorded under the same revision
+//! The agent runtime decides when a request needs compaction. It sends
+//! each summary and joint account through the turn's captured step
 //! (`SuccessionOutcome::compaction_summariser`).
 //!
-//! A session that keeps hitting walls succeeds too, whatever its size: the
+//! A session that keeps hitting walls gets a diagnosis at assembly. The
 //! agent's own recorded failures across the thread's recent turns
 //! (`recent_degradation`, `detect_walls`) trigger a pass whose summary is a
 //! conversation summary accompanied by a diagnosis written from outside the
@@ -54,8 +44,6 @@ use uuid::Uuid;
 use crate::experimentation::VariantSelectionError;
 
 use swage_agent::AgentError;
-use swage_agent::compaction::{SuppliedReasoning, exceeds_threshold_with_model};
-use swage_agent::config::CompactionThreshold;
 use swage_context::assembly::default_assembly_carries;
 use swage_context::element::ContextElement;
 use swage_context::history::HistoryElement;
@@ -74,15 +62,13 @@ use swage_provider::LlmProvider;
 const HISTORY_ELEMENT: &str = "history";
 
 /// What the pass needs from the turn beyond the elements themselves.
-pub(super) struct SuccessionSite<'a> {
+struct DiagnosisSite<'a> {
     /// The provider the summary is written on: the session's entry's own.
     pub provider: &'a dyn LlmProvider,
     /// The providers the diagnosis's readers and synthesis are written on,
     /// each the one serving its stage's catalogue entry.
     pub diagnosis_providers: DiagnosisProviders<'a>,
-    pub threshold: &'a CompactionThreshold,
     pub model: Option<&'a str>,
-    pub model_key: Option<&'a str>,
     /// The agent's shaping instructions for the summary, from the turn
     /// request.
     pub focus: Option<&'a str>,
@@ -96,18 +82,13 @@ pub(super) struct SuccessionSite<'a> {
     /// The models the diagnosis's readers and synthesis are sent to, or why
     /// they could not be resolved.
     pub diagnosis_models: Result<DiagnosisModels, String>,
-    /// What fills the succession slot under the active turn-graph revision.
-    pub summariser: Summariser,
     graph_visit: Option<&'a graph::SummaryVisit>,
-    /// The branches shadowing the succession step this turn: each runs the
-    /// same request beside the live one and is recorded, never served.
-    pub shadows: Vec<Shadow>,
     /// Where the conversation summary's instruction comes from, asked only
     /// when a pass is about to request a summary.
     pub summary_instructions: &'a dyn SummaryInstructionSource,
 }
 
-impl SuccessionSite<'_> {
+impl DiagnosisSite<'_> {
     // A separate diagnosis provider can fail without preventing the turn.
     // A failed key shared with the turn must not be sent again.
     fn uses_turn_provider(&self, stage: &dyn LlmProvider) -> bool {
@@ -213,30 +194,13 @@ impl Summariser {
         }
     }
 
-    /// Run the succession pass with this summariser.
-    async fn succeed(
-        &self,
-        request: SuccessionRequest<'_>,
-        model_key: Option<&str>,
-        instructions: &str,
-        provider: &dyn LlmProvider,
-        tokeniser: &TiktokenTokeniser,
-        calls: &mut Vec<SuccessionCall>,
-    ) -> Result<succession::Succession, succession::SuccessionError> {
-        succession::succeed_with(
-            request,
-            instructions,
-            |completion| self.complete(completion, model_key, provider, calls),
-            tokeniser,
-        )
-        .await
-    }
-
     async fn complete(
         &self,
         completion: CompletionRequest,
         model_key: Option<&str>,
         provider: &dyn LlmProvider,
+        step_id: &str,
+        stop: Option<&tokio_util::sync::CancellationToken>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         match self {
@@ -255,45 +219,26 @@ impl Summariser {
                 // The run's agents inherit the session's catalogue entry, the
                 // key the workflow engine resolves, not the provider-facing id.
                 fields.insert("model".into(), serde_json::json!(model_key));
-                let output = run_summary_workflow(
-                    state,
+                // Workers inherit this step's limits and omit the step
+                // itself when compacting their own conversations.
+                let output = Box::pin(crate::workflow::run_saved_workflow_for_slot(
+                    state.as_ref().clone(),
                     name,
                     input,
+                    std::time::Duration::from_secs(120),
                     *session_id,
                     *turn_id,
                     *topic_id,
-                    model_key,
-                )
-                .await?;
+                    model_key.map(str::to_owned),
+                    Some(step_id),
+                    stop,
+                ))
+                .await
+                .map_err(|failure| SuccessionError::Summariser(failure.to_string()))?;
                 summary_text(output)
             }
         }
     }
-}
-
-async fn run_summary_workflow(
-    state: &AppState,
-    name: &str,
-    input: serde_json::Value,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
-    topic_id: Option<Uuid>,
-    model_key: Option<&str>,
-) -> Result<serde_json::Value, SuccessionError> {
-    Box::pin(crate::workflow::run_saved_workflow_for_slot(
-        state.clone(),
-        name,
-        input,
-        std::time::Duration::from_secs(120),
-        session_id,
-        turn_id,
-        topic_id,
-        model_key.map(str::to_owned),
-        None,
-        None,
-    ))
-    .await
-    .map_err(|failure| SuccessionError::Summariser(failure.to_string()))
 }
 
 fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
@@ -389,14 +334,14 @@ impl SummaryInstructionSource for SessionSummaryInstructions<'_> {
     }
 }
 
-/// The instruction for a summary `site` is about to request. A selection
+/// The instruction for the next summary. A selection
 /// that cannot be made (the operator forced a variant nothing registers)
 /// fails the pass like any other cause, so the attempt and every call
 /// already made stay in the turn's record.
 async fn selected_summary_instructions(
-    site: &SuccessionSite<'_>,
+    source: &dyn SummaryInstructionSource,
 ) -> Result<SummaryInstructions, SuccessionError> {
-    site.summary_instructions
+    source
         .select()
         .await
         .map_err(|error| SuccessionError::Instructions(error.to_string()))
@@ -482,14 +427,10 @@ pub(crate) fn diagnosis_models(
     })
 }
 
-/// Return `output` unchanged when the thread ran into no wall and the
-/// context is within the threshold; otherwise the successor's assembly,
-/// produced by `assembler` over the successor's elements, with the pass
-/// recorded in its report. A wall takes precedence; when its diagnosis
-/// cannot be written the failed attempt is recorded and the threshold
-/// decides as it would have.
-pub(super) async fn succeed_over_threshold(
-    site: SuccessionSite<'_>,
+/// Only a diagnosis replaces history at assembly. If one cannot be
+/// written, preserve the assembly and the record of the attempt.
+async fn apply_diagnosis(
+    site: DiagnosisSite<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn super::context_selection::TurnAssembler,
@@ -506,6 +447,9 @@ pub(super) async fn succeed_over_threshold(
         let carried = carried_context(&elements, &output, site.variables);
         let (outcome, diagnosis, calls) =
             succeed_on_degradation(&site, degradation, &history, &carried).await;
+        if let Some(visit) = &site.graph_visit {
+            visit.compacting(false).await;
+        }
         match outcome {
             Ok(mut succession) => {
                 succession.record.calls = calls;
@@ -539,146 +483,7 @@ pub(super) async fn succeed_over_threshold(
             }
         }
     }
-    let Ok(evaluation) = site
-        .prepare(exceeds_threshold_with_model(
-            &output.messages,
-            site.threshold,
-            site.provider,
-            site.model,
-            SuppliedReasoning::for_model(site.tokeniser.counts_supplied_reasoning()),
-            false,
-        ))
-        .await
-    else {
-        return Ok(output);
-    };
-    if !evaluation?.exceeds {
-        return Ok(output);
-    }
-    let Some(history) = history_of(&elements) else {
-        return Ok(output);
-    };
-
-    let carried = carried_context(&elements, &output, site.variables);
-
-    // Under a message-count threshold the successor is built to fit: what
-    // the first assembly carried besides history, plus the summary, plus the
-    // retained history must not exceed the count — otherwise the runtime's
-    // compactor would run its summarise-everything pass over the successor.
-    let retain_at_most = match site.threshold {
-        CompactionThreshold::MessageCount(max) => {
-            let carried_messages = output.messages.len().saturating_sub(history.len());
-            Some((*max as usize).saturating_sub(carried_messages + 1))
-        }
-        CompactionThreshold::TokenCount(_) => None,
-    };
-    let request = || SuccessionRequest {
-        carried: &carried,
-        history: &history,
-        focus: site.focus,
-        model: site.model,
-        retain_at_most,
-    };
-    let mut calls = Vec::new();
-    let started = std::time::Instant::now();
-    // A history too short to split asks for no summary, so it selects no
-    // instruction either.
-    let outcome = async {
-        succession::split_point(&request())?;
-        if let Some(visit) = &site.graph_visit {
-            visit.compacting(true).await;
-        }
-        let instructions = selected_summary_instructions(&site)
-            .await?
-            .from_conversation;
-        let live = if let Some(visit) = &site.graph_visit {
-            succession::succeed_with(
-                request(),
-                instructions,
-                |completion| visit.run(completion, &mut calls),
-                site.tokeniser,
-            )
-            .await
-        } else {
-            site.summariser
-                .succeed(
-                    request(),
-                    site.model_key,
-                    instructions,
-                    site.provider,
-                    site.tokeniser,
-                    &mut calls,
-                )
-                .await
-        };
-        // A shadow runs the same request beside the live answer and is only
-        // recorded: the turn serves what the live summariser answered, and
-        // the record's calls are the live pass's.
-        if let Ok(live) = &live {
-            for shadow in &site.shadows {
-                let shadow_summary = site
-                    .prepare(shadow.summariser.succeed(
-                        request(),
-                        site.model_key,
-                        instructions,
-                        site.provider,
-                        site.tokeniser,
-                        &mut Vec::new(),
-                    ))
-                    .await?;
-                if let Err(SuccessionError::Provider(error)) = &shadow_summary
-                    && error.is_key_failure()
-                {
-                    return Err(SuccessionError::Provider(error.clone()));
-                }
-                let shadow_summary = shadow_summary
-                    .map(|succession| succession.element.summary().to_owned())
-                    .map_err(|error| error.to_string());
-                (shadow.record)(ShadowOutcome {
-                    branch: shadow.branch.clone(),
-                    live_summary: live.element.summary().to_owned(),
-                    shadow_summary,
-                });
-            }
-        }
-        live
-    }
-    .await;
-    match outcome {
-        Ok(mut succession) => {
-            succession.record.calls = calls;
-            succession.record.duration_ms = Some(succession::elapsed_ms(started));
-            reassemble(
-                elements,
-                succession,
-                assembler,
-                output.report.compaction_applied,
-            )
-            .await
-            .map_err(AgentError::RequiredStepFailed)
-        }
-        Err(SuccessionError::Provider(error)) if error.is_key_failure() => Err(error.into()),
-        Err(error) => {
-            if let Some(reason) = site
-                .graph_visit
-                .and_then(swage_agent::compaction::CompactionSummariser::required_step_failure)
-            {
-                return Err(AgentError::RequiredStepFailed(reason.to_owned()));
-            }
-            tracing::warn!(%error, "succession did not run; the agent runtime compacts this turn instead");
-            let mut record = succession::failure_record(
-                &history,
-                site.tokeniser,
-                site.focus,
-                THRESHOLD_STRATEGY,
-                &error,
-            );
-            record.calls = calls;
-            record.duration_ms = Some(succession::elapsed_ms(started));
-            output.report.compaction_applied.push(record);
-            Ok(output)
-        }
-    }
+    Ok(output)
 }
 
 fn carried_context(
@@ -888,7 +693,7 @@ impl Degradation {
 /// the diagnosis the newest of them ran on, from its assembly report. Absent
 /// when the window shows no wall, including after a diagnosis, once the
 /// walls it answered have left the window. A read that fails leaves the
-/// signal absent; the threshold still applies.
+/// signal absent.
 pub(super) async fn recent_degradation<S>(storage: &S, thread_id: Uuid) -> Option<Degradation>
 where
     S: TurnStore + ToolCallStore + ProviderRoundStore + ContextSnapshotStore + ?Sized,
@@ -1184,7 +989,7 @@ headings, in no more than 300 words.";
 /// verbatim. The diagnosis record comes back whether or not a successor
 /// did; its calls are returned separately for the compaction record.
 async fn succeed_on_degradation(
-    site: &SuccessionSite<'_>,
+    site: &DiagnosisSite<'_>,
     degradation: &Degradation,
     history: &[ChatMessage],
     carried: &[ChatMessage],
@@ -1204,8 +1009,6 @@ async fn succeed_on_degradation(
         carried,
         history,
         focus: site.focus,
-        model: site.model,
-        retain_at_most: Some(1),
     };
     if let Some(previous) = degradation.reusable() {
         match succession::successor_after(
@@ -1258,7 +1061,7 @@ fn withheld(finish_reason: &swage_core::FinishReason) -> Option<&'static str> {
 /// cut short, withheld or empty fails the pass: it is all of its part that
 /// either writer is given.
 async fn diagnose(
-    site: &SuccessionSite<'_>,
+    site: &DiagnosisSite<'_>,
     degradation: &Degradation,
     request: &SuccessionRequest<'_>,
     diagnosis: &mut DiagnosisRecord,
@@ -1351,7 +1154,9 @@ async fn diagnose(
             "no reader reported on the history".to_string(),
         ));
     }
-    let instructions = selected_summary_instructions(site).await?.from_part_reports;
+    let instructions = selected_summary_instructions(site.summary_instructions)
+        .await?
+        .from_part_reports;
     let synthesis_model = models.synthesis.as_deref();
     let synthesis_request = diagnosis_request(
         SYNTHESIS_INSTRUCTIONS,
@@ -1958,17 +1763,13 @@ mod tests {
     static AUTHORED_INSTRUCTIONS: ScriptedInstructions =
         ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
 
-    /// One pass over eight plain messages, with or without a wall, under a
-    /// message-count threshold of `max_messages`.
     async fn pass_over_eight_messages(
         provider: &dyn LlmProvider,
         instructions: &ScriptedInstructions,
         degradation: bool,
-        max_messages: u32,
     ) -> Result<AssemblyOutput, AgentError> {
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
-        let threshold = CompactionThreshold::MessageCount(max_messages);
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
@@ -1983,13 +1784,11 @@ mod tests {
             )
         };
         let output = assemble(&elements);
-        succeed_over_threshold(
-            SuccessionSite {
+        apply_diagnosis(
+            DiagnosisSite {
                 provider,
                 diagnosis_providers: DiagnosisProviders::both(provider),
-                threshold: &threshold,
                 model: None,
-                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -2007,9 +1806,7 @@ mod tests {
                     ..Default::default()
                 }),
                 summary_instructions: instructions,
-                summariser: Summariser::Builtin,
                 graph_visit: None,
-                shadows: Vec::new(),
             },
             elements,
             output,
@@ -2020,11 +1817,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_turn_key_names_the_preparation_request_after_a_rewrite() {
-        for (degradation, index, expected) in [
-            (false, 0, "sent-recording"),
-            (true, 0, "sent-reader"),
-            (true, READER_COUNT, "sent-writer"),
-            (true, READER_COUNT + 1, "sent-recording"),
+        for (index, expected) in [
+            (0, "sent-reader"),
+            (READER_COUNT, "sent-writer"),
+            (READER_COUNT + 1, "sent-recording"),
         ] {
             let storage: std::sync::Arc<dyn swage_storage::Storage> =
                 std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -2037,8 +1833,7 @@ mod tests {
                 storage.clone(),
                 crate::secret::SecretManager::new(storage),
             );
-            let result =
-                pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, degradation, 3).await;
+            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true).await;
             let failure = result
                 .expect_err("preparation failed")
                 .key_failure("turn-default", None)
@@ -2049,21 +1844,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_turn_key_stops_preparation_before_the_fallback_summary() {
+    async fn a_refused_turn_key_stops_diagnosis_before_any_further_calls() {
         // The readers run together, as do the synthesis and notes. A refusal
         // in either group must stop the next group from using that key.
-        for (degradation, refused_at, expected) in [
-            (false, 0, 1),
-            (true, 0, READER_COUNT),
-            (true, READER_COUNT, READER_COUNT + 2),
-            (true, READER_COUNT + 1, READER_COUNT + 2),
+        for (refused_at, expected) in [
+            (0, READER_COUNT),
+            (READER_COUNT, READER_COUNT + 2),
+            (READER_COUNT + 1, READER_COUNT + 2),
         ] {
             let provider = RecordingProvider {
                 key_refused_at: Some(refused_at),
                 ..Default::default()
             };
             let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-            let result = pass_over_eight_messages(&provider, &instructions, degradation, 3).await;
+            let result = pass_over_eight_messages(&provider, &instructions, true).await;
             assert!(matches!(
                 result,
                 Err(AgentError::ProviderFailed(
@@ -2075,36 +1869,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_summary_is_written_under_the_instruction_selected_as_it_is_asked_for() {
-        for degradation in [false, true] {
-            let provider = RecordingProvider::default();
-            let instructions = ScriptedInstructions::serving("Write the notes this session drew.");
-            let max_messages = if degradation { 100 } else { 3 };
-            let result =
-                pass_over_eight_messages(&provider, &instructions, degradation, max_messages)
-                    .await
-                    .unwrap();
-
-            assert_eq!(instructions.asked(), 1, "one summary, one selection");
-            let requests = provider.requests.lock().unwrap();
-            let summary = requests.last().expect("the summary request");
-            assert_eq!(
-                summary.messages[0].text_content(),
-                "Write the notes this session drew."
-            );
-            assert_eq!(
-                result.report.compaction_applied[0].actual_strategy,
-                THRESHOLD_STRATEGY
-            );
-        }
+    async fn the_diagnosis_notes_use_the_selected_instruction() {
+        let provider = RecordingProvider::default();
+        let instructions = ScriptedInstructions::serving("Write the notes this session drew.");
+        let result = pass_over_eight_messages(&provider, &instructions, true)
+            .await
+            .unwrap();
+        assert_eq!(instructions.asked(), 1);
+        let requests = provider.requests.lock().unwrap();
+        let summary = requests.last().expect("the summary request");
+        assert_eq!(summary.messages[0].text_content(), instructions.text);
+        assert_eq!(
+            result.report.compaction_applied[0].actual_strategy,
+            THRESHOLD_STRATEGY
+        );
     }
 
     #[tokio::test]
     async fn a_turn_that_asks_for_no_summary_selects_no_instruction() {
-        // Within its room and against no wall, nothing is summarised.
+        // Without a wall, assembly leaves the history for the runtime.
         let provider = RecordingProvider::default();
         let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-        pass_over_eight_messages(&provider, &instructions, false, 100)
+        pass_over_eight_messages(&provider, &instructions, false)
             .await
             .unwrap();
         assert_eq!(instructions.asked(), 0);
@@ -2116,7 +1902,7 @@ mod tests {
             failing_reader: Some(1),
             ..Default::default()
         };
-        let result = pass_over_eight_messages(&provider, &instructions, true, 100)
+        let result = pass_over_eight_messages(&provider, &instructions, true)
             .await
             .unwrap();
         assert_eq!(instructions.asked(), 0);
@@ -2131,13 +1917,13 @@ mod tests {
                 refuses: true,
                 ..ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS)
             };
-            let result = pass_over_eight_messages(&provider, &instructions, degradation, 100)
+            let result = pass_over_eight_messages(&provider, &instructions, degradation)
                 .await
                 .unwrap();
 
             let records = &result.report.compaction_applied;
             if !degradation {
-                assert!(records.is_empty(), "within its room, nothing was attempted");
+                assert!(records.is_empty(), "no diagnosis was needed");
                 continue;
             }
             assert_eq!(records.len(), 1);
@@ -2155,23 +1941,6 @@ mod tests {
             );
             assert_eq!(provider.requests.lock().unwrap().len(), READER_COUNT);
         }
-
-        // Over its room, the refused selection is the threshold pass's
-        // recorded failure and the first assembly stands.
-        let provider = RecordingProvider::default();
-        let instructions = ScriptedInstructions {
-            refuses: true,
-            ..ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS)
-        };
-        let result = pass_over_eight_messages(&provider, &instructions, false, 3)
-            .await
-            .unwrap();
-        let records = &result.report.compaction_applied;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].requested_strategy, THRESHOLD_STRATEGY);
-        assert_eq!(records[0].actual_strategy, "none");
-        assert!(provider.requests.lock().unwrap().is_empty());
-        assert_eq!(result.messages.len(), 8, "the unsucceeded context");
     }
 
     #[test]
@@ -2312,13 +2081,10 @@ mod tests {
         let summary_provider = RecordingProvider::default();
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
-        let threshold = CompactionThreshold::MessageCount(100);
-        let site = SuccessionSite {
+        let site = DiagnosisSite {
             provider: &summary_provider,
             diagnosis_providers: DiagnosisProviders::both(&provider),
-            threshold: &threshold,
             model: None,
-            model_key: None,
             focus: Some("Keep the note paths."),
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2328,9 +2094,7 @@ mod tests {
                 synthesis: Some("synthesis-model".to_string()),
                 ..Default::default()
             }),
-            summariser: Summariser::Builtin,
             graph_visit: None,
-            shadows: Vec::new(),
             summary_instructions: &AUTHORED_INSTRUCTIONS,
         };
         // A failed call as the gateway replays it: an assistant message
@@ -2528,21 +2292,16 @@ mod tests {
         let provider = RecordingProvider::default();
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
-        let threshold = CompactionThreshold::MessageCount(100);
-        let site = SuccessionSite {
+        let site = DiagnosisSite {
             provider: &provider,
             diagnosis_providers: DiagnosisProviders::both(&provider),
-            threshold: &threshold,
             model: None,
-            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
             degradation: None,
             diagnosis_models: Ok(DiagnosisModels::default()),
-            summariser: Summariser::Builtin,
             graph_visit: None,
-            shadows: Vec::new(),
             summary_instructions: &AUTHORED_INSTRUCTIONS,
         };
         let degradation = Degradation {
@@ -2605,21 +2364,16 @@ mod tests {
             };
             let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
             let variables = BTreeMap::new();
-            let threshold = CompactionThreshold::MessageCount(100);
-            let site = SuccessionSite {
+            let site = DiagnosisSite {
                 provider: &provider,
                 diagnosis_providers: DiagnosisProviders::both(&provider),
-                threshold: &threshold,
                 model: None,
-                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
                 degradation: None,
                 diagnosis_models: Ok(DiagnosisModels::default()),
-                summariser: Summariser::Builtin,
                 graph_visit: None,
-                shadows: Vec::new(),
                 summary_instructions: &AUTHORED_INSTRUCTIONS,
             };
             let history: Vec<_> = (0..8)
@@ -2662,30 +2416,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn threshold_success_keeps_both_assembly_passes_and_the_failed_diagnosis() {
+    async fn a_failed_diagnosis_leaves_the_first_assembly_and_its_record_intact() {
         let provider = RecordingProvider {
             failing_reader: Some(1),
             ..Default::default()
         };
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
-        let threshold = CompactionThreshold::MessageCount(3);
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
         let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             let mut report = swage_context::report::AssemblyReport::default();
-            let history_len = elements
-                .iter()
-                .find(|element| element.name() == HISTORY_ELEMENT)
-                .expect("history element")
-                .content()
-                .len();
             report.compaction_applied.push(CompactionRecord {
                 element: "history".into(),
                 requested_strategy: "scripted".into(),
                 actual_strategy: "truncation".into(),
-                messages_removed: if history_len > 3 { 1 } else { 2 },
+                messages_removed: 1,
                 tokens_before: 10,
                 tokens_after: 8,
                 source_message_range: None,
@@ -2705,12 +2452,10 @@ mod tests {
             )
         };
         let output = assemble(&[Box::new(HistoryElement::new(history.clone()))]);
-        let site = SuccessionSite {
+        let site = DiagnosisSite {
             provider: &provider,
             diagnosis_providers: DiagnosisProviders::both(&provider),
-            threshold: &threshold,
             model: None,
-            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2723,12 +2468,10 @@ mod tests {
                 previous: None,
             }),
             diagnosis_models: Ok(DiagnosisModels::default()),
-            summariser: Summariser::Builtin,
             graph_visit: None,
-            shadows: Vec::new(),
             summary_instructions: &AUTHORED_INSTRUCTIONS,
         };
-        let result = succeed_over_threshold(
+        let result = apply_diagnosis(
             site,
             vec![Box::new(HistoryElement::new(history))],
             output,
@@ -2737,26 +2480,18 @@ mod tests {
         .await
         .unwrap();
         let records = &result.report.compaction_applied;
-        assert_eq!(
-            records.len(),
-            4,
-            "both assembly passes and both succession decisions are retained"
-        );
+        assert_eq!(records.len(), 2, "the assembly and the attempted diagnosis");
+        assert_eq!(result.messages.len(), 8);
         assert_eq!(records[0].requested_strategy, "scripted");
         assert_eq!(records[0].messages_removed, 1);
         assert_eq!(records[1].requested_strategy, DEGRADATION_STRATEGY);
         assert_eq!(records[1].actual_strategy, "none");
         assert_eq!(records[1].calls.len(), READER_COUNT);
         assert!(records[1].calls[1].failure_reason.is_some());
-        assert_eq!(records[2].requested_strategy, THRESHOLD_STRATEGY);
-        assert_eq!(records[2].actual_strategy, THRESHOLD_STRATEGY);
-        assert_eq!(records[3].requested_strategy, "scripted");
-        assert_eq!(records[3].messages_removed, 2);
     }
 
     #[tokio::test]
-    async fn a_failed_blank_truncated_or_refused_synthesis_records_the_call_and_uses_threshold_succession()
-     {
+    async fn an_unusable_synthesis_records_the_call_and_keeps_the_history() {
         for mode in ["failed", "blank", "truncated", "refused"] {
             let provider = RecordingProvider {
                 failing_synthesis: mode == "failed",
@@ -2765,58 +2500,12 @@ mod tests {
                 refused_synthesis: mode == "refused",
                 ..Default::default()
             };
-            let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
-            let variables = BTreeMap::new();
-            let threshold = CompactionThreshold::MessageCount(3);
-            let history: Vec<_> = (0..8)
-                .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
-                .collect();
-            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-                AssemblyOutput::new_unchecked(
-                    elements
-                        .iter()
-                        .flat_map(|element| element.content())
-                        .collect(),
-                    swage_context::report::AssemblyReport::default(),
-                )
-            };
-            let output = assemble(&[Box::new(HistoryElement::new(history.clone()))]);
-            let result = succeed_over_threshold(
-                SuccessionSite {
-                    provider: &provider,
-                    diagnosis_providers: DiagnosisProviders::both(&provider),
-                    threshold: &threshold,
-                    model: None,
-                    model_key: None,
-                    focus: None,
-                    variables: &variables,
-                    tokeniser: &tokeniser,
-                    degradation: Some(Degradation {
-                        signal: WallSignal::RepeatedFailures {
-                            failed_calls: 5,
-                            failed_turns: 0,
-                        },
-                        walls: vec!["tool_call:a".into()],
-                        previous: None,
-                    }),
-                    diagnosis_models: Ok(DiagnosisModels::default()),
-                    summariser: Summariser::Builtin,
-                    graph_visit: None,
-                    shadows: Vec::new(),
-                    summary_instructions: &AUTHORED_INSTRUCTIONS,
-                },
-                vec![Box::new(HistoryElement::new(history))],
-                output,
-                &mut assemble,
-            )
-            .await
-            .unwrap();
+            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true)
+                .await
+                .unwrap();
             let records = &result.report.compaction_applied;
-            assert_eq!(
-                records.len(),
-                2,
-                "failed diagnosis then threshold succession"
-            );
+            assert_eq!(records.len(), 1);
+            assert_eq!(result.messages.len(), 8);
             assert_eq!(records[0].requested_strategy, DEGRADATION_STRATEGY);
             assert_eq!(records[0].actual_strategy, "none");
             let calls = &records[0].calls;
@@ -2849,66 +2538,19 @@ mod tests {
                         .contains("output limit")
                 );
             }
-            assert_eq!(records[1].actual_strategy, THRESHOLD_STRATEGY);
         }
     }
 
-    async fn assert_summary_calls_are_recorded(degradation: bool) {
+    #[tokio::test]
+    async fn degradation_succession_records_every_summary_completion() {
         for mode in ["complete", "failed", "blank", "truncated"] {
             let provider = RecordingProvider {
                 summary_mode: Some(mode),
                 ..Default::default()
             };
-            let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
-            let variables = BTreeMap::new();
-            // A failed degradation summary must stand alone, without a
-            // threshold fallback adding a second summary completion.
-            let threshold = CompactionThreshold::MessageCount(if degradation { 100 } else { 3 });
-            let history: Vec<_> = (0..8)
-                .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
-                .collect();
-            let elements: Vec<Box<dyn ContextElement>> =
-                vec![Box::new(HistoryElement::new(history))];
-            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-                AssemblyOutput::new_unchecked(
-                    elements
-                        .iter()
-                        .flat_map(|element| element.content())
-                        .collect(),
-                    swage_context::report::AssemblyReport::default(),
-                )
-            };
-            let output = assemble(&elements);
-            let result = succeed_over_threshold(
-                SuccessionSite {
-                    provider: &provider,
-                    diagnosis_providers: DiagnosisProviders::both(&provider),
-                    threshold: &threshold,
-                    model: None,
-                    model_key: None,
-                    focus: None,
-                    variables: &variables,
-                    tokeniser: &tokeniser,
-                    degradation: degradation.then(|| Degradation {
-                        signal: WallSignal::RepeatedFailures {
-                            failed_calls: 5,
-                            failed_turns: 0,
-                        },
-                        walls: vec!["tool_call:a".into()],
-                        previous: None,
-                    }),
-                    diagnosis_models: Ok(DiagnosisModels::default()),
-                    summary_instructions: &AUTHORED_INSTRUCTIONS,
-                    summariser: Summariser::Builtin,
-                    graph_visit: None,
-                    shadows: Vec::new(),
-                },
-                elements,
-                output,
-                &mut assemble,
-            )
-            .await
-            .unwrap();
+            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true)
+                .await
+                .unwrap();
             let records = &result.report.compaction_applied;
             assert_eq!(records.len(), 1, "{mode}");
             let record = &records[0];
@@ -2921,17 +2563,13 @@ mod tests {
                 "{mode}: every call records how long it took: {:?}",
                 record.calls
             );
-            let expected_stages = if degradation {
-                vec![
-                    SuccessionStage::Reader,
-                    SuccessionStage::Reader,
-                    SuccessionStage::Reader,
-                    SuccessionStage::Synthesis,
-                    SuccessionStage::Summary,
-                ]
-            } else {
-                vec![SuccessionStage::Summary]
-            };
+            let expected_stages = vec![
+                SuccessionStage::Reader,
+                SuccessionStage::Reader,
+                SuccessionStage::Reader,
+                SuccessionStage::Synthesis,
+                SuccessionStage::Summary,
+            ];
             assert_eq!(
                 record
                     .calls
@@ -2946,14 +2584,7 @@ mod tests {
                 provider.requests.lock().unwrap().len(),
                 "one record per actual completion"
             );
-            assert_eq!(record.diagnosis.is_some(), degradation);
-            let serialised = serde_json::to_value(record).unwrap();
-            if degradation {
-                assert!(
-                    serialised["diagnosis"].get("calls").is_none(),
-                    "calls have one home"
-                );
-            }
+            assert!(record.diagnosis.is_some());
             let summary = record.calls.last().unwrap();
             assert_eq!(summary.model, "recording");
             assert_eq!(
@@ -2995,16 +2626,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[tokio::test]
-    async fn ordinary_succession_records_every_summary_completion() {
-        assert_summary_calls_are_recorded(false).await;
-    }
-
-    #[tokio::test]
-    async fn degradation_succession_records_every_summary_completion() {
-        assert_summary_calls_are_recorded(true).await;
     }
 
     #[test]
@@ -3074,142 +2695,6 @@ mod tests {
             detect_walls(&[calling_turn, failed_turn]).ids,
             expected,
             "the set, not the order it was read in"
-        );
-    }
-
-    /// A host for a slot under test: no tools, one summary per completion.
-    struct SlotTestHost;
-
-    #[async_trait::async_trait]
-    impl swage_plugin::PluginHost for SlotTestHost {
-        async fn call_tool(
-            &self,
-            name: &str,
-            _: serde_json::Value,
-        ) -> Result<serde_json::Value, swage_plugin::HostCallFailure> {
-            Err(swage_plugin::HostCallFailure {
-                name: "HostCapabilityError".into(),
-                message: format!("no tools: {name}"),
-            })
-        }
-        async fn complete(
-            &self,
-            _: serde_json::Value,
-        ) -> Result<serde_json::Value, swage_plugin::HostCallFailure> {
-            Ok(
-                serde_json::json!({ "content": "the plugin's gist", "input_tokens": 1, "output_tokens": 1 }),
-            )
-        }
-        fn log(&self, _: &str) {}
-    }
-
-    #[tokio::test]
-    async fn a_plugin_filling_the_succession_slot_runs_in_the_step_s_place_and_a_shadow_is_recorded()
-     {
-        let manifest = swage_plugin::PluginManifest::parse(
-            r#"
-            name = "summariser"
-            version = "1"
-            description = "Summarises."
-            script = "plugin.js"
-            grants = ["model"]
-            [[provides.slots]]
-            name = "succession"
-            "#,
-        )
-        .unwrap();
-        let runtime = swage_plugin::PluginRuntime::start(
-            manifest,
-            r#"swage.provide.slot("succession", async (input) => {
-                const reply = await swage.complete({ messages: input.messages });
-                return { summary: "PLUGIN: " + reply.content };
-            });"#
-                .to_owned(),
-        )
-        .await
-        .expect("starts");
-        let slot = crate::plugin::slot::PluginSlot::new(
-            "summariser".into(),
-            runtime,
-            std::sync::Arc::new(SlotTestHost),
-            swage_plugin::InvocationContext {
-                session_id: Uuid::nil().to_string(),
-                agent_id: "agent-a".into(),
-                call_id: None,
-                working_directory: "/work".into(),
-                conversation_position: None,
-                reply_request: None,
-            },
-        );
-        let provider = RecordingProvider::default();
-        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
-        let variables = BTreeMap::new();
-        let threshold = CompactionThreshold::MessageCount(3);
-        let history: Vec<_> = (0..8)
-            .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
-            .collect();
-        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-            AssemblyOutput::new_unchecked(
-                elements
-                    .iter()
-                    .flat_map(|element| element.content())
-                    .collect(),
-                swage_context::report::AssemblyReport::default(),
-            )
-        };
-        let output = assemble(&[Box::new(HistoryElement::new(history.clone()))]);
-        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = std::sync::Arc::clone(&outcomes);
-        let site = SuccessionSite {
-            provider: &provider,
-            diagnosis_providers: DiagnosisProviders::both(&provider),
-            threshold: &threshold,
-            model: None,
-            model_key: None,
-            focus: None,
-            variables: &variables,
-            tokeniser: &tokeniser,
-            degradation: None,
-            diagnosis_models: Ok(DiagnosisModels::default()),
-            summariser: Summariser::Plugin(slot),
-            graph_visit: None,
-            shadows: vec![Shadow {
-                branch: "trial".into(),
-                summariser: Summariser::Builtin,
-                record: std::sync::Arc::new(move |outcome: ShadowOutcome| {
-                    recorded.lock().unwrap().push(outcome);
-                }),
-            }],
-            summary_instructions: &AUTHORED_INSTRUCTIONS,
-        };
-        let result = succeed_over_threshold(
-            site,
-            vec![Box::new(HistoryElement::new(history))],
-            output,
-            &mut assemble,
-        )
-        .await
-        .unwrap();
-        let summary = result
-            .messages
-            .iter()
-            .map(|message| message.text_content())
-            .find(|text| text.contains("PLUGIN: the plugin's gist"))
-            .expect("the plugin's summary stands in for the summarised history");
-        assert!(summary.contains("PLUGIN: the plugin's gist"));
-        let outcomes = outcomes.lock().unwrap();
-        assert_eq!(outcomes.len(), 1, "the shadow ran once");
-        assert_eq!(outcomes[0].branch, "trial");
-        assert!(outcomes[0].live_summary.starts_with("PLUGIN:"));
-        assert!(
-            outcomes[0].shadow_summary.is_ok(),
-            "the builtin shadow answered through the provider: {:?}",
-            outcomes[0].shadow_summary
-        );
-        assert_eq!(
-            provider.requests.lock().unwrap().len(),
-            1,
-            "the provider served the shadow only; the live step was the plugin's"
         );
     }
 }

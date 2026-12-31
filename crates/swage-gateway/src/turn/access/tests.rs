@@ -255,6 +255,10 @@ async fn turn_built(
             Arc::new(crate::tool::workflows::CONTROL),
             Arc::new(crate::tool::workflows::SCRIPTS),
             Arc::new(listed::CallFromProgram),
+            Arc::new(crate::tool::reference_read::ReferenceReadTool {
+                max_output_bytes: 512,
+            }),
+            Arc::new(crate::tool::knowledge::KnowledgeSearchTool),
         ]),
         None,
         data_root,

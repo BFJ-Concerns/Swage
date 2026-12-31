@@ -78,7 +78,7 @@ mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
 mod sandbox_policy;
-mod steering;
+pub(crate) mod steering;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -3055,20 +3055,6 @@ mod turn_end_hook_tests;
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-/// Whether the succession step's summariser served this turn: a compaction
-/// the step requested as its own that built a successor. A degradation
-/// diagnosis answers the same successor shape without the summariser, a
-/// turn under the threshold ran no summariser at all, and a succession that
-/// failed left the agent runtime to compact the turn; none of them is the
-/// summariser serving.
-fn succession_ran(records: &[swage_protocol::client::context::CompactionRecord]) -> bool {
-    use swage_context::succession::THRESHOLD_STRATEGY;
-    records.iter().any(|record| {
-        record.requested_strategy == THRESHOLD_STRATEGY
-            && record.actual_strategy == THRESHOLD_STRATEGY
-    })
-}
 
 /// Whether a summary took the place of the earlier conversation in the
 /// context, whatever the successor was made for.

@@ -13,6 +13,8 @@ use swage_protocol::client::workflow::{
     board::{BoardDirectory, BoardFollowRequest, WorkflowBoard},
 };
 use swage_protocol::hosting::SecretProblem;
+use swage_storage::ConversationStretch;
+use swage_storage::branch_copy::WrittenStretch;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
@@ -717,6 +719,7 @@ pub(crate) struct InMemoryDb {
     /// order the turn lists them; a branch cut reads it.
     pub(crate) step_failure_notice_recorded_at: HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
+    stretches: HashMap<Uuid, Vec<WrittenStretch>>,
     // Carried by branch copies independently of their context snapshots.
     history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
@@ -849,6 +852,7 @@ impl InMemoryDb {
         through: chrono::DateTime<chrono::Utc>,
         is_inclusive_anchor_turn: bool,
         is_unsettled: bool,
+        record_ids: &mut HashMap<Uuid, Uuid>,
     ) -> Option<BranchedTurn> {
         let parent = self.turns.get(&turn_id)?.clone();
         let mut written: Vec<&Message> = self
@@ -866,7 +870,14 @@ impl InMemoryDb {
             .rev()
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.content.clone());
-        if !parent.state.is_terminal() && retained_reply.is_none() {
+        let first_summary = self.stretches.get(&parent.thread_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.stretch.turn_id == turn_id)
+        });
+        let has_activity = retained_reply.is_some()
+            || first_summary.is_some_and(|entry| entry.written_at <= through);
+        if !parent.state.is_terminal() && !has_activity {
             return None;
         }
         let reaches_settlement = is_inclusive_anchor_turn
@@ -929,7 +940,7 @@ impl InMemoryDb {
             && (reaches_settlement || beyond.is_empty())
             && !later_activity
             && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
-        let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
+        let keeps_activity = keeps_turn_outcome || has_activity;
         let cut = (!keeps_turn_outcome).then_some(through);
         let within_cut =
             |recorded: &chrono::DateTime<chrono::Utc>| cut.is_none_or(|cut| *recorded <= cut);
@@ -994,7 +1005,7 @@ impl InMemoryDb {
                 },
             );
         }
-        if self.history_compacted.contains(&turn_id) {
+        if self.history_compacted.contains(&turn_id) && first_summary.is_none() {
             self.history_compacted.insert(child_turn_id);
         }
         self.step_failure_notice_recorded_at.insert(
@@ -1005,7 +1016,7 @@ impl InMemoryDb {
                 .collect(),
         );
         if keeps_activity {
-            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
+            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut, record_ids);
             self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
         }
         if keeps_turn_outcome {
@@ -1027,6 +1038,7 @@ impl InMemoryDb {
         turn_id: Uuid,
         child_turn_id: Uuid,
         cut: Option<chrono::DateTime<chrono::Utc>>,
+        record_ids: &mut HashMap<Uuid, Uuid>,
     ) {
         let calls: Vec<ToolCallRecord> = self
             .tool_calls
@@ -1040,6 +1052,7 @@ impl InMemoryDb {
             let keeps_result =
                 cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
             let id = Uuid::new_v4();
+            record_ids.insert(call.id, id);
             let copy = if keeps_result {
                 ToolCallRecord {
                     id,
@@ -1770,7 +1783,11 @@ impl SessionStore for MockStorage {
     }
 
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
-        Ok(self.db.lock().await.sessions.remove(&id).is_some())
+        let mut db = self.db.lock().await;
+        let db = &mut *db;
+        db.stretches
+            .retain(|thread, _| db.threads.get(thread).is_none_or(|t| t.session_id != id));
+        Ok(db.sessions.remove(&id).is_some())
     }
 
     async fn update_activity(&self, id: Uuid) -> Result<(), StorageError> {
@@ -3220,7 +3237,9 @@ impl ThreadStore for MockStorage {
     }
 
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        Ok(self.db.lock().await.threads.remove(&id).is_some())
+        let mut db = self.db.lock().await;
+        db.stretches.remove(&id);
+        Ok(db.threads.remove(&id).is_some())
     }
 
     async fn create_branch_beside(
@@ -3288,6 +3307,7 @@ impl ThreadStore for MockStorage {
             .collect();
         messages_to_copy.sort_by_key(|message| message.position);
         let mut turn_id_map = HashMap::new();
+        let mut record_ids = HashMap::new();
         let mut ending_turn = None;
         for message in &messages_to_copy {
             let Some(turn_id) = message.turn_id else {
@@ -3303,6 +3323,7 @@ impl ThreadStore for MockStorage {
                 through,
                 !before && anchor_turn == Some(turn_id),
                 unsettled_turn == Some(turn_id),
+                &mut record_ids,
             ) {
                 if child_turn.carries_ending {
                     ending_turn = Some(turn_id);
@@ -3326,6 +3347,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             let id = Uuid::new_v4();
+            record_ids.insert(message.id, id);
             let source = db.branch_input_sources.get(&message.id).copied().or_else(|| {
                 db.turn_input_accounts.iter().find_map(|(_, account)| {
                     (account.message_id == message.id
@@ -3345,6 +3367,23 @@ impl ThreadStore for MockStorage {
                     .and_then(|turn_id| turn_id_map.get(&turn_id).copied()),
                 ..message
             });
+        }
+        if let Some(entries) = db.stretches.get(&parent_thread_id) {
+            let copies = entries
+                .iter()
+                .cloned()
+                .map_while(|entry| {
+                    let mut copy = entry.into_branch(
+                        branch.child_thread_id,
+                        through,
+                        &turn_id_map,
+                        &record_ids,
+                    )?;
+                    copy.stretch.mask(&self.secret_values);
+                    Some(copy)
+                })
+                .collect();
+            db.stretches.insert(branch.child_thread_id, copies);
         }
         db.thread_branches.push(branch.clone());
         Ok(branch)
@@ -4005,6 +4044,100 @@ impl TurnStore for MockStorage {
 
 #[async_trait]
 impl ContextSnapshotStore for MockStorage {
+    async fn conversation_stretches(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .stretches
+            .get(&thread_id)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let mut stretch = entry.stretch.clone();
+                stretch.mask(&self.secret_values);
+                stretch
+            })
+            .collect())
+    }
+
+    async fn save_stretch(&self, mut stretch: ConversationStretch) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if db
+            .turns
+            .get(&stretch.turn_id)
+            .is_none_or(|t| t.thread_id != stretch.thread_id)
+        {
+            return Err(StorageError::NotFound {
+                entity: "Turn".into(),
+                id: stretch.turn_id.to_string(),
+            });
+        }
+        let mut covered = HashSet::new();
+        for &id in &stretch.covered {
+            let message = db
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.thread_id == stretch.thread_id);
+            let call = db.tool_calls.iter().any(|c| {
+                c.id == id
+                    && c.parent_call_id.is_none()
+                    && db
+                        .turns
+                        .get(&c.turn_id)
+                        .is_some_and(|t| t.thread_id == stretch.thread_id)
+            });
+            if !(message || call) || !covered.insert(id) {
+                return Err(StorageError::ConstraintViolation(
+                    "Invalid summary coverage".into(),
+                ));
+            }
+        }
+        let entries = db.stretches.entry(stretch.thread_id).or_default();
+        if stretch.sequence != entries.len() + 1
+            || stretch.covered.is_empty()
+            || stretch.summary.trim().is_empty()
+            || stretch
+                .account
+                .as_ref()
+                .is_some_and(|a| stretch.sequence == 1 || a.trim().is_empty())
+            || entries
+                .iter()
+                .any(|e| e.stretch.covered.iter().any(|id| covered.contains(id)))
+        {
+            return Err(StorageError::ConstraintViolation(
+                "Invalid conversation stretch".into(),
+            ));
+        }
+        stretch.mask(&self.secret_values);
+        entries.push(WrittenStretch::new(stretch));
+        Ok(())
+    }
+
+    async fn save_stretch_account(
+        &self,
+        thread_id: Uuid,
+        sequence: usize,
+        mut account: String,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let entry = db
+            .stretches
+            .get_mut(&thread_id)
+            .and_then(|entries| entries.get_mut(sequence.checked_sub(1)?))
+            .filter(|entry| {
+                sequence > 1 && entry.stretch.account.is_none() && !account.trim().is_empty()
+            })
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation("No summary is awaiting that account".into())
+            })?;
+        self.secret_values.mask(&mut account);
+        entry.stretch.account = Some(account);
+        entry.account_written_at = Some(chrono::Utc::now());
+        Ok(())
+    }
+
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_snapshot_writes.load(Ordering::SeqCst) {
@@ -4163,7 +4296,13 @@ impl MessageStore for MockStorage {
         }
         let prior_compacted_turns = prior_turns
             .iter()
-            .filter(|id| db.turns.contains_key(*id) && db.history_compacted.contains(*id))
+            .filter(|id| {
+                db.turns.contains_key(*id)
+                    && (db.history_compacted.contains(*id)
+                        || db.stretches.get(&thread_id).is_some_and(|entries| {
+                            entries.iter().any(|e| e.stretch.turn_id == **id)
+                        }))
+            })
             .count() as u32;
         Ok(swage_protocol::plugin::ConversationPosition {
             prior_assistant_replies,

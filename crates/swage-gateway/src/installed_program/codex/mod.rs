@@ -868,24 +868,16 @@ impl<'a> Codex<'a> {
         // it started may still be waiting for leave, which nobody then needs
         // to give.
         let mut answers = FuturesUnordered::new();
-        let mut offers = std::pin::pin!(steering::offers(
-            self.turn,
-            task.round,
-            thread.steering.sent.clone()
-        ));
+        let mut offers = std::pin::pin!(task.offers());
         loop {
             let event = tokio::select! {
                 Some(()) = answers.next() => continue,
                 event = thread.events.recv() => event,
-                Some(batch) = offers.next(), if thread.steering.ready && !self.turn.is_closing() => {
-                    for candidate in batch {
-                        if self.turn.is_closing() {
-                            break;
-                        }
-                        if let Some(answer) = thread.steering.send(&thread.client, &thread.id, &turn_id, candidate) {
-                            task.hear(Heard::InputSent);
-                            answers.push(answer);
-                        }
+                Some(candidate) = offers.next(), if thread.steering.ready && !self.turn.is_closing() => {
+                    let id = candidate.offer.origin.message_id();
+                    if !self.turn.is_closing() && let Some(answer) = thread.steering.send(&thread.client, &thread.id, &turn_id, candidate) {
+                        task.hear(Heard::InputSent(id));
+                        answers.push(answer);
                     }
                     continue;
                 }

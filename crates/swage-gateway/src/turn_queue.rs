@@ -1,12 +1,13 @@
 //! Messages that arrive while a session's turn is running.
 //!
 //! A person's message is never refused for arriving mid-turn: it is
-//! accepted, held durably in arrival order, shown as queued to every open
+//! accepted, held durably in delivery order, shown as queued to every open
 //! view, and becomes input when the running turn ends, unless a request in
 //! that turn first takes it as a correction. Consecutive messages
 //! for the same thread and model choice share a turn. Each is recorded as
-//! its own message with the origin it arrived with. Stopping a turn leaves the queue intact:
-//! the person decides what happens next. A gateway restart drains any queue
+//! its own message with the origin it arrived with. Stop alone leaves the
+//! queue standing. Interrupt and send puts its own turn first and resumes
+//! delivery. A gateway restart drains any queue
 //! it finds once the orphaned turns are settled. One queue serves every
 //! entry point; the HTTP and WebSocket person paths enqueue here, and a
 //! channel's or a schedule's brief joins the same queue through the same
@@ -53,6 +54,10 @@ impl SessionEventDelivery {
 /// The wire view of a queued message.
 pub fn queued_message_view(queued: &QueuedTurnInput) -> Result<QueuedMessageView, GatewayError> {
     Ok(QueuedMessageView {
+        interrupt_turn_id: queued
+            .turn_options
+            .as_ref()
+            .and_then(|o| o.interrupt_turn_id),
         steer_turn_id: queued
             .turn_options
             .as_ref()
@@ -172,6 +177,13 @@ pub(crate) async fn queue_input_with_attribution(
     };
     let state = state.clone();
     tokio::spawn(async move {
+        if let Some(target) = input
+            .turn_options
+            .as_ref()
+            .and_then(|o| o.interrupt_turn_id)
+        {
+            return interrupt_and_send(&state, target, input).await;
+        }
         queue_arrival(
             &state,
             session_id,
@@ -184,6 +196,41 @@ pub(crate) async fn queue_input_with_attribution(
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(format!("queueing the message failed: {error}")))?
+}
+
+/// The session slot covers the queue write as well as Stop. As in a drain,
+/// take it before the arrivals lock. Only this turn's release can hand on
+/// the reservation, after its cancellation and final events have settled.
+async fn interrupt_and_send(
+    state: &AppState,
+    target: Uuid,
+    input: NewQueuedTurnInput,
+) -> Result<QueuedMessageView, GatewayError> {
+    let session_id = input.session_id;
+    let reserve = async {
+        let _arrival = state.queue_arrivals.lock().await;
+        if state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(GatewayError::ValidationError(
+                "Swage is shutting down. Your message was not sent.".into(),
+            ));
+        }
+        let queued = state.storage.enqueue_turn_input(input).await?;
+        let view = queued_message_view(&queued)?;
+        announce_queued(state, session_id, &view).await;
+        Ok(view)
+    };
+    let view = state
+        .turn_ownership
+        .session(session_id)
+        .interrupt(target, reserve, async |id| {
+            crate::turn::record_questions_stopped(state, id, crate::turn::STOPPED_BY_PERSON).await;
+        })
+        .await?;
+    crate::resumption::stop_what_follows(state, target, None).await;
+    Ok(view)
 }
 
 /// Commit and announce an arrival before the drain can take it. A
@@ -223,22 +270,26 @@ pub(crate) async fn publish_queued_inputs(
     let mut views = Vec::with_capacity(queued.len());
     for queued in queued {
         let view = queued_message_view(queued)?;
-        state
-            .send_to_session(
-                session_id,
-                &ServerEvent::MessageQueued {
-                    session_id,
-                    queued: view.clone(),
-                },
-            )
-            .await;
+        announce_queued(state, session_id, &view).await;
         views.push(view);
     }
     Ok(views)
 }
 
+async fn announce_queued(state: &AppState, session_id: Uuid, view: &QueuedMessageView) {
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::MessageQueued {
+                session_id,
+                queued: view.clone(),
+            },
+        )
+        .await;
+}
+
 /// Whether messages wait in the session's queue. Queued messages reach the
-/// session's next turn in arrival order, so while any stand — left by a Stop,
+/// session's next turn in delivery order, so while any stand — left by a Stop,
 /// or not yet drained — the store registers no turn of a new input's own
 /// (`create_attributed_turn`): that input queues behind them, and the drain
 /// its queueing starts runs consecutive messages for the same thread as one

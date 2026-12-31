@@ -9,18 +9,23 @@
 //! program is given that much of the file ([`OwnSetup`]). The program signs
 //! in, calls its model and runs its agent as it always does.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{Map, Value, json};
+use swage_agent::request_input::InputOffer;
+use swage_core::ContentPart;
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
-use super::account;
 use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
 use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
+use super::{account, inputs};
 
 /// Where the person has moved the program's own folder to, which holds its
 /// sign-in, its settings and its conversations.
@@ -525,7 +530,16 @@ async fn run(
         // began with.
         arg("--system-prompt-snapshot", "off".into());
     }
-    args.extend(["--include-partial-messages", "--disable-slash-commands"].map(Into::into));
+    args.extend(
+        [
+            "--include-partial-messages",
+            "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
+            "--replay-user-messages",
+        ]
+        .map(Into::into),
+    );
 
     let mut running = start(
         task.launcher,
@@ -536,33 +550,84 @@ async fn run(
             directory: Some(task.directory.to_owned()),
         },
     )?;
-    let done = async {
-        running
-            .write(task.prompt)
-            .await
-            .map_err(|_| Failure::closed(&running))?;
-        running.close_input();
-        listen(task, &mut running, on_plan).await
-    }
-    .await;
-    running.finish().await;
-    done
+    let opening = Uuid::new_v4();
+    running
+        .send(&user_message(opening, &task.opening())?)
+        .await
+        .map_err(|_| Failure::closed(&running))?;
+    listen(task, running, on_plan, opening).await
 }
 
-async fn listen(task: &Task<'_>, running: &mut Running, on_plan: bool) -> Result<(), Failure> {
+fn user_message(id: Uuid, parts: &[ContentPart]) -> Result<Value, Failure> {
+    let content = match parts {
+        [ContentPart::Text { text }] => json!(text),
+        _ => Value::Array(inputs::blocks(parts, |mime, data| {
+            json!({
+                "type":"image", "source":{"type":"base64","media_type":mime,"data":data}
+            })
+        })?),
+    };
+    // Never expand a path or interpret the person's text as a command.
+    Ok(
+        json!({"type":"user","uuid":id,"message":{"role":"user","content":content},
+        "client_composed":true,"parent_tool_use_id":null,"session_id":""}),
+    )
+}
+
+async fn listen(
+    task: &Task<'_>,
+    mut running: Running,
+    on_plan: bool,
+    opening: Uuid,
+) -> Result<(), Failure> {
     let mut said = Said {
         task,
         message: String::new(),
         block: 0,
         usage: Map::new(),
     };
-    while let Some(message) = running
-        .next()
-        .await
-        .map_err(|error| Failure::broken(&error))?
-    {
+    let mut offers = std::pin::pin!(task.offers());
+    let mut waiting = HashMap::<Uuid, InputOffer>::new();
+    let mut responses = HashSet::new();
+    let mut verbatim = false;
+    let mut ready = false;
+    let mut between: Option<tokio::time::Instant> = None;
+    loop {
+        let message = tokio::select! {
+            message = running.next() => message.map_err(|error| Failure::broken(&error))?,
+            // A managed hook can silently drop a queued message. Bound
+            // only the wait for a new turn to start, never a model call.
+            () = tokio::time::sleep_until(between.unwrap_or_else(tokio::time::Instant::now)),
+                if between.is_some() => return Ok(()),
+            // The CLI reports at most 64 ids per request.
+            Some(candidate) = offers.next(), if ready && between.is_none() && waiting.len() < 63 && !task.turn.is_closing() => {
+                if task.turn.is_closing() { continue; }
+                let id = candidate.offer.origin.message_id();
+                running.send(&user_message(id, &candidate.parts)?).await.map_err(|_| Failure::closed(&running))?;
+                task.hear(Heard::InputSent(id));
+                waiting.insert(id, candidate.offer);
+                continue;
+            }
+        };
+        let Some(message) = message else {
+            return if between.is_some() {
+                Ok(())
+            } else {
+                Err(Failure::closed(&running))
+            };
+        };
+        if !message["parent_tool_use_id"].is_null() {
+            continue;
+        }
         match message["type"].as_str().unwrap_or_default() {
             "system" if message["subtype"] == "init" => {
+                // A new CLI turn began. A slow hook or model request
+                // after this point must not time out the hand-off.
+                between = None;
+                verbatim = inputs::supports(
+                    &message["claude_code_version"],
+                    semver::Version::new(2, 1, 248),
+                );
                 let conversation = message["session_id"]
                     .as_str()
                     .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?;
@@ -580,7 +645,37 @@ async fn listen(task: &Task<'_>, running: &mut Running, on_plan: bool) -> Result
                     ));
                 }
             }
-            "stream_event" => said.piece(&message["event"]),
+            "system" if message["subtype"] == "status" && message["status"] == "requesting" => {
+                // A replay can precede a blocked request. Only the ids
+                // in the request followed by its response establish receipt.
+                for id in message["user_message_uuids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str()?.parse::<Uuid>().ok())
+                {
+                    if id == opening && verbatim {
+                        ready = true;
+                    }
+                    if let Some(offer) = waiting.remove(&id) {
+                        between = None;
+                        task.hear(Heard::InputTaken(offer));
+                    }
+                }
+            }
+            "stream_event" => {
+                let event = &message["event"];
+                if event["type"] == "message_start"
+                    && let Some(id) = event["message"]["id"].as_str().filter(|id| !id.is_empty())
+                    && responses.insert(id.to_owned())
+                {
+                    task.hear(Heard::InputsAnswered {
+                        request_id: id.to_owned(),
+                        sequence: responses.len(),
+                    });
+                }
+                said.piece(event);
+            }
             "assistant" if message["error"].is_string() => {
                 // Off the person's plan it is their gateway or key that was
                 // refused, which signing in would not mend: the result that
@@ -589,11 +684,19 @@ async fn listen(task: &Task<'_>, running: &mut Running, on_plan: bool) -> Result
                     return Err(Failure::SignedOut);
                 }
             }
-            "result" => return finished(&message),
+            "result" => {
+                finished(&message)?;
+                if waiting.is_empty() {
+                    running.finish().await;
+                    return Ok(());
+                }
+                // A write crossing the result starts another CLI turn.
+                // Keep its answer here instead of sending the input again.
+                between = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+            }
             _ => {}
         }
     }
-    Err(Failure::closed(running))
 }
 
 /// The message being streamed. Let go of before its end, it tells the turn

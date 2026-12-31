@@ -21,6 +21,32 @@ pub struct SessionVariable {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One compaction of a conversation, in the order it was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationStretch {
+    pub thread_id: Uuid,
+    /// One-based within the thread.
+    pub sequence: usize,
+    /// The turn and request before which the summary was written.
+    pub turn_id: Uuid,
+    pub round: usize,
+    /// Message ids and the first top-level tool call record id of each
+    /// summarised round, in conversation order.
+    pub covered: Vec<Uuid>,
+    pub summary: String,
+    /// The account up to this stretch, once written, from the second on.
+    pub account: Option<String>,
+    pub reason: String,
+}
+
+impl ConversationStretch {
+    pub fn mask(&mut self, secrets: &swage_core::RegisteredSecretValues) {
+        secrets.mask(&mut self.summary);
+        secrets.mask_option(&mut self.account);
+        secrets.mask(&mut self.reason);
+    }
+}
+
 /// Persisted context snapshot metadata for topic-scoped listing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextSnapshotRecord {
@@ -3961,6 +3987,9 @@ pub struct ResumedScheduleRouting {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
+    /// A message that stops this turn goes first, in a turn of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_turn_id: Option<Uuid>,
     /// Only this turn may take the input before an ordinary queue drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
@@ -4052,7 +4081,7 @@ pub struct QueuedTurnInput {
     /// admits it.
     #[serde(default)]
     pub skill_names: Vec<String>,
-    /// Arrival order within the session's queue.
+    /// Delivery order within the session's queue.
     pub seq: i64,
     pub origin: MessageOrigin,
     pub content: String,
@@ -4079,7 +4108,8 @@ impl QueuedTurnInput {
         let batchable = |input: &Self| {
             !input.own_turn
                 && input.turn_options.as_ref().is_none_or(|options| {
-                    options.retry_of.is_none()
+                    options.interrupt_turn_id.is_none()
+                        && options.retry_of.is_none()
                         && options.output_schema.is_none()
                         && options.compaction_focus.is_none()
                         && !options.continues_work()

@@ -14,16 +14,16 @@ use swage_protocol::hosting::SecretProblem;
 use crate::model::{
     ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
-    ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
-    DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
-    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginAnswer,
-    LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
-    NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage,
-    NewOrientationCard, NewPendingChannelLinkCommand, NewPluginRevision, NewSchedule,
+    ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, ConversationStretch,
+    CurationAssertion, DeliveryRecord, DeviceRegistration, DrainedTurnQueue, ExtractionDerivation,
+    GatewayInterruptionCounts, InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit,
+    LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding,
+    LoginAnswer, LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory,
+    ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
+    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
+    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial,
+    NewMessage, NewOrientationCard, NewPendingChannelLinkCommand, NewPluginRevision, NewSchedule,
     NewScheduleDeliveries, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation,
     NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall,
     NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun,
@@ -698,12 +698,21 @@ pub trait TurnQueueStore: Send + Sync {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
     }
 
-    /// Settle an offer when a hosted program confirms its inclusion in a request.
+    /// Record either a confirmed request or a hand-off to a program
+    /// that cannot report what its model read.
     async fn confirm_program_steering(
         &self,
         _receipt: crate::request_input::InputReceipt,
     ) -> Result<(), StorageError> {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
+    }
+
+    /// Corrections taken by the queue, keyed by their recorded message ids.
+    async fn queued_steering_targets(
+        &self,
+        _messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        Ok(Default::default())
     }
 
     /// The first requests that took queued messages, in replay order.
@@ -1785,6 +1794,34 @@ pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str
 /// storage layer to the `AssemblyReport` type.
 #[async_trait]
 pub trait ContextSnapshotStore: Send + Sync {
+    /// All of a thread's summaries and accounts, earliest first.
+    async fn conversation_stretches(
+        &self,
+        _thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Append the next stretch without replacing an earlier summary.
+    async fn save_stretch(&self, _stretch: ConversationStretch) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "This store cannot save conversation summaries".into(),
+        ))
+    }
+
+    /// Complete a stretch whose account was still missing. A recorded
+    /// account stays as it was at that point in the conversation.
+    async fn save_stretch_account(
+        &self,
+        _thread_id: Uuid,
+        _sequence: usize,
+        _account: String,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "This store cannot save conversation accounts".into(),
+        ))
+    }
+
     /// Persist an assembly report for `turn_id`. Replaces any existing entry.
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError>;
     /// Persist a first turn's assembly report and, where its session still

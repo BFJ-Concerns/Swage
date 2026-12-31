@@ -275,8 +275,11 @@ fn read_window(
         .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
     Ok(page(
-        &around,
-        wanted,
+        Window {
+            bytes: &around,
+            goes_on: around.len() == wanted,
+            stdout: false,
+        },
         path,
         offset,
         max_bytes,
@@ -293,11 +296,17 @@ pub(super) fn window_size(limit: usize, before: usize) -> usize {
         .saturating_add(before + AROUND)
 }
 
+pub(super) struct Window<'a> {
+    pub bytes: &'a [u8],
+    /// The window filled or the read ended before reaching EOF.
+    pub goes_on: bool,
+    pub stdout: bool,
+}
+
 /// Decode the same byte window whether a file handle or a confined
 /// command read it. The bytes either side are for masking at both cuts.
 pub(super) fn page(
-    around: &[u8],
-    wanted: usize,
+    window: Window<'_>,
     path: &str,
     mut offset: usize,
     max_bytes: usize,
@@ -305,6 +314,7 @@ pub(super) fn page(
     known_total: Option<u64>,
 ) -> Value {
     let before = offset.min(AROUND);
+    let around = window.bytes;
     let mut begins = before.min(around.len());
     // A place inside a character is read from the start of it: neither half
     // is part of any text, and so of no stored value.
@@ -350,21 +360,23 @@ pub(super) fn page(
         }
     }
     let next = offset + consumed;
-    let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
+    let has_more =
+        remaining_lines != Some(0) && (bytes.len() > consumed || (window.goes_on && consumed > 0));
     let mut result = json!({"output": output});
     let left = &bytes[consumed..];
     let after = whole_characters(&left[..left.len().min(AROUND)]);
-    if !before.is_empty() || !left.is_empty() {
+    if !before.is_empty() || !left.is_empty() || window.goes_on {
         note_cut(
             &mut result,
             TextCut::Page {
+                stdout_bytes: window.stdout.then_some(output.len()),
                 replacement_widths: super::cut_edges::replacement_widths(&[
                     &bytes[..consumed],
                     after,
                 ]),
                 before: String::from_utf8_lossy(before).into_owned(),
                 after: String::from_utf8_lossy(after).into_owned(),
-                goes_on: around.len() == wanted || after.len() < left.len(),
+                goes_on: window.goes_on || after.len() < left.len(),
             },
         );
     }

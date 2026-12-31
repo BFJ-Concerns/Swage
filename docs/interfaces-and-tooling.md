@@ -740,25 +740,42 @@ or a schedule, goes to the main thread as before.
 
 ## Sending while the agent works
 
-**Steer** gives the agent your correction with its next model request.
-A search or other tool already running can finish first. The agent sees
-its result and then your message. If the agent finishes answering without
-another request, the message goes into the next turn instead. The
-conversation tells you which happened.
+Use **Steer** to correct the agent without stopping its work. You can
+send more than one correction. A search or other tool already running can
+finish before the model sees your message. If the turn ends before Swage
+can pass the message on, it stays in the queue for the next turn.
+
+Claude Code normally reads corrections when its running tools finish.
+If a correction reaches Claude Code just as it finishes, Swage waits for
+its follow-up answer too. Antigravity can finish writing its first answer
+after you send a correction. Swage waits for any permission question to
+be answered before passing your message on. Antigravity doesn’t say
+whether its model read the message. The conversation shows that Swage
+sent it, and Swage won’t send it again, even if you press **Stop**.
 
 Choose **Queue** for a separate job. It waits until this turn ends.
 Neither action answers an open question or gives permission. Use the
 question's controls to answer it. **Stop** remains available on its own.
 
-Choose which action **Enter** takes in **Settings → Messages**. Swage
-starts with **Steer**. Click the other button or press **Alt+Enter** to
-switch for one message. **Shift+Enter** starts a new line.
+Choose **Steer** or **Queue** for **Enter** in **Settings → Messages**.
+Swage starts with **Steer**. Press **Alt+Enter** for the other action.
+**Shift+Enter** starts a new line.
 
-The message box shows **Queue** alone when the current turn cannot take
-another message. This includes Claude Code, Antigravity, versions of
-Codex that cannot confirm receipt, and turns where a plugin admits
-messages at the start. Changing models, loading a skill with a slash
-command or sending to another thread also needs a new turn.
+If the agent needs to stop now, choose **Interrupt and send** or press
+**Alt+Shift+Enter**. Swage stops the turn on this thread and sends your
+message first. Earlier queued work waits until the new turn ends. An
+open question on the stopped turn closes without giving permission.
+If that turn has already ended, Swage keeps your message and pictures
+for you to send again and leaves any new turn running.
+
+The message box leaves out **Steer** when the current turn cannot take
+another message. You can still queue your message or interrupt the turn.
+**Steer** needs Antigravity 1.5.0 or later, Claude Code
+2.1.248 or later that identifies the opening message in its request, or
+a version of Codex that echoes the opening message’s identifier. A turn
+where a plugin admits messages at the start cannot be steered.
+Changing models, loading a skill with a slash command or sending to
+another thread also needs a new turn.
 
 ## A message until it is sent
 
@@ -797,15 +814,16 @@ agent has it:
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
-  it. The text and pictures are all there: **Send again** sends them, and
-  **Clear** removes them.
+  it. **Send again** sends the text and pictures. It won’t stop a turn,
+  even if you originally chose **Interrupt and send**. **Clear** removes them.
 - **delivery uncertain** means another tab did not answer. The browser may
   have paused that tab. Check the conversation before sending the message
   again, as it may already have arrived.
 - **held for the next turn** beside a message sent while a reply was running
-  means Swage has it and will hand it over when that turn ends. After
-  **Stop**, or a turn that was interrupted, it stays there until you send
-  another message, which sends it too. A plugin may refuse it at that point.
+  means Swage has it. **Stop** leaves it waiting until you send another
+  message, which sends it too. **Interrupt and send** runs your new message
+  first, then Swage takes the waiting messages in order. A plugin may
+  refuse a message at that point.
   The message then comes back to the message box with its pictures, and the
   conversation says why it was refused. If you missed the refusal while away,
   look for **Send again** when the turn finishes, even if another message in
@@ -844,8 +862,8 @@ from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
-or reload it. If there is too little room to save a message when you
-press **Send**, **Steer** or **Queue**, the message stays in the box. Free some
+or reload it. If there is too little room to save a message when you try
+to send it, the message stays in the box and no turn is stopped. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
@@ -972,7 +990,8 @@ Which protocols' adapters carry images, and which URL forms they accept:
 | OpenAI Responses | Yes | Any `https` or `data:` URL |
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
-| Codex, Antigravity, Claude subscription | No | — |
+| Antigravity, Claude subscription | Yes | Inline base64 image `data:` URLs only. Antigravity must advertise picture support. |
+| Codex | No | — |
 | Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
@@ -1322,7 +1341,8 @@ whether the protocol's adapter can carry an image at all:
 | `anthropic` | Yes | The adapter carries `image` blocks |
 | `google` | Yes | The adapter carries inline data |
 | `openrouter` | Yes | The adapter carries `image_url` parts |
-| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | The adapter carries no images |
+| `antigravity`, `claude-subscription` | Yes | The program takes inline pictures |
+| `codex`, `plugin` | No | The adapter carries no images |
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see [What a model listing
@@ -1336,8 +1356,8 @@ where the listing declares one, **Found by a check** where asking the model
 told, **Not known** where asking it did not (the protocol's default is taken
 meanwhile), else **Protocol default**, with what that rests on. The control
 appears only for a provider whose adapter carries images: the adapter is the
-ceiling, so a model on a `codex`, `antigravity`, `claude-subscription` or
-`plugin` provider reads none whatever its setting says, and configuration
+ceiling, so a model on a `codex` or `plugin` provider reads none whatever
+its setting says, and configuration
 validation refuses `reads_images = true` for one. In `config.toml` the setting
 is `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
@@ -5546,8 +5566,8 @@ ID. A saved workflow receives the same input as a plugin at that position.
 Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
-An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available.
+An invalid or failed transform stops the pass. The same steps apply to
+a summary of one stretch and to the account made from the summaries.
 
 Every other slot but `judge` takes added steps, each a plugin or a saved
 workflow:

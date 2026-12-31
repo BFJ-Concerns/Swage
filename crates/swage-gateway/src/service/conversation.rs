@@ -59,6 +59,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        steer_turn_id: None,
         workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
@@ -69,6 +70,7 @@ fn message_view_of_parts(
         origin: message.origin,
         content: message.content,
         submitted_content: None,
+        steering_sent_to: None,
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
@@ -365,6 +367,7 @@ struct TurnFailure {
 /// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
 struct TurnAccounts {
+    steering_targets: HashMap<Uuid, Uuid>,
     state: HashMap<Uuid, TurnState>,
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
     loaded_skills: HashMap<Uuid, Vec<String>>,
@@ -373,6 +376,7 @@ struct TurnAccounts {
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
+    steering_sent_to: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -394,15 +398,35 @@ impl TurnAccounts {
         }
         let mut boundaries = HashMap::<Uuid, Vec<_>>::new();
         let mut previous_input = HashMap::new();
-        let mut accounts = Self::default();
+        let requests: Vec<_> = messages
+            .iter()
+            .filter(|row| {
+                row.role == Role::User && row.origin == swage_storage::MessageOrigin::User
+            })
+            .map(|row| row.id)
+            .collect();
+        let mut accounts = Self {
+            steering_targets: storage.queued_steering_targets(&requests).await?,
+            ..Self::default()
+        };
         let mut submitted_inputs = HashMap::new();
         let mut replies = HashMap::<Uuid, Vec<_>>::new();
         for message in messages.iter() {
             if let Some(turn_id) = message.turn_id {
                 if message.role == Role::User && !message.delivered {
+                    if places.contains_key(&message.id) {
+                        accounts.steering_targets.insert(message.id, turn_id);
+                    }
                     let previous = previous_input.insert(turn_id, message.id);
-                    if let (Some(&place), Some(owner)) = (places.get(&message.id), previous) {
-                        boundaries.entry(turn_id).or_default().push((place, owner));
+                    if let Some((place, sent_to)) = places.get(&message.id) {
+                        if let Some(owner) = previous {
+                            boundaries.entry(turn_id).or_default().push((*place, owner));
+                        }
+                        if let Some(program) = sent_to {
+                            accounts
+                                .steering_sent_to
+                                .insert(message.id, program.clone());
+                        }
                     }
                 }
                 accounts.last_message.insert(turn_id, message.id);
@@ -551,6 +575,7 @@ impl TurnAccounts {
             );
         }
         let mut view = message_view_of_parts(message, turn_state, parts)?;
+        view.steering_sent_to = self.steering_sent_to.get(&view.id).cloned();
         if let Some(failure) = turn_id
             .filter(|_| is_last)
             .and_then(|id| self.failures.get(&id))
@@ -570,6 +595,7 @@ impl TurnAccounts {
         {
             view.step_failure_notices.clone_from(notices);
         }
+        view.steer_turn_id = self.steering_targets.get(&view.id).copied();
         view.submitted_content = self.submitted_content.get(&view.id).cloned();
         Ok(view)
     }
@@ -1023,6 +1049,7 @@ impl ConversationService {
         let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
         Ok(ConversationDetail {
+            compactions: Vec::new(),
             queued,
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -1436,6 +1463,7 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            compactions: Vec::new(),
             queued: waiting
                 .iter()
                 .map(crate::turn_queue::queued_message_view)

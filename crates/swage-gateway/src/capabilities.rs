@@ -13,6 +13,8 @@ pub enum ImageReferences {
     /// The provider fetches an ordinary web URL itself, so any reference
     /// the client submits reaches the model.
     AnyUrl,
+    /// The program takes image bytes alongside the text.
+    Inline,
     /// The provider fetches nothing: a reference resolves only when the
     /// provider's own file service issued it, under this URL prefix. Any
     /// other reference is a URI the provider cannot resolve, so it is
@@ -56,6 +58,9 @@ impl WorkflowCapabilities {
     /// so a claim here is a promise the adapter's message conversion keeps.
     pub fn for_protocol(protocol: swage_config::Protocol) -> Self {
         let images = protocol.carries_images().then(|| match protocol {
+            swage_config::Protocol::ClaudeSubscription | swage_config::Protocol::Antigravity => {
+                ImageReferences::Inline
+            }
             // Gemini inlines a data URL as `inlineData`, but `fileData.fileUri`
             // addresses a resource already uploaded to the Google File API —
             // it is not a fetch instruction for an arbitrary web image.
@@ -118,23 +123,23 @@ impl WorkflowCapabilities {
         match &self.images {
             None => false,
             Some(ImageReferences::AnyUrl) => true,
+            Some(ImageReferences::Inline) => inline_image(url).is_some(),
             Some(ImageReferences::InlineOrHostedFile {
                 file_service_prefix,
-            }) => is_inline_image_data_url(url) || url.starts_with(file_service_prefix.as_str()),
+            }) => inline_data(url).is_some() || url.starts_with(file_service_prefix.as_str()),
         }
     }
 }
 
-/// A `data:` URL carrying base64 image bytes inline, which every adapter that
-/// maps image parts can embed without the provider fetching anything.
-fn is_inline_image_data_url(url: &str) -> bool {
-    url.strip_prefix("data:")
-        .and_then(|data_url| data_url.split_once(','))
-        .and_then(|(metadata, data)| {
-            let mime_type = metadata.strip_suffix(";base64")?;
-            (!mime_type.is_empty() && !data.is_empty()).then_some(())
-        })
-        .is_some()
+/// Split an inline base64 reference without fetching an external URL.
+fn inline_data(url: &str) -> Option<(&str, &str)> {
+    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let mime = metadata.strip_suffix(";base64")?;
+    (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
+}
+
+pub(crate) fn inline_image(url: &str) -> Option<(&str, &str)> {
+    inline_data(url).filter(|(mime, _)| mime.starts_with("image/"))
 }
 
 pub async fn workflow_capabilities(state: &AppState) -> WorkflowCapabilitiesResponse {

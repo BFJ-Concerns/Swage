@@ -1000,12 +1000,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --model) printf %s "$2" > "run-$run/model"; shift ;;
     --resume) printf %s "$2" > "run-$run/resumed"; conversation=$2; shift ;;
-    --append-system-prompt-file) cat "$2" > "run-$run/handed"; shift ;;
+    --append-system-prompt-file) cat "$2" > "run-$run/instructions"; shift ;;
     esac
     shift
 done
-cat > "run-$run/asked"
-cat "run-$run/asked" >> "run-$run/handed"
+IFS= read -r asked
+printf '%s\n' "$asked" > "run-$run/asked"
 cat <<SAID
 {"type":"system","subtype":"init","session_id":"$conversation","mcp_servers":[{"name":"session","status":"connected"}]}
 {"type":"stream_event","event":{"type":"message_start","message":{"id":"m$run","model":"a-model"}}}
@@ -1063,12 +1063,18 @@ impl Claude {
 
     /// The message alone that it was handed.
     fn asked(&self, run: usize) -> String {
-        self.ran(run, "asked").unwrap()
+        let line = self.ran(run, "asked").unwrap();
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        message["message"]["content"].as_str().unwrap().to_owned()
     }
 
     /// The instructions and the message it was handed.
     fn handed(&self, run: usize) -> String {
-        self.ran(run, "handed").unwrap()
+        format!(
+            "{}{}",
+            self.ran(run, "instructions").unwrap_or_default(),
+            self.asked(run)
+        )
     }
 }
 
@@ -1335,11 +1341,10 @@ async fn a_program_goes_on_through_another_assembly_that_keeps_what_it_was_told_
     }
 }
 
-/// Where a plugin writes the summaries, each turn over the threshold is
-/// summarised again. A program goes on through that while what it was sent
-/// ahead of the conversation stands, an upgrade behind it or not.
+/// A program owns the conversation it resumes. Crossing the native
+/// threshold must not run even a configured summary plugin.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
+async fn a_program_resumes_without_running_the_native_summary_plugin() {
     // The conversation's own store holds no plugins.
     let plugins_root = tempfile::tempdir().unwrap();
     let store = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1412,7 +1417,7 @@ async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
 
         let db = conversation.storage.db.lock().await;
         let report = &db.snapshots[&db.turns_written[3]].0;
-        assert!(report.contains("The gist."), "{report}");
+        assert!(!report.contains("The gist."), "{report}");
         drop(db);
         for run in 2..=5 {
             assert_eq!(

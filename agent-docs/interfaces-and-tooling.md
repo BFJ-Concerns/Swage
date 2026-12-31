@@ -854,7 +854,7 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
-| `Antigravity`, `ClaudeSubscription` | No | — | Turn runs in the installed program; assembled text only |
+| `Antigravity`, `ClaudeSubscription` | Yes | `Inline` — base64 image `data:` URLs | ACP image blocks when advertised, or Claude Code base64 image blocks |
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
@@ -881,7 +881,7 @@ a `ModelAnswer` like the supplied-reasoning answers: the model's own value,
 else its listing's (`listed.reads_images`), else what a
 [check](#checks-of-a-model) found, else `Protocol::reads_images` (true where
 `carries_images`). The protocol is the ceiling: over a protocol that cannot
-carry images (`codex`, `antigravity`, `claude-subscription`, `plugin`) the
+carry images (`codex`, `plugin`) the
 answer is false whatever is set, and `validation.rs` refuses `reads_images =
 true` there. Consumers:
 
@@ -3224,14 +3224,16 @@ A `send_message` with `steer_turn_id` set to that turn can reach its
 next request on the same thread. A message with `queue_only: true`
 waits until the turn ends. Neither can answer a question. Retries,
 changes of model and slash commands require a new turn.
-Clients that omit both fields keep the existing send behaviour.
+Clients that omit both fields keep the existing send behaviour unless
+`interrupt_turn_id` names the turn to stop before sending this message
+first, in which case a missed stop returns `message_refused`.
 
 The browser starts with `busy_send` set to `steer`. The setting also
 accepts `queue`. A message waits durably in either case. The
 `message_queued.queued.id` matches `queued_message_sent.queued_id`.
 If the recorded message's `turn_id` matches the target, the correction
-reached that turn after the preceding tool results. Otherwise it ran
-as queued input. A queued acknowledgement alone confirms no delivery.
+went to that turn. Where `steering_sent_to` names a program, delivery to
+its model is unconfirmed. A different turn ID means it ran as queued input. A queued acknowledgement alone confirms no delivery.
 
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
@@ -3293,9 +3295,10 @@ HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
 a running turn or earlier messages. Requests waiting for a new turn reach
-turns in the order they were accepted. A turn that ends `cancelled` or `interrupted`
-does not start the queue: a request behind it stays `queued` until another
-message is sent to the conversation or the gateway restarts. When the queue
+turns in the order they were accepted, except that an interrupting message
+runs first in a turn of its own. Unless stopped by such a message, a turn
+that ends `cancelled` or `interrupted` leaves requests behind it `queued` until
+another message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and
 the options supplied in the request. The `queue_drained` event names that
 turn, and `queued_message_sent` maps the original queued message ID to the
