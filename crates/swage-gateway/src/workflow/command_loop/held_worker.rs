@@ -250,6 +250,15 @@ pub(super) async fn close(run: &mut Run, worker_id: Uuid) -> Outcome<Result<Valu
     };
     if result.is_ok() {
         run.held_workers.remove(&worker_id);
+        // A wake still owed to this worker would have the script send to it.
+        if let Err(error) = run
+            .state
+            .storage
+            .reconsider_board_wakes(Some(run_id), Some(worker_id))
+            .await
+        {
+            tracing::warn!(%run_id, %worker_id, %error, "failed to withdraw a closed worker's board wake");
+        }
     }
     Outcome::Ordered(current_seq, result)
 }

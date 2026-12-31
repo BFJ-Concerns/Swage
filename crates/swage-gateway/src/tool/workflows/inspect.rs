@@ -13,7 +13,14 @@ fn request(p: &Value) -> Result<WorkflowRunStatusRequest, ToolError> {
     let obj = request
         .as_object_mut()
         .ok_or_else(|| invalid(NAME, "Missing arguments."))?;
-    for key in ["view", "any_topic", "topic_id", "task", "question_id"] {
+    for key in [
+        "view",
+        "any_topic",
+        "topic_id",
+        "task",
+        "question_id",
+        "page",
+    ] {
         obj.remove(key);
     }
     serde_json::from_value(request).map_err(|e| invalid(NAME, e))
@@ -120,11 +127,61 @@ async fn read(
     Ok(value)
 }
 
-pub(super) async fn execute(
+/// All current inspection calls, including board reads, page the answer
+/// left by their own grant. The previous spelling still serves saved
+/// programmes with their original contract.
+pub(super) async fn paged(
     op: &Operation,
-    p: Value,
+    mut p: Value,
     ctx: &dyn ToolContext,
 ) -> Result<Value, ToolError> {
+    let state =
+        super::super::require_gateway_state(ctx, NAME, "This tool needs a gateway session.")?;
+    if p["page"].get("cursor").is_some() && p.get("acknowledge_run_ids").is_some() {
+        return Err(swage_tool::operation::invalid(NAME));
+    }
+    let mut args = p.clone();
+    // A continuation is a read, never another acknowledgement.
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("acknowledge_run_ids");
+    }
+    let read = super::super::record_read::Read::new(NAME, args, "page", ctx).await?;
+    if let Some(fields) = p.as_object_mut() {
+        fields.remove("page");
+    }
+    let mut value = if let Some(usage) = super::board::usage(op.grant.name) {
+        super::board::Call::parse(usage, &p)?
+            .execute(state, ctx)
+            .await?
+    } else {
+        execute(op, p, ctx).await?
+    };
+    let rows = [
+        "posts",
+        "discussions",
+        "journal",
+        "workers",
+        "questions",
+        "runs",
+        "ended_runs",
+    ]
+    .into_iter()
+    .filter(|key| value[*key].is_array())
+    .max_by_key(|key| value[*key].to_string().len());
+    swage_core::secret_masking::mask_json_strings(
+        &mut value,
+        &state.storage.registered_secret_values().current(),
+    );
+    let mut page = read.page(value, rows)?;
+    if page["truncated"] == true {
+        page.as_object_mut()
+            .expect("board page")
+            .remove("next_after_post_seq");
+    }
+    Ok(page)
+}
+
+async fn execute(op: &Operation, p: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
     let state =
         super::super::require_gateway_state(ctx, NAME, "This tool needs a gateway session.")?;
     let own = topic(state, ctx, NAME).await?;

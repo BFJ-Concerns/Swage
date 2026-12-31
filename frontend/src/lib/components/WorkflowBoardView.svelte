@@ -1,14 +1,20 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { ApiError } from "../api/error";
   import { followWorkflowDiscussion, getWorkflowBoard, postWorkflowBoard } from "../protocol/client";
+  import type { BoardMember } from "../protocol/BoardMember";
   import type { BoardPost } from "../protocol/BoardPost";
+  import type { BoardReceipt } from "../protocol/BoardReceipt";
+  import type { BoardTarget } from "../protocol/BoardTarget";
   import type { WorkflowBoard } from "../protocol/WorkflowBoard";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import { randomUuid } from "../random-uuid";
   import { formatRunTime } from "../run-times";
-  import { boardDraft, confirmBoardDraft, writeBoardDraft } from "../stores/board-drafts";
-  import { deliveryStatus, discussionId, readBoard, type Discussion } from "../workflow-board";
+  import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
+  import {
+    deliveryStatus, didNotArrive, discussionId, findMembers, mentionAt, namedMembers, readBoard, reasonLabel,
+    type Discussion,
+  } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
 
   // Keyed by run. AppLayout replaces detail on every run update and reconnect.
@@ -25,31 +31,46 @@
   onDestroy(() => { disposed = true; });
 
   let hash = $state(window.location.hash);
-  const [, page = "", target] = $derived(hash.startsWith("#board/") ? hash.split("/") : []);
+  const [, page = "", target, privatePost] = $derived(hash.startsWith("#board/") ? hash.split("/") : []);
   const discussion = $derived(view?.discussions.get(page));
   const opening = $derived(page === "new");
-  const slot = $derived(opening ? "new" : discussion?.id);
+  // Private messages with one member live at board/private/<member>.
+  const inPrivate = $derived(page === "private");
+  const partner = $derived(inPrivate && target ? view?.workers.find(member => member.id === target) : undefined);
+  const slot = $derived(opening ? "new" : partner ? `private:${partner.id}` : discussion?.id);
   const draft = $derived(slot ? boardDraft(runId, slot) : undefined);
-  const writing = $derived(draft ?? { title: "", body: "" });
+  const writing = $derived<BoardDraft>(draft ?? { title: "", body: "" });
+  const addressed = $derived(writing.addressed ?? []);
+  // Nothing more can be sent from here, though a draft may be left.
+  const closed = $derived(ended || partner?.available === false);
   // Keep browsing the same collection when a link opens beside it.
   // A direct link from elsewhere starts with all discussions.
-  const readingPost = $derived(!!page && page !== "following" && page !== "inbox");
+  const readingPost = $derived(!!page && !["following", "inbox", "asked"].includes(page));
   let collection = $state("");
   $effect(() => {
     if (!readingPost) collection = page;
+    // Private messages are listed nowhere else.
+    else if (inPrivate && untrack(() => collection) !== "asked") collection = "inbox";
   });
   const list = $derived(view?.latest.filter(item => collection !== "following" || item.following) ?? []);
   let replyField = $state<HTMLTextAreaElement>();
   const selected = $derived(discussion && (!target || discussion.posts.some(post => post.id === target)));
+  const linked = $derived(
+    selected && target ? view?.posts.get(target) :
+    partner && privatePost ? view?.messages.get(partner.id)?.find(post => post.id === privatePost) : undefined,
+  );
 
   // Match the fragment so the browser can revisit a post even when the
   // same link is activated twice and there is no second hashchange.
-  const postAnchor = (id: string, post: string) => `board/${id}/${post}`;
+  function postAnchor(post: BoardPost) {
+    const id = discussionId(post);
+    return id ? `board/${id}/${post.id}` : `board/private/${view?.partner(post)}/${post.id}`;
+  }
+  const postLink = (post: BoardPost) => path.replace(/board$/, postAnchor(post));
 
   // The browser may have followed the fragment before the posts arrived.
   // Scroll once per destination, never on a background refresh.
-  const anchor = $derived(!view || !hash.startsWith("#board") ? null :
-    selected && target ? postAnchor(page, target) : "board");
+  const anchor = $derived(!view || !hash.startsWith("#board") ? null : linked ? postAnchor(linked) : "board");
   $effect(() => {
     void hash;
     if (!anchor) return;
@@ -60,6 +81,35 @@
       focus?.focus({ preventScroll: true });
     }
   });
+
+  // Typing @ offers the members to address. Only choosing one addresses
+  // them. Typing on, a new line included, never chooses, since the person
+  // may be writing out what somebody else said.
+  let caret = $state(0);
+  let choosing = $state(false);
+  // Where the @ stands of the name being typed, until its offers are put away.
+  let started = $state(-1);
+  // The member the person has stepped to. The offers change while they are
+  // open, so a place among them could come to mean somebody else.
+  let highlighted = $state<string | null>(null);
+  const typing = $derived(partner ? null : mentionAt(writing.body, caret));
+  const mention = $derived(typing?.start === started ? typing : null);
+  const offered = $derived(findMembers(view?.recipients ?? [], mention?.query ?? ""));
+  const chosen = $derived(mention ? offered.find(member => member.id === highlighted) : undefined);
+  const picking = $derived(!partner && (choosing || (!!mention && offered.length > 0)));
+  $effect(() => {
+    void slot;
+    caret = 0;
+    choosing = false;
+    started = -1;
+  });
+
+  // Named in the text and not addressed. The person may have meant either.
+  const onlyNamed = $derived(partner || picking ? [] : namedMembers(view?.recipients ?? [], writing.body).filter(({ id }) =>
+    !addressed.some(item => item.member_id === id) && view?.posts.get(writing.answers ?? "")?.author_id !== id));
+
+  // A member can finish after a draft has addressed them.
+  const reachable = (id: string) => !!view?.recipients.some(member => member.id === id);
 
   let posting = $state<string | null>(null);
   let changing = $state<string | null>(null);
@@ -75,13 +125,13 @@
   // A receipt or the public record can settle the same attempt. Neither
   // owns anything written since, even if the person typed the same words.
   function confirmPost(post: BoardPost, text = "Posted.") {
+    if (post.run_id !== runId) return;
     const id = discussionId(post);
-    if (post.run_id !== runId || !id) return;
-    const key = post.post.destination.kind === "open" ? "new" : id;
+    const key = post.post.destination.kind === "open" ? "new" : id ?? `private:${view?.partner(post)}`;
     if (!confirmBoardDraft(runId, key, post.post.request_id)) return;
     delete errors[key];
     sent = { post, message: text };
-    if (key === "new" && !disposed && window.location.pathname + window.location.hash === path + "/new") {
+    if (id && key === "new" && !disposed && window.location.pathname + window.location.hash === path + "/new") {
       window.location.hash = "board/" + id;
     }
   }
@@ -153,34 +203,115 @@
     }
   }
 
-  function edit(title: string, body: string) {
+  // An edit is a new attempt, so it leaves the earlier request id behind.
+  function edit(change: Partial<BoardDraft>) {
     if (!slot) return;
     delete errors[slot];
-    writeBoardDraft(runId, slot, { title, body });
+    writeBoardDraft(runId, slot, { ...writing, requestId: undefined, ...change });
+  }
+
+  function address(member: BoardMember, change: Partial<BoardDraft> = {}) {
+    const chosen = addressed.some(item => item.member_id === member.id);
+    edit({ ...change, addressed: chosen ? addressed : [...addressed, { kind: "mention", member_id: member.id }] });
+  }
+
+  function choose(member: BoardMember) {
+    const { body } = writing;
+    const name = `@${member.address} `;
+    const start = mention ? mention.start : body.length;
+    const before = body.slice(0, start) + (!start || /\s$/.test(body.slice(0, start)) ? "" : " ") + name;
+    address(member, { body: before + body.slice(mention ? mention.end : start) });
+    caret = before.length;
+    choosing = false;
+    started = -1;
+    void tick().then(() => {
+      replyField?.focus();
+      replyField?.setSelectionRange(before.length, before.length);
+    });
+  }
+
+  function write(event: Event & { currentTarget: HTMLTextAreaElement }) {
+    edit({ body: event.currentTarget.value });
+    if (event instanceof InputEvent && event.data === "@") started = event.currentTarget.selectionStart - 1;
+    highlighted = null;
+    moved(event);
+  }
+
+  function moved({ currentTarget: field }: { currentTarget: HTMLTextAreaElement }) {
+    caret = field.selectionStart;
+    if (mentionAt(field.value, caret)?.start !== started) started = -1;
+  }
+
+  function stepTo({ id }: BoardMember) {
+    highlighted = id;
+    // A long list scrolls, and Enter must not choose somebody out of sight.
+    document.getElementById(`board-member-${id}`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function pick(event: KeyboardEvent) {
+    if (!mention || !offered.length || event.isComposing) return;
+    const place = chosen ? offered.indexOf(chosen) : -1;
+    if (event.key === "ArrowDown") stepTo(offered[(place + 1) % offered.length]);
+    else if (event.key === "ArrowUp") stepTo(offered[(place > 0 ? place : offered.length) - 1]);
+    else if (chosen && (event.key === "Enter" || event.key === "Tab")) choose(chosen);
+    else if (event.key === "Escape") { started = -1; choosing = false; }
+    else return;
+    event.preventDefault();
+  }
+
+  function setTarget(member: string, kind: "mention" | "question" | null) {
+    edit({
+      addressed: addressed.flatMap((item): BoardTarget[] =>
+        item.member_id !== member ? [item] : kind ? [{ kind, member_id: member }] : []),
+    });
+  }
+
+  function answer(post: BoardPost) {
+    edit({ answers: post.id });
+    replyField?.focus();
+  }
+
+  // Swage gives nobody a turn for a message. Say what it does do.
+  const arrival = $derived(view?.addressedTurns === "when_idle"
+    ? "The workflow is told once they’re free, and decides whether to give them a turn for it."
+    : "They get it when the workflow next gives them a turn.");
+
+  // They can still be asked: the question arrives, and only the answer can't.
+  const unanswerable = $derived(
+    (partner ? (writing.needsAnswer ? [partner.id] : [])
+      : addressed.flatMap(item => item.kind === "question" ? [item.member_id] : []))
+      .filter(id => reachable(id) && view?.cannotPost(id)).map(id => view?.name(id)),
+  );
+
+  function outcome(receipt: BoardReceipt) {
+    const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}.` : "";
+    const waits = receipt.deliveries.some(item => item.reason !== "following" && item.delivery.kind === "waiting");
+    return (receipt.already_sent ? "Already posted." : "Posted.") + recipients + (waits ? ` ${arrival}` : "");
   }
 
   async function send() {
-    if (!slot || !draft || ended || posting || !draft.body.trim() || (opening && !draft.title.trim())) return;
+    if (!slot || !draft || closed || posting || !draft.body.trim() || (opening && !draft.title.trim())) return;
     const key = slot;
     const retry = !!draft.requestId;
     const requestId = draft.requestId ?? randomUuid();
     posting = requestId;
     delete errors[key];
     sent = null;
-    const { title, body } = draft;
-    if (!draft.requestId) writeBoardDraft(runId, key, { title, body, requestId });
+    const to = partner;
+    const { title, body, answers, needsAnswer } = draft;
+    const targets: BoardTarget[] = to ? [{ kind: needsAnswer ? "question" : "mention", member_id: to.id }] : addressed;
+    if (!draft.requestId) writeBoardDraft(runId, key, { ...draft, requestId });
     try {
       const receipt = await postWorkflowBoard(runId, {
-        request_id: requestId, body, addressed: [],
-        destination: key === "new" ? { kind: "open", title } : { kind: "discussion", discussion_id: key },
+        request_id: requestId, body, addressed: targets, reply_to: answers, answers,
+        destination: to ? { kind: "direct" } : key === "new" ? { kind: "open", title } : { kind: "discussion", discussion_id: key },
       });
       const post = receipt.post;
       if (post.run_id !== runId || post.post.request_id !== requestId) {
         throw new Error("The confirmation was for a different post.");
       }
       revision++;
-      const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}` : "";
-      confirmPost(post, (receipt.already_sent ? "Already posted." : "Posted.") + recipients);
+      confirmPost(post, outcome(receipt));
     } catch (error) {
       if (boardDraft(runId, key)?.requestId === requestId) {
         // A refusal on a retry says nothing about the earlier attempt.
@@ -204,7 +335,10 @@
     <div class="row">
       <h3>Team discussions</h3>
       {#if view && !opening && (!ended || boardDraft(runId, "new"))}
-        <a class="btn" href="{path}/new">{boardDraft(runId, "new") ? "Discussion draft" : "New discussion"}</a>
+        <div class="shortcuts">
+          {#if !ended && view.recipients.length}<a class="btn" href="{path}/private">Private message</a>{/if}
+          <a class="btn" href="{path}/new">{boardDraft(runId, "new") ? "Discussion draft" : "New discussion"}</a>
+        </div>
       {/if}
     </div>
     {#if readError}
@@ -218,6 +352,7 @@
         <a href={path} aria-current={!collection ? "location" : undefined}>All</a>
         <a href="{path}/following" aria-current={collection === "following" ? "location" : undefined}>Following</a>
         <a href="{path}/inbox" aria-current={collection === "inbox" ? "location" : undefined}>Inbox ({view.inbox.length})</a>
+        <a href="{path}/asked" aria-current={collection === "asked" ? "location" : undefined}>Asked ({view.asked.length})</a>
       </nav>
       {#if ended}
         <p class="meta">This run has ended. Discussions are read-only.</p>
@@ -225,10 +360,36 @@
       <div class:split={readingPost}>
         <div class="entries">
           {#if collection === "inbox"}
-            {#each view.inbox as item (item.post.id)}
-              {@render entry(item.discussion, item.post, true)}
-            {:else}
+            {#if view.waitingForPerson.length}
+              <h4>Waiting for your answer</h4>
+              {#each view.waitingForPerson as { post, discussion: item } (post.id)}
+                {#if item}{@render entry(item, post, true)}{:else}{@render privateEntry(post, true)}{/if}
+              {/each}
+            {/if}
+            {#if view.messages.size}
+              <h4>Private messages</h4>
+              {#each view.messages as [member, posts] (member)}
+                {@render privateEntry(posts[posts.length - 1], false)}
+              {/each}
+            {/if}
+            {#if view.updates.length}
+              {#if view.waitingForPerson.length || view.messages.size}<h4>From discussions</h4>{/if}
+              {#each view.updates as { post, discussion: item } (post.id)}
+                {@render entry(item, post, true)}
+              {/each}
+            {/if}
+            {#if !view.inbox.length && !view.messages.size}
               <p class="meta">No posts have been sent to your inbox.</p>
+            {/if}
+          {:else if collection === "asked"}
+            {#each view.asked as post (post.id)}
+              {@const item = view.discussions.get(discussionId(post) ?? "")}
+              <div>
+                {#if item}{@render entry(item, post, true)}{:else}{@render privateEntry(post, true)}{/if}
+                {@render outcomes(post, true)}
+              </div>
+            {:else}
+              <p class="meta">You haven’t asked anyone a question.</p>
             {/each}
           {:else}
             {#each list as item (item.id)}
@@ -240,9 +401,9 @@
         </div>
         {#if readingPost}
           <div id="discussion-reader" tabindex="-1">
-            {#if sent && page === discussionId(sent.post)}
+            {#if sent && (partner ? partner.id === view.partner(sent.post) : page === discussionId(sent.post))}
               <p role="status" class="meta">
-                {sent.message} <a href="{path}/{discussionId(sent.post)}/{sent.post.id}">View post #{sent.post.seq}</a>
+                {sent.message} <a href={postLink(sent.post)}>View post #{sent.post.seq}</a>
               </p>
             {/if}
             {#if opening}
@@ -271,35 +432,36 @@
                 {/if}
               </div>
               {#each discussion.posts as post (post.id)}
-                <article tabindex="-1" id={postAnchor(discussion.id, post.id)} class:linked={target === post.id}>
-                  {#if target === post.id}
-                    <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
-                  {/if}
-                  <div class="row">
-                    <strong>
-                      {view.name(post.author_id)}
-                      {#if post.author_id === view.person && post.source.agent_id}
-                        via {describeAnswerer(post.source)}
-                      {/if}
-                    </strong>
-                    <a class="stamp" href="{path}/{discussion.id}/{post.id}">#{post.seq} · {formatRunTime(post.posted_at)}</a>
-                  </div>
-                  {#if post.post.reply_to && discussion.posts.some(other => other.id === post.post.reply_to)}
-                    <a href="{path}/{discussion.id}/{post.post.reply_to}">In reply to an earlier post</a>
-                  {/if}
-                  <p class="body">{post.post.body}</p>
-                  {#each view.deliveries.get(post.id) ?? [] as record (record.member_id)}
-                    <p class="meta" class:missed={record.delivery.kind === "missed"}>
-                      {view.name(record.member_id)} · {deliveryStatus(record)}
-                    </p>
-                  {/each}
-                </article>
+                {@render card(post)}
               {/each}
               {@render composer()}
+            {:else if partner}
+              <h4>Private messages with {partner.address}</h4>
+              <p class="meta">{partner.responsibility}</p>
+              {#each view.messages.get(partner.id) ?? [] as post (post.id)}
+                {@render card(post)}
+              {:else}
+                <p class="meta">No messages yet.</p>
+              {/each}
+              {#if !partner.available && !ended}
+                <p class="meta">{partner.address} has finished and can’t be written to.</p>
+              {/if}
+              {@render composer()}
+            {:else if inPrivate && !target}
+              <h4>Private message</h4>
+              <p class="meta">Only you and the member you choose can read it.</p>
+              {#each view.recipients as member (member.id)}
+                <a class="entry" href="{path}/private/{member.id}">
+                  <strong>{member.address}</strong>
+                  <span class="meta">{member.responsibility}</span>
+                </a>
+              {:else}
+                <p class="meta">Nobody on this board can be written to.</p>
+              {/each}
             {:else if sent && page === sent.post.id && !discussion}
               <p role="status">Opening your discussion…</p>
             {:else}
-              <p role="status">That discussion or post isn’t on this board.</p>
+              <p role="status">{inPrivate ? "That member isn’t on this board." : "That discussion or post isn’t on this board."}</p>
             {/if}
           </div>
         {/if}
@@ -321,18 +483,76 @@
         {#if item.following} · Following{/if}
         {#if boardDraft(runId, item.id)} · Draft{/if}
         {#if item.missed} · <span class="missed">{item.missed} missed {item.missed === 1 ? "delivery" : "deliveries"}</span>{/if}
+      {:else if view?.reasonForPerson(post)}
+        · {view.reasonForPerson(post)}
       {/if}
     </span>
     <span class="preview">{post.post.body}</span>
   </a>
 {/snippet}
 
+{#snippet privateEntry(post: BoardPost, one: boolean)}
+  {@const member = view?.partner(post) ?? ""}
+  <a class="entry" aria-current={member === partner?.id && (!one || post.id === privatePost) ? "page" : undefined}
+    href={one ? postLink(post) : `${path}/private/${member}`}>
+    <strong>Private with {view?.name(member)}</strong>
+    <span class="meta">
+      {view?.name(post.author_id)} · {formatRunTime(post.posted_at)}
+      {#if !one && boardDraft(runId, `private:${member}`)} · Draft{/if}
+    </span>
+    <span class="preview">{post.post.body}</span>
+  </a>
+{/snippet}
+
+{#snippet outcomes(post: BoardPost, asked: boolean)}
+  {#each view?.deliveries.get(post.id) ?? [] as record (record.member_id)}
+    {@const reply = record.answer_post_id ? view?.posts.get(record.answer_post_id) : undefined}
+    {#if !asked || record.reason === "question"}
+      <p class="meta" class:missed={didNotArrive(record)}>
+        {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {deliveryStatus(record, view?.cannotPost(record.member_id))}
+        {#if reply}<a href={postLink(reply)}>Answer #{reply.seq}</a>{/if}
+      </p>
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet card(post: BoardPost)}
+  {@const question = post.post.answers ? view?.posts.get(post.post.answers) : undefined}
+  {@const earlier = post.post.reply_to ? view?.posts.get(post.post.reply_to) : undefined}
+  <article tabindex="-1" id={postAnchor(post)} class:linked={linked?.id === post.id}>
+    {#if discussion && linked?.id === post.id}
+      <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
+    {/if}
+    <div class="row">
+      <strong>
+        {view?.name(post.author_id)}
+        {#if post.author_id === view?.person && post.source.agent_id}
+          via {describeAnswerer(post.source)}
+        {/if}
+      </strong>
+      <a class="stamp" href={postLink(post)}>#{post.seq} · {formatRunTime(post.posted_at)}</a>
+    </div>
+    {#if question}
+      <a href={postLink(question)}>Answers question #{question.seq}</a>
+    {:else if earlier}
+      <a href={postLink(earlier)}>
+        {discussionId(earlier) === discussionId(post) ? "In reply to an earlier post" : `About a post in ${view?.discussions.get(discussionId(earlier) ?? "")?.title}`}
+      </a>
+    {/if}
+    <p class="body">{post.post.body}</p>
+    {@render outcomes(post, false)}
+    {#if !closed && view?.waitingForPerson.some(item => item.post.id === post.id)}
+      <button type="button" class="btn" onclick={() => answer(post)}>Answer</button>
+    {/if}
+  </article>
+{/snippet}
+
 {#snippet composer()}
-  {#if ended}
-    {#if draft}
+  {#if closed}
+    {#if draft?.title || draft?.body}
       <div class="notice warning" role="status">
         <div>
-          {#if draft.requestId && !board?.ended}
+          {#if draft.requestId && !board?.ended && partner?.available !== false}
             Waiting for confirmation…
           {:else}
             Your draft was not posted.
@@ -343,23 +563,87 @@
       </div>
     {/if}
   {:else}
+    {@const question = writing.answers ? view?.posts.get(writing.answers) : undefined}
     <form onsubmit={(event) => { event.preventDefault(); void send(); }}>
+      {#if question}
+        <div class="row">
+          <span>Answering question #{question.seq} from {view?.name(question.author_id)}</span>
+          <button type="button" class="btn" onclick={() => edit({ answers: undefined })}>Don’t answer it</button>
+        </div>
+      {/if}
       {#if opening}
         <label>Title
-          <input class="input" required value={writing.title} oninput={event => edit(event.currentTarget.value, writing.body)} />
+          <input class="input" required value={writing.title} oninput={event => edit({ title: event.currentTarget.value })} />
         </label>
       {/if}
-      <label>{opening ? "Opening post" : "Reply"}
+      <label>{opening ? "Opening post" : partner ? "Message" : "Reply"}
         <textarea bind:this={replyField} class="input" rows="3" required value={writing.body}
-          oninput={event => edit(writing.title, event.currentTarget.value)}></textarea>
+          aria-autocomplete={partner ? undefined : "list"} aria-controls={picking ? "board-members" : undefined}
+          aria-activedescendant={chosen ? `board-member-${chosen.id}` : undefined}
+          oninput={write} onkeydown={pick} onselect={moved} onclick={moved} onkeyup={moved}></textarea>
       </label>
-      {#if !opening}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
+      {#if partner}
+        <label class="choice">
+          <input type="checkbox" checked={!!writing.needsAnswer}
+            onchange={event => edit({ needsAnswer: event.currentTarget.checked })} />
+          I need an answer
+        </label>
+        <p class="meta">Only you and {partner.address} can read this. {arrival}</p>
+      {:else if view && (view.recipients.length || addressed.length)}
+        <div class="shortcuts">
+          {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
+            onclick={() => { choosing = !picking; started = -1; }}>Address someone</button>{/if}
+          {#each addressed as item (item.member_id)}
+            <span class="chosen">
+              <strong>@{view.name(item.member_id)}</strong>
+              {#if reachable(item.member_id)}
+                <label class="choice">
+                  <input type="checkbox" checked={item.kind === "question"}
+                    onchange={event => setTarget(item.member_id, event.currentTarget.checked ? "question" : "mention")} />
+                  Needs an answer
+                </label>
+              {:else}
+                <span class="missed">has finished. Remove them to post this.</span>
+              {/if}
+              <button type="button" class="btn" aria-label="Don’t address {view.name(item.member_id)}"
+                onclick={() => setTarget(item.member_id, null)}>Remove</button>
+            </span>
+          {/each}
+        </div>
+        {#each onlyNamed as member (member.id)}
+          <div class="shortcuts">
+            <span class="meta">The text names @{member.address}, but this isn’t addressed to them.</span>
+            <button type="button" class="btn" onclick={() => address(member)}>Address @{member.address}</button>
+          </div>
+        {/each}
+        {#if picking}
+          {#if mention}<p class="meta">To address someone, press ↓ and then Enter, or click them.</p>{/if}
+          <div id="board-members" class="members" role="listbox" aria-label="Members to address">
+            {#each offered as member (member.id)}
+              <button type="button" role="option" id="board-member-{member.id}" class="entry"
+                aria-selected={member === chosen} onclick={() => choose(member)}>
+                <strong>@{member.address}</strong>
+                <span class="meta">{member.responsibility}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+      {#if !partner && addressed.some(item => reachable(item.member_id))}
+        <p class="meta">{arrival}</p>
+      {/if}
+      {#if unanswerable.length}
+        <p class="meta" role="status">
+          {unanswerable.join(", ")} can read your question but {unanswerable.length > 1 ? "have" : "has"} no way to post an answer.
+        </p>
+      {/if}
+      {#if !opening && !partner}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
       {#if sendError}<p class="missed" role="alert">{sendError}</p>{/if}
       {#if draft?.requestId && posting !== draft.requestId}
         <p class="meta">Retrying won’t post twice. Editing starts a new post.</p>
       {/if}
       <button type="submit" class="btn primary" disabled={!!posting || !writing.body.trim() || (opening && !writing.title.trim())}>
-        {posting && posting === draft?.requestId ? "Posting…" : draft?.requestId ? "Retry post" : opening ? "Open discussion" : "Post reply"}
+        {posting && posting === draft?.requestId ? "Posting…" : draft?.requestId ? "Retry post" : opening ? "Open discussion" : partner ? "Send message" : question ? "Post answer" : "Post reply"}
       </button>
     </form>
   {/if}
@@ -422,8 +706,31 @@
     margin-bottom: var(--space-2);
   }
   .shortcuts:empty { display: none; }
+  .choice, .chosen {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    min-height: 2.75rem;
+  }
+  .members {
+    border: var(--border);
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+  .members .entry {
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+  }
+  .members .entry[aria-selected="true"] { background: var(--surface-3); }
+  .entries h4 {
+    grid-column: 1 / -1;
+    font-size: var(--font-body-lg);
+    padding-top: var(--space-3);
+  }
   .split .entries { display: none; }
-  .entry { padding-inline: var(--space-3); }
+  .entry, .entries > div > .meta { padding-inline: var(--space-3); }
   .entry:hover { background: var(--surface-2); }
   .entry[aria-current] {
     background: var(--surface-3);
@@ -452,7 +759,7 @@
       overflow-y: auto;
       border-right: var(--border);
     }
-    h4 { font-size: var(--font-title-2); }
+    #discussion-reader h4 { font-size: var(--font-title-2); }
   }
 
   .preview {

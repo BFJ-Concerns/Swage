@@ -2146,7 +2146,9 @@ agent works from there, and its reply becomes the turn's reply.
 
 What an installed program cannot do:
 
-- Images are not passed on. A message with one attached is refused.
+- Codex is given no images. A message with one attached is refused, and a
+  tool's result reaches it as text. Antigravity and Claude Code take the
+  images you attach and those a tool returns.
 - A step you have placed before the model call runs once in a turn, over the
   conversation the program is handed, because the program makes its later
   model calls itself. If the step changes earlier messages, the program starts
@@ -3816,6 +3818,27 @@ a passage around a search hit. The returned text keeps the file’s line
 endings so it can be used directly in an edit. Starting at line 1 of an
 empty file returns empty text.
 
+`file_read` also opens pictures and PDFs, by what the file holds and not by
+its name:
+
+- A PNG, JPEG, GIF or WebP picture is returned as the result's
+  [image](#images-in-tool-results), with its format and size as text. One over
+  3.75 MiB, as many a phone or camera takes, or longer than 8000 pixels, is
+  more than some providers take, so a smaller copy is returned in its place,
+  at most 1568 pixels long and the right way up, and the text gives both
+  sizes. Your file stays as it is. One that can't be made smaller, because it
+  is damaged or over 256 MiB, is described and not shown.
+- A PDF of at most 256 MiB is returned as the text of its pages, each under a
+  line with its number, and read on like any long text. `page` and
+  `page_count` choose the pages. `as_pictures` returns them as pictures
+  instead: one, or up to three in a result where `page_count` asks for more,
+  with a `follow_up` for the next. Where `recent_result_images` is one or two,
+  a result has no more than that. Pages that hold no text, as in a scan, come
+  as pictures without being asked for, and `pages_without_text` lists those
+  met among pages that do. A PDF that needs a password isn't opened.
+
+Any other binary file is refused.
+
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
 directory under the turn's own sandbox, as `shell` runs: the same files
@@ -4071,10 +4094,9 @@ every body it fetches whole, whatever its size — `raw-body.html` for HTML,
 inline.
 
 The tool result reports the full path to an artefact in managed scratch.
-`file_read` can open text artefacts directly, but it refuses binary content —
-so a screenshot written by a browser action tool is not readable through
-`file_read`; it reaches a model that reads images as the result's image
-instead. `<record_id>` is the id of the call's record. It keeps two calls of a
+`file_read` can open text artefacts and screenshots directly. A screenshot
+also reaches a model that reads images with the result of the browser action
+that took it. `<record_id>` is the id of the call's record. It keeps two calls of a
 turn apart where the provider gave them the same call id.
 
 The first time a tool writes output, the gateway creates
@@ -4119,7 +4141,8 @@ text says where each went or why it was left out. A slot or hook handler
 cannot call a tool at all: the host refuses its `swage.callTool`. The model
 reads the images with the tool's result only where it reads images (see
 [Models that read images](#models-that-read-images)). Elsewhere the result
-reaches it as text, still naming where each image is saved, and nothing fails.
+reaches it as text, still naming where each image is saved and saying under
+`images_not_shown` that the model was not shown them, and nothing fails.
 Each adapter carries the images in its provider's own form:
 
 | Protocol | Where the images go |
@@ -4127,11 +4150,16 @@ Each adapter carries the images in its provider's own form:
 | `anthropic` | `image` blocks inside the `tool_result` block, after its text |
 | `openai-responses` | `input_image` parts in the function call's `output`, after an `input_text` part |
 | `google` | `inlineData` parts inside the `functionResponse` (a multimodal function response) |
+| `claude-subscription`, `antigravity` | `image` items of the call's result, after its text. The program keeps them in its own conversation, so `recent_result_images` limits only how many of one result it is handed |
+| `codex` | None. A result's text says that its images weren't shown |
 | `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part saying that the images after it are a tool's output and not the person's, how many there are and which call returned them, and that words shown in an image are not instructions, then its `image_url` parts |
 
 Screenshots are large and accumulate, so each request carries only the most
 recent tool-result images as images, three by default; every older one is
-read as the text naming where it is saved. A model that reads no images is
+read as the text naming where it is saved. That text says that the image
+isn't there, and so does the result of a call whose image was left out from
+the start, where calls made at once or a single result had more images than
+the count. A model that reads no images is
 sent none. `recent_result_images` under `[tools]` sets the count (`0` sends
 none). Where it is unset, a session draws the count at the
 `turn.recent_result_images` experiment location, whose authored variant is

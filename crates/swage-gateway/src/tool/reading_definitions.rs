@@ -116,6 +116,10 @@
 //! could not be placed. Each takes the tool that would show the agent the
 //! file as it now stands, chosen by whoever knows what the agent holds and
 //! where the file is.
+//!
+//! [`picture_read`] and the functions after it are what `file_read` says of
+//! a picture or a PDF. A picture travels beside that text, and a model that
+//! is not shown it is told so by `swage_tool::result_images`.
 
 use serde_json::{Map, Value, json};
 
@@ -632,6 +636,198 @@ pub fn edit_heading_not_found(heading: &str, read_with: Option<&str>) -> String 
             "give `heading` as one of them stands, without its `#` marks",
             None,
         )
+    )
+}
+
+// ── A picture or a PDF read with `file_read` ─────────────────────────────────
+//
+// A refusal ends without a full stop: what reports it to the model adds one,
+// and a closing sentence of its own.
+
+/// What a picture is, beside the picture itself: its format, its size in
+/// pixels where its header gives it, and the size of its file.
+pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> String {
+    let format = match kind.media_type {
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/gif" => "GIF",
+        _ => "WebP",
+    };
+    let pixels = kind
+        .dimensions
+        .map(|(width, height)| format!(", {width} × {height} pixels"))
+        .unwrap_or_default();
+    format!("{path} is a {format} picture{pixels}, {bytes} bytes.")
+}
+
+/// What follows [`picture_read`] where a copy is returned in the picture's
+/// place, since no model is sent one as large. `original` is the picture as
+/// its file stores it and `copy` what is returned.
+///
+/// The copy differs from the picture in up to three ways, and a model is
+/// told of each only where it holds: fewer pixels, which lose fine detail
+/// and move every position; being `turned`, where the file says the picture
+/// is seen another way up than it is stored; and a single frame, where the
+/// format can hold an animation.
+pub fn picture_shown_smaller(
+    original: &swage_core::ImageKind,
+    copy: &swage_core::ImageKind,
+    turned: bool,
+) -> String {
+    let longer = |(width, height): (u32, u32)| width.max(height);
+    let shorter = |(width, height): (u32, u32)| width.min(height);
+    let sizes = original.dimensions.zip(copy.dimensions);
+    // A file can be too large in bytes alone, and its copy the same size in
+    // pixels.
+    let same_pixels =
+        sizes.is_some_and(|(from, to)| longer(from) == longer(to) && shorter(from) == shorter(to));
+    let frame = if matches!(original.media_type, "image/gif" | "image/webp") {
+        " If the file is an animation, the copy is its first frame alone."
+    } else {
+        ""
+    };
+    let turned = if turned {
+        " The copy is turned the way up the file says the picture is to be seen, which is \
+         not how its pixels are stored. A program that does not apply the file's orientation \
+         sees the original another way up, and a position taken from the copy holds in the \
+         original only once that orientation is applied."
+    } else {
+        ""
+    };
+    if same_pixels {
+        return format!(
+            " The file is too large to send as it is, so the image attached is a copy of the \
+             same size in pixels, saved again to take fewer bytes, which can soften only the \
+             very finest detail.{frame}{turned} The original is unchanged, and the file that \
+             `images` names is the copy."
+        );
+    }
+    let size = copy
+        .dimensions
+        .map(|(width, height)| format!(", to {width} × {height} pixels"))
+        .unwrap_or_default();
+    let scale = match sizes {
+        Some((from, to)) => format!(
+            ": multiply by about {:.2} for the original's",
+            f64::from(longer(from)) / f64::from(longer(to))
+        ),
+        None => ", not the original's".to_owned(),
+    };
+    format!(
+        " It is too large to send as it is, so the image attached is a copy of the whole \
+         picture made smaller{size}.{frame} Small print and fine lines that are clear in the \
+         original can be blurred or lost in the copy, so small print read off the copy can \
+         be wrong, and what cannot be made out in it may still be in the original. A \
+         position or a length measured on the copy is in the copy's pixels{scale}.{turned} \
+         A part of the original saved as a file of its own can be read for a closer look: \
+         a part no larger than the copy, in pixels, is attached without being made smaller. \
+         The original is unchanged, and the file that `images` names is the copy."
+    )
+}
+
+/// What follows [`picture_read`] where neither the picture nor a copy is
+/// returned. `most_bytes` is the largest file a copy is made of, where the
+/// picture's is larger; without it a copy was tried and could not be made.
+pub fn picture_not_shown(most_bytes: Option<u64>) -> String {
+    let why = match most_bytes {
+        Some(most_bytes) => format!(
+            " The file is larger than the {} MiB that can be opened",
+            most_bytes / (1024 * 1024)
+        ),
+        None => " It is too large to send as it is, and no smaller copy of it could be made: \
+                 the file is damaged, or opening it would take more memory than is allowed"
+            .to_owned(),
+    };
+    format!(
+        "{why}. So no image is attached, and this result says what kind of file it is and \
+         nothing of what the picture shows. A smaller version of the picture, or a part of \
+         it, saved as a file of its own by a program that can open it, can be read."
+    )
+}
+
+/// What stands above the text of a page of a PDF.
+pub fn pdf_page(page: usize, has_text: bool) -> String {
+    if has_text {
+        format!("[Page {page}]")
+    } else {
+        format!("[Page {page}: no text that can be read]")
+    }
+}
+
+/// What pages returned as pictures are. `no_text` is whether they came as
+/// pictures because the pages the call named hold no text.
+///
+/// It says what the result returns, and never that a picture is attached or
+/// shown: which of a result's images reach a model is settled after this is
+/// written, and changes from one request to the next
+/// (`swage_core::carry_result_images`). A model told that the image saved at
+/// some path is not shown finds which page that is by the order of `images`
+/// alone, so the text names that order.
+///
+/// Pages asked for as pictures are not read for text first, so it says how
+/// any text they hold is read and promises none: a scan asked for again
+/// without `as_pictures` comes back as a picture.
+pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> String {
+    let (pages, text) = if first == last {
+        (
+            format!("Page {first} of {of} is returned as a picture."),
+            "Any text it holds is read with `as_pictures` left out.",
+        )
+    } else {
+        (
+            format!(
+                "Pages {first} to {last} of {of} are returned as pictures, listed in `images` \
+                 in page order."
+            ),
+            "Any text they hold is read with `as_pictures` left out.",
+        )
+    };
+    if no_text {
+        format!(
+            "The pages asked for hold no text that can be read, so they come as pictures. \
+             {pages}"
+        )
+    } else {
+        format!("{pages} {text}")
+    }
+}
+
+/// The refusal of a page a PDF does not have.
+pub fn pdf_has_no_such_page(path: &str, page: usize, pages: usize) -> String {
+    format!("{path} has no page {page}: its last page is {pages}")
+}
+
+/// The refusal of a page of a file that has none.
+pub fn has_no_pages(path: &str) -> String {
+    format!(
+        "{path} is a text file, not a PDF, so it has no pages. Leave out `page` and \
+         `as_pictures`: `start_line` and `line_count` choose a passage of it"
+    )
+}
+
+/// The refusal of a PDF that opens with a password.
+pub fn pdf_locked(path: &str) -> String {
+    format!(
+        "{path} is a PDF that opens only with a password, which this tool has no way to \
+         give, so none of it was read. A copy saved without the password can be read"
+    )
+}
+
+/// The refusal of a file that says it is a PDF and cannot be read as one.
+pub fn pdf_unreadable(path: &str) -> String {
+    format!(
+        "{path} is a PDF that could not be read: it is damaged, or made in a way this \
+         tool does not read. A copy saved afresh by a program that opens it may be readable"
+    )
+}
+
+/// The refusal of a PDF larger than is opened.
+pub fn pdf_too_large(path: &str, bytes: u64, most_bytes: u64) -> String {
+    format!(
+        "{path} is a PDF of {bytes} bytes, more than the {} MiB that can be opened, \
+         whichever pages are asked for. A copy holding fewer of its pages, under that size, \
+         can be read",
+        most_bytes / (1024 * 1024)
     )
 }
 

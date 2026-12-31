@@ -891,6 +891,10 @@
               "notice_only": {
                 "type": "boolean"
               },
+              "turn_failed": {
+                "description": "True when the turn that carried this post failed or was interrupted.",
+                "type": "boolean"
+              },
               "turn_id": {
                 "format": "uuid",
                 "type": "string"
@@ -1036,6 +1040,14 @@
           "address": {
             "type": "string"
           },
+          "available": {
+            "description": "False once a worker has been closed; kept so earlier posts still name it.",
+            "type": "boolean"
+          },
+          "cannot_post": {
+            "description": "True where a worker given a turn now could not post here, and so could\nnot answer a question. By the settings in force when this was read.",
+            "type": "boolean"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -1051,7 +1063,8 @@
           "id",
           "address",
           "responsibility",
-          "role"
+          "role",
+          "available"
         ],
         "type": "object"
       },
@@ -1144,8 +1157,17 @@
       },
       "BoardReceipt": {
         "properties": {
+          "addressed_turns": {
+            "$ref": "#/components/schemas/AddressedTurns"
+          },
           "already_sent": {
             "type": "boolean"
+          },
+          "deliveries": {
+            "items": {
+              "$ref": "#/components/schemas/BoardDelivery"
+            },
+            "type": "array"
           },
           "following": {
             "type": "boolean"
@@ -1164,7 +1186,9 @@
           "post",
           "already_sent",
           "goes_to",
-          "following"
+          "following",
+          "addressed_turns",
+          "deliveries"
         ],
         "type": "object"
       },
@@ -3637,7 +3661,7 @@
             "type": "boolean"
           },
           "compactions": {
-            "description": "Summaries written on the main thread, for the person reading it.",
+            "description": "Summaries written on the main thread, in order.",
             "items": {
               "$ref": "#/components/schemas/ConversationCompaction"
             },
@@ -4131,7 +4155,7 @@
             ]
           },
           "compactions": {
-            "description": "Summaries written on this thread, for the person reading it in full.",
+            "description": "Summaries written on this thread, in order. Absent from a part of it.",
             "items": {
               "$ref": "#/components/schemas/ConversationCompaction"
             },

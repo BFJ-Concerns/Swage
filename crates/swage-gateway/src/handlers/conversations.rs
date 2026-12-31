@@ -8,6 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
@@ -25,7 +26,10 @@ use crate::{
     },
     config_change::RouteCaller,
     error::{ApiError, Json, Path},
-    service::{ConversationResponse, ConversationService, CreateConversationBranchRequest},
+    service::{
+        ConversationResponse, ConversationService, CreateConversationBranchRequest,
+        MessageProvenance,
+    },
     state::AppState,
 };
 
@@ -131,39 +135,53 @@ pub async fn get_conversation(
     // begins is met in at least one of the three.
     let view = state.view_holds.view_of(id);
     let arriving = state.arrivals.of(id);
+    let (detail, provenance) = svc.conversation_with_provenance(id).await?;
     let mut detail = ConversationDetail {
         view,
         arriving,
-        ..svc.get_conversation(id).await?
+        ..detail
     };
-    detail.compactions = compactions(&state, detail.root_thread_id, &detail.messages).await?;
-    Ok(typed_response(
-        state.storage.as_ref(),
-        detail,
-        mask_conversation_detail,
-    ))
+    let summarised;
+    (detail.compactions, summarised) =
+        compactions(&state, detail.root_thread_id, &detail.messages, &provenance).await?;
+    let mut response = typed_response(state.storage.as_ref(), detail, mask_conversation_detail);
+    response.extensions_mut().insert(provenance);
+    response.extensions_mut().insert(summarised);
+    Ok(response)
 }
 
-/// The summaries written of `messages`, a full transcript, each beside the
-/// turn it was written in.
+/// Which messages the compactions of an answer summarised.
+#[derive(Clone, Default)]
+pub(crate) struct SummarisedMessages {
+    /// By compaction, in the answer's order. A message is in several where
+    /// its calls were summarised apart.
+    pub each: Vec<HashSet<Uuid>>,
+    /// The messages whose own text was summarised. One that is only among
+    /// `each` for its calls still has a text no summary covers.
+    pub texts: HashSet<Uuid>,
+    /// The messages with calls that were summarised.
+    pub calls: HashSet<Uuid>,
+}
+
+/// The texts written each time the thread was compacted. A later read of
+/// them can also see a turn that hadn't begun when the transcript was read.
 async fn compactions(
     state: &AppState,
     thread_id: Uuid,
     messages: &[MessageView],
-) -> Result<Vec<ConversationCompaction>, ApiError> {
-    if messages.is_empty() {
-        return Ok(Vec::new());
-    }
+    provenance: &MessageProvenance,
+) -> Result<(Vec<ConversationCompaction>, SummarisedMessages), ApiError> {
     let failed = |error| ApiError::from(swage_core::GatewayError::Storage(error));
-    let stretches = state
-        .storage
-        .conversation_stretches(thread_id)
-        .await
-        .map_err(failed)?;
-    if stretches.is_empty() {
-        return Ok(Vec::new());
-    }
-    let last_of: std::collections::HashMap<_, _> = messages
+    let stretches = if messages.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .storage
+            .conversation_stretches(thread_id)
+            .await
+            .map_err(failed)?
+    };
+    let last_of: HashMap<_, _> = messages
         .iter()
         .filter_map(|message| Some((message.turn_id?, message.id)))
         .collect();
@@ -186,25 +204,39 @@ async fn compactions(
             .find_map(|id| last_of.get(id))
             .copied()
     };
-    Ok(stretches
-        .into_iter()
-        .filter_map(|stretch| {
-            let after_message_id = if last_of.contains_key(&stretch.turn_id) {
-                None
+    let mut summarised = SummarisedMessages::default();
+    let mut texts = Vec::new();
+    for stretch in stretches {
+        let after_message_id = if last_of.contains_key(&stretch.turn_id) {
+            None
+        } else if let Some(message) = follows(stretch.turn_id) {
+            Some(message)
+        } else {
+            continue;
+        };
+        let holding = |record: &Uuid| provenance.holding(*record);
+        summarised
+            .each
+            .push(stretch.covered.iter().map(holding).collect());
+        for record in &stretch.covered {
+            let message = holding(record);
+            if message == *record {
+                summarised.texts.insert(message);
             } else {
-                Some(follows(stretch.turn_id)?)
-            };
-            Some(ConversationCompaction {
-                sequence: stretch.sequence,
-                turn_id: stretch.turn_id,
-                after_message_id,
-                round: stretch.round,
-                reason: stretch.reason,
-                summary: stretch.summary,
-                account: stretch.account,
-            })
-        })
-        .collect())
+                summarised.calls.insert(message);
+            }
+        }
+        texts.push(ConversationCompaction {
+            sequence: stretch.sequence,
+            turn_id: stretch.turn_id,
+            after_message_id,
+            round: stretch.round,
+            reason: stretch.reason,
+            summary: stretch.summary,
+            account: stretch.account,
+        });
+    }
+    Ok((texts, summarised))
 }
 
 /// `GET /api/conversations/:id/permission-preset` — the preset the
@@ -390,12 +422,14 @@ pub async fn search_conversations(
     Query(query): Query<ConversationSearchQuery>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
-    let page = svc.search_conversations(query).await?;
-    Ok(typed_response(
+    let (page, hits) = svc.search_conversations(query).await?;
+    let mut response = typed_response(
         state.storage.as_ref(),
         page,
         crate::answer_masking::mask_conversation_search,
-    ))
+    );
+    response.extensions_mut().insert(hits);
+    Ok(response)
 }
 
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
@@ -418,9 +452,10 @@ pub async fn get_thread_detail(
         // A new value may cross either the branch preview or the focused
         // passage. Retry the complete read, including the decision to match.
         let secrets = registry.current();
-        let mut resp = svc.get_thread_detail(thread_id).await?;
+        let (mut resp, provenance) = svc.thread_with_provenance(thread_id).await?;
         #[cfg(test)]
         let _ = REGISTER_DURING_READ.try_with(|value| registry.replace(vec![value.clone()]));
+        let mut summarised = SummarisedMessages::default();
         if let Some(id) = query.around_message_id {
             let index = resp
                 .messages
@@ -443,9 +478,12 @@ pub async fn get_thread_detail(
             resp.messages.truncate(index + NEIGHBOURS + 1);
             resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
         } else {
-            resp.compactions = compactions(&state, thread_id, &resp.messages).await?;
+            (resp.compactions, summarised) =
+                compactions(&state, thread_id, &resp.messages, &provenance).await?;
         }
-        let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        let mut response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        response.extensions_mut().insert(provenance);
+        response.extensions_mut().insert(summarised);
         if registry.current() == secrets {
             return Ok(response);
         }

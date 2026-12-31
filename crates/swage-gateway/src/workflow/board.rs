@@ -25,9 +25,18 @@ use axum::extract::State;
 use swage_core::secret_masking::mask_record_text;
 
 mod delivery;
-pub use delivery::{WorkerAvailability, WorkerDelivery};
+mod posting;
 
-fn member_address(address: &str) -> &str {
+/// The refusal of a second answer from one member to one question.
+pub(crate) const QUESTION_ANSWERED: &str = "Your part of this question has already been answered.";
+
+/// The refusal of a post to a member that can no longer be sent any.
+pub(crate) fn no_longer_available(address: &str) -> String {
+    format!("{address} is no longer available on this board. Nothing was posted.")
+}
+
+/// An address as a person or a model writes it, with or without its `@`.
+pub(crate) fn member_address(address: &str) -> &str {
     address.trim().trim_start_matches('@')
 }
 
@@ -42,12 +51,16 @@ pub(super) fn opening_directory(
             address: "operator".into(),
             responsibility: "Person using Swage".into(),
             role: BoardRole::Operator,
+            available: true,
+            cannot_post: false,
         },
         BoardMember {
             id: Uuid::new_v4(),
             address: "script".into(),
             responsibility: "Workflow script".into(),
             role: BoardRole::Workflow,
+            available: true,
+            cannot_post: false,
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
@@ -72,6 +85,8 @@ pub(super) fn opening_directory(
             address: address.into(),
             responsibility: worker.responsibility,
             role: BoardRole::Worker { worker_id },
+            available: true,
+            cannot_post: false,
         });
     }
     Ok(BoardDirectory {
@@ -191,11 +206,21 @@ impl BoardAccess {
     pub async fn snapshot(&self, state: &AppState) -> Result<WorkflowBoard, ApiError> {
         let mut board = state
             .storage
-            .board_snapshot(self.directory.run_id)
+            .board_snapshot_for(self.directory.run_id, Some(self.member_id))
             .await
             .map_err(internal)?;
-        mask_board(&mut board, state);
+        present(&mut board, state).await;
         Ok(board)
+    }
+
+    /// Set which of these members could not post now, for whoever is about
+    /// to be told what became of a question.
+    pub async fn directory_now(&self, state: &AppState) -> BoardDirectory {
+        let mut directory = self.directory.clone();
+        posting::mark_who_cannot_post(state, &mut directory).await;
+        let secrets = state.storage.registered_secret_values().current();
+        mask_members(&mut directory, &secrets);
+        directory
     }
 
     pub async fn send(
@@ -259,6 +284,9 @@ impl BoardAccess {
                 .broadcast
                 .send(ServerEvent::WorkflowRunUpdated { run_id });
         }
+        if publication.wake_provisioned {
+            super::resumption::resume_owed_workflow_runs(state).await;
+        }
         let secrets = state.storage.registered_secret_values().current();
         mask_post(&mut receipt.post, &secrets);
         for address in &mut receipt.goes_to {
@@ -287,7 +315,7 @@ impl BoardAccess {
         let _ = state
             .broadcast
             .send(ServerEvent::WorkflowRunUpdated { run_id });
-        mask_board(&mut board, state);
+        present(&mut board, state).await;
         Ok(board)
     }
 }
@@ -302,6 +330,11 @@ fn refusal(run_id: Uuid, error: BoardRefusal) -> ApiError {
         BoardRefusal::UnknownFollower(index) => {
             ApiError::validation(format!("Follower {index} is not an available member."))
         }
+        BoardRefusal::UnavailableRecipient(recipient) => {
+            ApiError::validation(no_longer_available(&recipient))
+        }
+        BoardRefusal::InvalidTarget(reason) => ApiError::validation(reason.into()),
+        BoardRefusal::AlreadyAnswered => ApiError::conflict(QUESTION_ANSWERED.into()),
         BoardRefusal::Unsupported(kind) => {
             ApiError::validation(format!("{kind} are unavailable. Nothing was posted."))
         }
@@ -318,15 +351,27 @@ fn mask_post(post: &mut BoardPost, secrets: &[String]) {
     }
 }
 
+/// A board as a member reads it: masked, with who could not post now.
+async fn present(board: &mut WorkflowBoard, state: &AppState) {
+    if !board.ended {
+        posting::mark_who_cannot_post(state, &mut board.directory).await;
+    }
+    mask_board(board, state);
+}
+
+fn mask_members(directory: &mut BoardDirectory, secrets: &[String]) {
+    for member in &mut directory.members {
+        mask_record_text(&mut member.address, secrets);
+        mask_record_text(&mut member.responsibility, secrets);
+    }
+}
+
 pub(super) fn mask_board(board: &mut WorkflowBoard, state: &AppState) {
     let secrets = state.storage.registered_secret_values().current();
     if secrets.is_empty() {
         return;
     }
-    for member in &mut board.directory.members {
-        mask_record_text(&mut member.address, &secrets);
-        mask_record_text(&mut member.responsibility, &secrets);
-    }
+    mask_members(&mut board.directory, &secrets);
     for post in &mut board.posts {
         mask_post(post, &secrets)
     }
@@ -402,14 +447,20 @@ pub(crate) async fn board_posts(
     let Some((run_id, worker_id)) = state.storage.board_worker(session_id).await? else {
         return Ok(delivery::WorkerPosts::default());
     };
-    let mut board = state.storage.board_snapshot(run_id).await?;
+    let Some(directory) = state.storage.workflow_board(run_id).await? else {
+        return Ok(delivery::WorkerPosts::default());
+    };
+    let Some(me_id) = directory.members.iter().find_map(|m| {
+        matches!(m.role, BoardRole::Worker { worker_id: id } if id == worker_id).then_some(m.id)
+    }) else {
+        return Ok(delivery::WorkerPosts::default());
+    };
+    let mut board = state
+        .storage
+        .board_snapshot_for(run_id, Some(me_id))
+        .await?;
     mask_board(&mut board, state);
-    let Some(me) = board
-        .directory
-        .members
-        .iter()
-        .find(|m| matches!(m.role, BoardRole::Worker{worker_id:id} if id==worker_id))
-    else {
+    let Some(me) = board.directory.members.iter().find(|m| m.id == me_id) else {
         return Ok(delivery::WorkerPosts::default());
     };
     let earlier = state.storage.board_prefixes(run_id, me.id).await?;

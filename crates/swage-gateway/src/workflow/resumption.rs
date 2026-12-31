@@ -381,6 +381,9 @@ async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
 /// were relaunched.
 pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
     super::child_run::stop_orphaned_generations(state).await;
+    if let Err(error) = state.storage.reconsider_board_wakes(None, None).await {
+        tracing::warn!(%error, "could not reconsider owed workflow board wakes");
+    }
     let mut resumed = 0;
     let due = resumable_workflow_runs(state).await;
     for run in parked_workflow_runs(state).await {

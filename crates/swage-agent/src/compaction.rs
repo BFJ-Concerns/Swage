@@ -104,6 +104,8 @@ pub(crate) struct Conversation {
     /// then opens this turn alone, and is saved to nothing.
     apart: bool,
     opening: Option<Uuid>,
+    // Set where the agent has the tool that opens this thread again.
+    readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
     tried_account: bool,
@@ -162,6 +164,7 @@ impl Conversation {
                 kept.extend_from_slice(&messages[range]);
             }
         }
+        self.readable_thread = readable(agent, thread_id);
         self.place_opening(&mut kept);
         if let Some(dispatcher) = &agent.tool_dispatcher {
             dispatcher.conversation_compacted(&kept);
@@ -213,7 +216,11 @@ impl Conversation {
         if let Some(id) = self.opening.take() {
             messages.retain(|m| m.id() != id);
         }
-        let frame = SuccessionElement::new(body, 0, messages.len()).render();
+        // Notes on history the thread does not hold can't be looked up.
+        let readable = self.readable_thread.filter(|_| !self.stretches.is_empty());
+        let frame = SuccessionElement::new(body, 0, messages.len())
+            .with_readable_thread(readable)
+            .render();
         let opening = ChatMessage::new(Role::System, frame);
         self.opening = Some(opening.id());
         let at = messages
@@ -269,6 +276,7 @@ impl Conversation {
         if !due && !pending {
             return Ok(());
         }
+        self.readable_thread = readable(agent, execution.thread_id);
         let started = std::time::Instant::now();
         let original = request.messages.clone();
         let estimate = |req: &CompletionRequest| {
@@ -588,6 +596,16 @@ impl Drop for Compaction<'_> {
             record,
         });
     }
+}
+
+/// The thread, where this agent can read it again with the tools it has.
+fn readable(agent: &Agent, thread_id: Uuid) -> Option<Uuid> {
+    let tool = swage_tool::configuration::CONVERSATION.kind();
+    agent
+        .tool_dispatcher
+        .as_ref()
+        .filter(|dispatcher| dispatcher.offered().is_offered(tool))
+        .map(|_| thread_id)
 }
 
 fn restate(agent: &Agent, messages: &mut [ChatMessage], current: Option<Uuid>) {

@@ -116,6 +116,11 @@ pub(crate) async fn post_external_run_event(
     question_seq: Option<u64>,
 ) -> Result<PostWorkflowRunEventResponse, ApiError> {
     let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
+    if kind == "board.worker_due" {
+        return Err(ApiError::validation(
+            "board.worker_due is reserved for the workflow board.".into(),
+        ));
+    }
     let run = state
         .storage
         .get_workflow_run(run_id)

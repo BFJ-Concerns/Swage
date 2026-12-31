@@ -487,6 +487,24 @@ enum WorkerStep {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The tools a call allows its worker: those it asks for, within those its
+/// run was itself allowed. None adds no limit.
+pub(super) fn effective_call_tools(
+    inherited: Option<&Vec<String>>,
+    requested: Option<&Vec<String>>,
+) -> Option<Vec<String>> {
+    match (inherited, requested) {
+        (Some(inherited), Some(requested)) => Some(
+            requested
+                .iter()
+                .filter(|tool| inherited.contains(tool))
+                .cloned()
+                .collect(),
+        ),
+        (only, None) | (None, only) => only.cloned(),
+    }
+}
+
 async fn run_worker_attempt(
     state: &AppState,
     run_id: Uuid,
@@ -556,21 +574,10 @@ async fn run_worker_attempt(
             .map_err(|error| error.to_string())?
         }
     };
-    let effective_call_tools = match (
+    let effective_call_tools = effective_call_tools(
         inherited_workflow_call_tools.as_ref(),
         request.tools.as_ref(),
-    ) {
-        (Some(inherited), Some(requested)) => Some(
-            requested
-                .iter()
-                .filter(|tool| inherited.contains(tool))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
-        (Some(inherited), None) => Some(inherited.clone()),
-        (None, Some(requested)) => Some(requested.clone()),
-        (None, None) => None,
-    };
+    );
     if request.worker.is_some() && (request.model.is_none() || primary_model.is_some()) {
         check_agent_effort_floor(state, &call_config, &request)
             .await

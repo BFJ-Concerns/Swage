@@ -3878,13 +3878,16 @@ mod tests {
                 v
             }),
         ];
-        let sched_tested: BTreeSet<String> = sched_pairs
+        // `page` only sizes and continues what `runs` reads, which asks nobody.
+        let sched_ignored = ["page"];
+        let mut sched_covered: BTreeSet<String> = sched_pairs
             .iter()
             .map(|(k, _, _)| (*k).to_owned())
             .collect();
+        sched_covered.extend(sched_ignored.iter().map(|k| (*k).to_owned()));
         assert_eq!(
-            sched_tested, sched_schema,
-            "every schedule schema parameter must be tested"
+            sched_covered, sched_schema,
+            "every schedule schema parameter must be tested or excluded by name"
         );
         for (arg, a, b) in sched_pairs {
             let text_a = chat_text("schedule", a).await;

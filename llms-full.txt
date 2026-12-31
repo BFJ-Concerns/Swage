@@ -217,7 +217,7 @@ parameters and body schema and runs nothing.
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
-| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
+| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; An agent's `get_thread` and `get_conversation` take a `view` in place of the route's query (`tool/resource/reading/transcript.rs`): the first read is the whole thread where it fits in one answer, and otherwise the last account or summaries and an outline, with a `note` on what is left out and how to search or open it. An agent reading its own thread is spared the texts it still has in view (`history_in_view`), never those a summary replaced or its turn's assembly left out. The browser's reads are unchanged. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
 | `secret` (not in the bundle) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env`, `file` or `command` secret, a login in the person's own password store included, by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
@@ -487,8 +487,8 @@ it runs. The message itself is stored with origin `user`.
   It runs under the
   narrower of the conversation's preset and the caller's.
 - **A turn's request**, for the three below, is every message in
-  `conversation`'s `get_thread` with `origin` `user` and that `turn_id`, in
-  order. Its text is each one's `submitted_content`, or its `content` where
+  `conversation`'s `get_thread`, read with `view.detail` `speech`, with
+  `origin` `user` and that `turn_id`, in order. Its text is each one's `submitted_content`, or its `content` where
   it has none, joined with a blank line (`\n\n`); its attachments are all
   of theirs, in order. Send the attachments each time: a submission without
   them carries none.
@@ -2571,7 +2571,8 @@ request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
 
 Expand a compaction in the conversation to read the summary and any
-account written then. The original messages stay available. A branch
+account written then. The original messages stay available, and an
+agent with the `conversation` tool can search and read them. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
@@ -6799,7 +6800,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -6852,6 +6853,28 @@ Where neither can read it, the field is absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
+`file_read` tells a picture or a PDF by its first kilobyte
+(`read_opened` in `tool/file_read.rs`). A picture some provider would refuse
+(`can_be_sent` in `tool/picture.rs`: > 3.75 MiB, which is 5 MB as base64, or a
+side > 8000 pixels) is returned as a smaller copy (`smaller_copy`: ≤ 1568
+pixels and 1.7 megapixels, turned by its EXIF orientation, JPEG, or PNG where
+it is see-through), or described where none can be made (damaged, > 256 MiB, or
+past the decoder's memory limit). `tool/pdf.rs` reads the PDF
+(≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
+reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
+Text keeps the order it is drawn in, so columns are read one after the other;
+a word or link drawn apart from its line is put back into it
+(`Stretch::take_in`), and a line written from right to left is turned into
+reading order (`as_read`). A page most of whose glyphs name no letter counts
+as one with no text.
+PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from
+the start of the `page` it names, and the result has `total_pages` and
+`pages_without_text` in place of the byte counts. Pages asked for that hold
+no text at all come drawn. A drawn result has one page, or up to three where
+`page_count` asks for more, together ≤ 5 MiB past the first, the `page` of
+each in its `images` entry, and a `follow_up` for the next. It has no more than the turn's model is sent
+(`ToolContext::result_images_carried`, which goes with a call to a paired
+machine). Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
@@ -7223,9 +7246,17 @@ the `images` of a process's `result` value
   `not_attached`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes the
   settled entries with `settled_result_images` (an entry still holding `data`
-  is marked `not saved`). The result is the stored record and the `ToolEnd`
+  is marked `not saved`). Where the turn carries no result images to its model
+  (`result_images_carried`), a result with images gains `images_not_shown`
+  (`note_images_not_shown`). The result is the stored record and the `ToolEnd`
   content; a record that cannot be settled drops the call's images with its
-  result. Each image becomes a `ToolResultImage` on the round's
+  result. An installed program's call is handed its images at once, with their
+  bytes (`HostedToolResult.images`, `load_carried_images`, the last
+  `result_images_carried` of them), which the tool link sends as MCP `image`
+  items (`installed_program/link.rs`); Codex's models read none, so it has
+  text and `images_not_shown`. An image left out is named in the text it is
+  handed (`carry_result_images`, below). Otherwise each image becomes a
+  `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
   result's place in the round (`ChatMessage::with_images_at_result`), since
   calls can share an id.
@@ -7253,7 +7284,12 @@ the `images` of a process's `result` value
   only where the path, links resolved, lies under the turn's
   `<tool_output_directory or working_directory>/.swage/tool-output`, as a
   regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64 `data`
-  and clears `data` on the rest. The count is `turn_recent_result_images`:
+  and clears `data` on the rest. Each result's text gains a line for every
+  image of it that goes without its bytes, taken out again where a later
+  request carries it (`carry_result_images`); a result with
+  `images_not_shown` gains none while none of its images is carried. The
+  stored record has no such line. `ChatMessage::without_images` and
+  `transcript_for_model_context` add them too. The count is `turn_recent_result_images`:
   zero where the session model reads none, else `[tools]
   recent_result_images`, else the session's draw at
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
@@ -7429,9 +7465,8 @@ fetched body whole, whatever its size — `raw-body.html` for HTML,
 fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open
-text artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`; a browser action's screenshot is its result's
-`images` entry instead (see Images in tool results). `<record_id>` is the UUID
+text artefacts and screenshots directly. A browser action's screenshot is
+also its result's `images` entry (see Images in tool results). `<record_id>` is the UUID
 of the call's stored record, since calls of one turn can share a call id; work
 with no such record (a plugin reply action, a schedule's script) has no such
 level.

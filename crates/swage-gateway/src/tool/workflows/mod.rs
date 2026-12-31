@@ -314,8 +314,17 @@ impl Tool for WorkflowTool {
                 Some("answer") => &["question_id", "verdict", "fields", "note"],
                 Some("post_event") => &["kind", "payload"],
                 Some("stop" | "resume") => &[],
-                Some("discussion_open") => &["title", "body", "send_id"],
-                Some("discussion_reply") => &["discussion_id", "body", "send_id", "reply_to"],
+                Some("discussion_open") => &["title", "body", "send_id", "mention", "ask"],
+                Some("discussion_reply") => &[
+                    "discussion_id",
+                    "body",
+                    "send_id",
+                    "reply_to",
+                    "mention",
+                    "ask",
+                ],
+                Some("message_member") => &["to", "body", "send_id", "needs_answer", "reply_to"],
+                Some("answer_member") => &["reply_to", "body", "send_id"],
                 Some("discussion_follow" | "discussion_leave") => &["discussion_id"],
                 _ => return params,
             },
@@ -330,6 +339,7 @@ impl Tool for WorkflowTool {
             WORKFLOW_INSPECT => match params["view"].as_str() {
                 Some("questions" | "ending" | "journal") => &[],
                 Some("discussions") => &["discussion_id", "post_id", "after_post_seq"],
+                Some("messages") => &["post_id", "after_post_seq"],
                 _ => return params,
             },
             _ => return params,
@@ -337,13 +347,14 @@ impl Tool for WorkflowTool {
         // Only a board read can act for the person. Elsewhere a false
         // flag is padding, but a request to act for them must be refused.
         let keep_for_person = self.name != WORKFLOW_INSPECT
-            || params["view"] == "discussions"
+            || matches!(params["view"].as_str(), Some("discussions" | "messages"))
             || params["for_person"] != false;
         retain_action_arguments(&mut params, &full(self.name).1, |key| {
             matches!(
                 key,
                 "action" | "view" | "run_id" | "topic_id" | "any_topic" | "acknowledge_run_ids"
-            ) || (key == "for_person" && keep_for_person)
+            ) || (key == "page" && self.name == WORKFLOW_INSPECT)
+                || (key == "for_person" && keep_for_person)
                 || fields.contains(&key)
         });
         params
@@ -393,6 +404,9 @@ impl Tool for WorkflowTool {
     }
     async fn execute(&self, p: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let op = operation::select(self.name, &p)?.expect("joined workflow tool");
+        if self.name == WORKFLOW_INSPECT && p.get("previous").is_none() {
+            return inspect::paged(op, p, ctx).await;
+        }
         if let Some(usage) = board::usage(op.grant.name) {
             let state =
                 super::require_gateway_state(ctx, self.name, "This tool needs a gateway session.")?;
@@ -405,7 +419,6 @@ impl Tool for WorkflowTool {
         }
         match self.name {
             WORKFLOW_SCRIPTS => scripts(op, p, ctx).await,
-            WORKFLOW_INSPECT => inspect::execute(op, p, ctx).await,
             WORKFLOW_CONTROL => control::execute(op, p, ctx).await,
             _ => unreachable!(),
         }

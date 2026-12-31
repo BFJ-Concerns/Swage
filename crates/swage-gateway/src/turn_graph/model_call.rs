@@ -128,6 +128,7 @@ impl ModelCallSite {
                 call_id: None,
                 tool_call_record_id: None,
                 turn_id: Some(turn.turn_id),
+                result_images_carried: None,
             },
         }))
     }
@@ -355,6 +356,7 @@ mod image_tests {
             call_id: None,
             tool_call_record_id: None,
             turn_id: Some(Uuid::new_v4()),
+            result_images_carried: None,
         };
         let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=";
         let mut value = json!({ "messages": [{ "tool_replay": [{
@@ -387,6 +389,7 @@ mod image_tests {
             call_id: None,
             tool_call_record_id: None,
             turn_id: Some(Uuid::new_v4()),
+            result_images_carried: None,
         };
         let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=";
         let mut value = json!({ "messages": [{ "tool_replay": [{
@@ -426,6 +429,7 @@ mod image_tests {
             call_id: None,
             tool_call_record_id: None,
             turn_id: Some(Uuid::new_v4()),
+            result_images_carried: None,
         };
         let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=";
         let messages = [ChatMessage::with_tool_replay(

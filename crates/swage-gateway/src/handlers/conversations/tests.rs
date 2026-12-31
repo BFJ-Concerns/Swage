@@ -206,7 +206,7 @@ async fn get_conversation_by_id_returns_200_with_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_transcript_carries_its_masked_compactions_for_person_and_agent() {
+async fn a_full_thread_comes_with_its_masked_compactions() {
     use crate::config_change::AgentCaller;
     use swage_core::Role;
     use swage_storage::model::{ConversationStretch, NewMessage, NewThread, NewTurn, TurnState};

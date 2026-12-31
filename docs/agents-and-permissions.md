@@ -302,6 +302,11 @@ cannot stop or delete the conversation it is running in. It can also search
 every conversation, archived ones and branches included, by what was said in
 it or what a tool returned, and open one at the message found.
 
+A short conversation is read whole. A longer one opens with its summary, where
+[compaction](#succession-compaction) has written one, and a list
+of its messages. The agent then searches it, or reads a message or a tool's
+result at a time.
+
 Two tools let an agent act in your place in another conversation or in a
 workflow run, where what it does runs with that conversation's or run's agent
 and tools rather than its own. Each change is asked about first in the
@@ -2378,7 +2383,8 @@ request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
 
 Expand a compaction in the conversation to read the summary and any
-account written then. The original messages stay available. A branch
+account written then. The original messages stay available, and an
+agent with the `conversation` tool can search and read them. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length

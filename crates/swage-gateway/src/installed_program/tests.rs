@@ -256,6 +256,8 @@ struct Session<S = MockStorage> {
     limits: crate::turn::Limits,
     /// Stop the turn once this piece of its reply is shown.
     stops_once_shown: Option<&'static str>,
+    /// Whether the turns' model reads images.
+    reads_images: bool,
 }
 
 struct Ran {
@@ -404,6 +406,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
             stops_once_shown: None,
+            reads_images: true,
         }
     }
 
@@ -503,6 +506,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         let workspace = self.workspace();
         let mut config =
             AgentConfig::new("gateway").with_workspace(&workspace, vec![workspace.clone()]);
+        config.reads_images = self.reads_images;
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
@@ -838,6 +842,120 @@ async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
             AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
                 && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
         )));
+    }
+}
+
+/// The program's model sees what a tool returned to be looked at, the last
+/// of them where there are more than it is sent, and is told which it was not
+/// given. One that reads no images is told that it saw none.
+#[tokio::test]
+async fn an_installed_program_is_handed_the_pictures_of_a_result() {
+    struct Look(Vec<PathBuf>);
+
+    impl Look {
+        /// As the gateway leaves a result's images once it has saved them.
+        fn returns(&self) -> Value {
+            json!({
+                "output": "the page",
+                "images": self.0.iter().map(|path| json!({
+                    "path": path, "media_type": "image/png",
+                })).collect::<Vec<_>>(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Look {
+        fn name(&self) -> &str {
+            "look"
+        }
+        fn description(&self) -> &str {
+            "Look at the page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(
+            &self,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            Ok(self.returns())
+        }
+    }
+
+    // How many pictures one result has, beyond those that are sent.
+    let most = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
+    for (reads_images, beyond) in [(true, 1), (true, 0), (false, 0)] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.reads_images = reads_images;
+        let saved = session
+            .workspace()
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT)
+            .join("call");
+        std::fs::create_dir_all(&saved).unwrap();
+        let saved: Vec<_> = (0..most + beyond)
+            .map(|n| saved.join(format!("image-{n}.png")))
+            .collect();
+        for (width, path) in (1..).zip(&saved) {
+            image::RgbImage::new(width, 2).save(path).unwrap();
+        }
+        let look = Look(saved.clone());
+        let returned = look.returns();
+        let ran = session
+            .run_with_dispatcher(
+                vec![user("Look.")],
+                "Look.",
+                [part(move |mut stage: Stage| async move {
+                    stage.claude_prompt().await;
+                    stage.say(claude_opens("looking")).await;
+                    let config: Value =
+                        serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                    let server = &config["mcpServers"]["session"];
+                    let result = over_the_link(
+                        server["url"].as_str().unwrap(),
+                        server["headers"]["Authorization"].as_str().unwrap(),
+                        "tools/call",
+                        json!({"name": "look", "arguments": {}}),
+                    )
+                    .await;
+                    let content = result["content"].as_array().unwrap();
+                    let told = content[0]["text"].as_str().unwrap();
+                    assert!(told.contains("the page"), "{told}");
+                    assert_eq!(
+                        told.contains(swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD),
+                        !reads_images
+                    );
+                    if reads_images {
+                        use base64::Engine as _;
+                        assert_eq!(content.len(), 1 + most);
+                        for (item, picture) in content[1..].iter().zip(&saved[beyond..]) {
+                            assert_eq!(item["type"], "image");
+                            assert_eq!(item["mimeType"], "image/png");
+                            assert_eq!(
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(item["data"].as_str().unwrap())
+                                    .unwrap(),
+                                std::fs::read(picture).unwrap()
+                            );
+                        }
+                        // The text is what the tool returned, with more
+                        // after it where a picture was left out.
+                        let mut parts =
+                            serde_json::Deserializer::from_str(told).into_iter::<Value>();
+                        assert_eq!(parts.next().unwrap().unwrap(), returned);
+                        let added = told[parts.byte_offset()..].trim();
+                        assert_eq!(added.is_empty(), beyond == 0, "{told}");
+                    } else {
+                        assert_eq!(content.len(), 1);
+                    }
+                    claude_says(&mut stage, "m1", "Seen.").await;
+                    stage.say(claude_done()).await;
+                })],
+                ToolDispatcher::allow_all([Arc::new(look) as Arc<dyn Tool>]),
+            )
+            .await;
+        assert_eq!(ran.reply(), "Seen.");
     }
 }
 
@@ -3023,6 +3141,216 @@ async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_de
             .map(|call| call.tool.as_str())
             .collect::<Vec<_>>(),
         ["tool_call", "file_read", "file_write", "file_write"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_program_board_read_counts_as_delivered() {
+    use swage_protocol::client::workflow::board::{
+        AddressedTurns, BoardDeliveryState, BoardDestination, BoardDirectory, BoardMember,
+        BoardPostRequest, BoardRole,
+    };
+    use swage_storage::{
+        ContextSnapshotStore, NewBoardPost, NewSession, NewThread, NewTurn,
+        NewWorkflowJournalIntent, SessionOrigin, SessionStore, SqliteStorage, ThreadStore,
+        TopicStore, TurnState, TurnStore, WorkflowStore,
+    };
+
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let topic = sqlite.general_scope().await.unwrap();
+    let run = sqlite
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let worker_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 1,
+            kind: "worker".into(),
+            args_hash: "open".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let call_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 2,
+            kind: "agent_call".into(),
+            args_hash: "call".into(),
+            request: json!({"worker": worker_entry.id}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let board_entry = sqlite
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 3,
+            kind: "board".into(),
+            args_hash: "board".into(),
+            request: json!({"action": "open"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let operator_id = Uuid::new_v4();
+    let writer_member_id = Uuid::new_v4();
+    sqlite
+        .open_workflow_board(
+            board_entry.id,
+            BoardDirectory {
+                run_id: run.id,
+                addressed_turns: AddressedTurns::NextTurn,
+                members: vec![
+                    BoardMember {
+                        id: operator_id,
+                        address: "operator".into(),
+                        responsibility: "Person".into(),
+                        role: BoardRole::Operator,
+                        available: true,
+                        cannot_post: false,
+                    },
+                    BoardMember {
+                        id: writer_member_id,
+                        address: "writer".into(),
+                        responsibility: "Draft".into(),
+                        role: BoardRole::Worker {
+                            worker_id: worker_entry.id,
+                        },
+                        available: true,
+                        cannot_post: false,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let receipt = sqlite
+        .send_board_post(
+            NewBoardPost {
+                run_id: run.id,
+                journal_entry_id: None,
+                author_id: operator_id,
+                source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                    surface: "operator".into(),
+                    session_id: None,
+                    turn_id: None,
+                    agent_id: None,
+                    agent_display_name: None,
+                },
+                request: BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination: BoardDestination::Open {
+                        title: "Margins".into(),
+                    },
+                    body: "Use wide gutters.".into(),
+                    addressed: vec![],
+                    reply_to: None,
+                    answers: None,
+                },
+            },
+            vec!["writer".into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt;
+    let worker_session = sqlite
+        .create_session(NewSession {
+            topic_id: topic.id,
+            agent_id: "gateway".into(),
+            origin: SessionOrigin::WorkflowWorker { run_id: run.id },
+            metadata: Some(json!({"agent_call_scope": call_entry.id})),
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &sqlite,
+        NewThread {
+            session_id: worker_session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = sqlite
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Continue".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    let inspect_payload = json!({
+        "run_id": run.id,
+        "discussion_id": receipt.post.id,
+        "title": "Margins",
+        "post": {
+            "post_id": receipt.post.id,
+            "seq": receipt.post.seq,
+            "author": "operator",
+            "body": "Use wide gutters.",
+        }
+    });
+    let session = Session::new(Program::ClaudeCode).await;
+    let payload_for_stage = inspect_payload.clone();
+    let ran = session
+        .run(
+            vec![system("Be brief."), user("Continue.")],
+            "Continue.",
+            [part(move |mut stage: Stage| async move {
+                stage.say(claude_opens("conv-board")).await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                let called = over_the_link(
+                    url,
+                    key,
+                    "tools/call",
+                    json!({
+                        "name": "note",
+                        "arguments": payload_for_stage,
+                        "_meta": { "claudecode/toolUseId": "toolu_board" },
+                    }),
+                )
+                .await;
+                assert_eq!(called["isError"], false);
+                claude_says(&mut stage, "m1", "Read the board post.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+
+    let report = json!({ "provider_attempts": [ran.attempt()] });
+    sqlite
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let board = sqlite.board_snapshot(run.id).await.unwrap();
+    assert!(
+        matches!(
+            board.deliveries[0].delivery,
+            BoardDeliveryState::Sent {
+                notice_only: false,
+                ..
+            }
+        ),
+        "a board read served to an installed program must mark the post delivered in full, got {:?}",
+        board.deliveries[0].delivery
     );
 }
 

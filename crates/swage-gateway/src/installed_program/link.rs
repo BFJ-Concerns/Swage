@@ -227,10 +227,13 @@ async fn serve(State(served): State<Served>, headers: HeaderMap, body: Bytes) ->
             let Some(result) = result else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
-            json!({
-                "content": [{ "type": "text", "text": result.content }],
-                "isError": result.is_error,
-            })
+            let mut content = vec![json!({ "type": "text", "text": result.content })];
+            content.extend(result.images.into_iter().filter_map(|image| {
+                Some(json!({
+                    "type": "image", "data": image.data?, "mimeType": image.media_type,
+                }))
+            }));
+            json!({ "content": content, "isError": result.is_error })
         }
         _ => return failure(id, -32601, "the server has no such method"),
     };

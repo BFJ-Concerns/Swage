@@ -70,8 +70,8 @@ pub use message_rendering::{
 };
 pub use messaging::{ContextTransferMode, MessageKind, MessageStatus};
 pub use model_images::{
-    AUTHORED_RECENT_RESULT_IMAGES, ImageKind, carry_recent_result_images, image_token_estimate,
-    sniff_image,
+    AUTHORED_RECENT_RESULT_IMAGES, ImageKind, carry_recent_result_images, carry_result_images,
+    image_token_estimate, sniff_image,
 };
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{
