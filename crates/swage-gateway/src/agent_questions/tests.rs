@@ -606,7 +606,11 @@ async fn scheduled_question(fresh: bool) {
             DevDmInboundRequest {
                 account: "local".into(),
                 user_id: name.into(),
-                text: format!("{code} Bristol"),
+                text: if fresh {
+                    format!("[{code}]: Bristol")
+                } else {
+                    format!("{code} Bristol")
+                },
                 routing: Default::default(),
             },
         )

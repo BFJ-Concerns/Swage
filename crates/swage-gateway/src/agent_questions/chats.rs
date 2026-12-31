@@ -332,17 +332,28 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
     Some(PersonAnswer::Text { text: text.into() })
 }
 
-fn is_code(first: &str) -> bool {
-    first
-        .to_ascii_lowercase()
-        .strip_prefix("#q")
-        .and_then(|code| code.split_once('-'))
-        .is_some_and(|(id, revision)| {
-            id.len() == 8
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && revision.bytes().all(|b| b.is_ascii_digit())
-                && revision.parse::<u32>().is_ok_and(|v| v > 0)
-        })
+/// Match a complete code at the start, including one in brackets or
+/// quotes. A longer word or an ordinary hashtag is still a message.
+fn code_and_answer(text: &str) -> Option<(&str, &str)> {
+    static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"^[\p{Ps}\p{Pi}"'`*<]*"#,
+            r"(#[qQ][[:xdigit:]]{8}-([0-9]+))\b",
+            r#"[\p{Pe}\p{Pf}"'`*>]*[.,;:!?…。，；：！？]*"#,
+        ))
+        .expect("valid question code pattern")
+    });
+    let (prefix, [code, revision]) = CODE.captures(text)?.extract();
+    if revision.parse::<u32>().ok()? == 0 {
+        return None;
+    }
+    let answer = text[prefix.len()..].trim_start();
+    // A dash separating the code and the answer isn't a minus sign.
+    let answer = answer
+        .strip_prefix(['-', '–', '—'])
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(answer, str::trim_start);
+    Some((code, answer))
 }
 
 /// Only called for an original marked by this bot in this chat. The
@@ -353,7 +364,7 @@ pub(crate) fn marked_question(body: &str) -> bool {
         .strip_prefix("Part ")
         .and_then(|rest| rest.split_once(" · "))
         .map_or(heading, |(_, label)| label);
-    label.starts_with("Question · ") || label.split_whitespace().next().is_some_and(is_code)
+    label.starts_with("Question · ") || code_and_answer(label).is_some()
 }
 
 pub(crate) async fn answer(
@@ -364,8 +375,8 @@ pub(crate) async fn answer(
 ) -> Result<Option<String>, GatewayError> {
     let text = text.trim();
     let native = kept.and_then(|m| m.reply_to_message_id);
-    let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let named = is_code(first);
+    let reference_and_answer = code_and_answer(text);
+    let named = reference_and_answer.is_some();
     let bare = in_words::read(text).is_some_and(|said| said.is_bare());
     if !named && native.is_none() && !bare {
         return Ok(None);
@@ -383,7 +394,9 @@ pub(crate) async fn answer(
             if native.is_some_and(|id| !copy.message_ids.contains(&id)) {
                 continue;
             }
-            if named && !first.eq_ignore_ascii_case(&reference(row.view.id, copy.revision)) {
+            if let Some((code, _)) = reference_and_answer
+                && !code.eq_ignore_ascii_case(&reference(row.view.id, copy.revision))
+            {
                 continue;
             }
             candidates.push((row, copy));
@@ -452,7 +465,8 @@ pub(crate) async fn answer(
         .wording_at(revision)
         .is_some_and(|w| !w.suggestions.is_empty());
     let invalid = "Choose from the numbers shown or write an answer in words.";
-    let Some(answer) = read(if named { rest.trim() } else { text }, choices) else {
+    let words = reference_and_answer.map_or(text, |(_, answer)| answer);
+    let Some(answer) = read(words, choices) else {
         return Ok(Some(invalid.into()));
     };
     let response = RespondToQuestion::Send { revision, answer };

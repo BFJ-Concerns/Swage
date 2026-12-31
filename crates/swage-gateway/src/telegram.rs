@@ -3011,11 +3011,12 @@ mod tests {
             state
                 .occupy_session(run.session_id, Default::default())
                 .await;
+            let separator = if long { "; " } else { " " };
             let reply = |id: i64, date: i64, answer: &str| {
                 serde_json::from_value(json!({
                     "update_id": id, "message": {
                         "message_id": id, "date": date, "chat": {"id": 777, "type": "private"},
-                        "text": format!("{code} {answer}")
+                        "text": format!("{code}{separator}{answer}")
                     }
                 }))
                 .unwrap()
@@ -3052,8 +3053,13 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn replies_to_a_deleted_runs_question_never_instruct_the_reporting_conversation() {
+    async fn fresh_reporting_run() -> (
+        crate::question::fixture::Fixture,
+        Arc<TelegramClient>,
+        MockTelegramState,
+        Uuid,
+        swage_agent::context::TurnExecutionContext,
+    ) {
         let (mut gateway, client, telegram) = linked_questions().await;
         let reporting = gateway.session_id;
         let policy = swage_storage::SessionPolicy::Fresh {
@@ -3067,6 +3073,100 @@ mod tests {
         };
         let (_, run) =
             crate::agent_questions::tests::scheduled_run(&mut gateway, policy, &[target]).await;
+        (gateway, client, telegram, reporting, run)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn punctuation_keeps_an_answer_with_the_question_and_out_of_the_reporting_chat() {
+        use swage_protocol::client::agent_question::{PersonAnswer, QuestionProgress};
+        use swage_storage::agent_questions::Scope;
+
+        for (before, after) in [
+            ("", ": "),
+            ("", ", "),
+            ("", ". "),
+            ("(", ") "),
+            ("“", "”："),
+            ("", "— "),
+        ] {
+            let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
+            let state = &gateway.state;
+            ask_in_telegram(state, run.turn_id, "Where next?".into()).await;
+            state.drain_sends().await;
+            state
+                .storage
+                .update_turn_state(run.turn_id, TurnState::Completed)
+                .await
+                .unwrap();
+            state.occupy_session(reporting, Default::default()).await;
+            state
+                .occupy_session(run.session_id, Default::default())
+                .await;
+            let code = telegram.sent.lock().unwrap()[0]
+                .text
+                .split_whitespace()
+                .find(|word| word.starts_with("#q"))
+                .unwrap()
+                .to_owned();
+            let prefix = format!("{before}{code}{after}");
+            // No answer, then an answer, then another reply after closure.
+            telegram.push_update(10, 777, &format!("{code}:"));
+            telegram.push_update(11, 777, &format!("{prefix}Bristol, please!"));
+            telegram.push_update(12, 777, &format!("{prefix}Bath"));
+            Box::pin(poll_once(state, &client)).await.unwrap();
+
+            let question = state
+                .storage
+                .agent_questions(Scope::Turn(run.turn_id))
+                .await
+                .unwrap()
+                .remove(0);
+            let QuestionProgress::Answered { answer, .. } = question.view.progress else {
+                panic!("the question did not receive the reply starting with {prefix}");
+            };
+            assert_eq!(
+                answer,
+                PersonAnswer::Text {
+                    text: "Bristol, please!".into()
+                }
+            );
+            let queued = state
+                .storage
+                .list_queued_turn_inputs(run.session_id)
+                .await
+                .unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued[0].content.contains("Bristol, please!"));
+            assert!(
+                state
+                    .storage
+                    .list_queued_turn_inputs(reporting)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                telegram.sent.lock().unwrap().len(),
+                4,
+                "each reply gets a notice"
+            );
+
+            let ordinary = format!("{code}st draft");
+            telegram.push_update(13, 777, &ordinary);
+            Box::pin(poll_once(state, &client)).await.unwrap();
+            let messages = state
+                .storage
+                .list_queued_turn_inputs(reporting)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content, ordinary);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_to_a_deleted_runs_question_never_instruct_the_reporting_conversation() {
+        let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
         let state = &gateway.state;
         ask_in_telegram(state, run.turn_id, "Where next? ".repeat(500)).await;
         state.drain_sends().await;
