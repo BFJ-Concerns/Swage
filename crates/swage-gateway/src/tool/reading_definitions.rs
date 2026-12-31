@@ -660,22 +660,90 @@ pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> Str
     format!("{path} is a {format} picture{pixels}, {bytes} bytes.")
 }
 
-/// What follows [`picture_read`] where a smaller copy is returned in the
-/// picture's place, since no model is sent one as large. `copy` is that copy.
-pub fn picture_shown_smaller(copy: &swage_core::ImageKind) -> String {
-    let pixels = copy
+/// What follows [`picture_read`] where a copy is returned in the picture's
+/// place, since no model is sent one as large. `original` is the picture as
+/// its file stores it and `copy` what is returned.
+///
+/// The copy differs from the picture in up to three ways, and a model is
+/// told of each only where it holds: fewer pixels, which lose fine detail
+/// and move every position; a quarter turn, where the file says the picture
+/// is seen another way up than it is stored; and a single frame, where the
+/// format can hold an animation.
+pub fn picture_shown_smaller(
+    original: &swage_core::ImageKind,
+    copy: &swage_core::ImageKind,
+) -> String {
+    let longer = |(width, height): (u32, u32)| width.max(height);
+    let shorter = |(width, height): (u32, u32)| width.min(height);
+    let sizes = original.dimensions.zip(copy.dimensions);
+    // A file can be too large in bytes alone, and its copy the same size in
+    // pixels.
+    let same_pixels =
+        sizes.is_some_and(|(from, to)| longer(from) == longer(to) && shorter(from) == shorter(to));
+    let frame = if matches!(original.media_type, "image/gif" | "image/webp") {
+        " If the file is an animation, the copy is its first frame alone."
+    } else {
+        ""
+    };
+    let turned = match sizes {
+        Some(((width, height), to)) if (width > height) != (to.0 > to.1) && to.0 != to.1 => {
+            format!(
+                " The copy is turned the way up the file says the picture is to be seen, a \
+                 quarter turn from the {width} × {height} its pixels are stored as, so a \
+                 program that does not apply the file's orientation sees the original on its \
+                 side."
+            )
+        }
+        _ => String::new(),
+    };
+    if same_pixels {
+        return format!(
+            " The file is too large to send as it is, so the image attached is a copy of the \
+             same size in pixels, saved again to take fewer bytes.{frame}{turned} The original \
+             is unchanged, and the file that `images` names is the copy."
+        );
+    }
+    let size = copy
         .dimensions
-        .map(|(width, height)| format!(" of {width} × {height} pixels"))
+        .map(|(width, height)| format!(", to {width} × {height} pixels"))
         .unwrap_or_default();
-    format!(" It is too large to attach, so a smaller copy{pixels} is attached in its place.")
+    let scale = match sizes {
+        Some((from, to)) => format!(
+            ": multiply by {:.2} for the original's",
+            f64::from(longer(from)) / f64::from(longer(to))
+        ),
+        None => ", not the original's".to_owned(),
+    };
+    format!(
+        " It is too large to send as it is, so the image attached is a copy of the whole \
+         picture made smaller{size}.{frame} Small print and fine lines that are clear in the \
+         original can be blurred or lost in the copy, so small print read off the copy can \
+         be wrong, and what cannot be made out in it may still be in the original. A \
+         position or a length measured on the copy is in the copy's pixels{scale}.{turned} \
+         A part of the original saved as a file of its own can be read for a closer look: \
+         a part no larger than the copy, in pixels, is attached without being made smaller. \
+         The original is unchanged, and the file that `images` names is the copy."
+    )
 }
 
 /// What follows [`picture_read`] where neither the picture nor a copy is
-/// returned: it is too large to send, and a smaller copy could not be made,
-/// because it is damaged or larger than can be opened.
-pub fn picture_not_shown() -> String {
-    " It is too large to attach, and no smaller copy could be made, so it is not shown here."
-        .to_owned()
+/// returned. `most_bytes` is the largest file a copy is made of, where the
+/// picture's is larger; without it a copy was tried and could not be made.
+pub fn picture_not_shown(most_bytes: Option<u64>) -> String {
+    let why = match most_bytes {
+        Some(most_bytes) => format!(
+            " The file is larger than the {} MiB that can be opened",
+            most_bytes / (1024 * 1024)
+        ),
+        None => " It is too large to send as it is, and no smaller copy of it could be made: \
+                 the file is damaged, or opening it would take more memory than is allowed"
+            .to_owned(),
+    };
+    format!(
+        "{why}. So no image is attached, and this result says what kind of file it is and \
+         nothing of what the picture shows. A smaller version of the picture, or a part of \
+         it, saved as a file of its own by a program that can open it, can be read."
+    )
 }
 
 /// What stands above the text of a page of a PDF.

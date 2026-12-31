@@ -65,7 +65,9 @@ impl Tool for FileReadTool {
          `follow_up` to continue the same selection.\n\n\
          A PNG, JPEG, GIF or WebP picture is attached to the result as an image, and \
          `output` gives its format, its size in pixels and its size in bytes. One too \
-         large to attach is described in the same way.\n\n\
+         large to send as it is comes as a smaller copy of the whole picture, and \
+         `output` then says how the copy differs from the original. Where no copy can be \
+         made, `output` gives the same facts and the reason, and nothing is attached.\n\n\
          A PDF comes back as the text of its pages, each under a line that gives its \
          number, with the number of pages it has in `total_pages`. A long one is continued \
          with `follow_up` like any long text, and `page` and `page_count` go straight to \
@@ -358,8 +360,10 @@ fn read_picture(file: std::fs::File, total_bytes: u64, path: &str) -> Result<Val
     } else {
         let copy = whole.then(|| picture::smaller_copy(&bytes)).flatten();
         told += &match copy.as_deref().and_then(sniff_image) {
-            Some(copy) => wording::picture_shown_smaller(&copy),
-            None => wording::picture_not_shown(),
+            Some(copy) => wording::picture_shown_smaller(&kind, &copy),
+            None => wording::picture_not_shown(
+                (size > picture::MOST_PICTURE_BYTES).then_some(picture::MOST_PICTURE_BYTES),
+            ),
         };
         copy
     };
