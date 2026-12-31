@@ -158,10 +158,14 @@ pub enum Shown<'a> {
 }
 
 impl CompactionWording {
+    pub fn labels_messages(&self) -> bool {
+        self.form == Form::Apart
+    }
+
     /// Whether this wording's requests hold `piece`. A wording that sends a
     /// kept message with the standing material does not send it twice.
     pub fn takes(&self, piece: &Piece) -> bool {
-        self.form == Form::Apart || !piece.is_kept()
+        self.labels_messages() || !piece.is_kept()
     }
 
     /// The request for one text from `pieces`, which are all of one part,
@@ -216,6 +220,30 @@ impl CompactionWording {
     /// and each text. `readable` is the thread, for an agent that can read
     /// it again.
     pub fn opening(&self, shown: &[Shown<'_>], readable: Option<Uuid>) -> String {
+        self.opening_with_steps(shown, readable, None)
+    }
+
+    /// Where a stretch covers work on the request in hand, show the
+    /// summary on that request. The opening still tells the assistant
+    /// what it is and where to find the messages behind it.
+    pub fn steps(&self, number: usize, summary: &str) -> Option<String> {
+        if self.form == Form::Single {
+            return None;
+        }
+        let label = wording::SUMMARY_LABEL.replace("{number}", &number.to_string());
+        Some(format!(
+            "{}{}\n\n{label}\n\n{summary}]",
+            crate::opening::PLATFORM_NOTE,
+            wording::STEPS_ALREADY_TAKEN
+        ))
+    }
+
+    pub fn opening_with_steps(
+        &self,
+        shown: &[Shown<'_>],
+        readable: Option<Uuid>,
+        on_request: Option<usize>,
+    ) -> String {
         let readable = readable
             .filter(|_| {
                 shown
@@ -275,6 +303,7 @@ impl CompactionWording {
                     wording::ACCOUNT_LABEL.replace("{covered}", &through.to_string()),
                     text,
                 ),
+                Shown::Summary { number, .. } if Some(*number) == on_request => continue,
                 Shown::Summary { number, text } => (
                     wording::SUMMARY_LABEL.replace("{number}", &number.to_string()),
                     text,

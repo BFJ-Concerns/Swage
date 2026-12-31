@@ -5827,7 +5827,13 @@ reply's limit allows for thinking only where the model can't do without it. Its 
 compaction record's summary calls, each with its request and reply. A
 completion that is cut, refused or filtered fails the pass with the reason and
 the provider's words. The turn falls back as it does when the gateway's own
-summary is cut. The context-program slot receives the turn's elements with
+summary is cut. If the slot passes on the default summary or account
+instruction and returns the model's reply unchanged, Swage also checks
+that the reply contains at least one point under a requested label. A
+plugin that supplies its own instruction or writes its own text decides
+the form of its summary.
+
+The context-program slot receives the turn's elements with
 their messages in the conversation's own shape and answers with messages
 handed back as given or composed afresh as `{ role, content }` text; a message
 in neither shape fails the slot and the gateway's own assembly serves. Under

@@ -2378,9 +2378,11 @@ work since the last cut. If what has to stay already fills the token
 threshold, Swage waits for a summary’s worth of work to accumulate,
 unless the request needs shortening now.
 
-The first summary opens the conversation after
-the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. A summary holds the
+The first summary usually follows the standing instructions. From the
+second cut onwards an account drawn from the individual summaries takes
+its place. If Swage summarises steps the agent has taken on the current
+request, it puts the latest such summary just after your words in that
+request. This helps the agent avoid doing the same work twice. A summary holds the
 details of its own stretch and is never rewritten. The account is short:
 where the work stands now, and the person's rules and decisions with
 their reasons. The agent is told which of the two it has been given, and

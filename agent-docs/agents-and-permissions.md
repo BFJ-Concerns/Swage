@@ -2565,9 +2565,11 @@ work since the last cut. If what has to stay already fills the token
 threshold, Swage waits for a summary’s worth of work to accumulate,
 unless the request needs shortening now.
 
-The first summary opens the conversation after
-the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. A summary holds the
+The first summary usually follows the standing instructions. From the
+second cut onwards an account drawn from the individual summaries takes
+its place. If Swage summarises steps the agent has taken on the current
+request, it puts the latest such summary just after your words in that
+request. This helps the agent avoid doing the same work twice. A summary holds the
 details of its own stretch and is never rewritten. The account is short:
 where the work stands now, and the person's rules and decisions with
 their reasons. The agent is told which of the two it has been given, and
@@ -2604,7 +2606,12 @@ or `single-summary`, the one instruction and frame used for both before.
   account's writer is given every summary of the conversation by number, with
   the previous account while all of it fits in one request.
 - Material too long for the writer's window is written up in parts, and the
-  parts are joined. An account's parts carry the numbers they came from.
+  parts are joined. Where there is room, later parts repeat the request
+  the work was for. A continuing message keeps its speaker's label.
+  An account's parts carry the numbers they came from.
+- The default instructions ask for labelled points. At least one label
+  must have a point, even in a partial summary. A reply without one
+  stays in the record of the call and cannot replace the conversation.
 - The writer thinks as little as its model allows. Where thinking can't be
   turned off, the request leaves room for it beside the text
   (`compaction/writing.rs`).

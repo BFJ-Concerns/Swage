@@ -6503,7 +6503,8 @@ mod conversation_compaction {
                 0,
                 ChatMessage::new(
                     Role::User,
-                    "First get a sample from the shop and check the lighting. ".repeat(20),
+                    // Leave more history than the opening on the retry.
+                    "First get a sample from the shop and check the lighting. ".repeat(50),
                 ),
             );
             request.assembled_context.insert(
@@ -6637,7 +6638,8 @@ mod conversation_compaction {
 
     // Carry through the receipts each portion actually shows. Even one
     // missing portion would leave the next request short of an invoice.
-    struct Receipts;
+    #[derive(Default)]
+    struct Receipts(Mutex<Vec<CompletionRequest>>);
 
     #[async_trait]
     impl CompactionSummariser for Receipts {
@@ -6646,6 +6648,7 @@ mod conversation_compaction {
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
             let source = swage_core::transcript_for_model_context(&request.messages);
+            self.0.lock().expect("invoice requests").push(request);
             let mut notes = vec!["Checked".to_owned()];
             if source.contains("previous deliveries") {
                 notes.push("previous deliveries".into());
@@ -6665,6 +6668,7 @@ mod conversation_compaction {
     async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
         for (window, earlier) in [(Some(8192), false), (Some(8192), true), (None, false)] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let writer = Arc::new(Receipts::default());
             let mut batch = (1..=18)
                 .map(|number| StreamChunk::ToolUse {
                     call_id: format!("read-{number}"),
@@ -6692,7 +6696,7 @@ mod conversation_compaction {
                 .tool_dispatcher(ToolDispatcher::allow_all([
                     Arc::new(InvoiceReader) as Arc<dyn Tool>
                 ]))
-                .compaction_summariser(Arc::new(Receipts))
+                .compaction_summariser(writer.clone())
                 .build()
                 .unwrap();
             let task = "Check all eighteen invoices.";
@@ -6725,7 +6729,33 @@ mod conversation_compaction {
             assert_eq!(sent.len(), if window.is_some() { 2 } else { 3 });
             let last = &sent.last().unwrap().messages;
             let transcript = swage_core::transcript_for_model_context(last);
-            assert!(transcript.contains(task) && transcript.contains(&history[0].summary));
+            let current = last
+                .iter()
+                .find(|m| m.text_content().starts_with(task))
+                .unwrap();
+            assert!(current.text_content()[task.len()..].contains(&history[0].summary));
+
+            if let Some(window) = window {
+                use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+                let codec = TiktokenTokeniser::new(provider.model_id());
+                let requests = writer.0.lock().unwrap();
+                let mut parts = 0;
+                for request in requests.iter() {
+                    assert!(
+                        codec.count_messages(&request.messages)
+                            + request.max_tokens.unwrap() as usize
+                            <= window as usize
+                    );
+                    let material = request.messages[1].text_content();
+                    if material.contains(" clause") {
+                        parts += 1;
+                        assert_eq!(material.matches(task).count(), 1);
+                        let after = material.split_once(task).unwrap().1;
+                        assert!(after.find("[tool]").unwrap() < after.find(" clause").unwrap());
+                    }
+                }
+                assert!(parts > 1, "the invoice results must span requests");
+            }
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
             if earlier {
                 assert!(transcript.contains("previous deliveries"));
@@ -6841,7 +6871,7 @@ mod conversation_compaction {
                 request
                     .messages
                     .iter()
-                    .any(|m| m.text_content() == "Count sixteen times")
+                    .any(|m| matches!(m.content().first(), Some(swage_core::ContentPart::Text { text }) if text == "Count sixteen times"))
             );
             let transcript = swage_core::transcript_for_model_context(&request.messages);
             assert!(
@@ -7000,7 +7030,9 @@ mod conversation_compaction {
             .enumerate()
             {
                 let mut config = resolved_config("agent-a");
-                config.context_window = Some(4096);
+                // Each log fits one writer request, so every update can
+                // be traced back to its original stretch.
+                config.context_window = Some(8192);
                 config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
                 let mut agent = AgentBuilder::new()
                     .config(config)
@@ -7875,6 +7907,39 @@ mod conversation_compaction {
             .collect::<Vec<_>>();
         let saved = storage.conversation_stretches(thread.id).await.unwrap();
         assert!(accounts.len() > 1 && accounts.len() == saved.len() - 1);
+        // The person should not appear to have written the summary on
+        // the next cut. The assistant gets the latest steps once, after
+        // the request, even when the account has absorbed them.
+        for request in &requests {
+            let material = request.messages[1].text_content();
+            if material.contains("Take stock") {
+                assert!(!material.contains("Text "));
+            }
+        }
+        let sent = provider.requests();
+        for (index, stretch) in saved.iter().enumerate() {
+            let messages = &sent[stretch.round - 1].messages;
+            let current = messages
+                .iter()
+                .find(|m| m.text_content().starts_with("Take stock"))
+                .unwrap();
+            let words = current.text_content();
+            assert!(words.contains(&stretch.summary));
+            assert_eq!(words.matches("Text ").count(), 1);
+            assert_eq!(
+                swage_core::transcript_for_model_context(messages)
+                    .matches(&stretch.summary)
+                    .count(),
+                1
+            );
+            if index > 0 {
+                assert!(messages.iter().any(|m| {
+                    m.role() == Role::System
+                        && m.text_content()
+                            .contains(stretch.account.as_deref().unwrap())
+                }));
+            }
+        }
         assert!(!accounts[0].contains("<previous_account>"));
         let last = accounts.last().unwrap();
         for stretch in &saved {

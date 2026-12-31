@@ -61,6 +61,10 @@ impl<'a> Writer<'a> {
         }
     }
 
+    pub fn wording(&self) -> &CompactionWording {
+        self.wording
+    }
+
     pub fn take_calls(&mut self) -> Vec<SuccessionCall> {
         self.calls.extend(self.asking.take());
         std::mem::take(&mut self.calls)
@@ -198,11 +202,25 @@ impl<'a> Writer<'a> {
             let before = self.size(&pieces);
             let mut remaining = VecDeque::from(pieces);
             let mut parts = Vec::new();
+            // A later portion of a tool result still needs the question
+            // the tool was answering. Repeat only messages already reached,
+            // and reserve at least half the room for the work itself.
+            let mut kept = Vec::new();
+            let mut repeat = 0;
             while !remaining.is_empty() {
-                let portion = self.portion(&mut remaining, budget)?;
+                let mut portion = self.portion(&mut remaining, budget - repeat)?;
+                let earlier = kept.len();
+                for message in portion.iter().filter(|piece| piece.is_kept()) {
+                    let cost = self.cost(message);
+                    if repeat + cost <= (budget / 2).min(budget - 32) {
+                        kept.push(message.clone());
+                        repeat += cost;
+                    }
+                }
                 if portion.iter().all(Piece::is_kept) {
                     continue;
                 }
+                portion.splice(..0, kept[..earlier].iter().cloned());
                 // The account before says nothing of a part of the summaries
                 // that it wouldn't take for the whole.
                 let with_previous = Beside {
@@ -266,15 +284,39 @@ impl<'a> Writer<'a> {
                     left -= cost;
                     portion.push(piece);
                 }
-                _ if !starts_here => {
+                // A kept message is context, never material to shorten.
+                // Don't present the tail of a long one as a fresh request.
+                _ if piece.is_kept() && portion.is_empty() => continue,
+                _ if !starts_here || piece.is_kept() => {
                     remaining.push_front(piece);
                     break;
                 }
                 _ => {
                     let (head, tail) = split(&piece.text, left.saturating_sub(16), &self.codec)?;
                     if !tail.is_empty() {
+                        // A transcript message starts with its speaker. A
+                        // tool result carried on a user role is still a tool.
+                        let tail = match piece.kind {
+                            PieceKind::Message { kept: false }
+                                if self.wording.labels_messages() =>
+                            {
+                                let (speaker, _) = head.split_once(']').ok_or_else(|| {
+                                    AgentError::CompactionFailed(
+                                        "The speaker cannot fit in the summary request.".into(),
+                                    )
+                                })?;
+                                let prefix = format!("{speaker}] continued: ");
+                                if head.len() <= prefix.len() && piece.text.starts_with(&prefix) {
+                                    return Err(AgentError::CompactionFailed(
+                                        "A message cannot fit in the summary request.".into(),
+                                    ));
+                                }
+                                prefix + tail
+                            }
+                            _ => tail.to_owned(),
+                        };
                         remaining.push_front(Piece {
-                            text: tail.to_owned(),
+                            text: tail,
                             kind: piece.kind,
                         });
                     }

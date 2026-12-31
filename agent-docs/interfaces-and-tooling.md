@@ -4844,7 +4844,12 @@ or ambiguous name is refused before any request is sent. Entries of a provider
 that runs an installed program (Codex, Antigravity, Claude subscription) have
 no completion adapter. Omitting `model` uses the model and provider serving
 the conversation. The succession slot receives the catalogue key in its
-request's `model` field. `effort` names a level, resolved for the entry as a
+request's `model` field. If the slot passes on the default summary or account
+instruction and returns the model's reply unchanged, Swage checks that at
+least one requested label has a point. A plugin supplying its own instruction
+or writing its own summary decides its form.
+
+`effort` names a level, resolved for the entry as a
 turn's is (`resolve_turn_effort`), and an unset one leaves the provider's own
 default. A completion's reply reports the provider-facing
 model ID, and its `plugin_completion` audit event records the resolved

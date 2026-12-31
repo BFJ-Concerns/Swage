@@ -120,6 +120,9 @@ pub(crate) struct Conversation {
     readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
+    /// The latest stretch of work on this request. Earlier steps pass
+    /// into the account, so the reminder never grows with the turn.
+    steps: Option<(usize, String)>,
     tried_account: bool,
     restored: bool,
 }
@@ -223,14 +226,24 @@ impl Conversation {
                 },
             })
             .collect();
-        let opening = self.opening_with(first, shown);
+        let on_request = self.steps.as_ref().and_then(|(number, note)| {
+            let message = messages.iter_mut().find(|m| Some(m.id()) == self.current)?;
+            swage_context::opening::restated(std::slice::from_mut(message), 0, &[], Some(note));
+            Some(*number)
+        });
+        let opening = self.opening_with(first, shown, on_request);
         self.insert_opening(messages, opening);
     }
 
     /// The opening with `shown`, which stands for the saved stretches from
     /// `first` on, and what holds for this turn alone in the places it came
     /// in.
-    fn opening_with(&self, first: usize, shown: Vec<Shown<'_>>) -> String {
+    fn opening_with(
+        &self,
+        first: usize,
+        shown: Vec<Shown<'_>>,
+        on_request: Option<usize>,
+    ) -> String {
         let mut passing = self
             .passing_account
             .as_ref()
@@ -249,7 +262,7 @@ impl Conversation {
         texts.extend(passing.map(|p| Shown::Unstored { text: &p.text }));
         self.wording
             .unwrap_or(&SUMMARY_AND_ACCOUNT)
-            .opening(&texts, self.readable_thread)
+            .opening_with_steps(&texts, self.readable_thread, on_request)
     }
 
     /// Put `opening` at the head of the conversation, in place of what stood
@@ -337,6 +350,21 @@ impl Conversation {
             let mut cut = Cut::default();
             let must_shorten = refused || exceeds_window(before);
             if due || include_latest {
+                // The writer sees what the person asked for, without a
+                // previous summary masquerading as part of their request.
+                if let Some((_, note)) = &self.steps
+                    && let Some(message) = request
+                        .messages
+                        .iter_mut()
+                        .find(|m| Some(m.id()) == self.current)
+                {
+                    swage_context::opening::restated(
+                        std::slice::from_mut(message),
+                        0,
+                        std::slice::from_ref(note),
+                        None,
+                    );
+                }
                 restate(agent, &mut request.messages, self.current);
                 cut = self
                     .cut(&request.messages, execution, agent, include_latest)
@@ -510,6 +538,17 @@ impl Conversation {
                         reason: work.reason.into(),
                     };
                     agent.storage.save_stretch(stretch.clone()).await?;
+                    if let Some(&last) = part.last()
+                        && request.messages[..last]
+                            .iter()
+                            .any(|m| Some(m.id()) == self.current)
+                    {
+                        self.steps = work
+                            .writer
+                            .wording()
+                            .steps(stretch.sequence, &stretch.summary)
+                            .map(|note| (stretch.sequence, note));
+                    }
                     self.stretches.push(stretch);
                     gone.extend_from_slice(part);
                 }
@@ -623,7 +662,7 @@ impl Conversation {
                         }],
                     };
                     let first = self.stretches.len().saturating_sub(1);
-                    let opening = self.opening_with(first, shown);
+                    let opening = self.opening_with(first, shown, None);
                     self.insert_opening(&mut request.messages, opening);
                     synthesised = true;
                 }
