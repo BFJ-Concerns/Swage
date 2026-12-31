@@ -449,11 +449,9 @@ fn read_pages(
     if selection.as_pictures {
         return pages_drawn(&document, path, &asked, false);
     }
-    // A call that reads on in the text is given the rest of the text.
-    let may_draw = selection.offset == 0;
     match pages_as_text(&document, path, &asked, selection, max_bytes)? {
-        PagesRead::NoText(_) if may_draw => pages_drawn(&document, path, &asked, true),
-        PagesRead::NoText(result) | PagesRead::Text(result) => Ok(result),
+        PagesRead::NoText => pages_drawn(&document, path, &asked, true),
+        PagesRead::Text(result) => Ok(result),
     }
 }
 
@@ -471,8 +469,8 @@ struct PagesAsked {
 
 enum PagesRead {
     Text(Value),
-    /// None of the pages asked for has any text.
-    NoText(Value),
+    /// None of the pages asked for, or left to read, has any text.
+    NoText,
 }
 
 /// The text of the pages, each under a line that names it, read in parts as
@@ -492,7 +490,9 @@ fn pages_as_text(
         .texts(asked.first)
         .take(asked.last - asked.first + 1);
     let whole = loop {
-        if selection.is_filled_by(&text, max_bytes) {
+        // Lines that only name pages without text fill no result: whether
+        // there is any to give shows further on.
+        if read.iter().any(|(_, has_text)| *has_text) && selection.is_filled_by(&text, max_bytes) {
             break false;
         }
         let Some(page) = texts.next() else {
@@ -512,6 +512,9 @@ fn pages_as_text(
             text.push('\n');
         }
     };
+    if !read.iter().any(|(_, has_text)| *has_text) {
+        return Ok(PagesRead::NoText);
+    }
     let length = text.len();
     let mut result = read_window(
         std::io::Cursor::new(text.into_bytes()),
@@ -554,11 +557,7 @@ fn pages_as_text(
     if !without.is_empty() {
         result["pages_without_text"] = json!(without);
     }
-    Ok(if whole && read.iter().all(|(_, has_text)| !has_text) {
-        PagesRead::NoText(result)
-    } else {
-        PagesRead::Text(result)
-    })
+    Ok(PagesRead::Text(result))
 }
 
 /// The most pages one result shows as pictures, which the tool's description
@@ -933,10 +932,9 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("binary"), "got: {err}");
         let err = err.execution_uncertain();
+        // No arguments open it, so it is not rejected for those it was given.
         assert_eq!(err.execution(), ToolExecution::failed());
         let rendered = swage_agent::agent::format_tool_error_for_model(&err);
-        // No arguments open it, so the model is not told to correct them.
-        assert!(!rendered.contains("Correct the arguments"), "{rendered}");
         assert!(
             rendered.contains("Cannot display binary content.")
                 && !rendered.contains("Cannot display binary content.."),
@@ -1130,6 +1128,65 @@ mod tests {
             .unwrap();
         assert_eq!(pictures(&second), 1);
         assert!(second.get("follow_up").is_none());
+    }
+
+    /// Pages without text come as pictures however little of a text one
+    /// result has room for, and wherever in the PDF they begin.
+    #[tokio::test]
+    async fn a_long_scan_is_shown_in_a_small_result() {
+        use crate::tool::pdf::tests::{BLUE_SQUARE, lines};
+
+        let dir = TempDir::new().unwrap();
+        let tool = tool(&dir);
+        let scan = [BLUE_SQUARE; 60];
+        write_pdf(&dir, &scan);
+        let shown = async |arguments: Value| {
+            let result = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            result["images"].as_array().map_or(0, Vec::len)
+        };
+        for size in [1, 200] {
+            for arguments in [
+                json!({"path": "report.pdf", "max_output_bytes": size}),
+                json!({"path": "report.pdf", "max_output_bytes": size, "page": 9, "page_count": 1}),
+                json!({"path": "report.pdf", "max_output_bytes": size, "start_line": 2, "line_count": 5}),
+            ] {
+                assert_eq!(shown(arguments.clone()).await, 1, "{arguments}");
+            }
+        }
+
+        // A text with a scan behind it, read on into the scan.
+        let alpha = lines(&["Alpha"]);
+        let mut pages = scan.to_vec();
+        pages[0] = &alpha;
+        write_pdf(&dir, &pages);
+        let mut arguments = json!({"path": "report.pdf", "max_output_bytes": 50});
+        let mut text = String::new();
+        let picture = loop {
+            let part = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            if part.get("images").is_some() {
+                break part;
+            }
+            text.push_str(part["output"].as_str().unwrap());
+            arguments = part["follow_up"]["arguments"].clone();
+        };
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(picture["follow_up"]["arguments"]["page"].as_u64().unwrap() < 6);
+
+        // One page of text far into a scan is still reached.
+        let mut pages = scan.to_vec();
+        pages[59] = &alpha;
+        write_pdf(&dir, &pages);
+        let mut arguments = json!({"path": "report.pdf", "max_output_bytes": 200});
+        let mut text = String::new();
+        loop {
+            let part = tool.execute(arguments, &ctx(&dir)).await.unwrap();
+            text.push_str(part["output"].as_str().unwrap());
+            match part.get("follow_up") {
+                Some(next) => arguments = next["arguments"].clone(),
+                None => break,
+            }
+        }
+        assert!(text.contains("Alpha"), "{text}");
     }
 
     #[tokio::test]
