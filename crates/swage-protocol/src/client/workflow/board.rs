@@ -51,6 +51,11 @@ pub struct BoardMember {
     pub role: BoardRole,
     /// False once a worker has been closed; kept so earlier posts still name it.
     pub available: bool,
+    /// True where a worker given a turn now could not post here, and so could
+    /// not answer a question. By the settings in force when this was read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub cannot_post: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

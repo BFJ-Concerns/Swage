@@ -234,6 +234,12 @@ fn member(board: &WorkflowBoard, address: &str) -> Uuid {
         .id
 }
 
+fn cannot_post(board: &WorkflowBoard, address: &str) -> bool {
+    let id = member(board, address);
+    let members = &board.directory.members;
+    members.iter().find(|m| m.id == id).unwrap().cannot_post
+}
+
 fn follows(board: &WorkflowBoard, address: &str, discussion: Uuid) -> bool {
     let id = member(board, address);
     board
@@ -657,6 +663,7 @@ async fn a_worker_without_tool_support_gets_the_post_without_offers_it_cannot_us
             Gateway::with_config(root.path(), storage, vec![text_round("Done")], config).await;
         let brief = format!("Print in blue. {}", "detail ".repeat(3000));
         let run = gateway.run(topic, &brief, &[]).await;
+        assert!(cannot_post(&gateway.board(run).await, "writer"));
         let board = gateway.stage(run, "stage.draft", "completed").await;
         gateway.server.abort();
         let requests = gateway.requests.lock().unwrap();
@@ -994,6 +1001,178 @@ async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
             .unwrap();
         assert!(checked.answer_post_id.is_some());
         gateway.stage(run, "stage.finish", "completed").await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A question to a worker that could not answer is still sent, and whoever
+/// asks learns that it could not, whether or not it has had a turn yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_asks_a_worker_that_cannot_post_is_told_so() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let ask = |id: &str, to: &str| {
+            call(
+                id,
+                "workflow_control",
+                json!({
+                    "action":"message_member", "to":to, "needs_answer":true,
+                    "body":"Do two lines fit?", "send_id":id
+                }),
+            )
+        };
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![
+                ask("reader", "checker"),
+                ask("colleague", "printer"),
+                text_round("Asked"),
+                text_round("Read"),
+            ],
+        )
+        .await;
+        let source = r#"
+            const read = "workflow_board_read", post = "workflow_board_post";
+            const writer = await session({agent: "editor", tools: [read, post]});
+            const checker = await session({agent: "editor", tools: [read]});
+            const printer = await session({agent: "editor", tools: [read, post]});
+            await openBoard({workers: [
+                {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"},
+                {worker_id: checker.workerId, address: "checker", responsibility: "Check the proofs"},
+                {worker_id: printer.workerId, address: "printer", responsibility: "Print it"}
+            ]});
+            await send(writer, "Ask your colleagues", {maxAttempts: 1});
+            await awaitEvent({kinds: ["stage.read"]});
+            await send(checker, "Read your messages", {maxAttempts: 1});
+            await awaitEvent({kinds: ["stage.finish"]});
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": source, "args": {}, "budget": null})),
+            )
+            .await;
+        let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.read").await;
+        let told = |board: &WorkflowBoard| {
+            ["writer", "checker", "printer"].map(|address| cannot_post(board, address))
+        };
+        assert_eq!(told(&gateway.board(run).await), [false, true, false]);
+        {
+            let requests = gateway.requests.lock().unwrap();
+            let results = |index: usize| {
+                let messages = &requests[index].messages;
+                serde_json::to_string(messages.last().unwrap()).unwrap()
+            };
+            assert!(results(1).contains("cannot_answer"), "{}", results(1));
+            assert!(!results(2).contains("cannot_answer"), "{}", results(2));
+        }
+        let read = gateway.stage(run, "stage.read", "stage.finish").await;
+        assert_eq!(told(&read), [false, true, false]);
+        let requests = gateway.requests.lock().unwrap();
+        let input = serde_json::to_string(&requests[3].messages).unwrap();
+        assert!(input.contains("Do two lines fit?"), "{input}");
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A script may catch a turn's failure and go back to waiting. A worker whose
+/// turns fail before they carry its mail is then not given turns without end,
+/// and the mail still goes out with the next turn that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_whose_turns_keep_failing_stops_waking_its_worker() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway =
+            Gateway::start(root.path(), storage.clone(), vec![text_round("Answered")]).await;
+        let source = r#"
+            const writer = await session({
+                agent: "editor", tools: ["workflow_board_read", "workflow_board_post"]
+            });
+            await openBoard({addressed_turns: "when_idle", workers: [
+                {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"}
+            ]});
+            for (;;) {
+                const event = await awaitEvent({kinds: ["board.worker_due", "stage.finish"]});
+                if (event.kind === "stage.finish") break;
+                try {
+                    await send(writer, "Deal with your messages", {maxAttempts: 1});
+                } catch {}
+            }
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": source, "args": {}, "budget": null})),
+            )
+            .await;
+        let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "board.worker_due").await;
+        let writer = member(&gateway.board(run).await, "writer");
+        let ask = async |body: &str| {
+            gateway
+                .post(
+                    run,
+                    json!({
+                        "request_id": Uuid::new_v4(), "destination": {"kind": "direct"},
+                        "body": body, "addressed": [{"kind": "question", "member_id": writer}]
+                    }),
+                )
+                .await;
+        };
+        // How often the script was told that the worker is due a turn.
+        let told = async || {
+            let detail = gateway
+                .request(&format!("/api/workflow-runs/{run}"), None)
+                .await;
+            let journal = detail["journal"].as_array().unwrap();
+            journal
+                .iter()
+                .filter(|entry| {
+                    entry["status"] == "completed"
+                        && entry["request"]["kinds"][0] == "board.worker_due"
+                })
+                .count()
+        };
+        let told_times = async |times: usize| {
+            while told().await < times {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gateway.wait(run, "board.worker_due").await;
+            assert_eq!(told().await, times);
+        };
+
+        // The worker's agent is taken away, so no turn of it can begin.
+        swage_storage::AgentDefinitionStore::delete_agent_definition(
+            storage.as_ref(),
+            "editor",
+            None,
+        )
+        .await
+        .unwrap();
+        ask("Which ink have you chosen?").await;
+        told_times(2).await;
+        assert!(matches!(
+            gateway.board(run).await.deliveries[0].delivery,
+            BoardDeliveryState::Waiting
+        ));
+
+        register_agent(storage.as_ref(), "editor").await;
+        ask("And which paper?").await;
+        told_times(3).await;
+        gateway.stage(run, "stage.finish", "completed").await;
+        let inputs = gateway.take_inputs(1);
+        assert!(inputs[0].contains("Which ink have you chosen?"));
+        assert!(inputs[0].contains("And which paper?"));
         gateway.server.abort();
     })
     .await;

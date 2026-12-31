@@ -47,6 +47,7 @@ export function readBoard(board: WorkflowBoard) {
   const names = new Map(
     members.map((member) => [member.id, member.id === person ? "You" : member.address]),
   );
+  const cannotPost = new Set(members.flatMap((member) => (member.cannot_post ? [member.id] : [])));
   const workers = members.filter((member) => member.role.kind === "worker");
   const discussions = new Map<string, Discussion>();
   const posts = new Map<string, BoardPost>();
@@ -126,6 +127,7 @@ export function readBoard(board: WorkflowBoard) {
     ),
     asked: asked.reverse(),
     name: (id: string) => names.get(id) ?? "Unknown member",
+    cannotPost: (id: string) => cannotPost.has(id),
     reasonForPerson(post: BoardPost) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
@@ -158,7 +160,8 @@ function arrivalStatus({ delivery }: BoardDelivery) {
   }
 }
 
-export function deliveryStatus(record: BoardDelivery) {
+export function deliveryStatus(record: BoardDelivery, cannotPost = false) {
   if (record.reason !== "question") return arrivalStatus(record);
-  return record.answer_post_id ? "Answered" : `${arrivalStatus(record)} · No answer yet`;
+  if (record.answer_post_id) return "Answered";
+  return `${arrivalStatus(record)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
 }

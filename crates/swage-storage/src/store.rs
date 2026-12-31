@@ -2894,6 +2894,15 @@ pub trait WorkflowStore: Send + Sync {
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError>;
 
+    /// What the workers on a run's board that are still open were opened with.
+    async fn board_worker_settings(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::BoardWorkerSettings>, StorageError> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
     /// Emit `board.worker_due` wakes for idle workers with waiting addressed
     /// mail on `when_idle` boards. Returns runs whose parked wake was set.
     async fn reconsider_board_wakes(

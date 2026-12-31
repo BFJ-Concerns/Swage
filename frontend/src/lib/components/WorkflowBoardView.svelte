@@ -257,6 +257,13 @@
     ? "The workflow is told once they’re free, and decides whether to give them a turn for it."
     : "They get it when the workflow next gives them a turn.");
 
+  // They can still be asked: the question arrives, and only the answer can't.
+  const unanswerable = $derived(
+    (partner ? (writing.needsAnswer ? [partner.id] : [])
+      : addressed.flatMap(item => item.kind === "question" ? [item.member_id] : []))
+      .filter(id => view?.cannotPost(id)).map(id => view?.name(id)),
+  );
+
   function outcome(receipt: BoardReceipt) {
     const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}.` : "";
     const waits = receipt.deliveries.some(item => item.reason !== "following" && item.delivery.kind === "waiting");
@@ -483,7 +490,7 @@
     {@const reply = record.answer_post_id ? view?.posts.get(record.answer_post_id) : undefined}
     {#if !asked || record.reason === "question"}
       <p class="meta" class:missed={didNotArrive(record)}>
-        {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {deliveryStatus(record)}
+        {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {deliveryStatus(record, view?.cannotPost(record.member_id))}
         {#if reply}<a href={postLink(reply)}>Answer #{reply.seq}</a>{/if}
       </p>
     {/if}
@@ -596,6 +603,11 @@
       {/if}
       {#if !partner && addressed.length}
         <p class="meta">{arrival}</p>
+      {/if}
+      {#if unanswerable.length}
+        <p class="meta" role="status">
+          {unanswerable.join(", ")} {unanswerable.length > 1 ? "have" : "has"} no way to post here, so can read your question but can’t answer it.
+        </p>
       {/if}
       {#if !opening && !partner}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
       {#if sendError}<p class="missed" role="alert">{sendError}</p>{/if}

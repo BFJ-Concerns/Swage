@@ -373,11 +373,7 @@ impl<'a> Call<'a> {
                     .await
                     .map_err(error)?;
                 let post = &receipt.post;
-                let mut directory = access.directory().clone();
-                let secrets = state.storage.registered_secret_values().current();
-                for member in &mut directory.members {
-                    mask_record_text(&mut member.address, &secrets);
-                }
+                let directory = access.directory_now(state).await;
                 let mut sent = json!({
                     "run_id": run_id, "post_id": post.id, "seq": post.seq,
                     "already_sent": receipt.already_sent,

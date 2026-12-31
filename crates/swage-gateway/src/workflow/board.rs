@@ -25,6 +25,7 @@ use axum::extract::State;
 use swage_core::secret_masking::mask_record_text;
 
 mod delivery;
+mod posting;
 
 /// The refusal of a second answer from one member to one question.
 pub(crate) const QUESTION_ANSWERED: &str = "Your part of this question has already been answered.";
@@ -51,6 +52,7 @@ pub(super) fn opening_directory(
             responsibility: "Person using Swage".into(),
             role: BoardRole::Operator,
             available: true,
+            cannot_post: false,
         },
         BoardMember {
             id: Uuid::new_v4(),
@@ -58,6 +60,7 @@ pub(super) fn opening_directory(
             responsibility: "Workflow script".into(),
             role: BoardRole::Workflow,
             available: true,
+            cannot_post: false,
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
@@ -83,6 +86,7 @@ pub(super) fn opening_directory(
             responsibility: worker.responsibility,
             role: BoardRole::Worker { worker_id },
             available: true,
+            cannot_post: false,
         });
     }
     Ok(BoardDirectory {
@@ -205,8 +209,18 @@ impl BoardAccess {
             .board_snapshot_for(self.directory.run_id, Some(self.member_id))
             .await
             .map_err(internal)?;
-        mask_board(&mut board, state);
+        present(&mut board, state).await;
         Ok(board)
+    }
+
+    /// Set which of these members could not post now, for whoever is about
+    /// to be told what became of a question.
+    pub async fn directory_now(&self, state: &AppState) -> BoardDirectory {
+        let mut directory = self.directory.clone();
+        posting::mark_who_cannot_post(state, &mut directory).await;
+        let secrets = state.storage.registered_secret_values().current();
+        mask_members(&mut directory, &secrets);
+        directory
     }
 
     pub async fn send(
@@ -301,7 +315,7 @@ impl BoardAccess {
         let _ = state
             .broadcast
             .send(ServerEvent::WorkflowRunUpdated { run_id });
-        mask_board(&mut board, state);
+        present(&mut board, state).await;
         Ok(board)
     }
 }
@@ -337,15 +351,27 @@ fn mask_post(post: &mut BoardPost, secrets: &[String]) {
     }
 }
 
+/// A board as a member reads it: masked, with who could not post now.
+async fn present(board: &mut WorkflowBoard, state: &AppState) {
+    if !board.ended {
+        posting::mark_who_cannot_post(state, &mut board.directory).await;
+    }
+    mask_board(board, state);
+}
+
+fn mask_members(directory: &mut BoardDirectory, secrets: &[String]) {
+    for member in &mut directory.members {
+        mask_record_text(&mut member.address, secrets);
+        mask_record_text(&mut member.responsibility, secrets);
+    }
+}
+
 pub(super) fn mask_board(board: &mut WorkflowBoard, state: &AppState) {
     let secrets = state.storage.registered_secret_values().current();
     if secrets.is_empty() {
         return;
     }
-    for member in &mut board.directory.members {
-        mask_record_text(&mut member.address, &secrets);
-        mask_record_text(&mut member.responsibility, &secrets);
-    }
+    mask_members(&mut board.directory, &secrets);
     for post in &mut board.posts {
         mask_post(post, &secrets)
     }

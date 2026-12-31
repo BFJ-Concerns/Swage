@@ -23,8 +23,8 @@ use super::{
     JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry, insert_run_event, journal_row, time, uuid,
 };
 use crate::{
-    BoardPublication, BoardRefusal, BoardResult, NewBoardPost, NewWorkflowRunEvent,
-    WorkflowJournalRecord,
+    BoardPublication, BoardRefusal, BoardResult, BoardWorkerSettings, NewBoardPost,
+    NewWorkflowRunEvent, WorkflowJournalRecord,
 };
 
 pub(super) const BOARD_WORKER_DUE_EVENT: &str = "board.worker_due";
@@ -143,6 +143,8 @@ pub(super) fn directory(
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 },
                 available: row.get(5)?,
+                // The gateway's to say, from the settings of the moment.
+                cannot_post: false,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -565,9 +567,11 @@ fn receipt(
 }
 
 /// Emit one `board.worker_due` event per idle worker with waiting addressed
-/// mail on a `when_idle` board, waking the run if it is parked. An event
-/// still untaken for a worker with no such mail left, or closed since, is
-/// withdrawn.
+/// mail on a `when_idle` board, waking the run if it is parked. Each post
+/// raises two at most: the second is for a turn that ended without carrying
+/// it. After that it waits for a turn the script gives anyway, or for
+/// another post to raise one. An event still untaken for a worker with no
+/// such mail left, or closed since, is withdrawn.
 fn provision_wakes_for_run(
     tx: &Connection,
     run_id: Uuid,
@@ -622,7 +626,7 @@ fn provision_wakes_for_run(
                AND {WORKER_CLOSED_BY} IS NULL
                AND EXISTS(SELECT 1 FROM workflow_board_deliveries d
                           WHERE d.run_id=m.run_id AND d.member_id=m.id
-                            AND d.state='waiting'
+                            AND d.state='waiting' AND d.wakes < 2
                             AND d.reason IN ('mention','direct','question'))
                AND NOT EXISTS(SELECT 1 FROM workflow_journal j
                               WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='started'
@@ -656,6 +660,12 @@ fn provision_wakes_for_run(
                 source_session_id: None,
                 source_turn_id: None,
             },
+        )?;
+        tx.execute(
+            "UPDATE workflow_board_deliveries SET wakes=wakes+1
+             WHERE run_id=?1 AND member_id=?2 AND state='waiting' AND wakes < 2
+               AND reason IN ('mention','direct','question')",
+            params![&run, &member_id],
         )?;
     }
     let woken = tx.execute(
@@ -1087,6 +1097,36 @@ pub(super) fn worker(
     .optional()
 }
 
+pub(super) fn worker_settings(
+    conn: &Connection,
+    run_id: Uuid,
+) -> rusqlite::Result<Vec<BoardWorkerSettings>> {
+    conn.prepare_cached(&format!(
+        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),
+                (SELECT json_extract(j.result_json,'$.session_id') FROM workflow_journal j
+                 WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='completed'
+                   AND json_extract(j.request_json,'$.worker')=m.worker_id
+                 ORDER BY j.seq DESC LIMIT 1)
+         FROM workflow_board_members m
+         JOIN workflow_journal o ON o.run_id=m.run_id AND o.id=m.worker_id
+         WHERE m.run_id=?1 AND {WORKER_CLOSED_BY} IS NULL"
+    ))?
+    .query_map([run_id.to_string()], |row| {
+        Ok(BoardWorkerSettings {
+            worker_id: uuid(row.get(0)?)?,
+            creation: serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+            session_id: row.get::<_, Option<String>>(2)?.map(uuid).transpose()?,
+        })
+    })?
+    .collect()
+}
+
 mod evidence;
 pub(in crate::sqlite) use evidence::record_deliveries;
 
@@ -1165,6 +1205,7 @@ mod tests {
                             responsibility: "Person".into(),
                             role: BoardRole::Operator,
                             available: true,
+                            cannot_post: false,
                         },
                         BoardMember {
                             id: writer_id,
@@ -1172,6 +1213,7 @@ mod tests {
                             responsibility: "Draft copy".into(),
                             role: BoardRole::Worker { worker_id: w1 },
                             available: true,
+                            cannot_post: false,
                         },
                         BoardMember {
                             id: dev_id,
@@ -1179,6 +1221,7 @@ mod tests {
                             responsibility: "Implementation".into(),
                             role: BoardRole::Worker { worker_id: w2 },
                             available: true,
+                            cannot_post: false,
                         },
                     ],
                 },
@@ -1655,5 +1698,67 @@ mod tests {
         // The next question is owed a wake of its own.
         ask("And the first?").await;
         assert_eq!(reconsider().await.len(), 1);
+    }
+
+    /// A turn can end before it carries the mail, and a script that catches
+    /// the failure goes back to waiting. One more wake is owed, and no third
+    /// however often the worker is looked at, until something new arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_no_turn_carries_raises_one_more_wake_and_then_waits() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (run, op, writer, _dev, w1, _w2) =
+            setup_board(&storage, AddressedTurns::WhenIdle).await;
+        let ask = async |body: &str| {
+            storage
+                .send_board_post(
+                    NewBoardPost {
+                        run_id: run,
+                        journal_entry_id: None,
+                        author_id: op,
+                        source: source(),
+                        request: BoardPostRequest {
+                            request_id: Uuid::new_v4(),
+                            destination: BoardDestination::Direct,
+                            body: body.into(),
+                            addressed: vec![BoardTarget::Question { member_id: writer }],
+                            reply_to: None,
+                            answers: None,
+                        },
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // The script takes each event it is given, and its turn then fails.
+        let taken_wakes = async || {
+            let mut taken = 0;
+            for _ in 0..4 {
+                for event in storage.list_pending_workflow_run_events(run).await.unwrap() {
+                    let id = event.id.to_string();
+                    storage
+                        .with_conn(move |conn| {
+                            conn.execute(
+                                "UPDATE workflow_run_events SET delivered_at='2026-12-31T00:00:00Z'
+                                 WHERE id=?1",
+                                [id],
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    taken += 1;
+                }
+                storage
+                    .reconsider_board_wakes(Some(run), Some(w1))
+                    .await
+                    .unwrap();
+            }
+            taken
+        };
+        ask("Is the last field a date?").await;
+        assert_eq!(taken_wakes().await, 2);
+        ask("And the first?").await;
+        assert_eq!(taken_wakes().await, 2);
     }
 }

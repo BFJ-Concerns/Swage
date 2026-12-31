@@ -5,4 +5,9 @@ export type BoardMember = { id: string, address: string, responsibility: string,
 /**
  * False once a worker has been closed; kept so earlier posts still name it.
  */
-available: boolean, };
+available: boolean,
+/**
+ * True where a worker given a turn now could not post here, and so could
+ * not answer a question. By the settings in force when this was read.
+ */
+cannot_post?: boolean, };

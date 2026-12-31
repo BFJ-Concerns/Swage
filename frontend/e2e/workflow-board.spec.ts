@@ -6,7 +6,9 @@ import type { WorkflowRun } from "../src/lib/protocol/WorkflowRun";
 // Give both runs the same script and the same worker. The script opens the
 // discussions and keeps the worker between turns until the person is done.
 const source = `
-  const editor = await session({ label: "editor" });
+  const editor = await session({
+    label: "editor", tools: ["workflow_board_read", "workflow_board_post"]
+  });
   await awaitEvent({ kinds: ["issue.start"] });
   await openBoard({ workers: [
     { worker_id: editor.workerId, address: "editor", responsibility: "Prepares the copy" }

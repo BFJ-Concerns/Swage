@@ -664,6 +664,14 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
+    async fn board_worker_settings(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::BoardWorkerSettings>, StorageError> {
+        self.with_conn(move |conn| board::worker_settings(conn, run_id))
+            .await
+    }
+
     async fn reconsider_board_wakes(
         &self,
         run_id: Option<Uuid>,

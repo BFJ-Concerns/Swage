@@ -148,10 +148,10 @@ it.each([200, 429])("a late response (%i) leaves a newer draft from another tab 
 });
 
 // Open the page at a place on the team's board, and keep what it sends.
-async function visit(place: string) {
+async function visit(place: string, shown = team) {
   const requests: BoardPostRequest[] = [];
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
-    if (init.method === "GET") return Response.json(team);
+    if (init.method === "GET") return Response.json(shown);
     const post: BoardPostRequest = JSON.parse(String(init.body));
     requests.push(post);
     return Response.json({
@@ -239,4 +239,29 @@ it("shows an asker who still owes an answer and links to the one that came", asy
   const outcomes = all(".entries p.meta").map(item => item.textContent ?? "");
   expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
   expect(outcomes.find(text => text.includes("writer"))).not.toContain("Answered");
+});
+
+it("tells whoever asks a member with no way to post that no answer can come", async () => {
+  const members = team.directory.members.map(member => ({ ...member, cannot_post: member.id === "copy" }));
+  const mute = { ...team, directory: { ...team.directory, members } };
+  const told = () => all("form").some(item => item.textContent?.includes("can’t answer"));
+  await visit("private/press", mute);
+  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  expect(told()).toBe(false);
+  page!.$destroy();
+
+  const sent = await visit("private/copy", mute);
+  write("Is the caption right?");
+  expect(told()).toBe(false);
+  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  expect(told()).toBe(true);
+  // They can still be asked.
+  send();
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  page!.$destroy();
+
+  await visit("asked", mute);
+  const outcomes = all(".entries p.meta").map(item => item.textContent ?? "");
+  expect(outcomes.find(text => text.includes("writer"))).toContain("Can’t answer");
+  expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
 });

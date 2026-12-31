@@ -3098,6 +3098,7 @@ async fn installed_program_board_read_counts_as_delivered() {
                         responsibility: "Person".into(),
                         role: BoardRole::Operator,
                         available: true,
+                        cannot_post: false,
                     },
                     BoardMember {
                         id: writer_member_id,
@@ -3107,6 +3108,7 @@ async fn installed_program_board_read_counts_as_delivered() {
                             worker_id: worker_entry.id,
                         },
                         available: true,
+                        cannot_post: false,
                     },
                 ],
             },

@@ -1031,6 +1031,10 @@
           "description": "False once a worker has been closed; kept so earlier posts still name it.",
           "type": "boolean"
         },
+        "cannot_post": {
+          "description": "True where a worker given a turn now could not post here, and so could\nnot answer a question. By the settings in force when this was read.",
+          "type": "boolean"
+        },
         "id": {
           "format": "uuid",
           "type": "string"

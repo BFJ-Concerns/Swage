@@ -4382,6 +4382,16 @@ pub struct BoardPrefix {
     pub whole: bool,
 }
 
+/// What settles what one worker on a board may call at its next turn.
+#[derive(Debug, Clone)]
+pub struct BoardWorkerSettings {
+    pub worker_id: Uuid,
+    /// What the worker was opened with, as the opening recorded it.
+    pub creation: serde_json::Value,
+    /// The session its next turn continues, once one of its turns has ended.
+    pub session_id: Option<Uuid>,
+}
+
 /// A script opening commits the journal result with the post.
 /// Other authors have only a receipt.
 #[derive(Debug)]

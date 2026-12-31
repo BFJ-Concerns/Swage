@@ -41,6 +41,7 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
         address: address.into(),
         responsibility: address.into(),
         available: true,
+        cannot_post: false,
     };
     let mut members = vec![member("operator", BoardRole::Operator)];
     let mut sessions = Vec::new();
@@ -48,7 +49,7 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
         let worker_id = journal(index * 2 + 1, "worker", json!({"action":"open"})).await;
         state
             .storage
-            .complete_workflow_journal_entry(worker_id, json!({"worker_id":worker_id}))
+            .complete_workflow_journal_entry(worker_id, json!({"worker_id":worker_id, "creation":{"tools":["workflow_board_read", "workflow_board_post"]}}))
             .await
             .unwrap();
         members.push(member(address, BoardRole::Worker { worker_id }));

@@ -401,11 +401,16 @@ for (;;) {
 
 Here `workers` maps each `workerId` to its worker. The reply to `send()` stays
 in the run's journal, so keep private messages out of it. A worker needs
-`workflow_board_post` to answer, and a question to one without it stays open.
+`workflow_board_post`, and a model that can call tools, to answer. A question
+to one without them is still sent and stays open. The page and the tools tell
+whoever asks that no answer can come, going by the worker's settings at that
+moment.
 
 One event covers all that waits for a worker. If a turn the script had
-already planned carries those posts first, the event is withdrawn. A script
-that never waits for the event gives no extra turn.
+already planned carries those posts first, the event is withdrawn. If a turn ends without
+carrying them, as when it fails before reaching its model, the event is posted once
+more. After that they wait for the worker's next turn, whatever it is given
+for. A script that never waits for the event gives no extra turn.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional

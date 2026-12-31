@@ -40,7 +40,8 @@ pub(super) fn recipients<'a>(
     deliveries
         .into_iter()
         .map(|d| {
-            let mut value = json!({"address": listed(directory, d.member_id).address});
+            let member = listed(directory, d.member_id);
+            let mut value = json!({"address": member.address});
             let status = match &d.delivery {
                 BoardDeliveryState::Waiting => "waiting",
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
@@ -60,6 +61,9 @@ pub(super) fn recipients<'a>(
             if d.reason == BoardDeliveryReason::Question {
                 value["needs_answer"] = json!(true);
                 value["answer_post_id"] = json!(d.answer_post_id);
+                if d.answer_post_id.is_none() && member.cannot_post {
+                    value["cannot_answer"] = json!(true);
+                }
             }
             value
         })
@@ -303,12 +307,16 @@ pub(super) fn read(
                     BoardRole::Worker { .. } => "worker",
                     BoardRole::Specialist => return None,
                 };
-                Some(json!({
+                let mut listed = json!({
                     "address": m.address,
                     "responsibility": m.responsibility,
                     "kind": kind,
                     "available": m.available,
-                }))
+                });
+                if m.cannot_post {
+                    listed["cannot_post"] = json!(true);
+                }
+                Some(listed)
             })
             .collect(),
     );

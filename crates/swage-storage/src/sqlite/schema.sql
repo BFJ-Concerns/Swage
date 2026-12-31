@@ -1818,6 +1818,10 @@ CREATE TABLE workflow_board_deliveries (
     member_id TEXT NOT NULL,
     reason TEXT NOT NULL CHECK (reason IN ('following', 'mention', 'direct', 'question', 'specialist')),
     task TEXT,
+    -- How many board.worker_due events this post has raised while waiting.
+    -- A turn that fails before its model is reached leaves the post waiting,
+    -- so without a last one a script that goes on would be told for ever.
+    wakes INTEGER NOT NULL DEFAULT 0 CHECK (wakes BETWEEN 0 AND 2),
     state TEXT NOT NULL CHECK (state IN ('waiting', 'inbox', 'sent', 'missed')),
     inbox_at TEXT,
     turn_id TEXT,
