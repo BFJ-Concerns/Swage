@@ -8541,10 +8541,6 @@ mod conversation_compaction {
             )
         };
         let separator = |c: char| !c.is_alphanumeric();
-        let words = text
-            .split(separator)
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>();
         for number in 1..=completed.min(INVOICE_RUN) {
             let receipt = format!("invoice-{number:02}-paid");
             let line = text
@@ -8556,17 +8552,24 @@ mod conversation_compaction {
             let mut outcome = status(line);
             if outcome == (false, false) {
                 let (before, _) = line.split_once(&receipt).expect("receipt");
-                let label = before
+                // A source heading can recur too. Only follow a name
+                // that brackets an outcome before its first receipt.
+                let prior = text.split_once(&receipt).expect("receipt").0;
+                let words = prior
                     .split(separator)
-                    .find(|word| word.chars().any(char::is_alphabetic))
-                    .expect("an outcome reference for this receipt");
-                let mut mentions = words.split(|word| *word == label);
-                let definition = mentions.nth(1).expect("named description");
-                assert!(
-                    mentions.next().is_some(),
-                    "undefined reference for {receipt}"
-                );
-                outcome = status(&definition.join(" "));
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>();
+                outcome = before
+                    .rsplit(separator)
+                    .filter(|name| name.chars().any(char::is_alphabetic))
+                    .find_map(|name| {
+                        let mut mentions = words.split(|word| *word == name);
+                        let description = mentions.nth(1)?;
+                        mentions.next()?;
+                        let value = status(&description.join(" "));
+                        (!description.contains(&"paid") && value != (false, false)).then_some(value)
+                    })
+                    .unwrap_or_else(|| panic!("no copy status for {receipt} in {line}"));
             }
             assert_eq!(
                 outcome,
