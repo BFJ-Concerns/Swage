@@ -745,34 +745,61 @@ with `RunEventError`, because the board takes those events itself.
 
 When the script returns, work under way ends and no more starts, and each
 unfinished request shows as failed because the run ended first. A script
-whose result rests on the last answers therefore stays until they have come
-and been read. One more turn for the member that asked does not do that by
-itself: a job can have minutes still to run, so the turn carries no answer
-and the script then returns over the work. The script can tell when a job is
-over, because `run` is its own function. Keep the promise each call returns,
-and wait for those still pending before the members' last turns:
+whose result rests on work its members asked for therefore stays until every
+request has its reply, and then gives the members a turn in which to use what
+came back.
+
+**`specialistsFinished()`** is that wait. It takes no arguments and resolves
+to nothing, once every request on the board has its reply posted: an answer,
+or the reason the work failed. A worker given a turn after it resolves is
+sent the replies to what it asked for. So call it once the members have done
+their work, and give them their last turns after it:
 
 ```js
-const underWay = new Set();
-const counted = (run) => (request) => {
-  const job = run(request);
-  underWay.add(job);
-  const over = () => underWay.delete(job);
-  job.then(over, over);
-  return job;
-};
-// In the entry of `specialists`: run: counted(research)
-
-// Once the members have done their work, and before their last turns:
-while (underWay.size > 0) await Promise.allSettled([...underWay]);
+// The members have done their work, and jobs they asked for may still be running.
+await specialistsFinished();
+const closing =
+  "The work this team asked of its specialists is over, and what came of any you asked for " +
+  "has been sent to you. This is your last turn. An answer to work asked for now would come " +
+  "too late for you to use, so ask for none. Bring your part up to date with what came " +
+  "back, and reply with where it stands.";
+const fromWriter = await send(writer, closing);
+const fromDeveloper = await send(developer, closing);
+// For work asked for since the first wait, as the person can ask from the run's page.
+await specialistsFinished();
+return { writer: fromWriter, developer: fromDeveloper };
 ```
 
-The reply, an answer or the reason the work failed, is posted as `run` ends,
-so the turn a member is given after that wait carries what came of the work
-it asked for. `request.asked_by` is the asker's address, `operator` where the
-person asked, for a script that gives that turn only to those who asked. Work
-asked for during it would end with the script, so say in its prompt that the
-run is closing and no more work can be asked for.
+The first wait comes before the last turns because a job can have minutes
+still to run: a turn given sooner carries no answer, and the script then
+returns over the work. The call covers every request on the board when it is
+made, and any made while it waits. That includes one a worker made with the
+last thing it did in a turn. `run` has not been called for that request when
+the turn returns to the script, so a count the script kept of its own `run`
+calls would miss it.
+
+Work asked for after the call resolves ends when the script returns, like any
+other, unless the script calls it again. A member could ask in its last turn,
+so the prompt for that turn says that it is the last and that an answer would
+come too late to use. The person can ask from the run's page at any moment,
+whatever the members have been told. So the script waits once more, as the
+last thing before `return`. No member has a turn left in which to use what
+then comes back, but the reply stands on the board, where the person can read
+it after the run has ended.
+
+What else to know of the call:
+
+- It belongs in the script's main flow. Inside a `run` function it would wait
+  for that job's own reply and never resolve.
+- It holds up only the script's own flow. Requests go on being taken up and
+  served while it waits, and a run that has only waits left still parks.
+- It sets no time limit, and lasts as long as the slowest job does. A job is
+  bounded only by the limits its `run` sets, such as `timeoutMs`, and by the
+  run's budget.
+- A request that could not be taken up, or whose reply could not be posted,
+  does not hold it up.
+- On a board without specialists, or before a board is opened, it resolves at
+  once, so a script need not test for either before calling it.
 
 A worker asks a specialist through `workflow_control`, with
 `workflow_board_post`, and opens findings through `workflow_inspect`, with
