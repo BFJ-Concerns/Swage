@@ -1713,7 +1713,9 @@ reply to the message, or start your reply with the `#q` code it shows.
 A question either waits for you or is optional:
 
 - While one **waits for your answer**, the agent stops at it. If you send a
-  message instead of answering, the agent reads that and goes on.
+  message instead of answering, the agent reads that and goes on. From a linked
+  chat, the agent goes on without the answer and takes your message up next.
+  **Queue** leaves the agent waiting.
 - An **optional** one leaves the agent at work, and your answer reaches it as it
   goes. When the agent finishes, it decides whether the question still matters.
   Then the question either waits for you, and your answer starts the agent

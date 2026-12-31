@@ -5,7 +5,7 @@
 //! conversation (`QuestionOwner::Session`) until it is answered:
 //!
 //! - work nobody attends asks ([`leave`]), a schedule's run or a helper;
-//! - the person says something else to a turn that waits ([`let_go`]);
+//! - the person says something else to a turn that waits ([`person_wrote`]);
 //! - the gateway stops while a turn waits ([`keep_through_restart`]).
 //!
 //! In each the call comes back unrun, told that the question is open. An
@@ -261,6 +261,18 @@ fn outlives_its_turn(question: &ApprovalRequest) -> bool {
         )
 }
 
+/// The person has sent `thread_id` a message, which waits behind
+/// `holding_turn_id`: that turn goes on without the answers it waited for.
+pub(crate) async fn person_wrote(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Uuid,
+    holding_turn_id: Uuid,
+) -> Result<(), GatewayError> {
+    crate::agent_questions::release(state, holding_turn_id, thread_id).await?;
+    let_go(state, session_id, holding_turn_id).await
+}
+
 /// Let the turn `holding_turn_id` that waits in `session_id` go on without its
 /// answer, since the person has turned to something else. Questions that
 /// outlive their turn stay open in the conversation; turn-only questions
@@ -275,7 +287,6 @@ pub(crate) async fn let_go(
     session_id: Uuid,
     holding_turn_id: Uuid,
 ) -> Result<(), GatewayError> {
-    crate::agent_questions::release(state, holding_turn_id).await?;
     for question in state.storage.list_pending_by_session(session_id).await? {
         let Some(turn_id) = question.owner.turn_id() else {
             continue;

@@ -199,9 +199,13 @@ impl Conversation {
     }
 
     async fn send(&self, text: &str) {
+        self.send_to(self.thread, text).await;
+    }
+
+    async fn send_to(&self, thread: Uuid, text: &str) {
         let (tx, mut refused) = mpsc::unbounded_channel();
         crate::websocket::dispatch_client_message(
-            &json!({"type": "send_message", "content": text}).to_string(),
+            &json!({"type": "send_message", "content": text, "thread_id": thread}).to_string(),
             &self.state,
             self.session,
             tx,
@@ -530,6 +534,97 @@ async fn a_message_while_the_agent_settles_its_questions_lets_it_wait_for_an_ans
     assert_eq!(requests.len(), 5);
     assert!(last(&requests[3]).contains("Two metres"));
     assert!(last(&requests[4]).contains("Ash"));
+}
+
+/// The person writes in place of answering, and the agent that waits reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_in_place_of_an_answer_reaches_the_agent_that_waits() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        says("Painted instead."),
+        says(""),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    talk.first_question().await;
+    talk.send("Paint the old one").await;
+    assert_eq!(talk.replies(1).await, ["Painted instead."]);
+    let requests = talk.requests().await.remove(0);
+    assert!(last(&requests[1]).contains("Paint the old one"));
+}
+
+/// What the person writes to another agent of the conversation is no word to
+/// the one that asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_another_thread_leaves_the_question_waiting() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        says("Built in ash."),
+        says("Swept."),
+    ])
+    .await;
+    let other = ThreadStore::create(
+        &*talk.state.storage,
+        NewThread {
+            session_id: talk.session,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    talk.send("Build the shelf").await;
+    let wood = talk.first_question().await;
+    talk.send_to(other, "Sweep the floor").await;
+    assert!(talk.first_question().await.waiting);
+    talk.answer(&wood, PersonAnswer::Choices { indices: vec![1] })
+        .await;
+    assert_eq!(talk.replies(1).await, ["Built in ash."]);
+    let requests = talk.requests().await.remove(0);
+    assert!(last(&requests[1]).contains("Ash"));
+}
+
+/// A linked chat's message has a turn of its own, so the agent stops waiting
+/// and the message comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_chats_message_does_not_wait_behind_a_question() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        says("The shelf can wait."),
+        says(""),
+        says("Painted."),
+    ])
+    .await;
+    let general = talk.state.topic_store.general_scope().await.unwrap();
+    talk.state
+        .storage
+        .upsert_channel_link(swage_storage::NewChannelLink {
+            integration: "dev_dm".into(),
+            account: "local".into(),
+            conversation: "home".into(),
+            topic_id: general.id,
+            agent_id: "gateway".into(),
+            session_id: Some(talk.session),
+            home_target: None,
+        })
+        .await
+        .unwrap();
+    talk.send("Build the shelf").await;
+    talk.first_question().await;
+    crate::channel_gateway::handle_dev_dm_inbound(
+        &talk.state,
+        crate::channel_gateway::DevDmInboundRequest {
+            account: "local".into(),
+            user_id: "home".into(),
+            text: "Paint the old one".into(),
+            routing: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(talk.replies(2).await, ["The shelf can wait.", "Painted."]);
+    let requests = talk.requests().await.remove(1);
+    assert!(last(&requests[0]).contains("Paint the old one"));
 }
 
 /// The person answers the wording in front of them while the agent changes it.

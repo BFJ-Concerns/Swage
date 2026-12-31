@@ -274,7 +274,8 @@ async fn handle_inbound(
             )
             .await?;
             if let Some(holding) = found_holding {
-                crate::question::waiting::let_go(state, session_id, holding).await?;
+                crate::question::waiting::person_wrote(state, session_id, thread.id, holding)
+                    .await?;
             }
             Ok(ChannelInboundResponse {
                 queued: Some(queued),
@@ -720,7 +721,7 @@ async fn queue_channel_rows(
     // else — releasing only the exact turn that held the session when this
     // message was queued.
     if let Some(holding) = found_holding {
-        crate::question::waiting::let_go(state, session_id, holding).await?;
+        crate::question::waiting::person_wrote(state, session_id, thread_id, holding).await?;
     }
     Ok(())
 }

@@ -218,7 +218,29 @@ async fn take(
     Ok(())
 }
 
-pub(crate) async fn release(state: &AppState, turn: Uuid) -> Result<(), GatewayError> {
+/// Whether a question the agent of `thread` asked holds a call of `turn`.
+pub(crate) async fn holds(
+    state: &AppState,
+    turn: Uuid,
+    thread: Uuid,
+) -> Result<bool, GatewayError> {
+    let asked = state.storage.agent_questions(Scope::Turn(turn)).await?;
+    Ok(asked
+        .iter()
+        .any(|row| row.holds_call() && row.view.thread_id == thread))
+}
+
+/// Let the calls of `turn` go on without their answers, for a message the
+/// person sent to `thread`. One sent to another thread is not for this agent,
+/// whose question waits on.
+pub(crate) async fn release(
+    state: &AppState,
+    turn: Uuid,
+    thread: Uuid,
+) -> Result<(), GatewayError> {
+    if !holds(state, turn, thread).await? {
+        return Ok(());
+    }
     if let Ok(rows) = state
         .storage
         .change_agent_questions(Change::Release { turn })

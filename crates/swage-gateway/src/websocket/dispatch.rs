@@ -214,16 +214,27 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error),
         }
     }
+    // A message sent in place of an answer goes to the agent that waits for
+    // one, in the turn that waits.
+    let steered_to = match (timing, found_holding) {
+        (SendTiming::Steer(target), _) => Some(target),
+        (SendTiming::Normal, Some(holding)) if input.retry_of.is_none() => {
+            match crate::agent_questions::holds(state, holding, thread.id).await {
+                Ok(holds) => holds.then_some(holding),
+                Err(error) => return send_failed(error),
+            }
+        }
+        _ => None,
+    };
     let options = match timing {
         SendTiming::Interrupt(target) => Some(swage_storage::QueuedTurnOptions {
             interrupt_turn_id: Some(target),
             ..Default::default()
         }),
-        SendTiming::Steer(target) => Some(swage_storage::QueuedTurnOptions {
+        _ => steered_to.map(|target| swage_storage::QueuedTurnOptions {
             steer_turn_id: Some(target),
             ..Default::default()
         }),
-        SendTiming::Normal | SendTiming::Queue => None,
     };
     let queued = if options.is_some() {
         let model = input.model_choice.clone();
@@ -263,7 +274,9 @@ async fn submit_person_turn(
             }
         }
     }
-    if let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await {
+    if let Err(error) =
+        crate::question::waiting::person_wrote(state, session_id, thread.id, holding).await
+    {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
