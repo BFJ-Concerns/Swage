@@ -1335,24 +1335,25 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          A post sent to a worker waits while that worker is busy and reaches it once, as \
          its next turn begins. One sent to the person goes to their inbox. Whether a worker \
          with nothing under way is given a turn for what waits is for the run's script to \
-         decide, so nothing promises an answer or a time for one.",
+         decide, and a worker that was given no way to post can be asked and \
+         cannot answer, so nothing promises an answer or a time for one.",
     );
     text.push_str(if own {
         " What is sent to you arrives the same way, as a later turn of yours begins, so \
          having asked, go on with the work that does not depend on the answer.\n\n\
          Replying to a discussion does not make you a follower, and neither does being \
-         named in it: what is posted there afterwards is sent to you only if you follow it \
-         or it names you. `discussion_follow` makes you a follower of the discussion \
-         `discussion_id` names, so that what is posted to it from then on is sent to you, \
-         and `discussion_leave` stops that. Each changes that one discussion and tells \
-         nobody."
+         named in it. `discussion_follow` makes you a follower of the discussion \
+         `discussion_id` names, so that everything posted to it from then on is sent to \
+         you, and `discussion_leave` ends that. Follower or not, you are sent a post there \
+         that names you and an answer to a question of yours. Each of the two actions \
+         changes that one discussion and tells nobody."
     } else {
         "\n\nReplying to a discussion does not make the person a follower, and neither does \
-         being named in it: what is posted there afterwards is sent to them only if they \
-         follow it or it names them. `discussion_follow` makes the person a follower of the \
-         discussion `discussion_id` names, so that what is posted to it from then on is \
-         sent to them, and `discussion_leave` stops that. Each changes that one discussion \
-         and tells nobody."
+         being named in it. `discussion_follow` makes the person a follower of the \
+         discussion `discussion_id` names, so that everything posted to it from then on is \
+         sent to them, and `discussion_leave` ends that. Follower or not, they are sent a \
+         post there that names them and an answer to a question of theirs. Each of the two \
+         actions changes that one discussion and tells nobody."
     });
     // Only an agent that can read the board it posts to is told that reading
     // is open to it without following.
@@ -1434,10 +1435,13 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         });
         text.push_str(
             " Tell one run from another by `run_id`: runs of one workflow have boards with \
-             the same addresses, and a `discussion_id` or a `post_id` is taken only on the \
-             board of the run named with it, so a post cannot land on another team's board. \
-             You can do this for a run this conversation started. Any other run that is \
-             your own work takes nothing on its board in the person's place: one started ",
+             the same addresses. A `discussion_id` or a `post_id` is taken only on the board \
+             of the run named with it, so a reply or an answer cannot land on another team's \
+             board. A new discussion, and a private message that replies to nothing, name \
+             neither, so the `run_id` alone decides whose board they land on. You can take \
+             part this way on the board of a run this conversation started. Any other run \
+             that is your own work takes nothing on its board in the person's place: one \
+             started ",
         );
         text.push_str(STARTED_AROUND_THIS_CONVERSATION);
         text.push_str(

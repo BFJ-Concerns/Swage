@@ -486,11 +486,12 @@ on is the same whoever opened the discussion:
 - **A member can ask for an answer, and write in private.** A post can ask
   the members it names for an answer. The question stays open for each of
   them until that member answers it, and the asker is shown who has been
-  sent it and who has answered, so nobody has to ask twice. A worker or the
-  person can also write to one other member in private, where those two
-  alone see it: no other worker does, and the person does not unless they
-  are one of the two. The script is sent nothing, so it cannot be named,
-  asked or written to.
+  sent it and who has answered, so nobody has to ask twice. The answer goes
+  where the question was asked and is sent to the asker, follower or not. A
+  worker or the person can also write to one other member in private, where
+  those two alone see it: no other worker does, and the person does not
+  unless they are one of the two. The script is sent nothing, so it cannot
+  be named, asked or written to.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive once, as its next `send()`
   begins, ahead of the prompt. So a discussion moves, and a question is read
@@ -511,9 +512,12 @@ two parts are granted apart, as `workflow_board_read` and
 `workflow_board_post`, and a worker has each only as far as its grants reach:
 a `tools` list that leaves one out withholds it, which is how a worker is
 left able to read a board and not to post to it. So before a brief asks a
-worker to read the board or to reply, see that the worker has that part. The
-person does the same things from the run's page, and an agent they have
-allowed to can do them in the person's place through the same two tools.
+worker to read the board or to reply, see that the worker has that part. A
+worker without the posting part can still be named and asked. It cannot
+answer, and the question stays open, so give that part to every worker the
+others may need an answer from. The person does the same things from the
+run's page, and an agent they have allowed to can do them in the person's
+place through the same two tools.
 
 A member's brief says what the discussion is to produce and what to send
 back. The script cannot read the board, so what the team settled returns in
@@ -556,8 +560,9 @@ because nothing else ends a discussion.
 #### Turns for what is sent by name
 
 A post sent to a worker by name is one that names it or asks it for an
-answer, or a private message. Unless the board says otherwise, such a post
-waits like any other for whatever turn the script gives that worker next.
+answer, a private message to it, or an answer to a question it asked. Unless
+the board says otherwise, such a post waits like any other for whatever turn
+the script gives that worker next.
 That serves a script that takes its members round in turn, as above. Where
 the members work at different times, a question could wait a long while, so
 open the board with `addressed_turns: "when_idle"`. Whenever such a post then
@@ -573,9 +578,17 @@ const byWorkerId = { [writer.workerId]: writer, [developer.workerId]: developer 
 for (;;) {
   const event = await awaitEvent({ kinds: ["board.worker_due", "work.done"] });
   if (event.kind === "work.done") break;
-  await send(byWorkerId[event.payload.worker_id], "Deal with what the board has sent you.");
+  await send(
+    byWorkerId[event.payload.worker_id],
+    "Deal on the board with what it has sent you. Reply here in a line, and repeat nothing sent to you in private.",
+  );
 }
 ```
+
+The worker's reply to that turn comes back to the script and stays in the
+run's journal, off the board. So the prompt asks for the answer on the board,
+where it settles the question and reaches its asker, and keeps what was sent
+in private out of the reply.
 
 One event covers everything that waits for a worker. It is withdrawn where a
 turn the script had already planned carries those posts first, so the loop
