@@ -122,6 +122,9 @@ pub struct IncomingPost<'a> {
     /// The author's address on the board, and what they are there to do.
     pub author: &'a str,
     pub responsibility: &'a str,
+    /// Whether the author is a specialist, which can be asked nothing about
+    /// what it posted.
+    pub by_specialist: bool,
     /// The agent that sent the post in the person's place, by the name the
     /// person knows it by, where one did.
     pub sent_by: Option<&'a str>,
@@ -293,6 +296,14 @@ impl IncomingPost<'_> {
                 on_board.to_owned()
             } else if !takes_part {
                 String::new()
+            } else if self.by_specialist {
+                // A request for work is all a specialist takes, and that
+                // would start a second job for what is already done.
+                format!(
+                    " You cannot read {missing} on the board, and its author is a \
+                     specialist, which takes no question: work from what is here, and ask \
+                     a member that can read the board for what you need of it."
+                )
             } else if self.reason == BoardDeliveryReason::Question {
                 format!(
                     " You cannot read {missing} on the board, so ask its author for it \
@@ -363,6 +374,7 @@ mod tests {
                     seq: 7,
                     author: "operator",
                     responsibility: "Person using Swage",
+                    by_specialist: false,
                     sent_by: Some("Assistant"),
                     posted_at: at(0),
                     reason: BoardDeliveryReason::Question,
@@ -470,6 +482,27 @@ mod tests {
         assert!(text(true).contains("8321"));
         assert!(text(false).contains("8321"));
         assert!(!text(false).contains("workflow_inspect"));
+    }
+
+    /// A worker is not sent to ask a specialist for the rest of its answer,
+    /// which nothing it could post there would bring.
+    #[test]
+    fn the_rest_of_a_specialists_answer_is_not_asked_of_it() {
+        let text = |reads, takes_part, by_specialist| {
+            let part = PostBody::Beginning {
+                shown: "Two are",
+                of_chars: 417,
+            };
+            let mut delivery = delivery(reads, takes_part, part);
+            let post = &mut delivery.threads[0].posts[0];
+            post.by_specialist = by_specialist;
+            post.reason = BoardDeliveryReason::Mention;
+            delivery.text()
+        };
+        assert_ne!(text(false, true, true), text(false, true, false));
+        // One that reads the board gets the rest there, whoever wrote it.
+        assert_eq!(text(true, true, true), text(true, true, false));
+        assert_eq!(text(false, false, true), text(false, false, false));
     }
 
     /// A worker is pointed only at the tools it has.
