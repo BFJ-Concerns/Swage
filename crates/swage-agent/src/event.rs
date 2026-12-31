@@ -51,6 +51,10 @@ pub enum AgentEvent {
         success: bool,
     },
 
+    /// A hosted program settled one or more inputs while its round is
+    /// still running. The queue and conversation can be refreshed now.
+    RequestInputsSettled,
+
     /// The recorded state of an actual provider stream attempt.
     ProviderAttempt {
         turn_id: Uuid,

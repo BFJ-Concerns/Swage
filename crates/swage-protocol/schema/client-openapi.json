@@ -7891,6 +7891,13 @@
           "role": {
             "type": "string"
           },
+          "steering_sent_to": {
+            "description": "A correction sent to this program without confirmation that its model read it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "step_failure_notices": {
             "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
             "items": {

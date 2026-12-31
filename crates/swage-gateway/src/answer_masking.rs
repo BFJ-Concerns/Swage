@@ -361,6 +361,7 @@ mod tests {
             origin: swage_storage::MessageOrigin::Assistant,
             content: "Prefix top-secret-value suffix.".into(),
             submitted_content: None,
+            steering_sent_to: None,
             attachments: Vec::new(),
             parts: vec![
                 MessagePart::Text {
