@@ -660,8 +660,9 @@ pub fn picture_read(path: &str, kind: &swage_core::ImageKind, bytes: u64) -> Str
 /// What follows [`picture_read`] where the picture itself is not returned.
 pub fn picture_too_large(most_bytes: u64) -> String {
     format!(
-        " It is larger than the {} MiB a picture can have to be shown, so it is not \
-         attached. A smaller copy of it can be read.",
+        " That is more than the {} MiB a picture may be to be attached, so it is not shown \
+         here. A copy made smaller than that, scaled down or saved again, can be read in \
+         its place.",
         most_bytes / (1024 * 1024)
     )
 }
@@ -671,49 +672,69 @@ pub fn pdf_page(page: usize, has_text: bool) -> String {
     if has_text {
         format!("[Page {page}]")
     } else {
-        format!("[Page {page}: no text]")
+        format!("[Page {page}: no text that can be read]")
     }
 }
 
 /// What pages returned as pictures are. `no_text` is whether they came as
 /// pictures because the pages the call named hold no text.
 pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> String {
-    let pages = if first == last {
-        format!("Page {first} of {of} is attached as a picture.")
+    let (pages, text) = if first == last {
+        (
+            format!("Page {first} of {of} is attached as a picture."),
+            "Its text is read with `as_pictures` left out.",
+        )
     } else {
-        format!("Pages {first} to {last} of {of} are attached as pictures, in order.")
+        (
+            format!("Pages {first} to {last} of {of} are attached as pictures, in order."),
+            "Their text is read with `as_pictures` left out.",
+        )
     };
     if no_text {
-        format!("The pages asked for hold no text that can be read. {pages}")
+        format!(
+            "The pages asked for hold no text that can be read, so they come as pictures. \
+             {pages}"
+        )
     } else {
-        pages
+        format!("{pages} {text}")
     }
 }
 
 /// The refusal of a page a PDF does not have.
 pub fn pdf_has_no_such_page(path: &str, page: usize, pages: usize) -> String {
-    format!("{path} has no page {page}: its pages are 1 to {pages}")
+    format!("{path} has no page {page}: its last page is {pages}.")
 }
 
 /// The refusal of a page of a file that has none.
 pub fn has_no_pages(path: &str) -> String {
-    format!("{path} is text and not a PDF, so it has no pages. Leave out page and as_pictures")
+    format!(
+        "{path} is a text file, not a PDF, so it has no pages and none can come as \
+         pictures. Leave out `page` and `as_pictures`: `start_line` and `line_count` choose \
+         a passage of it."
+    )
 }
 
 /// The refusal of a PDF that opens with a password.
 pub fn pdf_locked(path: &str) -> String {
-    format!("{path} is a PDF that opens only with a password, so nothing in it could be read")
+    format!(
+        "{path} is a PDF that opens only with a password, which this tool has no way to \
+         give, so none of it was read. A copy saved without the password can be read."
+    )
 }
 
 /// The refusal of a file that says it is a PDF and cannot be read as one.
 pub fn pdf_unreadable(path: &str) -> String {
-    format!("{path} is a PDF that could not be read: it is damaged or in a form not known here")
+    format!(
+        "{path} is a PDF that could not be read: it is damaged, or made in a way this \
+         tool does not read. A copy saved afresh by a program that opens it may be readable."
+    )
 }
 
 /// The refusal of a PDF larger than is opened.
 pub fn pdf_too_large(path: &str, bytes: u64, most_bytes: u64) -> String {
     format!(
-        "{path} is a PDF of {bytes} bytes, more than the {} MiB that can be opened",
+        "{path} is a PDF of {bytes} bytes, more than the {} MiB that can be opened. A copy \
+         holding fewer of its pages, under that size, can be read.",
         most_bytes / (1024 * 1024)
     )
 }

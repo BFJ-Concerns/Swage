@@ -53,14 +53,28 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file as `output`, look at a picture, or read a PDF by its pages. Use \
-         `start_line` and `line_count` for a passage around a search hit. A result longer than the \
-         installation's output limit comes back cut at that limit and marked `truncated`, \
-         with the file's size in `total_bytes` and the place to carry on from in \
-         `next_offset_bytes`; use `follow_up` to continue the same selection. A file that \
-         does not exist fails saying so. A PNG, JPEG, GIF or WebP picture is attached to the \
-         result. A PDF gives the text of its pages, or with `as_pictures` the pages as they \
-         look. Any other binary file is refused, not shown. Reading changes nothing."
+        "Read a text file, look at a picture, or read the pages of a PDF. A file is taken \
+         for what its contents are, whatever its name says. A file that does not exist \
+         fails saying so, a binary file of any other kind is refused, and reading changes \
+         nothing.\n\n\
+         Text comes back as `output`. Use `start_line` and `line_count` for a passage \
+         around a search hit. A result longer than the installation's output limit comes \
+         back cut at that limit and marked `truncated`, with the file's size in \
+         `total_bytes` and the place to carry on from in `next_offset_bytes`; use \
+         `follow_up` to continue the same selection.\n\n\
+         A PNG, JPEG, GIF or WebP picture is attached to the result as an image, and \
+         `output` gives its format, its size in pixels and its size in bytes. One too \
+         large to attach is described in the same way.\n\n\
+         A PDF comes back as the text of its pages, each under a line that gives its \
+         number, with the number of pages it has in `total_pages`. Text is the light way \
+         to read one: a long one is continued with `follow_up` like any long text, and \
+         `page` and `page_count` go straight to the pages wanted. `as_pictures` returns \
+         pages as pictures instead, for what their text cannot show, at most three in a \
+         result with `follow_up` for the next. A picture takes far more room than a page \
+         of text, and only the most recent pictures stay in view as later results arrive, \
+         so take what you need from the pages you have before reading on. A page with no \
+         text that can be read, such as a scan, is listed in `pages_without_text`, and \
+         where none of the pages asked for has any, they come as pictures unasked."
     }
 
     fn parameters(&self) -> Value {
@@ -90,15 +104,15 @@ impl Tool for FileReadTool {
                 },
                 "page": {
                     "type": "integer", "minimum": 1,
-                    "description": "In a PDF, the page to start at, counting from 1. Omit to start at the first."
+                    "description": "In a PDF, the first page to read, counting the file's pages from 1, which need not be the number printed on the page. Omit to start at the first page."
                 },
                 "page_count": {
                     "type": "integer", "minimum": 1,
-                    "description": "In a PDF, the most pages to read. Omit to read text on to the end, or one page as a picture."
+                    "description": "In a PDF, the most pages to read, starting at `page`. Omit to read text on to the last page, or for one page as a picture."
                 },
                 "as_pictures": {
                     "type": "boolean",
-                    "description": "In a PDF, true returns the pages as pictures, for their layout, figures or handwriting. Omit for their text. Pages that hold no text come as pictures either way."
+                    "description": "In a PDF, true returns the pages as pictures in place of their text: for a layout, table, chart, figure, form or handwriting that the text does not carry. Omit for text."
                 },
                 "justification": {
                     "type": "string",

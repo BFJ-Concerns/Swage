@@ -19,7 +19,7 @@ pub(super) fn timeout_schema(default: Option<Duration>) -> Value {
 
 pub(super) fn page_schema() -> Value {
     json!({"type":"integer","minimum":1,
-        "description":"Request a smaller page in UTF-8 bytes. Defaults to the configured limit and cannot raise it."})
+        "description":"Request a smaller part of the result at a time, in UTF-8 bytes. Defaults to the configured limit and cannot raise it."})
 }
 
 pub(super) fn page_size(params: &Value, tool: &str, limit: usize) -> Result<usize, ToolError> {
