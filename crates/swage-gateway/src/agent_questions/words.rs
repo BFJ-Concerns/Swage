@@ -224,10 +224,24 @@ they can decide, and say in your reply what you went by. The question stays \
 open while this turn runs, so an answer may still reach you as a message. It \
 cannot be made to wait again, and it is removed when the turn ends.";
 
+/// What a call is told when the person wrote a message in place of an
+/// answer. Most such messages join the running turn and follow this result.
+/// One that cannot join a running turn waits in the queue and starts the
+/// next turn, and nothing follows the result. Which of the two it is, is not
+/// always known as the call returns, so the text holds for both and the agent
+/// tells them apart by whether a message is there. Where none is, the agent
+/// can only get the message by ending its turn, and it settles its open
+/// questions, as every finishing agent does, before it has read it.
 const MESSAGE_INSTEAD: &str = "\
-The person's message follows this result. Read it before you go on: it may \
-answer a question in other words, or change the work. Withdraw a question it \
-settles. The others stay open without waiting.";
+If the person's message follows this result, read it before you go on: it \
+may answer a question in other words, or change the work. If no message \
+follows, they have written something you cannot see yet: it is held until \
+this turn ends, and starts your next one. Do not guess at what it says, \
+leave undone what depended on the answer, and end this turn soon so that it \
+reaches you. The open questions are shown to you as you finish, as usual, \
+and one you leave there is removed: make one wait if its answer will still \
+matter once you have the message. In either case, withdraw a question the \
+message settles.";
 
 /// What a question that waits with the conversation does, said in both of
 /// the texts below.
