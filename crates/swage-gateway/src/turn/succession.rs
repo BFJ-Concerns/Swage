@@ -583,17 +583,34 @@ pub(crate) enum WallSignal {
 }
 
 impl WallSignal {
-    /// The recorded facts, as the synthesis is told them.
+    /// The recorded facts, as the synthesis is told them and as the saved
+    /// diagnosis keeps them. The synthesis takes the text as fact, and
+    /// neither variant knows whether a success cleared the counts or what
+    /// came before one, so the text says where counting begins in both
+    /// cases and claims nothing about earlier calls. The figures follow
+    /// their labels in the second text so that it reads the same for none,
+    /// one or many.
     fn describe(&self) -> String {
+        let counted_over = format!(
+            "Counting runs over the conversation's most recent finished turns, \
+             {DEGRADATION_WINDOW_TURNS} at most. It begins after the last successful tool call \
+             in those turns, whichever tool that was, or covers all of them if no call \
+             succeeded."
+        );
         match self {
             Self::RepeatedFailingCall { tool, failures } => format!(
-                "The `{tool}` tool was called {failures} times with identical arguments and failed every time."
+                "The `{tool}` tool failed {failures} times on calls with identical arguments. \
+                 Other calls may have come between these failures, but none that succeeded. \
+                 {counted_over} Nothing earlier is counted, so the same call may have succeeded \
+                 before."
             ),
             Self::RepeatedFailures {
                 failed_calls,
                 failed_turns,
             } => format!(
-                "Across the recent turns {failed_calls} tool calls failed and {failed_turns} turns ended failed."
+                "Tool calls that failed: {failed_calls}. Turns that ended in failure, not \
+                 counting any that failed on a connection, rate-limit or server error: \
+                 {failed_turns}. {counted_over} No earlier failure is counted."
             ),
         }
     }
