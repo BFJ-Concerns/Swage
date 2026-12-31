@@ -165,6 +165,15 @@
 //!   a request the worker's model answered), `sent_in_part` (the model was
 //!   shown its beginning or its size alone), `turn_failed` (the turn that
 //!   carried it failed or was stopped) or `missed`, with `missed_because`.
+//!   A post is given to a worker once: with the next request its model makes
+//!   in a turn already under way, or else at the opening of its next turn.
+//!   One that is `waiting` has `at_work` true where its worker has a turn
+//!   under way that takes what is sent to it as it works, and the field is
+//!   otherwise left out: for a worker with no turn under way, and for one
+//!   whose installed program takes nothing in during a turn. It is not kept
+//!   and goes by the moment of the call, and a turn can end before its model
+//!   makes another request, so the text promises only that the post goes
+//!   with the next request if there is one, and waits on if there is not.
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
 //!   member answers, and `cannot_answer` true where it has not answered and
 //!   could not post if it were given a turn as the list is made, which is
@@ -757,11 +766,21 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
 /// What became of a post for a member it went to, as a `status` among
 /// `recipients` says it. Both tools give the list, so it is written once.
 const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that worker, which \
-     gets it once, as its next turn begins), `in_inbox` (in the person's inbox, which does not \
-     say they have read it), `sent` (the worker's model has been given it whole), \
-     `sent_in_part` (the model was given its beginning or only its size, with the id to read \
-     it by), `turn_failed` (the turn that carried it failed or was stopped) or `missed` (it \
-     will not arrive, and `missed_because` says why)";
+     gets it once, during its work where it is at work and otherwise as its next turn \
+     begins), `in_inbox` (in the person's inbox, which does not say they have read it), `sent` \
+     (the worker's model has been given it whole), `sent_in_part` (the model was given its \
+     beginning or only its size, with the id to read it by), `turn_failed` (the turn that \
+     carried it failed or was stopped) or `missed` (it will not arrive, and `missed_because` \
+     says why)";
+
+/// What `at_work` says of a worker among `recipients` that a post still waits
+/// for. Both tools give the list, so it is written once. It keeps apart the
+/// post that is about to be read and the one that waits on the script.
+const RECIPIENT_AT_WORK: &str = " A worker whose `status` is `waiting` has `at_work` true where \
+     it has a turn under way that can still take the post: the post goes to it with the next \
+     request its model makes in that turn, and waits on for its next turn only if the turn \
+     ends first. The field is left out for a worker with no turn under way, and for one that \
+     can take nothing in while it works: either gets the post as its next turn begins.";
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
@@ -867,8 +886,10 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          `address` and `status`, which is ",
     );
     text.push_str(RECIPIENT_STATUSES);
+    text.push('.');
+    text.push_str(RECIPIENT_AT_WORK);
     text.push_str(
-        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
+        " A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
          that member's answer, null until there is one. An entry of the `asked` list has the \
          `recipients` its question asks. A question stays open for each member asked until \
          that member answers it. One that is `waiting` has not been lost and needs no second \
@@ -1401,16 +1422,22 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         " Each member asked answers a question once, and a second answer is refused, so the \
          whole answer goes in the one post and anything further in an ordinary reply or \
          message. Only a member the question asks can answer it this way.\n\n\
-         A post sent to a worker waits while that worker is busy and reaches it once, as \
-         its next turn begins. One sent to the person goes to their inbox. Whether a worker \
-         with nothing under way is given a turn for what waits is for the run's script to \
-         decide, so nothing promises a time for an answer. Nor is the answer itself \
-         promised: a worker that has no way to post is still asked and cannot answer, which \
-         the result of the send shows as `cannot_answer`.",
+         A post reaches each worker it is sent to once. A worker at work is given it \
+         during that work, with the next request its model makes, so that a correction, a \
+         question or an answer can still change what it is doing. A worker with nothing \
+         under way is given it as its next turn begins. One sent to the person goes to their \
+         inbox. Whether a worker with nothing under way is given a turn for what waits is \
+         for the run's script to decide, so nothing promises a time for an answer. Nor is \
+         the answer itself promised: a worker that has no way to post is still asked and \
+         cannot answer, which the result of the send shows as `cannot_answer`.",
     );
     text.push_str(if own {
-        " What is sent to you arrives the same way, as a later turn of yours begins, so \
-         having asked, go on with the work that does not depend on the answer.\n\n\
+        " What is sent to you arrives the same way: while you work it comes as a message \
+         of its own, after the results of whatever you were doing, and otherwise as a later \
+         turn of yours begins. So having asked, go on with the work that does not depend on \
+         the answer. The answer comes to you by itself, so there is nothing to look for on \
+         the board meanwhile, and one that has not come when your turn ends waits for your \
+         next turn.\n\n\
          Replying to a discussion does not make you a follower, and neither does being \
          named in it. `discussion_follow` makes you a follower of the discussion \
          `discussion_id` names, so that everything posted to it from then on is sent to \
@@ -1448,8 +1475,10 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          `status`, which is ",
     );
     text.push_str(RECIPIENT_STATUSES);
+    text.push('.');
+    text.push_str(RECIPIENT_AT_WORK);
     text.push_str(
-        ". A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
+        " A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
          that member's answer, null until there is one.",
     );
     text.push_str(RECIPIENT_CANNOT_ANSWER);

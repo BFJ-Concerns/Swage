@@ -416,8 +416,11 @@ learns reaches another only where the script carries it. A board lets the
 members of a run discuss among themselves, and lets the person read along and
 put in a word from the run's page while the work goes on. It suits work in
 which several members shape one answer, as when a writer and a developer
-settle a design between them. Workers that work apart need none, and a worker
-whose check must be independent is kept off it.
+settle a design between them. It also suits workers whose jobs run side by
+side and touch: what one finds, asks or corrects reaches the others while
+they work, in time to change what they are doing. Workers whose work has no
+bearing on one another's need none, and a worker whose check must be
+independent is kept off it.
 
 A run has no board until its script opens one. Without one nothing of this
 exists for the run: no member, no discussion, and nothing added to any
@@ -493,10 +496,20 @@ on is the same whoever opened the discussion:
   unless they are one of the two. The script is sent nothing, so it cannot
   be named, asked or written to.
 - **The board starts no turn.** A worker reads and posts during the turns the
-  script gives it, and the posts sent to it arrive once, as its next `send()`
-  begins, ahead of the prompt. So a discussion moves, and a question is read
-  and answered, only as the script gives its members turns. A member that is
-  never sent to again never reads what waits for it.
+  script gives it. A post sent to it arrives once. A worker already in a turn
+  is given the post during that turn, with the next request its model makes,
+  after the results of whatever it was doing. Otherwise the post arrives as
+  the worker's next `send()` begins, ahead of the prompt. So members whose
+  turns overlap can ask, answer and correct one another as they work, and
+  neither stops for it. A member with no turn under way reads nothing until
+  the script gives it one, and one that is never sent to again never reads
+  what waits for it.
+- **A post that comes too late for a turn waits.** A worker is given a post
+  during its turn only if its model makes another request before the turn
+  ends, so one made as the worker writes its reply waits for that worker's
+  next turn. So does every post to a worker that can be given nothing while
+  it works, as where its model is run by an installed program in a version
+  that takes no messages during a turn.
 - **A post decides nothing.** It gives nobody a permission and answers no
   hold. A choice the run must wait for is still a `hold`.
 - **The record stays.** After the run ends its board can still be read, and
@@ -560,15 +573,49 @@ for (let round = 0; round < 4 && outcome === null; round += 1) {
 The script cannot tell whether two workers that each call the question
 settled mean the same answer, so each names the post it accepts, and the
 script takes the team to agree only where both name the same one. The
-members take their turns one after the other, so that each reads what the
-other has just posted. Given their turns side by side, each would read only
-what the others posted in the round before. Bound the rounds, as here,
-because nothing else ends a discussion.
+members take their turns one after the other because the script reads an
+agreement off their replies: each then ends its turn having read everything
+the other posted. Given their turns side by side, the members would still
+read one another's posts as they worked, but the last post of each could
+come after the other had finished, and two replies could each accept a post
+the other member never read. Bound the rounds, as here, because nothing else
+ends a discussion.
+
+Turns side by side suit members that each have a job of their own, where the
+board carries what one needs from another while both work:
+
+```js
+const [guidance, code] = await parallel([
+  () => send(
+    writer,
+    "Write the guidance for the parser's callers. As you go, tell the developer on this run's " +
+      "board of anything the code has to do differently.",
+  ),
+  () => send(
+    developer,
+    "Change the parser so that callers are told when the last field is missing. As you go, tell " +
+      "the writer on this run's board of anything the guidance has to say differently.",
+  ),
+]);
+```
+
+Each brief names what the other member has to hear of, and that it is wanted
+during the work: a correction kept for the reply reaches nobody in time to
+act on it. Neither brief tells a worker to wait for an answer or to look for
+one, since what is sent to it arrives by itself. What the script needs still
+comes back in the replies. A point raised too late for the other member's
+turn waits for its next one. Where that could matter to the result, give each
+member a further turn for what is left on the board, or open the board with
+`addressed_turns: "when_idle"` (below) and let the run say which worker has
+something waiting.
 
 #### Turns for what is sent by name
 
 A post sent to a worker by name is one that names it or asks it for an
-answer, a private message to it, or an answer to a question it asked. Unless
+answer, a private message to it, or an answer to a question it asked. A
+worker in a turn is given it during that turn, like any other post. What
+follows is for the post that finds its worker with no turn under way, or
+whose worker's turn ends before its model makes another request. Unless
 the board says otherwise, such a post waits like any other for whatever turn
 the script gives that worker next.
 That serves a script that takes its members round in turn, as above. Where
