@@ -1802,14 +1802,6 @@ impl OpenAiProvider {
                     chunks.push(progress);
                 }
             }
-            if !*refused
-                && !matches!(
-                    Self::parse_finish_reason(choice.finish_reason.as_deref()),
-                    FinishReason::Length | FinishReason::ContentFilter | FinishReason::Refusal
-                )
-            {
-                tool_acc.send_ready(&mut chunks);
-            }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
                     FinishReason::Refusal
@@ -1818,11 +1810,11 @@ impl OpenAiProvider {
                 };
 
                 // A limit or filter can cut off a call mid-arguments.
-                let calls = match finish {
-                    FinishReason::Refusal | FinishReason::Length | FinishReason::ContentFilter => {
-                        Ok(Vec::new())
-                    }
-                    _ => tool_acc.take(),
+                // Validate the entire final frame before releasing its calls.
+                let calls = if finish.cuts_off_tool_calls() {
+                    Ok(Vec::new())
+                } else {
+                    tool_acc.take()
                 };
                 let terminal = match calls {
                     Ok(calls) => {
@@ -1844,6 +1836,9 @@ impl OpenAiProvider {
                 return chunks;
             }
 
+            if !*refused {
+                tool_acc.send_ready(&mut chunks);
+            }
             chunks.extend(usage);
             return chunks;
         }

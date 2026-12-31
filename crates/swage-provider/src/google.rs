@@ -362,6 +362,24 @@ impl GenerateContentResponse {
         })
     }
 
+    fn finish_reason(&self) -> Option<FinishReason> {
+        if self
+            .prompt_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.block_reason.is_some())
+        {
+            return Some(FinishReason::ContentFilter);
+        }
+        let candidate = self.candidates.first()?;
+        if candidate.safety_ratings.iter().any(|rating| rating.blocked) {
+            return Some(FinishReason::ContentFilter);
+        }
+        candidate
+            .finish_reason
+            .as_deref()
+            .map(|reason| GoogleProvider::parse_finish_reason(Some(reason)))
+    }
+
     /// The provider's own words on why the reply stopped: the prompt's
     /// block, or the first candidate's finish message and blocking
     /// categories.
@@ -1021,8 +1039,16 @@ impl GoogleProvider {
         match reason {
             Some("STOP") => FinishReason::Stop,
             Some("MAX_TOKENS") => FinishReason::Length,
-            Some("SAFETY") => FinishReason::ContentFilter,
-            Some("RECITATION") => FinishReason::ContentFilter,
+            Some(
+                "SAFETY"
+                | "RECITATION"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION",
+            ) => FinishReason::ContentFilter,
             _ => FinishReason::Unknown,
         }
     }
@@ -1063,7 +1089,7 @@ impl GoogleProvider {
             }
         }
 
-        let finish_reason = Self::parse_finish_reason(candidate.finish_reason.as_deref());
+        let finish_reason = response.finish_reason().unwrap_or(FinishReason::Unknown);
 
         // Gemini uses STOP for a successful reply that includes tool calls.
         let finish_reason = if !tool_calls.is_empty() && finish_reason == FinishReason::Stop {
@@ -1150,10 +1176,8 @@ impl GeminiStream {
                     .to_owned()
             })]);
         }
+        self.finish_reason = response.finish_reason();
         if let Some(reason) = response.stop_reason() {
-            if response.candidates.is_empty() {
-                self.finish_reason = Some(FinishReason::ContentFilter);
-            }
             self.stop_reason = Some(reason);
         }
         if let Some(model) = response
@@ -1167,55 +1191,59 @@ impl GeminiStream {
         }
 
         let mut chunks = Vec::new();
-        if let Some(candidate) = response.candidates.into_iter().next() {
-            if let Some(content) = candidate.content {
-                for part in content.parts {
-                    let text = part.text.unwrap_or_default();
-                    if part.thought == Some(true) && !text.is_empty() {
-                        chunks.push(StreamChunk::Reasoning {
-                            content: text,
-                            details: None,
-                        });
-                        continue;
-                    }
-                    let start = self.text_len;
-                    self.text_len += text.len();
-                    if part.function_call.is_none()
-                        && let Some(signature) = &part.thought_signature
-                        && self.origin.is_some()
-                    {
-                        self.signed_text
-                            .push((signature.clone(), text.clone(), start));
-                    }
-                    if !text.is_empty() {
-                        chunks.push(StreamChunk::Delta { content: text });
-                    }
-                    let mut call_id = None;
-                    if let Some(function) = part.function_call {
-                        let mut call = function.to_tool_call();
-                        // The signature below must follow the same call on replay.
-                        self.call_ids.claim(&mut call.call_id);
-                        call_id = Some(call.call_id.clone());
-                        chunks.push(StreamChunk::ToolUse {
-                            call_id: call.call_id,
-                            name: call.name,
-                            arguments: call.arguments,
-                        });
-                    }
-                    if let Some(call_id) = call_id
-                        && let Some(signature) = part.thought_signature
-                        && let Some(origin) = &self.origin
-                    {
-                        chunks.push(StreamChunk::NativeReasoning(origin.keep(
-                            NativeReasoningFormat::GoogleGenerateContent,
-                            serde_json::json!({ "thoughtSignature": signature, "call_id": call_id }),
-                        )));
-                    }
+        // A candidate can carry both calls and the reason they cannot start.
+        let cut_off = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::cuts_off_tool_calls);
+        if cut_off {
+            chunks.push(StreamChunk::ToolCallsClosed);
+        }
+        if let Some(candidate) = response.candidates.into_iter().next()
+            && let Some(content) = candidate.content
+        {
+            for part in content.parts {
+                let text = part.text.unwrap_or_default();
+                if part.thought == Some(true) && !text.is_empty() {
+                    chunks.push(StreamChunk::Reasoning {
+                        content: text,
+                        details: None,
+                    });
+                    continue;
                 }
-            }
-
-            if let Some(reason) = candidate.finish_reason.as_deref() {
-                self.finish_reason = Some(GoogleProvider::parse_finish_reason(Some(reason)));
+                let start = self.text_len;
+                self.text_len += text.len();
+                if part.function_call.is_none()
+                    && let Some(signature) = &part.thought_signature
+                    && self.origin.is_some()
+                {
+                    self.signed_text
+                        .push((signature.clone(), text.clone(), start));
+                }
+                if !text.is_empty() {
+                    chunks.push(StreamChunk::Delta { content: text });
+                }
+                let mut call_id = None;
+                if !cut_off && let Some(function) = part.function_call {
+                    let mut call = function.to_tool_call();
+                    // The signature below must follow the same call on replay.
+                    self.call_ids.claim(&mut call.call_id);
+                    call_id = Some(call.call_id.clone());
+                    chunks.push(StreamChunk::ToolUse {
+                        call_id: call.call_id,
+                        name: call.name,
+                        arguments: call.arguments,
+                    });
+                }
+                if let Some(call_id) = call_id
+                    && let Some(signature) = part.thought_signature
+                    && let Some(origin) = &self.origin
+                {
+                    chunks.push(StreamChunk::NativeReasoning(origin.keep(
+                        NativeReasoningFormat::GoogleGenerateContent,
+                        serde_json::json!({ "thoughtSignature": signature, "call_id": call_id }),
+                    )));
+                }
             }
         }
         Ok(chunks)

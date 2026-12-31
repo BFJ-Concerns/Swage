@@ -302,14 +302,7 @@ impl ModelOutputWitness {
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
         self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
-            StreamChunk::Done {
-                finish_reason:
-                    Some(
-                        swage_core::FinishReason::Length
-                        | swage_core::FinishReason::ContentFilter
-                        | swage_core::FinishReason::Refusal,
-                    ),
-            } => self.completed = true,
+            StreamChunk::Done { .. } if chunk.cuts_off_tool_calls() => self.completed = true,
             StreamChunk::Done { .. } if !self.saw_output => return None,
             StreamChunk::Done { .. } => self.completed = true,
             _ => {}

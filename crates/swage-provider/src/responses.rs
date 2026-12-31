@@ -2618,7 +2618,11 @@ impl LlmProvider for ResponsesProvider {
             ),
             cost: None,
             content: output.text,
-            tool_calls: output.calls,
+            tool_calls: if output.refused {
+                Vec::new()
+            } else {
+                output.calls
+            },
             model: response.model,
             upstream: response.provider,
         })

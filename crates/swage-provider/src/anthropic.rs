@@ -736,9 +736,7 @@ impl AnthropicStreamWitness {
     fn terminal_chunks(self) -> [StreamChunk; 2] {
         let (witness, empty) = self.finish();
         let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
-        let terminal = if empty
-            && !matches!(finish_reason, FinishReason::Refusal | FinishReason::Length)
-        {
+        let terminal = if empty && !finish_reason.cuts_off_tool_calls() {
             StreamChunk::ProviderAnomaly {
                 message: "Anthropic stream completed with an empty provider response (no visible text or tool output)"
                     .to_owned(),
@@ -770,6 +768,7 @@ async fn forward_anthropic_stream(
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
     let mut usage = crate::usage::ReportedUsage::default();
     let mut stopped = false;
+    let mut calls_closed = false;
 
     while let Some(result) = sse_stream.next().await {
         let event = match result {
@@ -801,6 +800,15 @@ async fn forward_anthropic_stream(
             )
             .await;
         }
+        // The stop reason arrives on message_delta, before message_stop.
+        if !calls_closed
+            && map_stop_reason(witness.witness.stop_reason.as_deref()).cuts_off_tool_calls()
+        {
+            calls_closed = true;
+            if tx.send(StreamChunk::ToolCallsClosed).is_err() {
+                return;
+            }
+        }
         // The caller can stop as soon as it sees usage or output. Give
         // both the recorder and the retry attempt the serving model first.
         if event.event_type.as_deref() == Some("message_start")
@@ -825,7 +833,7 @@ async fn forward_anthropic_stream(
             return;
         }
 
-        if let Some(chunk) = tool_acc.process_event(&event) {
+        if !calls_closed && let Some(chunk) = tool_acc.process_event(&event) {
             if matches!(chunk, StreamChunk::Error { .. }) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
@@ -890,15 +898,13 @@ async fn forward_anthropic_stream(
 
     // What the reply comes to is known here; a wrapped reply's rest is read
     // in settling it, within the bound for what it came to.
-    // A tool call the output limit cut off ends with its block left open, or
-    // closed on arguments that do not parse; the reply reads as cut short,
-    // not as a broken stream.
+    // A refusal or limit can leave a block open or its arguments incomplete.
     let unfinished = tool_acc.unparsed.take().or_else(|| {
         (!tool_acc.inputs.is_empty())
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
     let terminal = if let Some(message) = unfinished
-        && witness.witness.stop_reason.as_deref() != Some("max_tokens")
+        && !calls_closed
     {
         if tx.send(witness.witness_chunk()).is_err() {
             return;
@@ -2046,10 +2052,12 @@ impl LlmProvider for AnthropicProvider {
         let mut content = String::new();
         let mut tool_calls = Vec::new();
 
+        let finish_reason = map_stop_reason(response.stop_reason.as_deref());
         // Responses may interleave text and tool_use blocks — collect both.
         for block in response.content {
             match block {
                 ContentBlock::Text { text } => content.push_str(&text),
+                ContentBlock::ToolUse { .. } if finish_reason == FinishReason::Refusal => {}
                 ContentBlock::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCall {
                         call_id: id,
@@ -2064,7 +2072,7 @@ impl LlmProvider for AnthropicProvider {
         Ok(ToolCompletionResponse {
             content,
             usage: response.usage.as_ref().map(ApiUsage::token_usage),
-            finish_reason: map_stop_reason(response.stop_reason.as_deref()),
+            finish_reason,
             cost: None,
             tool_calls,
             model: response.model,

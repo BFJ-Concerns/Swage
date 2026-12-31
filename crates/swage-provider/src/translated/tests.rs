@@ -709,34 +709,45 @@ async fn an_ordinary_call_error_names_the_address_with_its_key_masked() {
 }
 
 #[tokio::test]
-async fn a_refused_translated_reply_never_releases_its_calls() {
-    let mut reply = tool_reply();
-    reply["reply"]["finish_reason"] = json!("refusal");
-    let provider = |url| {
-        TranslatedProvider::new(
-            ProviderConfig::keyless("engine-a", url),
-            CatalogueTranslator::serving(),
-        )
-    };
-    let (url, server) = serve_once("200 OK", reply.clone());
-    let chunks: Vec<_> = provider(url).stream(request()).collect().await;
-    server.join().unwrap();
-    assert!(matches!(
-        chunks.last(),
-        Some(StreamChunk::Done {
-            finish_reason: Some(FinishReason::Refusal)
-        })
-    ));
-    assert!(!chunks.iter().any(|chunk| matches!(
-        chunk,
-        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
-    )));
-    let (url, server) = serve_once("200 OK", reply);
-    let whole = provider(url)
-        .complete_with_tools(tool_request())
-        .await
-        .unwrap();
-    server.join().unwrap();
-    assert_eq!(whole.finish_reason, FinishReason::Refusal);
-    assert!(whole.tool_calls.is_empty());
+async fn a_cut_off_translated_reply_never_releases_its_calls() {
+    for reason in [
+        FinishReason::Length,
+        FinishReason::ContentFilter,
+        FinishReason::Refusal,
+    ] {
+        let mut reply = tool_reply();
+        reply["reply"]["finish_reason"] = json!(reason);
+        let provider = |url| {
+            TranslatedProvider::new(
+                ProviderConfig::keyless("engine-a", url),
+                CatalogueTranslator::serving(),
+            )
+        };
+        let (url, server) = serve_once("200 OK", reply.clone());
+        let chunks: Vec<_> = provider(url).stream(request()).collect().await;
+        server.join().unwrap();
+        let (url, server) = serve_once("200 OK", reply);
+        let whole = provider(url)
+            .complete_with_tools(tool_request())
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            chunks.last(),
+            Some(&StreamChunk::Done {
+                finish_reason: Some(reason.clone())
+            })
+        );
+        assert_eq!(whole.finish_reason, reason);
+        assert_eq!(whole.content, "Checking.");
+        assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Usage(usage) if Some(usage) == whole.usage.as_ref())));
+        assert!(
+            whole.tool_calls.is_empty()
+                && !chunks.iter().any(|chunk| matches!(
+                    chunk,
+                    StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+                )),
+            "{whole:?} {chunks:?}"
+        );
+    }
 }

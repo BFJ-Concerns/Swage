@@ -384,15 +384,13 @@ impl StreamChunk {
     /// A reply cut short does not authorise any more of its calls to start.
     /// Adapters that hold back Done for accounting can signal this early.
     pub fn cuts_off_tool_calls(&self) -> bool {
-        matches!(
-            self,
-            Self::ToolCallsClosed
-                | Self::Done {
-                    finish_reason: Some(
-                        FinishReason::Length | FinishReason::ContentFilter | FinishReason::Refusal
-                    )
-                }
-        )
+        match self {
+            Self::ToolCallsClosed => true,
+            Self::Done {
+                finish_reason: Some(reason),
+            } => reason.cuts_off_tool_calls(),
+            _ => false,
+        }
     }
 }
 

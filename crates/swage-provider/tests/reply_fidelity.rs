@@ -2405,3 +2405,148 @@ async fn chat_completions_reports_conflicting_id_or_name_after_early_delivery() 
         );
     }
 }
+
+/// Usage after the cutoff reaches the caller before the stream ends. A
+/// change waiting for a read must already have lost its place by then.
+fn assert_closed_before_usage(chunks: &[StreamChunk], expected: FinishReason) {
+    let usage = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Usage(u) if u.output_tokens == Some(7)))
+        .unwrap();
+    assert!(
+        chunks[..usage].contains(&StreamChunk::ToolCallsClosed),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(expected)
+        })
+    );
+    assert_eq!(delivered_calls(chunks).len(), 2, "{chunks:?}");
+}
+
+#[tokio::test]
+async fn anthropic_closes_waiting_calls_on_the_stop_reason_before_message_stop() {
+    for (reason, expected) in [
+        ("refusal", FinishReason::Refusal),
+        ("max_tokens", FinishReason::Length),
+    ] {
+        let frames = events(
+            &[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":{"page":1}}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"write","input":{"page":2}}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"c","name":"write","input":{}}}),
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":7}}),
+                json!({"type":"message_stop"}),
+            ],
+            true,
+        );
+        let (config, endpoint) = server("text/event-stream", frames);
+        let chunks: Vec<_> = AnthropicProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        endpoint.join().unwrap();
+        assert_closed_before_usage(&chunks, expected);
+    }
+}
+
+#[tokio::test]
+async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut_off_call() {
+    async fn check(cutoff: Value, expected: FinishReason) {
+        let frames = events(
+            &[
+                json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"page":1}}},{"functionCall":{"name":"write","args":{"page":2}}}]}}]}),
+                cutoff,
+                json!({"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":7}}),
+            ],
+            false,
+        );
+        let (config, endpoint) = server("text/event-stream", frames);
+        let chunks: Vec<_> = GoogleProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        endpoint.join().unwrap();
+        assert_closed_before_usage(&chunks, expected);
+    }
+    for (reason, expected) in [
+        ("MAX_TOKENS", FinishReason::Length),
+        ("SAFETY", FinishReason::ContentFilter),
+        ("RECITATION", FinishReason::ContentFilter),
+        ("BLOCKLIST", FinishReason::ContentFilter),
+        ("PROHIBITED_CONTENT", FinishReason::ContentFilter),
+        ("SPII", FinishReason::ContentFilter),
+        ("IMAGE_SAFETY", FinishReason::ContentFilter),
+        ("IMAGE_PROHIBITED_CONTENT", FinishReason::ContentFilter),
+        ("IMAGE_RECITATION", FinishReason::ContentFilter),
+    ] {
+        check(json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"page":3}}}]},"finishReason":reason}]}),expected).await;
+    }
+    check(
+        json!({"promptFeedback":{"blockReason":"SAFETY"}}),
+        FinishReason::ContentFilter,
+    )
+    .await;
+    check(json!({"candidates":[{"safetyRatings":[{"category":"HARM_CATEGORY_DANGEROUS_CONTENT","blocked":true}]}]}), FinishReason::ContentFilter).await;
+}
+
+#[tokio::test]
+async fn a_refused_whole_reply_withholds_calls_even_when_they_precede_the_refusal() {
+    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, reply: Value) -> usize {
+        let (config, endpoint) = server("application/json", reply.to_string());
+        let result = build(config)
+            .complete_with_tools(swage_core::ToolCompletionRequest {
+                messages: request().messages,
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .unwrap();
+        endpoint.join().unwrap();
+        assert_eq!(result.finish_reason, FinishReason::Refusal);
+        assert_eq!(result.content, "No.");
+        result.tool_calls.len()
+    }
+    let anthropic = check(AnthropicProvider::from_config, json!({
+        "content":[{"type":"tool_use","id":"a","name":"write","input":{}},{"type":"text","text":"No."}],
+        "stop_reason":"refusal"
+    })).await;
+    let responses = check(ResponsesProvider::from_config, json!({
+        "status":"completed","output":[{"type":"function_call","call_id":"a","name":"write","arguments":"{}"},
+        {"type":"message","content":[{"type":"refusal","refusal":"No."}]}]
+    })).await;
+    let chat = check(OpenAiProvider::from_config, json!({"choices":[{"message":{"role":"assistant","refusal":"No.",
+        "tool_calls":[{"type":"function","id":"a","function":{"name":"write","arguments":"{}"}}]},"finish_reason":"stop"}]})).await;
+    assert_eq!((anthropic, responses, chat), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_chat_frame_that_fails_validation_releases_none_of_its_calls() {
+    let body = events(
+        &[json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"a","function":{"name":"write","arguments":"{}"}},
+        {"index":1,"id":"b","function":{"name":"read","arguments":"{"}}
+    ]},"finish_reason":"tool_calls"}]})],
+        false,
+    );
+    let (config, endpoint) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    endpoint.join().unwrap();
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+    assert!(delivered_calls(&chunks).is_empty(), "{chunks:?}");
+}
