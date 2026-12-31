@@ -358,7 +358,7 @@ mod tests {
             RunParking::new(
                 Arc::clone(&admission),
                 halt.clone(),
-                Arc::new(ReplayOrder::new(&[])),
+                Arc::new(ReplayOrder::new(&[], None)),
             ),
             admission,
             halt,

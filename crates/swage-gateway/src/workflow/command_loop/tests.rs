@@ -2576,6 +2576,43 @@ async fn parking_waits_for_both_questions_in_one_turn_of_the_script() {
     assert_eq!(ended.final_output, Some(serde_json::json!("Second?")));
 }
 
+/// An agent at work keeps a run awake beside its question. The run sleeps once
+/// the agent is done, though the script then waits for nothing new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_sleeps_on_an_open_question_once_its_other_work_is_done() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, provider) = scripted_state(&storage, vec![scripted_text_output("done")]);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const question = hold({ content: "Ship?", verdicts: ["ship", "hold"] });
+                const answer = await agent("work");
+                return [answer, (await question).content];
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    let holds = storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .expect("questions");
+    answer_open_hold(&state, holds[0].id).await;
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(
+        ended.final_output,
+        Some(serde_json::json!(["done", "Ship?"]))
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn parking_keeps_the_return_beside_an_unawaited_question() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));

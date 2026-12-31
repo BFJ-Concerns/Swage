@@ -1,12 +1,19 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::ReplayOrder;
+use swage_storage::{NewWorkflowJournalIntent, SqliteStorage, TopicStore, WorkflowStore};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use super::{Answering, ReplayOrder};
+use crate::workflow::parking::RunParking;
 
 /// A run never stands still for an answer its script no longer asks for,
 /// however that came about: the answers it does ask for reach it.
 #[tokio::test(start_paused = true)]
 async fn an_answer_does_not_wait_for_ever_for_one_never_asked_for() {
-    let order = ReplayOrder::first_heard([1, 0].into());
+    let order = ReplayOrder::first_heard([1, 0].into(), None);
 
     tokio::time::timeout(Duration::from_secs(300), order.turn_of(0))
         .await
@@ -17,7 +24,7 @@ async fn an_answer_does_not_wait_for_ever_for_one_never_asked_for() {
 /// the whole of it takes.
 #[tokio::test(start_paused = true)]
 async fn an_answer_waits_while_the_script_goes_on_asking() {
-    let order = ReplayOrder::first_heard((1..=10).chain([0]).collect());
+    let order = ReplayOrder::first_heard((1..=10).chain([0]).collect(), None);
     let last = order.turn_of(0);
     tokio::pin!(last);
 
@@ -28,7 +35,124 @@ async fn an_answer_waits_while_the_script_goes_on_asking() {
             () = tokio::time::sleep(Duration::from_secs(20)) => {}
         }
         order.turn_of(seq).await;
-        order.heard(seq);
+        order.heard(seq).await;
     }
     last.await;
+}
+
+/// What one answer leads the script to ask for takes its positions before
+/// the next answer comes, however the two were ready.
+#[tokio::test(start_paused = true)]
+async fn an_answer_waits_until_the_script_is_done_with_the_one_before() {
+    let (engine, idle) = watch::channel(false);
+    let order = ReplayOrder::first_heard([0].into(), Some(idle));
+    assert_eq!(order.take_turn_at_once(0), Some(true));
+
+    let next = order.turn_of(1);
+    let taken = order.heard(0);
+    tokio::pin!(next, taken);
+    tokio::select! {
+        biased;
+        () = &mut next => panic!("heard while the script was at the first"),
+        () = &mut taken => panic!("done while the engine was busy"),
+        () = tokio::time::sleep(Duration::from_secs(20)) => {}
+    }
+    engine.send_replace(true);
+    taken.await;
+    next.await;
+}
+
+/// Results are entered in the journal before the script hears of them. As
+/// each answer is given, the journal has all the script has heard before what
+/// it has yet to hear, so a run stopped at any moment is taken up again in
+/// the order it knew.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_journal_has_what_the_script_heard_before_what_it_has_not() {
+    const TIMER: u64 = 0;
+    const IN_HAND: u64 = 3;
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    for heard in [
+        [0, 1, 2, 3],
+        [0, 3, 2, 1],
+        [1, 0, 3, 2],
+        [2, 0, 1, 3],
+        [2, 3, 0, 1],
+        [3, 2, 1, 0],
+    ] {
+        let run = storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+            .await
+            .expect("run");
+        let order = Arc::new(ReplayOrder::new(&[], None));
+        let parking = RunParking::new(
+            Default::default(),
+            CancellationToken::new(),
+            Arc::clone(&order),
+        );
+        let mut entries = Vec::new();
+        for seq in TIMER..=IN_HAND {
+            let entry = storage
+                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                    run_id: run.id,
+                    seq,
+                    kind: "agent_call".into(),
+                    args_hash: String::new(),
+                    request: serde_json::Value::Null,
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .expect("intent");
+            entries.push(entry.id);
+        }
+        let finish = async |seq: u64| {
+            storage
+                .complete_workflow_journal_entry(entries[seq as usize], serde_json::Value::Null)
+                .await
+                .expect("completion");
+        };
+        let answering =
+            |seq| Answering::new(storage.clone(), run.id, Arc::clone(&order), seq, None);
+        // Two run beside the loop, which has the last in its hand. All three
+        // have finished before the script hears of any.
+        let mut beside = std::collections::HashMap::from([(1, answering(1)), (2, answering(2))]);
+        order.reached(IN_HAND);
+        for seq in 1..=IN_HAND {
+            finish(seq).await;
+        }
+
+        for (given, seq) in heard.into_iter().enumerate() {
+            let (reply, answer) = oneshot::channel();
+            if seq == TIMER {
+                // Entered once the script says it heard it go off.
+                order.turn_of(seq).await;
+                let _ = reply.send(());
+                finish(seq).await;
+                order
+                    .put_before_the_unheard(storage.as_ref(), run.id, seq)
+                    .await;
+            } else if seq == IN_HAND {
+                let mut passing = JoinSet::new();
+                answering(seq)
+                    .answer(reply, (), &parking, &mut passing)
+                    .await;
+                while passing.join_next().await.is_some() {}
+            } else {
+                let answering = beside.remove(&seq).expect("given once");
+                answering.give(parking.begin_work(), reply, ()).await;
+            }
+            answer.await.expect("an answer");
+
+            let mut journal = storage
+                .list_workflow_journal(run.id)
+                .await
+                .expect("journal");
+            journal.retain(|entry| entry.completed_order.is_some());
+            journal.sort_by_key(|entry| entry.completed_order);
+            let first: Vec<_> = journal[..=given].iter().map(|entry| entry.seq).collect();
+            assert_eq!(first, heard[..=given], "of {heard:?}");
+        }
+    }
 }

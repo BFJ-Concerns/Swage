@@ -106,18 +106,27 @@ pub(super) async fn fire(
 pub(super) async fn confirm(
     run: &Run,
     parking: &mut RunParking,
+    order: &ReplayOrder,
     timer_id: u64,
 ) -> Outcome<Result<(), String>> {
     parking.disarm_timer(timer_id);
     let result = match run.timer_entries.get(&timer_id) {
         // Replayed-completed: nothing to write.
         Some(None) => Ok(()),
-        Some(Some(entry_id)) => run
+        Some(Some(entry_id)) => match run
             .state
             .complete_workflow_journal_entry(*entry_id, serde_json::json!({"fired": true}))
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
+        {
+            Ok(entry) => {
+                // The script has heard it go off already.
+                order
+                    .put_before_the_unheard(run.state.storage.as_ref(), run.run_id, entry.seq)
+                    .await;
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        },
         None => Err("WaitTimerError: unknown timer id".into()),
     };
     Outcome::Direct(result)

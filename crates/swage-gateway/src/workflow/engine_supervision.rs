@@ -800,6 +800,7 @@ async fn start_generation(
     let spawned = std::thread::Builder::new()
         .name(format!("workflow-{}", record.id))
         .spawn(move || {
+            let ended = idle.clone();
             // A Stop accepted before this point halted the generation under
             // the active-run lock; the engine then never runs script code.
             let result = if engine_halt.is_cancelled() {
@@ -833,6 +834,9 @@ async fn start_generation(
             ) {
                 closed.cancel();
             }
+            // A script that has ended does no more. The channel does not
+            // close to say so while an unsent reply keeps the runtime.
+            ended.send_replace(true);
             let _ = result_tx.send(result);
         });
     if let Err(problem) = spawned {

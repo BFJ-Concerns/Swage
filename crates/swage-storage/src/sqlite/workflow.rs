@@ -1926,6 +1926,48 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
+    async fn order_workflow_answer(
+        &self,
+        run_id: Uuid,
+        seq: u64,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let run_id = run_id.to_string();
+            let ahead = tx
+                .prepare(
+                    "SELECT id FROM workflow_journal
+                     WHERE run_id=?1 AND seq<>?2
+                       AND (seq>=?3 OR seq IN (SELECT value FROM json_each(?4)))
+                       AND completed_order < (SELECT completed_order FROM workflow_journal
+                                              WHERE run_id=?1 AND seq=?2)
+                     ORDER BY completed_order",
+                )?
+                .query_map(
+                    params![
+                        &run_id,
+                        seq as i64,
+                        from as i64,
+                        serde_json::json!(unheard).to_string()
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ahead {
+                tx.execute(
+                    "UPDATE workflow_journal SET completed_order=
+                        (SELECT MAX(completed_order)+1 FROM workflow_journal WHERE run_id=?1)
+                     WHERE id=?2",
+                    params![&run_id, id],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
     async fn fail_workflow_journal_entry_with_details(
         &self,
         id: Uuid,

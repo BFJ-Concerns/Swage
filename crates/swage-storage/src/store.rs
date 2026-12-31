@@ -3439,6 +3439,17 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         result: serde_json::Value,
     ) -> Result<WorkflowJournalRecord, StorageError>;
+    /// Order the settled entry at `seq` before those whose answers the script
+    /// has yet to hear: the entries at `unheard` and any from `from` on. The
+    /// script is about to hear this one, and a run taken up again repeats the
+    /// order. Those that stood before it go behind every other.
+    async fn order_workflow_answer(
+        &self,
+        run_id: Uuid,
+        seq: u64,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<(), StorageError>;
     /// Persists outcome-independent metadata before an entry's terminal
     /// status is committed.
     async fn set_workflow_journal_terminal_metadata(
@@ -6271,6 +6282,15 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
         ) -> Result<WorkflowJournalRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn order_workflow_answer(
+            &self,
+            _: Uuid,
+            _: u64,
+            _: Vec<u64>,
+            _: u64,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn set_workflow_journal_terminal_metadata(

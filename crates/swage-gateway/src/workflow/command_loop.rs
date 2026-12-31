@@ -276,7 +276,12 @@ async fn run_host_commands_inner(
         *live_budget.lock().expect("live budget reading") = accounting.live_reading(&budget);
     }
     let recovered_spend = Arc::new(recovered_spend);
-    let replay_order = Arc::new(ReplayOrder::new(&replay));
+    let script_idle = admission
+        .lock()
+        .expect("host command admission")
+        .script_idle
+        .clone();
+    let replay_order = Arc::new(ReplayOrder::new(&replay, script_idle));
     // Timer firing never writes the journal; the race's verdict does —
     // ConfirmTimer completes the entry (timer won), AbandonTimer cancels the
     // armed sleep and leaves it `started` (timer beaten) — so a completed
@@ -340,7 +345,7 @@ impl CommandLoop {
             tokio::select! {
                 command = self.commands.recv() => return command,
                 _ = self.watch.tick(), if self.parking.watching() => {
-                    self.parking.check_waits(&self.state, self.run_id, &mut self.host_tasks).await;
+                    self.parking.check_waits(&self.state, self.run_id, &mut self.commands, &mut self.host_tasks).await;
                 }
             }
         }
@@ -348,7 +353,7 @@ impl CommandLoop {
 
     /// A replayed answer waiting for its turn must leave the loop free
     /// to read the command it is waiting behind.
-    fn respond<T: Send + 'static, P>(
+    async fn respond<T: Send + 'static, P: Send>(
         &mut self,
         heard: &Option<CancellationToken>,
         reply: oneshot::Sender<T>,
@@ -359,12 +364,15 @@ impl CommandLoop {
                 let _ = reply.send(result);
             }
             Outcome::Ordered(seq, result) => {
-                Answering::new(self.run_id, self.replay_order.clone(), seq, heard.clone()).answer(
-                    reply,
-                    result,
-                    &self.parking,
-                    &mut self.host_tasks,
-                );
+                Answering::new(
+                    self.state.storage.clone(),
+                    self.run_id,
+                    self.replay_order.clone(),
+                    seq,
+                    heard.clone(),
+                )
+                .answer(reply, result, &self.parking, &mut self.host_tasks)
+                .await;
             }
             Outcome::Pending(seq, pending) => return Some((seq, pending, reply)),
         }
@@ -379,22 +387,29 @@ impl CommandLoop {
         reply: oneshot::Sender<T>,
         command: impl Future<Output = Outcome<T>>,
     ) {
-        self.respond(&heard, reply, command.await);
+        let outcome = command.await;
+        self.respond(&heard, reply, outcome).await;
     }
 
     /// Claim the reply before the loop advances. Keep the run awake until
     /// the work settles, even if Stop arrives or the script drops its end.
-    fn alongside<T: Send + 'static>(
+    async fn alongside<T: Send + 'static>(
         &mut self,
         heard: Option<CancellationToken>,
         reply: oneshot::Sender<T>,
         outcome: Outcome<T, impl Future<Output = T> + Send + 'static>,
         scope: Option<LiveWork>,
     ) {
-        let Some((seq, task, reply)) = self.respond(&heard, reply, outcome) else {
+        let Some((seq, task, reply)) = self.respond(&heard, reply, outcome).await else {
             return;
         };
-        let answering = Answering::new(self.run_id, self.replay_order.clone(), seq, heard);
+        let answering = Answering::new(
+            self.state.storage.clone(),
+            self.run_id,
+            self.replay_order.clone(),
+            seq,
+            heard,
+        );
         let work = self.parking.begin_work();
         let task = async move {
             let result = task.await;
@@ -415,7 +430,8 @@ impl CommandLoop {
         reply: oneshot::Sender<Result<Value, String>>,
         outcome: Outcome<Result<Value, String>, (Uuid, Question)>,
     ) {
-        if let Some((seq, (entry_id, question), reply)) = self.respond(&heard, reply, outcome) {
+        if let Some((seq, (entry_id, question), reply)) = self.respond(&heard, reply, outcome).await
+        {
             self.parking
                 .wait_for_answer(
                     &self.state,
@@ -443,7 +459,8 @@ impl CommandLoop {
         cancellation: CancellationToken,
         outcome: Outcome<Result<Value, String>, u64>,
     ) {
-        let Some((current_seq, effective_ms, reply)) = self.respond(&heard, reply, outcome) else {
+        let Some((current_seq, effective_ms, reply)) = self.respond(&heard, reply, outcome).await
+        else {
             return;
         };
         let run_id = self.run_id;
@@ -546,12 +563,13 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 reply,
             } => {
                 let outcome = Box::pin(agent::dispatch(&mut run, request, cancellation)).await;
-                driver.alongside(
+                Box::pin(driver.alongside(
                     heard,
                     reply,
                     outcome,
                     Some(LiveWork::current().unwrap_or_default()),
-                );
+                ))
+                .await;
             }
             HostCommand::Agent {
                 request,
@@ -562,12 +580,13 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 // Stop covers the wait for a slot as well as each attempt.
                 let outcome =
                     agent::admit(&mut run, request, resolved_working_directory, cancellation).await;
-                driver.alongside(
+                Box::pin(driver.alongside(
                     heard,
                     reply,
                     outcome,
                     Some(LiveWork::current().unwrap_or_default()),
-                );
+                ))
+                .await;
             }
             HostCommand::Workflow {
                 request,
@@ -575,7 +594,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 reply,
             } => {
                 let outcome = child::admit(&run, request, cancellation).await;
-                driver.alongside(heard, reply, outcome, None);
+                driver.alongside(heard, reply, outcome, None).await;
             }
             HostCommand::Gate {
                 request,
@@ -583,7 +602,9 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 reply,
             } => {
                 let outcome = gate::evaluate(&run, request, cancellation);
-                driver.alongside(heard, reply, outcome, LiveWork::current());
+                driver
+                    .alongside(heard, reply, outcome, LiveWork::current())
+                    .await;
             }
             HostCommand::Deliver {
                 payload,
@@ -641,8 +662,9 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                     .await;
             }
             HostCommand::ConfirmTimer { timer_id, reply } => {
-                let outcome = timer::confirm(&run, &mut driver.parking, timer_id).await;
-                driver.respond(&heard, reply, outcome);
+                let outcome =
+                    timer::confirm(&run, &mut driver.parking, &driver.replay_order, timer_id).await;
+                driver.respond(&heard, reply, outcome).await;
             }
             HostCommand::AbandonTimer { timer_id } => timer::abandon(&mut driver.parking, timer_id),
             HostCommand::ProvisionWorker {
@@ -700,8 +722,8 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
 }
 
 /// How often a wait that could not park — a hold, an event wait — re-reads
-/// what it waits for. Only reached when the park guard refused; a parked run
-/// is woken by the answer or the post itself.
+/// what it waits for and tries again to park. Only reached when the park guard
+/// refused; a parked run is woken by the answer or the post itself.
 const REFUSED_PARK_WATCH_INTERVAL_MS: u64 = 200;
 
 #[cfg(test)]

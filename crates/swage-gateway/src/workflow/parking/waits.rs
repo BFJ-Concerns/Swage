@@ -53,16 +53,21 @@ impl RunParking {
         self.parked.is_none() && !self.waits.is_empty()
     }
 
+    /// Answer the open waits that can be answered. The run then tries to
+    /// sleep on the rest: what kept it awake may have finished since, and
+    /// the script need not make another wait that would try.
     pub(in crate::workflow) async fn check_waits(
         &mut self,
         state: &AppState,
         run_id: Uuid,
+        commands: &mut mpsc::UnboundedReceiver<HostCommand>,
         tasks: &mut JoinSet<()>,
     ) {
         for wait in std::mem::take(&mut self.waits) {
             if wait.reply.is_closed() {
                 continue;
             }
+            self.replay_order.ask(wait.seq);
             let answer = match wait.check(state, run_id).await {
                 Ok(None) => {
                     self.waits.push(wait);
@@ -72,8 +77,18 @@ impl RunParking {
                 Err(error) => Err(error),
             };
             self.track_reply(&wait.heard);
-            Answering::new(run_id, self.replay_order.clone(), wait.seq, wait.heard)
-                .answer(wait.reply, answer, self, tasks);
+            Answering::new(
+                state.storage.clone(),
+                run_id,
+                self.replay_order.clone(),
+                wait.seq,
+                wait.heard,
+            )
+            .answer(wait.reply, answer, self, tasks)
+            .await;
+        }
+        if let Some(wait) = self.waits.pop() {
+            self.wait_for_answer(state, run_id, commands, wait).await;
         }
     }
 }

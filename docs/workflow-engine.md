@@ -628,11 +628,12 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls can finish in any order. When a run is taken up again,
-its script hears what the journal holds one answer at a time, in the order the
-calls finished on the original run: results and errors, and timers that won
+Concurrent host calls can finish in any order. A script hears their answers one
+at a time, each once it has gone as far as it can with the one before, and the
+journal keeps that order. When a run is taken up again, its script hears what
+the journal holds in the same order: results and errors, and timers that won
 their `wait()`. Nothing new reaches it before the last of them. So a script
-that branches on which call finished first, or on when one failed, takes the
+that branches on which answer came first, or on when one failed, takes the
 same branch again. An answer waiting its turn takes no place among the
 `max_concurrent_agent_calls`, so a run gets past any number of finished calls.
 
@@ -829,7 +830,8 @@ deadline if there is one.
 The script must be idle. Swage keeps the engine running while a worker,
 child workflow, gate or another timer is active, while commands are
 queued, or while the script still has a result or error to pick up. That
-includes results already saved when a run resumes.
+includes results already saved when a run resumes. Once those are done, the
+run parks on the waits that are left.
 
 You can answer two holds in either order. To let a worker get on with
 independent work while you decide, start both before waiting for either.
