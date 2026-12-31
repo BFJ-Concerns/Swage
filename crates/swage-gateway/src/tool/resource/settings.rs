@@ -13,8 +13,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         and sessions behave, and how Swage looks. Use it when the person asks what a \
         setting is or wants one changed, such as web search, which tools agents are \
         offered, how long a shell command may run or a question may wait, when a session \
-        is archived, whether a message sent while an agent is working steers it or waits \
-        for a later turn, the wrappers around provider calls, or larger text, more contrast or \
+        is archived, whether a message sent while an agent is working steers it or waits for \
+        a later turn, the wrappers around provider calls, or larger text, more contrast or \
         a dark theme on their screen. The security checks, the sandbox, what agents must \
         ask about and the sites the browser opens without asking are \
         `security_settings`'s, a plugin's own settings `plugin_settings`'s, installing a \
@@ -26,15 +26,17 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         `get_settings` returns every setting under the section and name that \
         `change_settings` takes, with how Swage looks under `display`. `change_settings` \
         merges its `change` into the saved settings, so name only what changes.\n\n\
-        `busy_send`, at the top level of the reading and of a `change`, is what the Send button and the Enter key \
-        do with a message the person writes while an agent is working. `steer`, which an \
-        installation starts with, gives the message to the agent with its next model \
-        request where the turn can take it, and queues it where it cannot. `queue` holds \
-        it for a later turn. The person sees it in Settings → Messages as \"Send and \
-        Enter while the agent is working\", with the buttons Steer and Queue. Whichever \
-        is saved, the other stays a choice on any one message, as does Interrupt and \
-        send, which stops the turn and sends that message ahead of anything queued and \
-        can never be the saved choice.\n\n\
+        `busy_send`, at the top level of the reading and of a `change`, is what the Send \
+        button and the Enter key do with a message the person writes while an agent is \
+        working. `steer`, which an installation starts with, gives the message to the \
+        agent with its next model request where the turn can take it, and queues it where \
+        it cannot. `queue` holds it for a later turn. The person sees it in Settings → \
+        Messages as \"Send and Enter while the agent is working\", with the buttons Steer \
+        and Queue. When you change it, put the value you read at the top level of \
+        `expecting` too: Swage then changes nothing if the person has chosen again there \
+        since, and says so. Whichever is saved, the other stays a choice on any one \
+        message, as does Interrupt and send, which stops the turn and sends that message \
+        ahead of anything queued and can never be the saved choice.\n\n\
         Most changes apply to the next turn, and those to `display` at once. A new \
         `busy_send` governs each message sent after it, in this turn too and without a \
         page being reloaded, and leaves alone one already sent or queued. A new \
