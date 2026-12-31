@@ -4982,7 +4982,155 @@ mod concurrent_calls {
                 result = released => result.expect("page released"),
                 _ = stop.raised() => return Ok(json!({"stopped": number})),
             }
+            if params["reject"] == true {
+                return Err(ToolError::InvalidParameters {
+                    name: self.name().into(),
+                    message: "Past the last page".into(),
+                }
+                .after_execution());
+            }
             Ok(json!({"page":number}))
+        }
+    }
+
+    /// A call that started before a cutoff still gets its result recorded.
+    /// It cannot stop the turn a second time, even on its third rejection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_third_rejection_preserves_the_provider_ending() {
+        for terminal in [
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal),
+            },
+            StreamChunk::Error {
+                message: "lost connection".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Length),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ContentFilter),
+            },
+            StreamChunk::ProviderAnomaly {
+                message: "unexpected disconnect".into(),
+            },
+        ]
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (input, stream) = mpsc::unbounded_channel();
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let mut config = resolved_config("agent-a");
+            config.approval_prompts_enabled = false;
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(Arc::new(ChannelProvider(Mutex::new(vec![stream]))))
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone(),
+                ]))
+                .build()
+                .unwrap();
+            let request = test_request(topic.id, session.id, thread.id, "Read then change", None);
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            let read = |n: u32| StreamChunk::ToolUse {
+                call_id: n.to_string(),
+                name: "fetch".into(),
+                arguments: json!({"page":80, "reject":true}),
+            };
+            for n in 1..=2 {
+                input.send(read(n)).unwrap();
+                next_page(&mut pages).await.release.send(()).unwrap();
+                assert_eq!(ended(&mut events).await, n.to_string());
+            }
+            input.send(read(3)).unwrap();
+            let last = next_page(&mut pages).await;
+            input.send(change()).unwrap();
+            let early = matches!(
+                terminal,
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ContentFilter)
+                })
+            );
+            let delayed = if early {
+                input.send(StreamChunk::ToolCallsClosed).unwrap();
+                input
+                    .send(StreamChunk::Delta {
+                        content: "Partial.".into(),
+                    })
+                    .unwrap();
+                Some(input)
+            } else {
+                if let Some(terminal) = &terminal {
+                    input.send(terminal.clone()).unwrap();
+                }
+                drop(input);
+                None
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        AgentEvent::Token { .. } if early => break,
+                        AgentEvent::ProviderRoundSettled { .. } if !early => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            last.release.send(()).unwrap();
+            assert_eq!(ended(&mut events).await, "3");
+            if let Some(input) = delayed {
+                input.send(terminal.clone().unwrap()).unwrap();
+            }
+            let result = turn.await.unwrap();
+            let kept = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            match terminal {
+                None => {
+                    // Without a terminal frame the agent can ask again.
+                    assert!(
+                        matches!(result, Err(AgentError::RepeatedToolFailure(_))),
+                        "{result:?}"
+                    );
+                }
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal),
+                }) => {
+                    assert!(
+                        matches!(result, Err(AgentError::ProviderRefused)),
+                        "{result:?}"
+                    );
+                    assert_eq!(kept.state, TurnState::Refused);
+                }
+                Some(StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message }) => {
+                    assert!(
+                        matches!(result, Err(AgentError::ProviderFailed(ref error)) if error.to_string().contains(&message)),
+                        "{result:?}"
+                    );
+                    assert_eq!(kept.state, TurnState::Failed);
+                }
+                _ => {
+                    let expected = if early { "content_filter" } else { "length" };
+                    assert_eq!(result.unwrap().incomplete_reason.as_deref(), Some(expected));
+                    assert_eq!(kept.state, TurnState::Incomplete);
+                }
+            }
+            assert_eq!(changes.call_count(), 0);
+            let calls = storage.list_tool_calls_by_turn(kept.id).await.unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.status.as_deref() == Some("error"))
+            );
         }
     }
 

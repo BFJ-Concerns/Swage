@@ -84,6 +84,7 @@ enum PendingWait {
 pub(super) struct RoundCallsHandle {
     cmd_tx: mpsc::UnboundedSender<CallCommand>,
     call_interruption: Arc<std::sync::OnceLock<String>>,
+    turn_ending: CancellationToken,
     queue_closed: CancellationToken,
     reply_closed: CancellationToken,
     stop: CancellationToken,
@@ -147,9 +148,14 @@ impl RoundCallsHandle {
             }
             _ => return None,
         };
-        if chunk.is_none_or(StreamChunk::cuts_off_tool_calls)
+        if chunk.is_some_and(StreamChunk::cuts_off_tool_calls)
             || matches!(outcome, Some(ProviderRoundOutcome::Failed { .. }))
         {
+            self.turn_ending.cancel();
+            self.reply_closed.cancel();
+        } else if chunk.is_none() {
+            // A bare stream end closes this queue, but the results of
+            // calls already running can still lead to another round.
             self.queue_closed.cancel();
             self.reply_closed.cancel();
         }
@@ -313,6 +319,7 @@ pub(super) struct RoundCallsRunner<'a> {
     turn: Option<&'a mut TurnCalls>,
     base_position: i32,
     max_position: i32,
+    turn_ending: CancellationToken,
     queue_closed: CancellationToken,
     reply_closed: CancellationToken,
     stop: CancellationToken,
@@ -340,7 +347,8 @@ pub(super) fn open<'a>(
     cancel: &CancellationToken,
     withdrawal: &CancellationToken,
 ) -> (RoundCallsHandle, RoundCallsRunner<'a>) {
-    let queue_closed = withdrawal.child_token();
+    let turn_ending = withdrawal.child_token();
+    let queue_closed = turn_ending.child_token();
     let stop = cancel.child_token();
     let reply_closed = CancellationToken::new();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -352,6 +360,7 @@ pub(super) fn open<'a>(
             .as_ref()
             .map(|turn| turn.approval.call_interruption.clone())
             .unwrap_or_default(),
+        turn_ending: turn_ending.clone(),
         queue_closed: queue_closed.clone(),
         reply_closed: reply_closed.clone(),
         stop: stop.clone(),
@@ -366,6 +375,7 @@ pub(super) fn open<'a>(
         turn,
         base_position,
         max_position: base_position,
+        turn_ending,
         queue_closed,
         reply_closed,
         stop,
@@ -631,6 +641,11 @@ impl RoundCallsRunner<'_> {
     /// A successful call clears the failures *before* it, even when
     /// later observations finished first. Replay reads this same order.
     fn count_ready(&mut self) -> Result<(), AgentError> {
+        // The limit prevents another attempt. Once the turn is ending,
+        // keep running calls' results without replacing its cause.
+        if self.turn_ending.is_cancelled() || self.stop.is_cancelled() {
+            return Ok(());
+        }
         let Some(turn) = self.turn.as_deref_mut() else {
             return Ok(());
         };

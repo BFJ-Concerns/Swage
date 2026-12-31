@@ -1058,7 +1058,12 @@ impl Work<'_> {
                     )
                     .await
                 {
-                    outcome = Err(Ended::Turn(error));
+                    // A result sent in the same poll as the program's
+                    // failure can reach the repetition limit. The program
+                    // has already ended, so retain the original cause.
+                    if outcome.is_ok() || !matches!(error, AgentError::RepeatedToolFailure(_)) {
+                        outcome = Err(Ended::Turn(error));
+                    }
                 }
             }
             // What is still being served is seen to its end: heard out where the

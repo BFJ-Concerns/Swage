@@ -192,15 +192,20 @@ impl Progress {
         &mut self,
         position: i32,
         result: Option<CallResult>,
-        config: &AgentConfig,
+        turn: &HostedTurn,
     ) -> Result<(), AgentError> {
+        // A program can still report results while it is stopping.
+        // The record keeps them, but the turn already has its ending.
+        if turn.is_closing() || self.approval_scope.is_closed() {
+            return Ok(());
+        }
         self.completed.insert(position, result);
         while let Some(result) = self.completed.remove(&self.next_to_count) {
             self.next_to_count += 1;
             if let Some(result) = result
                 && let Err(error) =
                     self.failures
-                        .note(&result.call, result.outcome, &result.content, config)
+                        .note(&result.call, result.outcome, &result.content, turn.config())
             {
                 let _ = self.approval_scope.call_interruption.set(error.to_string());
                 self.approval_scope.close();
@@ -403,10 +408,7 @@ impl HostedTurn {
                 )
                 .await?;
                 self.open_ids().release(&call.call_id);
-                self.progress
-                    .lock()
-                    .await
-                    .complete(position, None, &self.agent.config)?;
+                self.progress.lock().await.complete(position, None, self)?;
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
                     images: Vec::new(),
@@ -437,7 +439,7 @@ impl HostedTurn {
                 outcome,
                 content: settled.content.clone(),
             }),
-            &self.agent.config,
+            self,
         )?;
         let (mut content, mut images) = (settled.content, settled.images);
         self.agent.load_carried_images(&mut content, &mut images);
@@ -632,7 +634,7 @@ impl HostedTurn {
         let result = self.settle_own(begun, end).await;
         let mut progress = self.progress.lock().await;
         match result {
-            Ok(result) => progress.complete(position, Some(result), &self.agent.config),
+            Ok(result) => progress.complete(position, Some(result), self),
             Err(error) => {
                 progress.completed.insert(position, None);
                 Err(error.into())
@@ -1725,6 +1727,48 @@ mod tests {
                 .iter()
                 .all(|call| call.status.as_deref() == Some("rejected")),
             "{calls:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_reporting_its_last_failure_after_stop_keeps_the_result() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        for n in 1..=3 {
+            let call = OwnCall {
+                id: n.to_string(),
+                tool: "shell".into(),
+                arguments: json!({"command":"make"}),
+                summary: None,
+            };
+            hosted.turn.began_itself(&call, 1).await.unwrap();
+            if n == 3 {
+                hosted.turn.stop();
+            }
+            hosted
+                .turn
+                .did_itself(
+                    &call,
+                    1,
+                    OwnCallEnd {
+                        result: json!("no target"),
+                        execution: ToolExecution::failed(),
+                        duration_ms: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.status.as_deref() == Some("error"))
         );
     }
 
