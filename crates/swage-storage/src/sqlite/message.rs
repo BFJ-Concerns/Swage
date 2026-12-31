@@ -621,6 +621,15 @@ impl MessageStore for SqliteStorage {
                  WHERE message_id = ?1 AND outcome = 'awaiting'",
                 params![message_id.to_string(), refused_turn_id.to_string()],
             )?;
+            // A schedule's run goes with its brief: whoever looks for what
+            // became of it finds this turn, and not the one that answers the
+            // messages it was waiting beside.
+            tx.execute(
+                "UPDATE schedule_runs SET turn_id = ?2
+                 WHERE id = (SELECT json_extract(source, '$.schedule_run_id')
+                             FROM turn_input_accounts WHERE message_id = ?1)",
+                params![message_id.to_string(), refused_turn_id.to_string()],
+            )?;
             match refusal {
                 QueuedMessageRefusal::Kept => {
                     tx.execute(

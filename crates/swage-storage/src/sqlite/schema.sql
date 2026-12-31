@@ -214,7 +214,9 @@ CREATE TABLE schedule_runs (
     trigger_kind   TEXT NOT NULL,
     state          TEXT NOT NULL,
     skip_reason    TEXT,
-    scheduled_for  TEXT,
+    -- When the occurrence was due, and NULL for a run started outside the
+    -- schedule's timing. The clock took it at created_at.
+    due_at         TEXT,
     session_id     TEXT,
     turn_id        TEXT,
     gate_model     TEXT,

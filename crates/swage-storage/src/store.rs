@@ -2845,6 +2845,10 @@ pub trait ScheduleStore: Send + Sync {
         next: Option<DateTime<Utc>>,
     ) -> Result<ScheduleRun, StorageError>;
 
+    /// Record a run, or, where another run of its schedule is still open,
+    /// that it was skipped for that one ([`NewScheduleRun::unless_busy`]).
+    /// Every failure is one of the store's own, and
+    /// [`StorageError::NotFound`] a schedule that has gone.
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError>;
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;

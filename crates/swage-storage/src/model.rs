@@ -2987,18 +2987,22 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// Advance only the occurrence still due from the version the clock read.
+    /// Advance only the occurrence still due from the version the clock read,
+    /// and answer when it was due, which can be well before `now`.
     pub fn advance_due(
         &mut self,
         expected_updated_at: DateTime<Utc>,
         now: DateTime<Utc>,
         next: Option<DateTime<Utc>>,
-    ) -> Result<(), StorageError> {
-        if self.status != ScheduleStatus::Active || self.next_run_at.is_none_or(|at| at > now) {
+    ) -> Result<DateTime<Utc>, StorageError> {
+        let Some(due_at) = self
+            .next_run_at
+            .filter(|at| self.status == ScheduleStatus::Active && *at <= now)
+        else {
             return Err(StorageError::Superseded {
                 entity: "schedule".into(),
             });
-        }
+        };
         self.updated_at = UpdateSchedule {
             expected_updated_at: Some(expected_updated_at),
             ..Default::default()
@@ -3009,7 +3013,7 @@ impl Schedule {
         }
         self.last_run_at = Some(now);
         self.next_run_at = next;
-        Ok(())
+        Ok(due_at)
     }
 }
 
@@ -3026,7 +3030,10 @@ pub struct ScheduleRun {
     pub state: ScheduleRunState,
     /// Set when `state` is `Skipped`: what made the skip deliberate.
     pub skip_reason: Option<SkipReason>,
-    pub scheduled_for: Option<DateTime<Utc>>,
+    /// When the occurrence was due. The clock took it at `created_at`, which
+    /// is later where Swage was not running or was busy. Absent for a run
+    /// started outside the schedule's timing.
+    pub due_at: Option<DateTime<Utc>>,
     /// The session the run executed in. Absent when the run never reached
     /// one (gated out or skipped).
     pub session_id: Option<Uuid>,
@@ -3854,23 +3861,26 @@ pub struct NewScheduleRun {
     pub trigger: ScheduleRunTrigger,
     pub state: ScheduleRunState,
     pub skip_reason: Option<SkipReason>,
-    pub scheduled_for: Option<DateTime<Utc>>,
+    /// See [`ScheduleRun::due_at`].
+    pub due_at: Option<DateTime<Utc>>,
     pub instructions: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
     pub error_message: Option<String>,
 }
 
 impl NewScheduleRun {
-    pub fn due(schedule_id: Uuid, now: DateTime<Utc>, busy: bool) -> Self {
-        if busy {
-            Self::skipped_overlap(
-                schedule_id,
-                ScheduleRunTrigger::Tick,
-                Some(now),
-                Self::OVERLAP,
-            )
-        } else {
-            Self::pending(schedule_id, ScheduleRunTrigger::Tick, Some(now))
+    /// This run, or, where another of its schedule's is still open
+    /// (`busy`), the record that it was skipped for that one. The store asks
+    /// within the write that records it, so only a real competitor is ever
+    /// given as the reason.
+    pub fn unless_busy(self, busy: bool) -> Self {
+        if !busy || self.state.is_terminal() {
+            return self;
+        }
+        Self {
+            instructions: self.instructions,
+            delivery_routing: self.delivery_routing,
+            ..Self::skipped_overlap(self.schedule_id, self.trigger, self.due_at, Self::OVERLAP)
         }
     }
 
@@ -3893,14 +3903,14 @@ impl NewScheduleRun {
     pub fn pending(
         schedule_id: Uuid,
         trigger: ScheduleRunTrigger,
-        scheduled_for: Option<DateTime<Utc>>,
+        due_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
             schedule_id,
             trigger,
             state: ScheduleRunState::Pending,
             skip_reason: None,
-            scheduled_for,
+            due_at,
             instructions: None,
             delivery_routing: None,
             error_message: None,
@@ -3913,7 +3923,7 @@ impl NewScheduleRun {
     pub fn skipped_overlap(
         schedule_id: Uuid,
         trigger: ScheduleRunTrigger,
-        scheduled_for: Option<DateTime<Utc>>,
+        due_at: Option<DateTime<Utc>>,
         error_message: impl Into<String>,
     ) -> Self {
         Self {
@@ -3921,7 +3931,7 @@ impl NewScheduleRun {
             trigger,
             state: ScheduleRunState::Skipped,
             skip_reason: Some(SkipReason::Overlap),
-            scheduled_for,
+            due_at,
             instructions: None,
             delivery_routing: None,
             error_message: Some(error_message.into()),

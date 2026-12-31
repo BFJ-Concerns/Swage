@@ -1036,3 +1036,40 @@ async fn a_timing_that_cannot_be_read_holds_up_no_other_schedule() {
     assert_eq!(ran(ids[0]).await, 0);
     assert_eq!(ran(ids[1]).await, 1);
 }
+
+/// A store that will not keep the run is no run in the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_now_blames_an_earlier_run_only_where_there_is_one() {
+    let (state, id, _, storage) = interval().await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_pending BEFORE INSERT ON schedule_runs
+                 WHEN NEW.state = 'pending' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    assert!(trigger_schedule(&state, id).await.is_err());
+    assert!(
+        state
+            .storage
+            .list_schedule_runs(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_pending"))
+        .await
+        .unwrap();
+    let open = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(id, ScheduleRunTrigger::Tick, None))
+        .await
+        .unwrap();
+    let run = trigger_schedule(&state, id).await.unwrap().run;
+    assert_ne!(run.id, open.id);
+    assert_eq!(run.state, ScheduleRunState::Skipped);
+    assert_eq!(run.skip_reason, Some(SkipReason::Overlap));
+}

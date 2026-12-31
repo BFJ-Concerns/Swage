@@ -1122,7 +1122,6 @@ pub(crate) async fn fire_now_expecting(
         state,
         schedule,
         trigger,
-        None,
         FiredBy {
             caller,
             fired_in,
@@ -1370,7 +1369,11 @@ async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, G
         .storage
         .get_schedule(schedule_id)
         .await?
-        .ok_or_else(|| GatewayError::ValidationError(format!("schedule {schedule_id} not found")))
+        .ok_or_else(|| no_such_schedule(schedule_id))
+}
+
+fn no_such_schedule(schedule_id: Uuid) -> GatewayError {
+    GatewayError::ValidationError(format!("schedule {schedule_id} not found"))
 }
 
 fn validate_schedule_agent(agent_id: &str) -> Result<(), GatewayError> {
@@ -1934,62 +1937,38 @@ async fn ended(
 /// refusal, or durable queueing on a task of its own. Answers once the run
 /// is recorded.
 ///
-/// The pending-run insert is the overlap check (a partial unique index
-/// admits one non-terminal run per schedule); losing that race records a
-/// terminal overlap skip. The insert is made on the firing's own task, so a
+/// Where another run of the schedule is still open the store records this one
+/// as skipped for it. A run it could not record for any other reason is no
+/// overlap, and fails as itself. The insert is made on the firing's own task, so a
 /// caller that goes away between it and the run leaves no pending run with
 /// nothing carrying it.
 async fn fire(
     state: &AppState,
     schedule: Schedule,
     trigger: ScheduleRunTrigger,
-    scheduled_for: Option<DateTime<Utc>>,
     by: FiredBy,
 ) -> Result<Firing, GatewayError> {
     let (recorded_sender, recorded) = oneshot::channel();
     let (begun_sender, begun) = oneshot::channel();
     let state = state.clone();
     let firing = tokio::spawn(async move {
-        let run = match state
+        let run = state
             .storage
             .create_schedule_run(
-                NewScheduleRun::pending(schedule.id, trigger, scheduled_for)
+                NewScheduleRun::pending(schedule.id, trigger, None)
                     .with_authorised(schedule.message.clone(), schedule.delivery_routing.clone()),
             )
             .await
-        {
-            Ok(run) => run,
-            // The one-in-flight index rejected the insert: a predecessor is
-            // still running (a manual trigger racing the tick, or another
-            // manual trigger). Record the skip terminally with a clean
-            // message — never the raw constraint error — rather than
-            // executing over the top.
-            Err(swage_core::StorageError::ConstraintViolation(_)) => {
-                let skipped = state
-                    .storage
-                    .create_schedule_run(
-                        NewScheduleRun::skipped_overlap(
-                            schedule.id,
-                            trigger,
-                            scheduled_for,
-                            NewScheduleRun::OVERLAP,
-                        )
-                        .with_authorised(
-                            schedule.message.clone(),
-                            schedule.delivery_routing.clone(),
-                        ),
-                    )
-                    .await?;
-                notify_schedules_changed(&state);
-                record_firing(&state, &by.caller, &schedule, &skipped).await;
-                let _ = recorded_sender.send(skipped.clone());
-                return Ok(skipped);
-            }
-            Err(error) => return Err(error.into()),
-        };
+            .map_err(|error| match error {
+                StorageError::NotFound { .. } => no_such_schedule(schedule.id),
+                error => error.into(),
+            })?;
         notify_schedules_changed(&state);
         record_firing(&state, &by.caller, &schedule, &run).await;
         let _ = recorded_sender.send(run.clone());
+        if run.state.is_terminal() {
+            return Ok(run);
+        }
         let (schedule_id, run_id) = (schedule.id, run.id);
         // Whoever fired it may be gone by now, so it is said here.
         carry_run(&state, schedule, run, by.fired_in, by.limits, Some(begun_sender))
@@ -4331,7 +4310,7 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
         trigger: run.trigger,
         state: run.state,
         skip_reason: run.skip_reason,
-        scheduled_for: run.scheduled_for,
+        scheduled_for: run.due_at,
         session_id: run.session_id,
         // Whoever lists runs for a reader says so where it is.
         session_deleted: false,

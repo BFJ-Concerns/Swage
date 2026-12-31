@@ -9,6 +9,7 @@ import {
   intervalParts,
   intervalText,
   momentWords,
+  runDueWords,
   runNowWords,
   runOutcomeWords,
   runRegister,
@@ -273,6 +274,13 @@ describe("run words", () => {
     ["tick", "Scheduled run"],
   ] as const)("explains how a %s run started", (trigger, words) => {
     expect(runTriggerWords({ ...RUN, trigger })).toBe(words);
+  });
+
+  it("says when a run was due only where it began well after that", () => {
+    const due = "2026-12-11T09:00:00Z";
+    expect(runDueWords({ ...RUN, scheduled_for: due })).toBe(`Due ${localMoment(due)}`);
+    expect(runDueWords({ ...RUN, scheduled_for: "2026-12-11T14:03:04Z" })).toBeNull();
+    expect(runDueWords(RUN)).toBeNull();
   });
 
   it("shows the recorded error for a failed run", () => {

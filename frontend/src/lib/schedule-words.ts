@@ -277,6 +277,16 @@ export function runTriggerWords(run: Pick<ScheduleRun, "trigger">): string {
   return RUN_TRIGGER_WORDS[run.trigger];
 }
 
+/** Swage looks for what is due several times a second, so a run this far behind its time was held up. */
+const LATE_MS = 60_000;
+
+/** When a run was due, where it began well after that; null where it began on time or nothing set its time. */
+export function runDueWords(run: Pick<ScheduleRun, "scheduled_for" | "created_at">): string | null {
+  if (!run.scheduled_for) return null;
+  const late = Date.parse(run.created_at) - Date.parse(run.scheduled_for);
+  return late >= LATE_MS ? `Due ${momentWords(run.scheduled_for)}` : null;
+}
+
 /** What a run came to: what it said, why it failed, or why it was skipped. */
 export function runOutcomeWords(run: ScheduleRun): string {
   if (run.state === "failed") return run.error_message ?? "The run failed with no reason recorded.";

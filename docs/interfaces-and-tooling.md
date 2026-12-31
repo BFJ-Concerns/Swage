@@ -2952,7 +2952,8 @@ is not made up, and a schedule set to run **Once** is then finished.
 **Run now** starts a run straight away. The page answers as soon as the run has
 begun, and the run goes on if you close the page. A run asked for while the one
 before is still going is recorded as skipped. **Show runs** gives each run's
-outcome, with a link to its session.
+outcome, with a link to its session, and says when a run was due if it began
+late.
 
 A schedule needs the agent it runs as. If that agent is deleted, its runs do not
 start. The schedule's card and the **Activity** page say so, and one message goes

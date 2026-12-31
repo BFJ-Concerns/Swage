@@ -2308,6 +2308,11 @@ impl ChannelLinkStore for MockStorage {
 
 impl InMemoryDb {
     fn insert_schedule_run(&mut self, run: NewScheduleRun) -> ScheduleRun {
+        let busy = self
+            .schedule_runs
+            .values()
+            .any(|open| open.schedule_id == run.schedule_id && !open.state.is_terminal());
+        let run = run.unless_busy(busy);
         let terminal = run.state.is_terminal();
         let (fallback_instructions, fallback_routing) = self
             .schedules
@@ -2320,7 +2325,7 @@ impl InMemoryDb {
             trigger: run.trigger,
             state: run.state,
             skip_reason: run.skip_reason,
-            scheduled_for: run.scheduled_for,
+            due_at: run.due_at,
             session_id: None,
             turn_id: None,
             gate: None,
@@ -2477,18 +2482,19 @@ impl ScheduleStore for MockStorage {
         next: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<ScheduleRun, StorageError> {
         let mut db = self.db.lock().await;
-        db.schedules
+        let due_at = db
+            .schedules
             .get_mut(&id)
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Schedule".into(),
                 id: id.to_string(),
             })?
             .advance_due(expected_updated_at, now, next)?;
-        let busy = db
-            .schedule_runs
-            .values()
-            .any(|run| run.schedule_id == id && !run.state.is_terminal());
-        Ok(db.insert_schedule_run(NewScheduleRun::due(id, now, busy)))
+        Ok(db.insert_schedule_run(NewScheduleRun::pending(
+            id,
+            swage_storage::ScheduleRunTrigger::Tick,
+            Some(due_at),
+        )))
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
@@ -2551,9 +2557,6 @@ impl ScheduleStore for MockStorage {
                 id: id.to_string(),
             })?;
         if run.state.is_terminal() {
-            if update.state.is_none() && update.turn_id.is_some() {
-                run.turn_id = update.turn_id;
-            }
             return Ok(());
         }
         if let Some(state) = update.state {
@@ -4495,6 +4498,7 @@ impl MessageStore for MockStorage {
             if let Some(turn) = db.turns.get_mut(&refused.id) {
                 turn.failure_message = Some(explanation.to_owned());
             }
+            let mut scheduled = None;
             if let Some((_, account)) = db.turn_input_accounts.iter_mut().find(|(_, account)| {
                 account.message_id == message_id
                     && account.outcome
@@ -4502,6 +4506,10 @@ impl MessageStore for MockStorage {
             }) {
                 account.outcome = swage_storage::turn_input_account::InputOutcome::Refused;
                 account.turn_id = refused.id;
+                scheduled = account.source.schedule_run_id;
+            }
+            if let Some(run) = scheduled.and_then(|id| db.schedule_runs.get_mut(&id)) {
+                run.turn_id = Some(refused.id);
             }
             db.finish_branch_inputs(
                 message_id,

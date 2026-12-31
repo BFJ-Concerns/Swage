@@ -281,7 +281,7 @@ pub(super) fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sched
 }
 
 const SCHEDULE_RUN_COLUMNS: &str = "id, schedule_id, trigger_kind, state, skip_reason, \
-     scheduled_for, session_id, turn_id, gate_model, gate_verdict, gate_reasoning, output_text, \
+     due_at, session_id, turn_id, gate_model, gate_verdict, gate_reasoning, output_text, \
      error_message, created_at, started_at, completed_at, script_json, sending_notice, \
      delivery_interruption, instructions, delivery_json";
 
@@ -291,7 +291,7 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
     let trigger_kind: String = row.get(2)?;
     let state: String = row.get(3)?;
     let skip_reason: Option<String> = row.get(4)?;
-    let scheduled_for: Option<String> = row.get(5)?;
+    let due_at: Option<String> = row.get(5)?;
     let session_id: Option<String> = row.get(6)?;
     let turn_id: Option<String> = row.get(7)?;
     let gate_model: Option<String> = row.get(8)?;
@@ -315,7 +315,7 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
             .as_deref()
             .map(|value| parse_enum(4, value))
             .transpose()?,
-        scheduled_for: parse_optional_dt(scheduled_for)?,
+        due_at: parse_optional_dt(due_at)?,
         session_id: session_id.as_deref().map(parse_uuid).transpose()?,
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         gate: gate_decision_from_columns(9, gate_model, gate_verdict, gate_reasoning)?,
@@ -370,6 +370,19 @@ fn insert_run(
     tx: &rusqlite::Transaction<'_>,
     run: NewScheduleRun,
 ) -> rusqlite::Result<ScheduleRun> {
+    let run = if run.state.is_terminal() {
+        run
+    } else {
+        // The caller's write holds the slot. An insert that fails for some
+        // other reason must never be taken for an overlap.
+        let busy = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schedule_runs
+             WHERE schedule_id = ?1 AND state IN ('pending', 'running'))",
+            [run.schedule_id.to_string()],
+            |row| row.get(0),
+        )?;
+        run.unless_busy(busy)
+    };
     let id = Uuid::new_v4();
     let now = Utc::now();
     let created_at = now.to_rfc3339();
@@ -404,7 +417,7 @@ fn insert_run(
     let inserted = tx.query_row(
         &format!(
             "INSERT INTO schedule_runs
-             (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
+             (id, schedule_id, trigger_kind, state, skip_reason, due_at,
               error_message, created_at, completed_at, instructions, delivery_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              RETURNING {SCHEDULE_RUN_COLUMNS}"
@@ -415,7 +428,7 @@ fn insert_run(
             run.trigger.to_string(),
             run.state.to_string(),
             run.skip_reason.map(|reason| reason.to_string()),
-            serialise_optional_dt(run.scheduled_for),
+            serialise_optional_dt(run.due_at),
             &run.error_message,
             &created_at,
             run.state.is_terminal().then_some(&created_at),
@@ -725,25 +738,19 @@ impl ScheduleStore for SqliteStorage {
                     entity: "Schedule".into(), id: id.to_string(),
                 }));
             };
-            if let Err(error) = schedule.advance_due(expected_updated_at, now, next) {
-                return Ok(Err(error));
-            }
+            let due_at = match schedule.advance_due(expected_updated_at, now, next) {
+                Ok(due_at) => due_at,
+                Err(error) => return Ok(Err(error)),
+            };
             tx.execute(
                 "UPDATE schedules SET status = ?2, last_run_at = ?3, next_run_at = ?4, updated_at = ?5
                  WHERE id = ?1",
                 params![id.to_string(), schedule.status.to_string(), now.to_rfc3339(),
                     serialise_optional_dt(next), schedule.updated_at.to_rfc3339()],
             )?;
-            // The write transaction holds the slot. An unrelated constraint
-            // failure on the insert must never be taken for an overlap.
-            let busy = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM schedule_runs
-                 WHERE schedule_id = ?1 AND state IN ('pending', 'running'))",
-                [id.to_string()], |row| row.get(0),
-            )?;
             let run = insert_run(
                 &tx,
-                NewScheduleRun::due(id, now, busy)
+                NewScheduleRun::pending(id, crate::ScheduleRunTrigger::Tick, Some(due_at))
                     .with_authorised(schedule.message.clone(), schedule.delivery_routing.clone()),
             )?;
             tx.commit()?;
@@ -755,6 +762,12 @@ impl ScheduleStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             super::secret::keep_ends_reached(&tx, Utc::now())?;
+            if get_schedule_in(&tx, run.schedule_id)?.is_none() {
+                return Ok(Err(StorageError::NotFound {
+                    entity: "Schedule".into(),
+                    id: run.schedule_id.to_string(),
+                }));
+            }
             let created = insert_run(&tx, run)?;
             if created.trigger != crate::ScheduleRunTrigger::Tick {
                 tx.execute(
@@ -766,9 +779,9 @@ impl ScheduleStore for SqliteStorage {
                 )?;
             }
             tx.commit()?;
-            Ok(created)
+            Ok(Ok(created))
         })
-        .await
+        .await?
     }
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
@@ -930,16 +943,6 @@ impl ScheduleStore for SqliteStorage {
                 && let Some(reason) = update.no_delivery
             {
                 no_delivery(&tx, id, &reason)?;
-            } else if changed == 0
-                && update.state.is_none()
-                && let Some(turn) = turn_id
-            {
-                // Admission can refuse a queued brief and end its run before
-                // the queue links that refusal to a turn of its own.
-                tx.execute(
-                    "UPDATE schedule_runs SET turn_id = ?2 WHERE id = ?1",
-                    params![id.to_string(), turn],
-                )?;
             }
             tx.commit()?;
             Ok(())
@@ -1121,9 +1124,9 @@ const ALL_SENT: &str = "(NOT sending_notice AND output_text IS NOT NULL
 /// script was still running, and as failed otherwise. What a run had already
 /// recorded says more than `reason` does: one whose output every destination
 /// has was only yet to be marked completed, and one sending word of its own
-/// failure keeps that failure as why it ended. Leave each the no-delivery
-/// entry its history owes, unless its deliveries already account
-/// for it. The caller's transaction holds both, so neither is there without
+/// failure, or whose turn had failed, keeps that failure as why it ended.
+/// Leave each the no-delivery entry its history owes, unless its deliveries
+/// already account for it. The caller's transaction holds both, so neither is there without
 /// the other. `which` is a condition on `schedule_runs`, and `by` its
 /// parameters. Returns how many runs it ended.
 pub(super) fn end_open_runs(
@@ -1142,7 +1145,11 @@ pub(super) fn end_open_runs(
                      CASE WHEN json_extract(script_json, '$.result') = 'done'
                           THEN json_extract(script_json, '$.output') END
                  ),
-                 error_message
+                 COALESCE(
+                     error_message,
+                     (SELECT failure_message FROM turns
+                      WHERE id = schedule_runs.turn_id AND state = 'failed')
+                 )
              FROM schedule_runs
              WHERE state IN ('pending', 'running') AND {which}"
         ))?
@@ -1188,7 +1195,7 @@ pub(super) fn end_open_runs(
                  END,
                  error_message = CASE
                      WHEN {ALL_SENT} THEN NULL
-                     ELSE COALESCE(error_message, ?2)
+                     ELSE ?4
                  END,
                  delivery_interruption = CASE WHEN NOT sending_notice AND output_text IS NOT NULL
                      AND NOT {ALL_SENT} THEN ?2 END,
@@ -1202,7 +1209,7 @@ pub(super) fn end_open_runs(
                  END
              WHERE id = ?1"
             ),
-            params![run_id, reason, now],
+            params![run_id, reason, now, failure.as_deref().unwrap_or(reason)],
         )?;
     }
     Ok(open.len() as u64)
@@ -1938,7 +1945,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_in_flight_run_per_schedule_is_enforced_by_the_index() {
+    async fn a_run_beside_an_open_one_is_recorded_as_skipped_for_it() {
         let (storage, topic_id, _) = make_storage_with_session().await;
         let schedule = storage
             .create_schedule(fresh_schedule(topic_id))
@@ -1955,31 +1962,30 @@ mod tests {
             .await
             .unwrap();
 
-        // A second in-flight run for the same schedule is refused by the
-        // partial unique index — the insert *is* the overlap check.
-        let clash = storage
+        let second = storage
             .create_schedule_run(NewScheduleRun::pending(
                 schedule.id,
                 ScheduleRunTrigger::Manual,
                 None,
             ))
+            .await
+            .unwrap();
+        assert_eq!(second.state, ScheduleRunState::Skipped);
+        assert_eq!(second.skip_reason, Some(SkipReason::Overlap));
+        assert_eq!(second.trigger, ScheduleRunTrigger::Manual);
+        // Nor can one skipped be opened beside it by any other write.
+        let clash = storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE schedule_runs SET state = 'pending' WHERE id = ?1",
+                    [second.id.to_string()],
+                )
+            })
             .await;
         assert!(
             matches!(clash, Err(StorageError::ConstraintViolation(_))),
-            "a second in-flight run must trip the guard, got {clash:?}"
+            "a schedule has one open run at most, got {clash:?}"
         );
-
-        // A run born terminal (an overlap skip) sits outside the predicate,
-        // so it coexists with the live run freely.
-        storage
-            .create_schedule_run(NewScheduleRun::skipped_overlap(
-                schedule.id,
-                ScheduleRunTrigger::Manual,
-                None,
-                "a previous run of this schedule was still in flight",
-            ))
-            .await
-            .unwrap();
 
         // Once the first run finishes, the slot frees and a fresh run inserts.
         storage
@@ -1993,14 +1999,69 @@ mod tests {
             )
             .await
             .unwrap();
-        storage
+        let next = storage
             .create_schedule_run(NewScheduleRun::pending(
                 schedule.id,
                 ScheduleRunTrigger::Tick,
                 None,
             ))
             .await
-            .expect("a new run inserts once the slot is free");
+            .unwrap();
+        assert_eq!(next.state, ScheduleRunState::Pending);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_of_a_schedule_that_has_gone_is_no_overlap() {
+        let (storage, _, _) = make_storage_with_session().await;
+        let gone = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                Uuid::new_v4(),
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
+            .await;
+        assert!(
+            matches!(gone, Err(StorageError::NotFound { .. })),
+            "{gone:?}"
+        );
+    }
+
+    /// Swage was not running at nine, and looks at ten: the run says which
+    /// report it is, and so does one skipped for a run still going.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_keeps_when_it_was_due_apart_from_when_the_clock_took_it() {
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let nine = Utc::now() - chrono::Duration::hours(1);
+        let mut schedule = storage
+            .create_schedule(NewSchedule {
+                next_run_at: Some(nine),
+                ..fresh_schedule(topic_id)
+            })
+            .await
+            .unwrap();
+        for (due, state) in [
+            (nine, ScheduleRunState::Pending),
+            (
+                nine + chrono::Duration::minutes(5),
+                ScheduleRunState::Skipped,
+            ),
+        ] {
+            let took = Utc::now();
+            let run = storage
+                .claim_due_schedule(
+                    schedule.id,
+                    schedule.updated_at,
+                    took,
+                    Some(nine + chrono::Duration::minutes(5)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.due_at, Some(due));
+            assert_eq!(run.state, state);
+            assert!(run.created_at >= took);
+            schedule = storage.get_schedule(schedule.id).await.unwrap().unwrap();
+            assert_eq!(schedule.last_run_at, Some(took));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -198,7 +198,7 @@ async fn get_schedule_run_detail(
     let detail = ScheduleRunDetail {
         schedule_id: run.schedule_id,
         trigger: run.trigger,
-        scheduled_for: run.scheduled_for,
+        scheduled_for: run.due_at,
         session_id: run.session_id,
         turn_id: run.turn_id,
         skip_reason: run.skip_reason,

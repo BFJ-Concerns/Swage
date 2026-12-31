@@ -610,7 +610,7 @@ async fn each_schedule_kind_fires_on_tick_and_advances() {
         assert_eq!(runs[0].state, ScheduleRunState::Completed);
         assert_eq!(runs[0].trigger, ScheduleRunTrigger::Tick);
         assert_eq!(runs[0].output_text.as_deref(), Some("tick output"));
-        assert!(runs[0].scheduled_for.is_some());
+        assert_eq!(runs[0].due_at, Some(due_at));
 
         // One-shots complete; recurring kinds advance to a next occurrence.
         let after = state

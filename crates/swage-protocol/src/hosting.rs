@@ -436,6 +436,9 @@ pub struct TurnRunDetail {
 pub struct ScheduleRunDetail {
     pub schedule_id: Uuid,
     pub trigger: schedule::ScheduleRunTrigger,
+    /// When the occurrence was due, which can be well before the run began
+    /// where Swage was not running then. Absent for a run started outside the
+    /// schedule's timing.
     pub scheduled_for: Option<DateTime<Utc>>,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,

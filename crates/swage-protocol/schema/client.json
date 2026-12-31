@@ -13717,6 +13717,7 @@
           "type": "string"
         },
         "scheduled_for": {
+          "description": "When the occurrence was due, which can be well before the run began\nwhere Swage was not running then. Absent for a run started outside the\nschedule's timing.",
           "format": "date-time",
           "type": [
             "string",

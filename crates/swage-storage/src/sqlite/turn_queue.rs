@@ -2138,6 +2138,91 @@ mod tests {
         );
     }
 
+    /// A schedule's brief drained beside a person's message and refused takes
+    /// a turn of its own. Its run is on that turn from the same moment, so a
+    /// stop before anything reads the refusal back still leaves the reason
+    /// where someone tracing the report looks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_briefs_run_goes_with_it_to_its_own_turn() {
+        use crate::model::{
+            NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunState,
+            ScheduleRunTrigger, ScheduleStatus, SessionPolicy,
+        };
+        use crate::store::{ScheduleStore, TurnStore};
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "scheduled brief".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 5 seconds".into(),
+                session_policy: SessionPolicy::Continuation { session_id },
+                creator: ScheduleCreator::User,
+                delivery_routing: serde_json::json!({}),
+                gate: None,
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+                limits_handed_on: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "person message"))
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                schedule_run_id: Some(run.id),
+                origin: MessageOrigin::Schedule,
+                ..queued(session_id, thread_id, "scheduled brief")
+            })
+            .await
+            .unwrap();
+        let batch = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.messages.len(), 2, "both are drained together");
+        let refused = storage
+            .refuse_queued_message(
+                batch.messages[1].id,
+                QueuedMessageRefusal::Kept,
+                "Its agent has been deleted.",
+            )
+            .await
+            .unwrap()
+            .expect("the brief was waiting for admission");
+        assert_ne!(refused, batch.turn.id);
+        let traced = storage.get_schedule_run(run.id).await.unwrap().unwrap();
+        assert_eq!(traced.turn_id, Some(refused));
+
+        storage
+            .recover_incomplete_schedule_runs("Swage stopped.")
+            .await
+            .unwrap();
+        let ended = storage.get_schedule_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, ScheduleRunState::Failed);
+        assert_eq!(ended.turn_id, Some(refused));
+        assert_eq!(
+            ended.error_message.as_deref(),
+            Some("Its agent has been deleted.")
+        );
+        let answered = storage.get_turn(batch.turn.id).await.unwrap().unwrap();
+        assert!(!answered.state.is_terminal(), "the person's turn goes on");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_session_settles_its_pending_scheduled_work() {
         use crate::model::{

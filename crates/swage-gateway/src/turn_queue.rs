@@ -736,20 +736,6 @@ pub(crate) async fn settle_inputs(
         let Some(run_id) = input.schedule_run_id else {
             continue;
         };
-        if ended_on.id != settled.id
-            && let Err(error) = state
-                .storage
-                .update_schedule_run(
-                    run_id,
-                    swage_storage::ScheduleRunUpdate {
-                        turn_id: Some(ended_on.id),
-                        ..Default::default()
-                    },
-                )
-                .await
-        {
-            delivery_error.get_or_insert(error.into());
-        }
         if let Err(error) = crate::schedule::settle_queued_run(state, run_id, &ended_on).await {
             delivery_error.get_or_insert(error);
         }

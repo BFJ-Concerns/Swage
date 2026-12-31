@@ -571,6 +571,9 @@ pub struct ScheduleRun {
     pub trigger: ScheduleRunTrigger,
     pub state: ScheduleRunState,
     pub skip_reason: Option<SkipReason>,
+    /// When the occurrence was due, which can be well before the run began
+    /// where Swage was not running then. Absent for a run started outside the
+    /// schedule's timing.
     pub scheduled_for: Option<DateTime<Utc>>,
     /// The session the run executed in — created fresh or continued,
     /// depending on the schedule's session policy. Absent when the run

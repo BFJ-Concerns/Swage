@@ -5,4 +5,10 @@ import type { ScriptRun } from "./ScriptRun";
 import type { SessionPolicy } from "./SessionPolicy";
 import type { SkipReason } from "./SkipReason";
 
-export type ScheduleRunDetail = { schedule_id: string, trigger: ScheduleRunTrigger, scheduled_for?: string | null, session_id?: string | null, turn_id?: string | null, skip_reason?: SkipReason | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, expression: string, session_policy: SessionPolicy, };
+export type ScheduleRunDetail = { schedule_id: string, trigger: ScheduleRunTrigger,
+/**
+ * When the occurrence was due, which can be well before the run began
+ * where Swage was not running then. Absent for a run started outside the
+ * schedule's timing.
+ */
+scheduled_for?: string | null, session_id?: string | null, turn_id?: string | null, skip_reason?: SkipReason | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, expression: string, session_policy: SessionPolicy, };

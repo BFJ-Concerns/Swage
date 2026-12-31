@@ -47,6 +47,7 @@
     LOCAL_LOG,
     localCronExample,
     momentWords,
+    runDueWords,
     runOutcomeWords,
     runRegister,
     runNowWords,
@@ -1226,6 +1227,9 @@
                     <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
                     <time datetime={run.created_at}>{momentWords(run.created_at)}</time>
                     <span>{runTriggerWords(run)}</span>
+                    {#if runDueWords(run)}
+                      <span>{runDueWords(run)}</span>
+                    {/if}
                     {#if run.session_deleted}
                       <!-- A link would open nothing: the session is gone. -->
                       <span>Session deleted</span>

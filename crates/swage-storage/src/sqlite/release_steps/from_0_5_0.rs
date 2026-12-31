@@ -2,14 +2,29 @@
 //! `run_id IS NOT NULL`, which schedule deletion or run retention clears. The
 //! next form stores a durable `scheduled` flag derived from the run link at
 //! upgrade.
+//!
+//! They also kept, as the time a run was scheduled for, the moment the clock
+//! looked. The next form keeps when the occurrence was due, which those runs
+//! never recorded.
 
-use super::{ColumnValue, Step};
+use super::{ColumnValue, LeftBehind, Step};
 
 pub(super) const STEP: Step = Step {
-    values: &[ColumnValue {
-        table: "delivery_records",
-        column: "scheduled",
-        value: "run_id IS NOT NULL",
+    values: &[
+        ColumnValue {
+            table: "delivery_records",
+            column: "scheduled",
+            value: "run_id IS NOT NULL",
+        },
+        ColumnValue {
+            table: "schedule_runs",
+            column: "due_at",
+            value: "NULL",
+        },
+    ],
+    left_behind: &[LeftBehind {
+        what: "schedule_runs.scheduled_for",
+        because: "it held when the clock took the run, which created_at keeps",
     }],
     ..Step::BY_NAME
 };
@@ -65,14 +80,20 @@ mod tests {
         // Pre-upgrade schedule runs have no recorded routing or instructions
         // snapshot; carrying leaves them NULL so callers never confuse edited
         // schedule settings for what the run was authorised with.
-        let run_snapshot: (Option<String>, Option<String>) = conn
+        // Nor is when they were due known: the release kept the moment its
+        // clock looked, which is still when the run was recorded.
+        let run_snapshot: (Option<String>, Option<String>, Option<String>, String) = conn
             .query_row(
-                "SELECT instructions, delivery_json FROM schedule_runs WHERE id = 'run-1'",
+                "SELECT instructions, delivery_json, due_at, created_at
+                 FROM schedule_runs WHERE id = 'run-1'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!(run_snapshot, (None, None));
+        assert_eq!(
+            run_snapshot,
+            (None, None, None, "2026-12-30T00:00:00Z".into())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
