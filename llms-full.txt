@@ -7695,7 +7695,7 @@ whose grant is absent is not defined:
 | Grant | Function |
 |---|---|
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
-| `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
+| `model` | `swage.complete({ messages, model?, max_tokens?, temperature?, effort? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
 | `run_turn` | `swage.runTurn({ message, instructions? })`: one agent turn in the session the plugin's slot was invoked for, as that session's agent, recorded as the session's own. A manifest with this grant and no slot is refused; only the memory curator's host serves it, any other answering `HostCapabilityError` "this host runs no turns" |
 
@@ -7708,7 +7708,9 @@ or ambiguous name is refused before any request is sent. Entries of a provider
 that runs an installed program (Codex, Antigravity, Claude subscription) have
 no completion adapter. Omitting `model` uses the model and provider serving
 the conversation. The succession slot receives the catalogue key in its
-request's `model` field. A completion's reply reports the provider-facing
+request's `model` field. `effort` names a level, resolved for the entry as a
+turn's is (`resolve_turn_effort`), and an unset one leaves the provider's own
+default. A completion's reply reports the provider-facing
 model ID, and its `plugin_completion` audit event records the resolved
 `model_key` and `provider_id`. No other provider answers in place of the one a
 request names; a refusal is recorded as a `completion` event, and each

@@ -566,6 +566,9 @@ impl SlotExecutor for SummaryExecutor<'_> {
         let given = succession::summary_request_record(&input);
         let trial = (!visit.shadows.is_empty()).then(|| input.clone());
         let result = visit
+                    || output.effort.is_some_and(|effort| {
+                        input.effort.as_ref().map(|effort| effort.requested) != Some(effort)
+                    })
             .summariser
             .complete(
                 input,

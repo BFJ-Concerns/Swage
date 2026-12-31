@@ -516,8 +516,8 @@ impl PluginSlot {
     }
 
     /// The succession slot takes the summary request as
-    /// `{ messages, model, max_tokens, temperature }`, with the catalogue
-    /// key in `model`, and answers `{ summary }`. Each completion
+    /// `{ messages, model, max_tokens, temperature, effort }`, with the
+    /// catalogue key in `model`, and answers `{ summary }`. Each completion
     /// the plugin asks for is appended to `calls` with its request and the
     /// text that came back, and a summary written while one was cut at its
     /// output limit, refused or filtered fails the pass with that reason.
@@ -2445,7 +2445,10 @@ mod tests {
                 ChatMessage::new(Role::User, "one"),
             ],
             model: Some("m".into()),
-            effort: None,
+            effort: Some(swage_core::resolve_effort(
+                swage_core::Effort::Off,
+                &swage_core::EffortCapability::None,
+            )),
             max_tokens: Some(1024),
             temperature: Some(0.3),
             stop_sequences: None,
@@ -2466,6 +2469,7 @@ mod tests {
             "the kernel's limits travel with the request"
         );
         assert_eq!(asked[0]["temperature"], 0.3);
+        assert_eq!(asked[0]["effort"], "off");
 
         let attribution = CompletionAttribution {
             session_id: Uuid::new_v4(),

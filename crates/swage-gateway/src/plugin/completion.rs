@@ -130,11 +130,20 @@ impl InvocationEffect for ModelCompletion {
                 let model = self.config.default_model_id();
                 (provider, (!model.is_empty()).then(|| model.to_owned()))
             };
+            let effort = input.effort.map(|requested| {
+                crate::turn::resolve_turn_effort(
+                    &self.config,
+                    route.map_or(&self.config.models.default, |route| route.model_key),
+                    Some(provider.as_ref()),
+                    requested,
+                )
+            });
             request_completion(
                 call,
                 provider.as_ref(),
                 input,
                 model,
+                effort,
                 self.summary_capture.as_deref(),
             )
             .await
@@ -289,6 +298,7 @@ async fn request_completion(
     provider: &dyn LlmProvider,
     input: PluginCompletionRequest,
     model: Option<String>,
+    effort: Option<swage_core::ResolvedEffort>,
     summary_capture: Option<&SummaryAttempt>,
 ) -> Result<PluginCompletionReply, HostCallFailure> {
     let completion = CompletionRequest {
@@ -298,7 +308,7 @@ async fn request_completion(
             .map(|message| ChatMessage::new(message.role.into(), message.content))
             .collect(),
         model: model.clone(),
-        effort: None,
+        effort,
         max_tokens: input.max_tokens,
         temperature: input.temperature,
         stop_sequences: None,

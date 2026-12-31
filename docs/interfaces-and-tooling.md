@@ -5798,8 +5798,10 @@ read the model before the secret. A provider adapter serves no one
 conversation, so there it is refused with `HostCapabilityError`.
 
 With the `model` grant, a slot body, step, hook, reply control or tool can
-call `swage.complete({ messages, model?, max_tokens?, temperature? })`.
-Omit `model` to use the conversation's model and provider, including a
+call `swage.complete({ messages, model?, max_tokens?, temperature?, effort? })`.
+`effort` is one of the levels `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh` and `max`, sent as the nearest the model has; `off` asks for as
+little thinking as it can do. Omit `model` to use the conversation's model and provider, including a
 delegated agent's. To choose another route, pass a model catalogue key or
 a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
@@ -5820,7 +5822,8 @@ supplied.
 #### What the succession and context slots are handed
 
 The succession slot receives the summariser's request as the same input
-fields, with the catalogue key in `model`. Its completions become the
+fields, with the catalogue key in `model`. Pass `effort` on with the rest: the
+reply's limit allows for thinking only where the model can't do without it. Its completions become the
 compaction record's summary calls, each with its request and reply. A
 completion that is cut, refused or filtered fails the pass with the reason and
 the provider's words. The turn falls back as it does when the gateway's own
@@ -5885,6 +5888,7 @@ swage.provide.slot("succession", async (input) => {
     model: input.model,
     max_tokens: input.max_tokens,
     temperature: input.temperature,
+    effort: input.effort,
   });
   return { summary: reply.content };
 });

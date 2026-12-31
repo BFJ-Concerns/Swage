@@ -212,7 +212,7 @@ pub async fn complete_summary(
 }
 
 /// The summary input handed to a succession slot:
-/// `{ messages: [{ role, content }], model, max_tokens, temperature }`.
+/// `{ messages: [{ role, content }], model, max_tokens, temperature, effort }`.
 pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value {
     serde_json::json!({
         "messages": request
@@ -227,6 +227,7 @@ pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value 
                 },
                 "content": message.text_content(),
             }))
+        "effort": request.effort.as_ref().map(|effort| effort.requested),
             .collect::<Vec<_>>(),
         "model": request.model,
         "max_tokens": request.max_tokens,

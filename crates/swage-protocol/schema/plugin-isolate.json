@@ -1452,6 +1452,17 @@
             "integer",
             "null"
           ]
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How hard the model is to think, as near as it can: `off` asks for no\nthinking, or the least of a model that can't stop."
+        },
         },
         "messages": {
           "items": {
