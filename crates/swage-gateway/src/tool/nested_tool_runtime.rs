@@ -789,7 +789,7 @@ async fn dispatch_on_behalf_with(
     )
     .await
     {
-        Ok(()) => {
+        Ok(_) => {
             match dispatch(arguments.clone(), ctx.clone()).await {
                 // A location the person has already allowed, with the
                 // access the call asks for, is reached as the turn's own

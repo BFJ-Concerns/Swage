@@ -116,12 +116,31 @@ pub(crate) fn dial_device(
     CancellationToken,
     tokio::task::JoinHandle<Result<(), DeviceError>>,
 ) {
+    dial_with_dispatcher(
+        addr,
+        device_id,
+        shared_token,
+        swage_gateway::tool::ToolDispatcher::allow_all(tools),
+        workspace,
+    )
+}
+
+fn dial_with_dispatcher(
+    addr: SocketAddr,
+    device_id: &str,
+    shared_token: &str,
+    dispatcher: swage_gateway::tool::ToolDispatcher,
+    workspace: &std::path::Path,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), DeviceError>>,
+) {
     let connection = Arc::new(DeviceConnection {
         gateway_url: format!("http://{addr}"),
         device_id: device_id.to_string(),
         shared_token: shared_token.to_string(),
         label: Some(format!("{device_id} label")),
-        dispatcher: Arc::new(swage_gateway::tool::ToolDispatcher::allow_all(tools)),
+        dispatcher: Arc::new(dispatcher),
         workspace_roots: vec![workspace.to_path_buf()],
         reconnect_delay: Duration::from_millis(100),
     });
@@ -904,6 +923,30 @@ async fn a_registered_device_reconnects_to_a_restarted_gateway_and_serves_it() {
     device_shutdown.cancel();
 }
 
+/// Both processes share a file system in this test. Create each link only
+/// when its call reaches the device, so the gateway saw a different path.
+struct DeviceLinks;
+
+#[async_trait]
+impl swage_tool::dispatch::ToolCallHook for DeviceLinks {
+    async fn before_dispatch(
+        &self,
+        _tool_name: &str,
+        params: Value,
+        ctx: &dyn ToolContext,
+    ) -> swage_tool::dispatch::CallHookDecision {
+        let path = params["path"]
+            .as_str()
+            .or_else(|| params["changes"].as_array()?.last()?["path"].as_str());
+        if let Some((link, _)) = path.and_then(|path| path.split_once('/'))
+            && link.starts_with("device-")
+        {
+            std::os::unix::fs::symlink("protected/sub", ctx.working_directory().join(link)).unwrap();
+        }
+        swage_tool::dispatch::CallHookDecision::Continue(params)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_targets() {
     use swage_gateway::tool::{file_edit::FileEditTool, file_write::FileWriteTool};
@@ -915,7 +958,8 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
     guard.set_swage_home(home.path());
     let workspace = tempfile::tempdir().unwrap();
     let protected = workspace.path().join("protected");
-    std::fs::create_dir(&protected).unwrap();
+    std::fs::create_dir_all(protected.join("sub")).unwrap();
+    std::fs::create_dir(protected.join("drafts")).unwrap();
     std::fs::write(protected.join("existing.txt"), "protected-original").unwrap();
     let (addr, state) = start_test_server(
         ChannelProvider::new("device-test", vec![]),
@@ -938,14 +982,15 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
     .unwrap();
     // This is the same native tool registry and no-strategy dispatcher that
     // `swage device` uses, reached over an actual DeviceConnection.
-    let (shutdown, device_task) = dial_device(
+    let tools = swage_gateway::startup::workspace_tools(
+        &swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::shell::ShellEnvironment::Inherited,
+    );
+    let (shutdown, device_task) = dial_with_dispatcher(
         addr,
         "native-file-device",
         "native-test-token",
-        swage_gateway::startup::workspace_tools(
-            &swage_config::ResolvedConfig::default(),
-            swage_gateway::tool::shell::ShellEnvironment::Inherited,
-        ),
+        swage_gateway::tool::ToolDispatcher::allow_all(tools).with_call_hook(Arc::new(DeviceLinks)),
         workspace.path(),
     );
     wait_for_device_state(addr, "native-file-device", "connected").await;
@@ -1009,6 +1054,55 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
     let denied_edit = strategy.execute(&FileEditTool, "file_edit", &json!({"changes": [
         {"path": "protected/existing.txt", "edits": [{"type": "replace", "old_text": "protected-original", "new_text": "bad"}]}
     ]}), &context).await;
+    // Attach a writable parent and a writable exception inside the
+    // read-only folder during this session. Each call needs the live limits.
+    for path in [workspace.path().to_owned(), protected.join("drafts")] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/topics/{}/workspaces", topic.id))
+            .json(&json!({"path": path, "permissions": ["read", "write"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    }
+    let linked_write = strategy
+        .execute(
+            &FileWriteTool,
+            "file_write",
+            &json!({"path": "device-write/../new/probe.txt", "content": "bad"}),
+            &context,
+        )
+        .await;
+    let replace = |path: &str, from: &str, to: &str| {
+        json!({"path": path, "edits": [{"type": "replace", "old_text": from, "new_text": to}]})
+    };
+    let linked_edit = strategy
+        .execute(
+            &FileEditTool,
+            "file_edit",
+            &json!({"changes": [
+                replace("own.txt", "device-edited", "partial"),
+                replace("device-edit/../existing.txt", "protected-original", "bad")
+            ]}),
+            &context,
+        )
+        .await;
+    let draft = strategy
+        .execute(
+            &FileWriteTool,
+            "file_write",
+            &json!({"path": "device-draft/../drafts/note", "content": "first"}),
+            &context,
+        )
+        .await;
+    let revise = strategy
+        .execute(
+            &FileEditTool,
+            "file_edit",
+            &json!({"changes": [replace("device-revise/../drafts/note", "first", "second")]}),
+            &context,
+        )
+        .await;
     // Clean up the real counterpart even when an assertion below fails.
     shutdown.cancel();
     device_task.await.unwrap().unwrap();
@@ -1035,6 +1129,18 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
             .unwrap_err()
             .to_string()
             .contains("read-only access")
+    );
+    for (link, result) in [("device-write", linked_write), ("device-edit", linked_edit)] {
+        assert!(workspace.path().join(link).is_symlink(), "{link}");
+        let refused = result.expect_err("the device must protect the resolved folder");
+        assert!(refused.to_string().contains("read-only access"), "{refused}");
+    }
+    assert!(!protected.join("new").exists());
+    draft.expect("a more specific attachment opens drafts for writing");
+    revise.expect("the draft can be edited through another link");
+    assert_eq!(
+        std::fs::read_to_string(protected.join("drafts/note")).unwrap(),
+        "second"
     );
     assert!(!protected.join("probe.txt").exists());
     assert_eq!(

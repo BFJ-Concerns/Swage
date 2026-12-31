@@ -32,12 +32,25 @@ pub struct ToolOutputLocation {
     pub directory: PathBuf,
 }
 
+/// A folder whose limit the device applies to the resolved destination.
+/// The most specific folder wins, with read-only winning ties. This never
+/// opens a path outside the operation's permitted roots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, JsonSchema)]
+pub struct DeviceWriteLimit {
+    pub path: PathBuf,
+    pub can_write: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct SerializableToolContext {
     /// Tool to suggest after an edit cannot be placed. Confers no access.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_reader: Option<String>,
+    /// Required for file_write and file_edit on a paired device. An empty
+    /// list means the gateway found no limits. Absence gives no assurance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_limits: Option<Vec<DeviceWriteLimit>>,
     pub agent_id: String,
     pub session_id: String,
     pub working_directory: PathBuf,
@@ -108,6 +121,10 @@ pub enum DeviceFrame {
         shared_token: String,
         label: Option<String>,
         capabilities: Vec<String>,
+        /// This connection checks write_limits after resolving file paths.
+        #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
+        checks_write_limits: bool,
     },
     /// Sent every `heartbeat_interval_secs` from the welcome; the gateway
     /// marks a device stale when they stop and disconnected when the
@@ -183,6 +200,7 @@ mod tests {
             params: serde_json::json!({ "command": "ls" }),
             context: Box::new(SerializableToolContext {
                 file_reader: None,
+                write_limits: None,
                 agent_id: "gateway".into(),
                 session_id: "s".into(),
                 working_directory: PathBuf::from("/work"),

@@ -119,6 +119,7 @@ impl OperationOutcome {
 #[derive(Clone)]
 pub struct DeviceLink {
     link_id: Uuid,
+    checks_write_limits: bool,
     outbound: mpsc::UnboundedSender<GatewayFrame>,
     pending: Arc<Mutex<HashMap<Uuid, oneshot::Sender<OperationOutcome>>>>,
     /// Fired to close the connection from the gateway's side — an
@@ -401,6 +402,29 @@ pub async fn execute_on_remote_device(
         .cloned()
         .ok_or_else(|| failed(format!("device '{}' is not connected", device.device_id)))?;
 
+    // Keep the prepared device context intact. A fresh snapshot of the
+    // generic context would lose its write limits and file reader.
+    let context = ctx
+        .as_any()
+        .downcast_ref::<swage_protocol::device::SerializableToolContext>()
+        .cloned()
+        .unwrap_or_else(|| serialise_tool_context(ctx));
+    // A device may have reconnected since this turn chose it. Only the
+    // hello on the link that will receive the operation can vouch for it.
+    if matches!(tool_name, "file_write" | "file_edit") {
+        let limits = context.write_limits.as_ref().ok_or_else(|| {
+            failed("Nothing was written. The folder permissions could not be checked.".into())
+                .before_execution()
+        })?;
+        if !limits.is_empty() && !link.checks_write_limits {
+            return Err(failed(format!(
+                "Nothing was written. Update Swage on '{}' so it can check folder permissions.",
+                device.device_id
+            ))
+            .before_execution());
+        }
+    }
+
     let correlation_id = Uuid::new_v4();
     let (settle_tx, settle_rx) = oneshot::channel();
     link.pending
@@ -434,13 +458,6 @@ pub async fn execute_on_remote_device(
     )
     .await;
 
-    // Keep the prepared device context intact. A fresh snapshot of the
-    // generic context would lose the reader chosen for a failed edit.
-    let context = ctx
-        .as_any()
-        .downcast_ref::<swage_protocol::device::SerializableToolContext>()
-        .cloned()
-        .unwrap_or_else(|| serialise_tool_context(ctx));
     let sent = link.outbound.send(GatewayFrame::Operation {
         correlation_id,
         tool_name: tool_name.to_string(),
@@ -614,7 +631,8 @@ async fn serve_device_link(socket: WebSocket, state: AppState) {
             shared_token,
             label,
             capabilities,
-        })) => (device_id, shared_token, label, capabilities),
+            checks_write_limits,
+        })) => (device_id, shared_token, label, capabilities, checks_write_limits),
         Ok(Some(_)) => {
             reject(&mut sink, "the first frame must be a hello").await;
             return;
@@ -625,7 +643,7 @@ async fn serve_device_link(socket: WebSocket, state: AppState) {
             return;
         }
     };
-    let (device_id, shared_token, label, mut capabilities) = hello;
+    let (device_id, shared_token, label, mut capabilities, checks_write_limits) = hello;
 
     let device = state.devices.lock().await.devices.get(&device_id).cloned();
     let Some(device) = device else {
@@ -664,6 +682,7 @@ async fn serve_device_link(socket: WebSocket, state: AppState) {
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<GatewayFrame>();
     let link = DeviceLink {
         link_id: Uuid::new_v4(),
+        checks_write_limits,
         outbound: outbound_tx,
         pending: Arc::new(Mutex::new(HashMap::new())),
         closed: tokio_util::sync::CancellationToken::new(),
@@ -918,6 +937,7 @@ pub(crate) mod tests {
         let (outbound, inbound) = mpsc::unbounded_channel();
         let link = DeviceLink {
             link_id: Uuid::new_v4(),
+            checks_write_limits: true,
             outbound,
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: tokio_util::sync::CancellationToken::new(),
@@ -1069,6 +1089,39 @@ pub(crate) mod tests {
         .await
         .expect_err("device without a link");
         assert!(not_connected.to_string().contains("is not connected"));
+    }
+
+    #[tokio::test]
+    async fn a_device_that_cannot_check_a_limit_receives_no_file_change() {
+        let state = crate::test_support::state(Arc::new(SqliteStorage::in_memory().unwrap()));
+        let mut device = registered_device("laptop", DeviceKind::AttachedDevice);
+        device.capabilities = vec!["file_write".into(), "file_edit".into()];
+        let mut inbound = {
+            let mut runtime = state.devices.lock().await;
+            let (_, inbound) = open_link(&mut runtime, "laptop");
+            runtime.links.get_mut("laptop").unwrap().checks_write_limits = false;
+            inbound
+        };
+        let mut ctx = serialise_tool_context(&MockToolContext::new("agent", "session"));
+        ctx.write_limits = Some(vec![swage_protocol::device::DeviceWriteLimit {
+            path: ctx.working_directory.join("protected"),
+            can_write: false,
+        }]);
+        for tool in ["file_write", "file_edit"] {
+            let params = serde_json::json!({"path": "notes"});
+            let call = execute_on_remote_device(&state, &device, tool, &params, &ctx);
+            tokio::select! {
+                result = call => {
+                    let refused = result.unwrap_err();
+                    assert_eq!(
+                        refused.execution(),
+                        swage_protocol::client::conversation::ToolExecution::refused()
+                    );
+                }
+                frame = inbound.recv() => panic!("sent a change without protection: {frame:?}"),
+            }
+        }
+        assert!(inbound.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

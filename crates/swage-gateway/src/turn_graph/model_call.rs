@@ -117,6 +117,7 @@ impl ModelCallSite {
             choices: choices.clone(),
             image_context: SerializableToolContext {
                 file_reader: None,
+                write_limits: None,
                 agent_id: String::new(),
                 session_id: turn.session_id.to_string(),
                 working_directory: output_directory.to_owned(),
@@ -347,6 +348,7 @@ mod image_tests {
         let dir = tempfile::tempdir().unwrap();
         let context = SerializableToolContext {
             file_reader: None,
+            write_limits: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: dir.path().to_owned(),
@@ -380,6 +382,7 @@ mod image_tests {
         std::fs::write(&unavailable, "a file, so no output can be written here").unwrap();
         let context = SerializableToolContext {
             file_reader: None,
+            write_limits: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: unavailable,
@@ -420,6 +423,7 @@ mod image_tests {
         let dir = tempfile::tempdir().unwrap();
         let context = SerializableToolContext {
             file_reader: None,
+            write_limits: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: dir.path().to_owned(),

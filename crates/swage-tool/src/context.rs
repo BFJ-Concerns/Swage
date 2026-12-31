@@ -489,6 +489,7 @@ fn normalise_lexically(path: &Path) -> PathBuf {
 pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext {
     SerializableToolContext {
         file_reader: None,
+        write_limits: None,
         agent_id: ctx.agent_id().to_owned(),
         session_id: ctx.session_id().to_owned(),
         working_directory: ctx.working_directory().to_owned(),

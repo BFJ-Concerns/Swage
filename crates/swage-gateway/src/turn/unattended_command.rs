@@ -206,6 +206,7 @@ pub(crate) async fn run_unattended_command(
         let context = GatewayToolContext::new(
             &SerializableToolContext {
                 file_reader: None,
+                write_limits: None,
                 agent_id: agent_config.agent_id.clone(),
                 session_id: folder.to_string(),
                 working_directory: agent_config.working_directory.clone(),

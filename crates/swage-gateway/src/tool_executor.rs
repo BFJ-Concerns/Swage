@@ -1485,7 +1485,7 @@ impl GatewayExecutionStrategy {
         let gateway_ctx = &*gateway_ctx;
 
         if let Some(device) = self.remote_device() {
-            crate::tool::workspace::require_native_file_write_access(
+            let write_limits = crate::tool::workspace::require_native_file_write_access(
                 tool_name,
                 &resolved_params,
                 gateway_ctx,
@@ -1537,6 +1537,7 @@ impl GatewayExecutionStrategy {
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
             device_ctx.tool_output_directory = None;
+            device_ctx.write_limits = write_limits;
             if tool_name == "file_edit" {
                 device_ctx.file_reader =
                     crate::tool::file_edit::reader(gateway_ctx, &resolved_params)
@@ -1569,7 +1570,7 @@ impl GatewayExecutionStrategy {
             .downcast_ref::<GatewayToolContext>()
             .is_some_and(GatewayToolContext::called_by_program)
         {
-            crate::tool::workspace::require_native_file_write_access(
+            let _ = crate::tool::workspace::require_native_file_write_access(
                 tool_name,
                 &resolved_params,
                 gateway_ctx,

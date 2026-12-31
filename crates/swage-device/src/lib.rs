@@ -159,6 +159,7 @@ impl DeviceConnection {
                     shared_token: self.shared_token.clone(),
                     label: self.label.clone(),
                     capabilities: self.capabilities(),
+                    checks_write_limits: true,
                 },
             )
             .await?;
@@ -294,6 +295,14 @@ impl DeviceConnection {
                     message: format!(
                         "the operation's context escapes device '{device_id}' workspace"
                     ),
+                }
+            } else if matches!(tool_name.as_str(), "file_write" | "file_edit")
+                && context.write_limits.is_none()
+            {
+                DeviceFrame::Failure {
+                    correlation_id,
+                    message: "Nothing was written. Update the gateway to send folder permissions."
+                        .into(),
                 }
             } else {
                 // A tool that panics still answers: an operation with no
@@ -463,6 +472,7 @@ mod tests {
     fn context_in(workspace: &std::path::Path) -> SerializableToolContext {
         SerializableToolContext {
             file_reader: None,
+            write_limits: None,
             agent_id: "gateway".into(),
             session_id: "s".into(),
             working_directory: workspace.to_path_buf(),
@@ -555,6 +565,7 @@ mod tests {
                 shared_token: "token-a".into(),
                 label: Some("Device A".into()),
                 capabilities: vec!["echo".into(), "explode".into(), "slow".into()],
+                checks_write_limits: true,
             }
         );
         gateway_send(

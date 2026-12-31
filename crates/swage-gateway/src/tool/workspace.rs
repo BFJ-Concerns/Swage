@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
+use swage_protocol::device::DeviceWriteLimit;
 use swage_tool::context::{TOOL_OUTPUT_ROOT, ToolContext};
 
 /// The text classification sample size, before completing a split character.
@@ -589,9 +590,8 @@ pub fn resolve_new_context_path(
 /// Refuses native file mutations covered by an attachment without write access.
 ///
 /// The gateway checks its attachments before local execution or remote dispatch.
-/// Device and nested-tool receivers use a serialised context after their
-/// gateway preflight. Devices also enforce their own workspace roots. Other
-/// contexts without authority fail closed.
+/// Paired machines also apply the limits to the path they actually open.
+/// Local sandbox calls have already been checked on this file system.
 ///
 /// A refusal here comes before anything is written, and says so
 /// ([`ToolError::before_execution`]): the call is recorded and shown as one
@@ -612,14 +612,15 @@ async fn workspace_write_access(
     tool_name: &str,
 ) -> Result<(), ToolError> {
     require_runtime_read_only(ctx, path, tool_name)?;
-    // The gateway's execution strategy checks attachments before it sends a
-    // native tool to a device, or a call made on the session's behalf to a
-    // sandbox, with this wire context. The type alone carries no attachment
-    // authority; those callers own the preceding check.
-    if ctx
+    if let Some(wire) = ctx
         .as_any()
-        .is::<swage_tool::context::SerializableToolContext>()
+        .downcast_ref::<swage_tool::context::SerializableToolContext>()
     {
+        // The device receiver refuses a file change without these limits.
+        // A local sandbox uses the same context after gateway preflight.
+        if let Some(limits) = &wire.write_limits {
+            require_device_write_access(limits, path, tool_name)?;
+        }
         return Ok(());
     }
     let attachments = workspace_attachment_access(ctx, tool_name).await?;
@@ -704,6 +705,51 @@ async fn workspace_attachment_access(
     Ok(attachments)
 }
 
+/// A narrower attachment overrides its parent. Read-only wins a tie.
+fn write_priority(root: &Path, can_write: bool) -> (usize, bool) {
+    (root.components().count(), !can_write)
+}
+
+/// Compare the destination the file tool will open with the folders as
+/// they are on this machine. A link can carry a restriction, never a grant.
+fn require_device_write_access(
+    limits: &[DeviceWriteLimit],
+    path: &Path,
+    tool_name: &str,
+) -> Result<(), ToolError> {
+    let failure = |message| ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message,
+    };
+    let mut matching = Vec::new();
+    for limit in limits {
+        let root = resolve_existing_prefix(&limit.path, &limit.path.to_string_lossy())
+            .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?;
+        if path.starts_with(&root) && (!limit.can_write || root == limit.path) {
+            matching.push((root, limit.can_write));
+        }
+    }
+    let Some((root, can_write)) = matching
+        .into_iter()
+        .max_by_key(|(root, can_write)| write_priority(root, *can_write))
+    else {
+        return Ok(());
+    };
+    if !root.is_dir() {
+        return Err(failure(format!(
+            "Nothing was written. The attached folder {} is missing on this device.",
+            root.display()
+        )));
+    }
+    if !can_write {
+        return Err(failure(format!(
+            "Nothing was written. The workspace at {} has read-only access on this device.",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 fn require_attachment_write_access(
     attachments: &[crate::turn::WorkspaceAttachmentAccess],
     path: &Path,
@@ -713,8 +759,6 @@ fn require_attachment_write_access(
         name: tool_name.to_owned(),
         message,
     };
-    // A more specific attachment overrides its parent. Equally specific,
-    // conflicting declarations retain the read-only restriction.
     let effective = attachments
         .iter()
         // A folder whose trust was taken away grants no write, but one that is
@@ -736,7 +780,7 @@ fn require_attachment_write_access(
             };
             path.starts_with(&root).then_some((root, access))
         })
-        .max_by_key(|(root, access)| (root.components().count(), !access.grant.can_write));
+        .max_by_key(|(root, access)| write_priority(root, access.grant.can_write));
     if let Some((_, access)) = &effective
         && access.place == WorkspacePlace::Gone
     {
@@ -867,8 +911,8 @@ pub(crate) fn places_shut_to(
         .collect()
 }
 
-/// Checks attachment access before native file mutations leave the gateway.
-/// Device paths outside gateway attachments remain governed by the device.
+/// Check the gateway's limits and return the same call's folder permissions
+/// for the device to enforce. No list is sent for other tools.
 /// A refusal says that the call did not run, as
 /// [`require_workspace_write_access`]'s does.
 pub(crate) async fn require_native_file_write_access(
@@ -876,7 +920,7 @@ pub(crate) async fn require_native_file_write_access(
     params: &Value,
     ctx: &dyn ToolContext,
     device_owned: bool,
-) -> Result<(), ToolError> {
+) -> Result<Option<Vec<DeviceWriteLimit>>, ToolError> {
     native_file_write_access(tool_name, params, ctx, device_owned)
         .await
         .map_err(ToolError::before_execution)
@@ -887,10 +931,10 @@ async fn native_file_write_access(
     params: &Value,
     ctx: &dyn ToolContext,
     device_owned: bool,
-) -> Result<(), ToolError> {
+) -> Result<Option<Vec<DeviceWriteLimit>>, ToolError> {
     let paths = native_write_paths(tool_name, params)?;
     if paths.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let attachments = workspace_attachment_access(ctx, tool_name).await?;
     for requested in paths {
@@ -935,7 +979,32 @@ async fn native_file_write_access(
         require_placement_write_access(ctx, &attachments, &path, tool_name)?;
         require_attachment_write_access(&attachments, &path, tool_name)?;
     }
-    Ok(())
+    if !device_owned {
+        return Ok(None);
+    }
+
+    // Send the declared paths, never the gateway's reading of a link in
+    // them. A writable attachment can lift a parent limit only if it still
+    // grants access. Taking trust away does not lift a read-only limit.
+    let mut limits: Vec<_> = attachments
+        .into_iter()
+        .filter(|access| !access.grant.can_write || access.grant.is_trusted || !access.is_present())
+        .map(|access| DeviceWriteLimit {
+            can_write: access.grant.can_write && access.grant.is_trusted && access.is_present(),
+            path: access.grant.path,
+        })
+        .collect();
+    if let Some(placement) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|gateway| gateway.folders.read_only_placement.as_ref())
+    {
+        limits.push(DeviceWriteLimit {
+            path: placement.clone(),
+            can_write: false,
+        });
+    }
+    Ok(Some(limits))
 }
 
 #[cfg(test)]
@@ -2018,6 +2087,7 @@ mod tests {
         let dir = tmp_workspace();
         let call = || swage_tool::context::SerializableToolContext {
             file_reader: None,
+            write_limits: None,
             agent_id: "test-agent".into(),
             session_id: "test-session".into(),
             working_directory: dir.path().to_path_buf(),
