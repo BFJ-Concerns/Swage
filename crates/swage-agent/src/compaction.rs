@@ -87,7 +87,12 @@ pub struct SummaryAnswer {
 #[derive(Default)]
 pub(crate) struct Conversation {
     focus: Option<String>,
+    // Only stretches with records in the thread belong in its account.
     stretches: Vec<ConversationStretch>,
+    // An assembly can also supply history with no stored counterpart.
+    // Its notes travel beside the account for this turn alone.
+    temporary: Vec<String>,
+    temporary_account: Option<String>,
     opening: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
@@ -156,9 +161,6 @@ impl Conversation {
     /// Continue from the last complete account and just the uncovered
     /// summaries until synthesis succeeds. Never restart the stretch.
     fn place_opening(&mut self, messages: &mut Vec<ChatMessage>) {
-        if self.stretches.is_empty() {
-            return;
-        }
         if let Some(id) = self.opening.take() {
             messages.retain(|m| m.id() != id);
         }
@@ -167,9 +169,15 @@ impl Conversation {
             .iter()
             .rposition(|s| s.account.is_some())
             .unwrap_or(0);
+        let temporary = self
+            .temporary_account
+            .as_ref()
+            .map_or(self.temporary.as_slice(), std::slice::from_ref);
         let body = self.stretches[first..]
             .iter()
-            .map(|s| s.account.as_ref().unwrap_or(&s.summary).as_str())
+            .map(|s| s.account.as_ref().unwrap_or(&s.summary))
+            .chain(temporary)
+            .map(String::as_str)
             .collect::<Vec<_>>()
             .join("\n\n");
         self.insert_opening(messages, body);
@@ -240,7 +248,7 @@ impl Conversation {
             cut = self.cut(&request.messages, execution, agent).await?;
             if cut.source.is_empty()
                 && !pending
-                && (self.stretches.is_empty() || (!refused && !exceeds_window(before.tokens)))
+                && (self.opening.is_none() || (!refused && !exceeds_window(before.tokens)))
             {
                 request.messages = original;
                 return if refused || exceeds_window(before.tokens) {
@@ -262,23 +270,27 @@ impl Conversation {
             writing::Writer::new(agent, request.model.as_deref(), focus.as_deref()).await?;
         let mut failure = None;
         let mut removed = 0;
+        let temporary = cut.covered.is_empty();
         if !cut.source.is_empty() {
             match writer.stretch(&cut.source, &cut.carried).await {
                 Ok(summary) => {
-                    let stretch = ConversationStretch {
-                        thread_id: execution.thread_id,
-                        sequence: self.stretches.len() + 1,
-                        turn_id: execution.turn_id,
-                        round,
-                        covered: cut.covered,
-                        summary,
-                        account: None,
-                        reason: reason.into(),
-                    };
-                    if !stretch.covered.is_empty() {
+                    if temporary {
+                        self.temporary.push(summary);
+                        self.temporary_account = None;
+                    } else {
+                        let stretch = ConversationStretch {
+                            thread_id: execution.thread_id,
+                            sequence: self.stretches.len() + 1,
+                            turn_id: execution.turn_id,
+                            round,
+                            covered: cut.covered,
+                            summary,
+                            account: None,
+                            reason: reason.into(),
+                        };
                         agent.storage.save_stretch(stretch.clone()).await?;
+                        self.stretches.push(stretch);
                     }
-                    self.stretches.push(stretch);
                     removed = cut.source.len();
                     request.messages = cut.kept;
                 }
@@ -304,21 +316,25 @@ impl Conversation {
         }
         let updated = removed > 0 && failure.is_none();
         let mut synthesised = false;
-        if (updated || pending) && self.stretches.len() > 1 {
+        if updated && temporary && self.temporary.len() > 1 {
+            match writer.account(self.temporary.iter()).await {
+                Ok(text) => self.temporary_account = Some(text),
+                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(error) => return Err(error),
+            }
+        }
+        if ((updated && !temporary) || pending) && self.stretches.len() > 1 {
             self.tried_account = true;
-            match writer.account(&self.stretches).await {
+            match writer
+                .account(self.stretches.iter().map(|s| &s.summary))
+                .await
+            {
                 Ok(text) => {
                     let latest = self.stretches.last_mut().expect("two summaries");
-                    if !latest.covered.is_empty() {
-                        agent
-                            .storage
-                            .save_stretch_account(
-                                execution.thread_id,
-                                latest.sequence,
-                                text.clone(),
-                            )
-                            .await?;
-                    }
+                    agent
+                        .storage
+                        .save_stretch_account(execution.thread_id, latest.sequence, text.clone())
+                        .await?;
                     latest.account = Some(text);
                     synthesised = true;
                 }
@@ -328,11 +344,16 @@ impl Conversation {
         }
         if updated || synthesised {
             self.place_opening(&mut request.messages);
-        } else if !pending && failure.is_none() && !self.stretches.is_empty() {
+        } else if !pending && failure.is_none() && self.opening.is_some() {
             // A smaller model may not fit even the previous opening.
             // Fit a local version from the originals, leaving the saved
             // summary and account available in full.
-            match writer.account(&self.stretches).await {
+            let originals = self
+                .stretches
+                .iter()
+                .map(|s| &s.summary)
+                .chain(&self.temporary);
+            match writer.account(originals).await {
                 Ok(text) => {
                     request.messages.retain(|m| Some(m.id()) != self.opening);
                     self.insert_opening(&mut request.messages, text);

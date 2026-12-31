@@ -3,10 +3,7 @@
 //! is too long for the writer. Never replace the stored originals with these
 //! intermediate results.
 
-use super::{
-    Agent, AgentError, ChatMessage, CompletionRequest, ConversationStretch, SuccessionCall,
-    succession,
-};
+use super::{Agent, AgentError, ChatMessage, CompletionRequest, SuccessionCall, succession};
 use swage_context::succession::SuccessionError;
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 
@@ -51,14 +48,11 @@ impl<'a> Writer<'a> {
         self.write(&transcript, carried).await
     }
 
-    pub async fn account(
+    pub async fn account<'s>(
         &mut self,
-        stretches: &[ConversationStretch],
+        summaries: impl Iterator<Item = &'s String>,
     ) -> Result<String, AgentError> {
-        let summaries = stretches
-            .iter()
-            .map(|s| s.summary.as_str())
-            .collect::<Vec<_>>();
+        let summaries = summaries.map(String::as_str).collect::<Vec<_>>();
         self.write(&summaries.join("\n\n"), &[]).await
     }
 
@@ -72,7 +66,14 @@ impl<'a> Writer<'a> {
             self.focus,
             self.model,
         );
-        request.max_tokens = Some((self.agent.config.planning_window() / 12).clamp(1, 4096) as u32);
+        let allowance = (self.agent.config.planning_window() / 12).clamp(1, 4096) as u32;
+        // The turn leaves an adapter-supplied limit implicit. A summary
+        // names its own allowance, so apply that limit here too.
+        let limit = self.agent.config.max_tokens.or_else(|| {
+            let provider = &self.agent.provider;
+            provider.output_limit(self.model.unwrap_or_else(|| provider.model_id()))
+        });
+        request.max_tokens = Some(limit.map_or(allowance, |tokens| tokens.min(allowance)));
         request
     }
 
