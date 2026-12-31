@@ -2,10 +2,10 @@
 //!
 //! Line endings are the one thing a passage need not match. A model writes
 //! plain ones whatever the text it read holds, so a passage of several lines
-//! is found in a text with Windows line endings too, and what takes its place
-//! is written with the endings that stood there. A passage or a replacement
-//! that gives carriage returns itself, and is found as it was given, is
-//! written as it was given: that is how endings are changed.
+//! is found in a text with Windows line endings too, and one copied out of
+//! such a text is found where the endings are plain. What takes its place is
+//! written with the endings that stood there. Only a replacement that differs
+//! from its passage in nothing else changes them.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -56,12 +56,13 @@ pub(super) fn plain_line_endings(text: &str) -> Cow<'_, str> {
 
 /// `new` with the line endings of the part of `content` it takes the place
 /// of, one for one, the last of them serving for any further line. A part on
-/// a single line gives the ending of the line it is on.
+/// a single line gives the ending of the line it is on, and a text of one
+/// line, which has none to keep, takes those `new` gives.
 pub(super) fn in_the_endings_of(content: &str, place: &Range<usize>, new: &str) -> String {
-    let new = plain_line_endings(new);
-    if !new.contains('\n') || !content.contains("\r\n") {
+    if let Some(new) = alike_anywhere(content, new) {
         return new.into_owned();
     }
+    let new = plain_line_endings(new);
     let mut there = line_endings(&content[place.clone()]);
     let mut ending = there
         .next()
@@ -81,6 +82,18 @@ pub(super) fn in_the_endings_of(content: &str, place: &Range<usize>, new: &str) 
     written
 }
 
+/// `new` as it is written wherever in `content` it goes, unless its line
+/// endings depend on the place.
+fn alike_anywhere<'a>(content: &str, new: &'a str) -> Option<Cow<'a, str>> {
+    if !new.contains('\n') || !content.contains('\n') {
+        Some(Cow::Borrowed(new))
+    } else if !content.contains("\r\n") {
+        Some(plain_line_endings(new))
+    } else {
+        None
+    }
+}
+
 fn line_endings(text: &str) -> impl DoubleEndedIterator<Item = &'static str> + '_ {
     text.match_indices('\n').map(move |(at, _)| {
         if text[..at].ends_with('\r') {
@@ -91,13 +104,12 @@ fn line_endings(text: &str) -> impl DoubleEndedIterator<Item = &'static str> + '
     })
 }
 
-/// Where `old` stands in `content`, in order.
+/// Where `old` stands in `content`, in order, whatever either's lines end in.
 fn places(content: &str, old: &str, overlapping: bool) -> Vec<Range<usize>> {
-    if old.contains('\r') {
-        let as_given = occurrences(content, old, overlapping);
-        if !as_given.is_empty() {
-            return as_given;
-        }
+    // A passage that stops at a carriage return can be half a line ending,
+    // which is there only while the endings are left as they are.
+    if old.ends_with('\r') {
+        return occurrences(content, old, overlapping);
     }
     let found = occurrences(
         &plain_line_endings(content),
@@ -138,15 +150,19 @@ fn occurrences(text: &str, passage: &str, overlapping: bool) -> Vec<Range<usize>
 }
 
 fn replace_at(content: &str, places: &[Range<usize>], old: &str, new: &str) -> String {
-    let gives_its_endings = old.contains('\r') || new.contains('\r');
+    let changes_only_endings = old != new && plain_line_endings(old) == plain_line_endings(new);
+    let alike = if changes_only_endings {
+        Some(Cow::Borrowed(new))
+    } else {
+        alike_anywhere(content, new)
+    };
     let mut replaced = String::with_capacity(content.len());
     let mut from = 0;
     for place in places {
         replaced.push_str(&content[from..place.start]);
-        if gives_its_endings && &content[place.clone()] == old {
-            replaced.push_str(new);
-        } else {
-            replaced.push_str(&in_the_endings_of(content, place, new));
+        match &alike {
+            Some(new) => replaced.push_str(new),
+            None => replaced.push_str(&in_the_endings_of(content, place, new)),
         }
         from = place.end;
     }
@@ -230,6 +246,50 @@ mod tests {
             replace_exact_text("a\r\nb\na\nb", "a\nb", "c"),
             Err(ReplacementError::Ambiguous(2))
         );
+        assert_eq!(
+            replace_exact_text("a\r\nb\na\nb", "a\r\nb", "c"),
+            Err(ReplacementError::Ambiguous(2))
+        );
+        assert_eq!(
+            replace_every_text("a\r\nb\na\nb", "a\r\nb", "c"),
+            Ok(("c\nc".to_owned(), 2))
+        );
+    }
+
+    /// Whichever side of an edit gives Windows endings or plain ones, a
+    /// change of words leaves the text's own endings alone.
+    #[test]
+    fn a_change_of_words_changes_no_line_ending() {
+        for old in ["a\r\nb", "a\nb"] {
+            for new in ["A\nB", "A\r\nB"] {
+                assert_eq!(
+                    replace_exact_text("a\r\nb\r\n", old, new),
+                    Ok("A\r\nB\r\n".to_owned())
+                );
+                assert_eq!(
+                    replace_exact_text("a\nb\n", old, new),
+                    Ok("A\nB\n".to_owned())
+                );
+                assert_eq!(
+                    replace_every_text("a\r\nb\na\nb\r\n", old, new),
+                    Ok(("A\r\nB\nA\nB\r\n".to_owned(), 2))
+                );
+            }
+        }
+        // Nor does an edit that changes nothing.
+        assert_eq!(
+            replace_exact_text("a\r\nb\r\n", "a\nb", "a\nb"),
+            Ok("a\r\nb\r\n".to_owned())
+        );
+        // On a single line of a text with either, and of one with none.
+        assert_eq!(
+            replace_exact_text("a\nb\n", "a", "a\r\nc"),
+            Ok("a\nc\nb\n".to_owned())
+        );
+        assert_eq!(
+            replace_exact_text("a", "a", "a\r\nc"),
+            Ok("a\r\nc".to_owned())
+        );
     }
 
     #[test]
@@ -241,6 +301,20 @@ mod tests {
         assert_eq!(
             replace_exact_text("a\nb", "a\nb", "a\r\nb"),
             Ok("a\r\nb".to_owned())
+        );
+        // Lines that end as wanted already stay so.
+        assert_eq!(
+            replace_every_text("a\r\nb\nc", "\n", "\r\n"),
+            Ok(("a\r\nb\r\nc".to_owned(), 2))
+        );
+        // By taking the carriage returns out.
+        assert_eq!(
+            replace_every_text("a\r\nb\r\n", "\r", ""),
+            Ok(("a\nb\n".to_owned(), 2))
+        );
+        assert_eq!(
+            replace_exact_text("a\r\nb\r\n", "\r", ""),
+            Err(ReplacementError::Ambiguous(2))
         );
     }
 

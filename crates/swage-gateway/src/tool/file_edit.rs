@@ -963,9 +963,9 @@ mod tests {
             "one\n\ntwo three\n"
         );
 
-        let twice = replace("\n", "").await.unwrap_err();
-        assert!(twice.to_string().contains("3 places"), "{twice}");
-        assert!(replace("", "x").await.is_err());
+        for unplaced in ["\n", ""] {
+            assert!(replace(unplaced, "x").await.is_err(), "{unplaced:?}");
+        }
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "one\n\ntwo three\n"
