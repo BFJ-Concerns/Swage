@@ -236,9 +236,9 @@ anything** still applies with either choice.
 
 | Tool | What it reads or changes |
 |---|---|
-| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as. |
+| `agent_definition` | List agents and choose or clear who starts new conversations. The `agent_definition` permission covers the installation and this conversation’s topic, including editing definitions. The `topic` permission allows listing and choosing for any topic and the installation, without editing definitions. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
-| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
+| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, and choose the saved surfaces each new session in the topic opens with. The same permission allows choosing a starting agent through `agent_definition`. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
@@ -1172,8 +1172,8 @@ An approval rule tells Swage when to ask. It never overrides a denial.
 ### What happens when an agent restricts its allow list
 
 With the default installation rule `*`, an agent with
-`allow: ["knowledge_search", "knowledge_orient"]` starts with just those
-two tools. With `allow: []` it starts with none. Getting another tool by name
+`allow: ["knowledge_search", "knowledge_orient"]` starts with just
+`knowledge_search`, with both evidence and cards available. With `allow: []` it starts with none. Getting another tool by name
 is separate from permission to make the call. Under **Only what you gave it**
 with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
@@ -1708,8 +1708,13 @@ words that say what would change and name the folder, topic, secret or agent
 as you know it. The call itself is one step away, under **The call**. Swage
 writes the question and only you can allow it; no agent can answer for you.
 
-Answer with the buttons, or say it, typed or spoken, in the conversation or in
-a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
+In the browser, use the buttons on the question. Anything you type in
+the message box goes to the agent, even “allow”. **Queue** leaves the
+turn waiting for your decision. **Steer** lets the agent go on without
+permission when it can.
+
+You can also speak your answer or send it in a linked chat. Examples
+include "allow", "allow for this topic" and "don't allow". A plain
 "yes" or "no" does as well, unless the agent has asked you something itself
 in the branch you are writing in and you have not answered it: then it goes to
 the agent. In a linked chat, if your reply could answer more than one
@@ -1720,7 +1725,7 @@ question can take the answer. If you include a number, it must match.
 A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
-saying yes does not do it. You can say "not now" from anywhere.
+saying yes does not do it. You can say "not now" by voice or in a linked chat.
 
 Swage can ask about a call and the access it needs together. The question
 says which folder or login the call needs and for how long. If you refuse,
@@ -1837,9 +1842,15 @@ restarts. When you answer, the agent is told and takes the work up again, in
 the branch of the conversation it was doing it in. A question with a
 [timer](#timeout-behaviour) keeps it.
 
-A denial is not remembered. If you change your mind, open the call that was
-refused and choose **Allow after all**: the agent is told, as if you had
-allowed it then. It allows that call and not the same one refused another time.
+If you allow a folder **just this once** after the agent has stopped waiting,
+it opens for the turn your answer starts. The agent can use the folder
+throughout that turn, even if it starts with a different file. The permission
+ends with that turn, even if the agent never used it. A yes for one tool
+call, administrator command or login still covers only the call shown.
+
+A denial is not remembered. If you change your mind, open the refused call
+and choose **Allow after all**. Your answer applies to the question you
+chose. Other refusals stand.
 What a schedule was refused is also listed with the schedule on the
 **Schedules** page.
 
@@ -2021,6 +2032,7 @@ the global setting, and an agent-level file can override the topic's.
 | `timeout` | `5` (seconds, at least 1) | How long assembly may take before timing out |
 | `budget` | unset | Token budget for the assembled context; must be positive when set |
 | `compaction_threshold` | unset (100 messages) | When to compact — `{ messages = N }` or `{ tokens = N }` |
+| `diagnose_failures` | true | Let Swage diagnose repeated failures and use its notes in place of older messages |
 | `diagnosis_reader_model` | unset (session's model) | Model for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | unset (session's model) | Model for the diagnosis synthesis during wall succession |
 
@@ -2392,13 +2404,18 @@ When a session's calls or turns keep failing, Swage has models work out what
 went wrong and carries the session on from their account in place of the older
 messages, however small the context still is. Such a repeated failure is
 called a wall. Swage finds one in the six most recent completed, incomplete,
-failed or interrupted turns when there are:
+failed or interrupted turns. A successful tool call, including an edit or
+a passing check, starts both counts afresh. Swage looks for either of
+these patterns since the last success:
 
 - three failures of the identical tool call (same tool, same arguments)
-  anywhere in that window, or
+  even with other failures in between, or
 - at least five failed tool calls and failed turns combined.
 
-Where both hold, the repeated call is the one reported.
+Where both hold, the repeated call is the one reported. Turn off **Diagnose
+repeated failures** in Settings or set `diagnose_failures = false` under
+`[context]` to keep the usual history and size limits even when calls
+keep failing. The limit on repeated calls in a turn still applies.
 
 The older history is then read once. Separate
 readers each report on part of it: what that part established and where the

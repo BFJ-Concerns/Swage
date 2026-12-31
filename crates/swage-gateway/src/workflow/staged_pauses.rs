@@ -232,3 +232,9 @@ pub(super) const PAUSE_AFTER_SLOT_START: &str = "slot-start-settled";
 
 /// After a worker has settled its turn, before inspecting its worktree.
 pub(super) const PAUSE_BEFORE_WORKER_WORKTREE_FINISH: &str = "worker-worktree-finish";
+
+/// After admitting a composed call and before creating its child run.
+pub(super) const PAUSE_BEFORE_CHILD_CREATION: &str = "child-creation";
+
+/// A child has a record and is ready to run its script.
+pub(super) const PAUSE_BEFORE_CHILD_SCRIPT: &str = "child-script";

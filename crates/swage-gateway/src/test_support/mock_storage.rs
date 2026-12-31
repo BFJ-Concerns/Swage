@@ -31,7 +31,7 @@ use swage_storage::store::{
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnOpeningStore,
     TurnStore, WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
-use swage_storage::{BoardResult, NewBoardPost};
+use swage_storage::{BoardPublication, BoardResult, NewBoardPost};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -248,15 +248,19 @@ impl swage_storage::ProviderRoundStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::WorkflowStore for MockStorage {
-    async fn open_workflow_board(&self, _: Uuid, _: BoardDirectory) -> Result<bool, StorageError> {
-        Ok(false)
+    async fn open_workflow_board(
+        &self,
+        _: Uuid,
+        _: BoardDirectory,
+    ) -> Result<Option<swage_storage::WorkflowJournalRecord>, StorageError> {
+        Ok(None)
     }
 
-    async fn workflow_runs_with_board_calls(
+    async fn workflow_board_inputs(
         &self,
         _: &[Uuid],
-    ) -> Result<HashSet<Uuid>, StorageError> {
-        Ok(HashSet::new())
+    ) -> Result<HashMap<Uuid, HashSet<u64>>, StorageError> {
+        Ok(HashMap::new())
     }
 
     async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
@@ -282,7 +286,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         &self,
         _: NewBoardPost,
         _: Vec<String>,
-    ) -> Result<BoardResult<swage_storage::BoardSendResult>, StorageError> {
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
         unimplemented!()
     }
 
@@ -375,7 +379,10 @@ impl swage_storage::WorkflowStore for MockStorage {
     async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
         Ok(Vec::new())
     }
-    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+    async fn workflow_run_standing(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<(String, u32, bool)>, StorageError> {
         Ok(None)
     }
     async fn open_workflow_questions(
@@ -5169,6 +5176,29 @@ impl ApprovalStore for MockStorage {
             }
         }
         Ok(())
+    }
+
+    async fn use_answer_for_resumption(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        _turn_id: Uuid,
+    ) -> Result<Option<swage_protocol::client::resource::Resource>, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(answer) = db.approvals.get_mut(&id) else {
+            return Ok(None);
+        };
+        if answer.state != ApprovalState::Approved
+            || answer.used_at.is_some()
+            || answer.owner != swage_protocol::client::question::QuestionOwner::Session(session_id)
+        {
+            return Ok(None);
+        }
+        let resource = answer.resumed_resource();
+        if resource.is_some() {
+            answer.used_at = Some(chrono::Utc::now());
+        }
+        Ok(resource)
     }
 
     async fn use_answer_for_change(

@@ -282,6 +282,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "replacement_widths": {
+          "description": "Source bytes per U+FFFD in the two shown parts, omitted for valid UTF-8.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "stream": {
           "type": "string"
         }
@@ -369,6 +379,13 @@
             "null"
           ]
         },
+        "file_reader": {
+          "description": "Tool to suggest after an edit cannot be placed. Confers no access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "session_id": {
           "type": "string"
         },
@@ -444,6 +461,16 @@
             "kind": {
               "const": "leading",
               "type": "string"
+            },
+            "replacement_widths": {
+              "description": "Source bytes per U+FFFD in the output, omitted for valid UTF-8.",
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -467,6 +494,25 @@
             "kind": {
               "const": "page",
               "type": "string"
+            },
+            "replacement_widths": {
+              "description": "Source bytes per U+FFFD in the page followed by `after`, omitted for valid UTF-8.",
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "stdout_bytes": {
+              "description": "For a shell read, where the page ends in output, before any\nnewline and labelled stderr appended by the shell.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [

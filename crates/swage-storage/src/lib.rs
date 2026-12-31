@@ -10,6 +10,7 @@ pub use message_attachments::mask_message_attachments;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+pub mod request_input;
 mod resource_decision;
 pub use resource_decision::{DecidedFor, Decision, ResourceDecision};
 mod session_selection;
@@ -28,7 +29,7 @@ pub use model::{
     AGENT_SUPPLIED_EXTRACTOR, ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage,
     ApprovalRequest, ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind,
     AttachmentStatus, AuditCursor, AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind,
-    BackgroundJobState, BoardPrefix, BoardRefusal, BoardResult, BoardSendResult,
+    BackgroundJobState, BoardPrefix, BoardPublication, BoardRefusal, BoardResult,
     ChannelInboundMessage, ChannelInboundMessageState, ChannelLink, ChatDeliveryStatus,
     ChatQuestionDelivery, ContextSnapshotRecord, CurationAssertion, CurationAssertionKind,
     DeliveryRecord, DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision,

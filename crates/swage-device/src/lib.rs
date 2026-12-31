@@ -462,6 +462,7 @@ mod tests {
 
     fn context_in(workspace: &std::path::Path) -> SerializableToolContext {
         SerializableToolContext {
+            file_reader: None,
             agent_id: "gateway".into(),
             session_id: "s".into(),
             working_directory: workspace.to_path_buf(),

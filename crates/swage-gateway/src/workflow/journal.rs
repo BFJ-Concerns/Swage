@@ -631,6 +631,7 @@ pub(super) fn journal_wire(
             .as_ref()
             .and_then(|dispatch| dispatch.attempts.last());
         Some(WorkflowAgentCallDetail {
+            waiting_for_permission: None,
             agent_definition_id: entry
                 .request
                 .get("agent")
@@ -983,6 +984,13 @@ pub(crate) async fn journal_with_live_workers(
             .collect::<Result<Vec<_>, _>>()?
     };
     for entry in &mut journal {
+        if entry.status == swage_protocol::client::workflow::WorkflowJournalEntryStatus::Started
+            && let Some(call) = entry.agent_call.as_mut()
+            && let (Some(session), Some(turn)) = (call.session_id, call.turn_id)
+            && super::worker_answers::pending(state.storage.as_ref(), session, turn).await?
+        {
+            call.waiting_for_permission = Some(true);
+        }
         if let Some(liveness) = live_workers.get(&entry.id)
             && let Some(agent_call) = entry.agent_call.as_mut()
         {

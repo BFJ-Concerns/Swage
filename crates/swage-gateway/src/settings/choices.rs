@@ -24,10 +24,11 @@ const DEFAULT_CONTEXT_ASSEMBLY: &str = "default";
 /// Every catalogue as the installation stands now.
 pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, GatewayError> {
     let config = state.active_config();
+    let (mut callable, tool_grants) = tools(state);
     let mut catalogues = Vec::with_capacity(SettingsCatalogue::ALL.len());
     for catalogue in SettingsCatalogue::ALL {
         let choices = match catalogue {
-            SettingsCatalogue::Tool => tools(state),
+            SettingsCatalogue::Tool => std::mem::take(&mut callable),
             SettingsCatalogue::OfferedModel => models(&config, |_| true),
             SettingsCatalogue::CompletionModel => models(&config, |key| {
                 crate::plugin::settings::is_completion_model(&config, key)
@@ -41,12 +42,19 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
     }
     let mut response = SettingsChoicesResponse {
         catalogues,
+        tool_grants,
         ..Default::default()
     };
     let unavailable: Vec<_> = rule_tool_names(state)
         .await?
         .into_iter()
-        .filter(|name| !response.offers(SettingsCatalogue::Tool, name))
+        .filter(|name| {
+            !response.offers(SettingsCatalogue::Tool, name)
+                && !response
+                    .tool_grants
+                    .iter()
+                    .any(|choice| choice.value == *name)
+        })
         .collect();
     if !unavailable.is_empty() {
         response.unavailable_tool_names = Some(unavailable);
@@ -105,13 +113,18 @@ pub(crate) fn available_tool_names(state: &AppState) -> BTreeSet<String> {
 
 /// Show precisely which permissions a joined name covers. The tool's
 /// full description can also mention work that needs a separate grant.
-fn tools(state: &AppState) -> Vec<SettingsChoice> {
+fn tools(state: &AppState) -> (Vec<SettingsChoice>, Vec<SettingsChoice>) {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher.registry();
     let names = built_in_names(registry);
     let built_in = names.iter().map(|(&name, owners)| {
         let description = match operation::keys(name).as_slice() {
             [key] if *key == name => match registry.get(name) {
+                _ if name == "knowledge_search" => "Search gathered evidence for passages.".to_owned(),
+                _ if name == "knowledge_orient" => "See and search the knowledge base’s overview cards.".to_owned(),
+                _ if name == "docs_read" => "List and read Swage’s documentation.".to_owned(),
+                _ if name == "material_read" => "Read material attached to this conversation or its topic.".to_owned(),
+                _ if name == "tool_result_read" => "Read a stored tool result from this conversation.".to_owned(),
                 Some(tool) => opening_sentence(tool.description()),
                 None if name == operation::surfaces::ANY => "Read and change surfaces in any conversation, restore removed items and read, edit or delete saved Library entries.".to_owned(),
                 None => format!(
@@ -125,13 +138,14 @@ fn tools(state: &AppState) -> Vec<SettingsChoice> {
             .described(description)
             .grouped("Built in")
     });
-    built_in
-        .chain(
-            plugin_tools(state.plugins.serving_tools())
-                .into_iter()
-                .filter(|tool| !names.contains_key(tool.value.as_str())),
-        )
-        .collect()
+    let (mut callable, grants): (Vec<_>, Vec<_>) =
+        built_in.partition(|choice| registry.get(&choice.value).is_some());
+    callable.extend(
+        plugin_tools(state.plugins.serving_tools())
+            .into_iter()
+            .filter(|tool| !names.contains_key(tool.value.as_str())),
+    );
+    (callable, grants)
 }
 
 /// A rule names a tool once, even when different topics get it from

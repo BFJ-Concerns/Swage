@@ -400,6 +400,7 @@ pub(super) async fn run_ephemeral_agent_call(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -419,13 +420,88 @@ async fn run_ephemeral_agent_call_with_admission(
     dispatch_bound_agent_ids: &[String],
     dispatch_bound_task_definition_ids: &[String],
     journal_entry_id: Uuid,
+    mut request: AgentCallRequest,
+    resolved_working_directory: Option<ResolvedWorkerPlacement>,
+    cancellation: CancellationToken,
+    replay: Option<&swage_storage::WorkflowJournalRecord>,
+    mut attempt_budget: Option<&mut WorkerBudget<'_>>,
+    mut admission: Option<AgentCallAdmission>,
+    mut worker_model: Option<WorkerModel>,
+) -> Result<AgentCallResult, WorkflowHostError> {
+    use super::worker_answers;
+    let mut answer = if let Some(entry) = replay {
+        worker_answers::on_replay(
+            state,
+            entry,
+            &cancellation,
+            attempt_budget.as_mut().map(|b| &mut *b.place),
+        )
+        .await?
+    } else {
+        None
+    };
+    loop {
+        let continuing = answer.is_some();
+        if let Some(answer) = answer {
+            request.session = Some(answer.session);
+            request.prompt = answer.message;
+            // The session already holds its model, task and limits. Re-read
+            // them at admission as for a script continuing the same worker.
+            request.model = None;
+            request.fallback_model = None;
+            if request.worker.is_none() {
+                request.task = None;
+            }
+            admission = None;
+            worker_model = None;
+        }
+        if cancellation.is_cancelled() {
+            return Err("WorkflowCancelledError".into());
+        }
+        match Box::pin(run_worker_attempt(
+            state,
+            run_id,
+            topic_id,
+            dispatch_bound_agent_ids,
+            dispatch_bound_task_definition_ids,
+            journal_entry_id,
+            request.clone(),
+            resolved_working_directory.clone(),
+            cancellation.clone(),
+            attempt_budget.as_deref_mut(),
+            admission.take(),
+            worker_model.take(),
+            continuing,
+        ))
+        .await?
+        {
+            WorkerStep::Reply(result) => return Ok(*result),
+            WorkerStep::Answered(next) => answer = Some(next),
+        }
+    }
+}
+
+enum WorkerStep {
+    Reply(Box<AgentCallResult>),
+    Answered(super::worker_answers::Answer),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_attempt(
+    state: &AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    dispatch_bound_agent_ids: &[String],
+    dispatch_bound_task_definition_ids: &[String],
+    journal_entry_id: Uuid,
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
     attempt_budget: Option<&mut WorkerBudget<'_>>,
     admission: Option<AgentCallAdmission>,
     worker_model: Option<WorkerModel>,
-) -> Result<AgentCallResult, WorkflowHostError> {
+    continuing: bool,
+) -> Result<WorkerStep, WorkflowHostError> {
     // A held worker's every send repeats the task it was opened with, which
     // is checked against its session below; any other continuation names none.
     if request.session.is_some()
@@ -448,9 +524,9 @@ async fn run_ephemeral_agent_call_with_admission(
         primary_model,
         refusal,
         source,
+        route,
         catalogue_scope: model_catalogue_scope,
         fallback: fallback_catalogue,
-        ..
     } = match admission {
         Some(admitted) => admitted,
         None => {
@@ -542,7 +618,9 @@ async fn run_ephemeral_agent_call_with_admission(
                     result.get("session_id").and_then(Value::as_str)
                         == Some(session_ref.session_id.to_string().as_str())
                 });
-            if !created_here {
+            // Only the host can supply an answer. Its session came from
+            // the attempt on this very entry, which is still in progress.
+            if !created_here && !continuing {
                 return Err(format!(
                     "AgentCallError: session {} was not created by this run; \
                      continuation tokens come from this run's own agentStart handles",
@@ -561,6 +639,13 @@ async fn run_ephemeral_agent_call_with_admission(
                         session_ref.session_id
                     )
                 })?;
+            if continuing
+                && session.origin != (swage_storage::SessionOrigin::WorkflowWorker { run_id })
+            {
+                return Err(
+                    "AgentCallError: the answering session does not belong to this run".into(),
+                );
+            }
             if let Some(requested) = request.agent.as_deref()
                 && requested != session.agent_id
             {
@@ -751,33 +836,52 @@ async fn run_ephemeral_agent_call_with_admission(
     // to do. It lives in its own journal field rather than in the request:
     // `args_hash` covers the serialised request and must stay stable across
     // replay.
-    let dispatch = WorkflowAgentCallDispatch {
-        prompt: request.prompt.clone(),
-        agent_definition_id: request.agent.clone(),
-        requested_model: request.model.clone(),
-        requested_effort: request.effort,
-        placement: resolved_working_directory.as_ref().map(|placement| {
-            WorkflowWorkerPlacementRecord {
-                path: placement.path.clone(),
-                can_write: placement.can_write,
-            }
-        }),
-        grants: effective_call_tools.clone(),
-        // The attempts are appended to their own field as each turn resolves;
-        // the dispatch record carries only what the call asked for.
-        attempts: Vec::new(),
+    if !continuing {
+        let dispatch = WorkflowAgentCallDispatch {
+            prompt: request.prompt.clone(),
+            agent_definition_id: request.agent.clone(),
+            requested_model: request.model.clone(),
+            requested_effort: request.effort,
+            placement: resolved_working_directory.as_ref().map(|placement| {
+                WorkflowWorkerPlacementRecord {
+                    path: placement.path.clone(),
+                    can_write: placement.can_write,
+                }
+            }),
+            grants: effective_call_tools.clone(),
+            // The attempts are appended to their own field as each turn resolves;
+            // the dispatch record carries only what the call asked for.
+            attempts: Vec::new(),
+        };
+        // The record is constitutive, not a trace: a call that ran without one
+        // is a worker nobody can say what was asked of. Refusing to dispatch is
+        // the honest failure — starting anyway would spend a provider round that
+        // the account can never explain.
+        let dispatch_record = serde_json::to_value(&dispatch)
+            .map_err(|error| format!("failed to serialise agent call dispatch: {error}"))?;
+        state
+            .storage
+            .record_workflow_call_dispatch(journal_entry_id, dispatch_record)
+            .await
+            .map_err(|error| format!("failed to record agent call dispatch: {error}"))?;
+    }
+    let mut attempt_budget = attempt_budget;
+    let next_admission = if continuing && let Some(budget) = attempt_budget.as_deref_mut() {
+        let pending = read_worker_spend(state, run_id, journal_entry_id, budget.legacy, None).await;
+        Some(
+            budget
+                .routes
+                .admit(
+                    route.as_deref(),
+                    &pending,
+                    budget.already_charged,
+                    Some(budget.reservations),
+                )
+                .await?,
+        )
+    } else {
+        None
     };
-    // The record is constitutive, not a trace: a call that ran without one
-    // is a worker nobody can say what was asked of. Refusing to dispatch is
-    // the honest failure — starting anyway would spend a provider round that
-    // the account can never explain.
-    let dispatch_record = serde_json::to_value(&dispatch)
-        .map_err(|error| format!("failed to serialise agent call dispatch: {error}"))?;
-    state
-        .storage
-        .record_workflow_call_dispatch(journal_entry_id, dispatch_record)
-        .await
-        .map_err(|error| format!("failed to record agent call dispatch: {error}"))?;
     let request_schema = request.schema.clone();
     let request_schema_retries = request
         .schema
@@ -789,7 +893,11 @@ async fn run_ephemeral_agent_call_with_admission(
         assembly: request.assembly.clone(),
         skills: persisted_skills.or_else(|| request.skills.clone()),
     };
-    let cause = attempt_cause_for(state.storage.as_ref(), run_id, journal_entry_id).await?;
+    let cause = if continuing {
+        WorkflowAttemptCause::AfterAnswer
+    } else {
+        attempt_cause_for(state.storage.as_ref(), run_id, journal_entry_id).await?
+    };
     let admitted_model = crate::turn::WorkflowTurnModel {
         catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
         key: primary_model,
@@ -813,7 +921,9 @@ async fn run_ephemeral_agent_call_with_admission(
         admitted_model,
         false,
         cause,
-        attempt_budget.as_ref().map(|budget| budget.primary),
+        next_admission
+            .as_ref()
+            .or_else(|| attempt_budget.as_ref().map(|budget| budget.primary)),
     )
     .await?;
     let emitted_output = primary
@@ -895,7 +1005,7 @@ async fn run_ephemeral_agent_call_with_admission(
             let fallback_key =
                 resolve_call_model(fallback_config, &fallback_model, request.worker.is_some())
                     .map_err(|fallback_error| unavailable(fallback_error.to_string()))?;
-            let fallback_admission = if let Some(budget) = attempt_budget {
+            let fallback_admission = if let Some(budget) = attempt_budget.as_deref_mut() {
                 let route = swage_config::resolve_provider_route(
                     &fallback_config.models,
                     &fallback_config.providers,
@@ -976,7 +1086,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 request_schema_retries,
                 request.effort,
                 request.timeout_ms,
-                cancellation,
+                cancellation.clone(),
                 composition,
                 journal_entry_id,
                 Some(fallback_key.clone()),
@@ -1040,6 +1150,19 @@ async fn run_ephemeral_agent_call_with_admission(
             }
         )
         .into());
+    }
+    if let Some(answer) = super::worker_answers::after_turn(
+        state,
+        run_id,
+        session_id,
+        thread_id,
+        turn.id,
+        &cancellation,
+        attempt_budget.map(|b| &mut *b.place),
+    )
+    .await?
+    {
+        return Ok(WorkerStep::Answered(answer));
     }
     if request_schema.is_some() && turn.structured_output.is_none() {
         return Err(schema_exhausted(
@@ -1110,7 +1233,7 @@ async fn run_ephemeral_agent_call_with_admission(
     } else {
         usage
     };
-    Ok(AgentCallResult {
+    Ok(WorkerStep::Reply(Box::new(AgentCallResult {
         output,
         usage,
         working_directory: resolved_working_directory.map(|placement| placement.path),
@@ -1121,7 +1244,7 @@ async fn run_ephemeral_agent_call_with_admission(
         thread_id: Some(thread_id),
         turn_id: Some(turn.id),
         worktree: None,
-    })
+    })))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1825,7 +1948,49 @@ impl Drop for LiveWorker<'_> {
     }
 }
 
+/// A worker occupies one of the run's places while dispatching and
+/// settling, but gives it back while the person considers a question.
+pub(super) struct WorkerPlace {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl WorkerPlace {
+    pub(super) async fn take(
+        semaphore: Arc<tokio::sync::Semaphore>,
+        stop: &CancellationToken,
+    ) -> Result<Self, WorkflowHostError> {
+        let mut place = Self {
+            semaphore,
+            permit: None,
+        };
+        place.acquire(stop).await?;
+        Ok(place)
+    }
+
+    pub(super) fn release(&mut self) {
+        self.permit = None;
+    }
+
+    pub(super) async fn acquire(
+        &mut self,
+        stop: &CancellationToken,
+    ) -> Result<(), WorkflowHostError> {
+        let permit = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err("WorkflowCancelledError".into()),
+            permit = self.semaphore.clone().acquire_owned() => permit.map_err(|_| "workflow concurrency gate closed")?,
+        };
+        if stop.is_cancelled() {
+            return Err("WorkflowCancelledError".into());
+        }
+        self.permit = Some(permit);
+        Ok(())
+    }
+}
+
 pub(super) struct WorkerBudget<'a> {
+    pub(super) place: &'a mut WorkerPlace,
     pub(super) routes: &'a RouteAdmission,
     pub(super) primary: &'a AttemptAdmission,
     pub(super) legacy: &'a AttemptAdmission,
@@ -1880,6 +2045,7 @@ pub(super) async fn complete_agent_entry(
         request,
         resolved_working_directory,
         cancellation,
+        Some(entry),
         Some(&mut budget),
         admission,
         worker_model,

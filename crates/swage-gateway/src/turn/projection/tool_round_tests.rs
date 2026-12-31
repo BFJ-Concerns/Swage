@@ -892,3 +892,210 @@ async fn a_failed_tool_call_create_refuses_the_dispatch_for_the_client() {
         "the ToolEnd names the record failure: {ends:?}"
     );
 }
+
+/// The provider is still writing a third search when the first two
+/// finish. It gave both completed searches the same id.
+#[tokio::test]
+async fn overlapping_searches_leave_only_the_unfinished_preview_live_and_on_join() {
+    use crate::automated_turn::{create_placeholder_turn, run_placeholder_turn};
+    use crate::test_support::{
+        HANG_BOUND, PendingFinalRoundProvider, make_state_with_tool_provider,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    struct Search([Notify; 2]);
+
+    #[async_trait::async_trait]
+    impl swage_tool::tool::Tool for Search {
+        fn name(&self) -> &str {
+            "search"
+        }
+        fn description(&self) -> &str {
+            "Search by number."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(
+            &self,
+            args: Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            let query = args["query"].as_u64().unwrap() as usize;
+            ctx.call_progress()
+                .unwrap()
+                .report(format!("Searching {query}"));
+            self.0[query].notified().await;
+            Ok(json!({"found":query}))
+        }
+    }
+
+    let preview = |index| StreamChunk::ToolPreparing {
+        index,
+        name: Some("search".into()),
+        arguments: "{".into(),
+    };
+    let search = |index, query, earlier| StreamChunk::ToolUseAt {
+        index,
+        earlier,
+        call: swage_core::ToolCall {
+            call_id: "same".into(),
+            name: "search".into(),
+            arguments: json!({"query":query}),
+        },
+    };
+    let provider = PendingFinalRoundProvider::new(vec![vec![
+        preview(3),
+        preview(5),
+        preview(6),
+        search(5, 1, vec![(3, "search".into())]),
+        search(3, 0, vec![]),
+    ]]);
+    let (state, session_id) = make_state_with_tool_provider(Arc::new(provider)).await;
+    let tool = Arc::new(Search(Default::default()));
+    state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all([
+        tool.clone() as Arc<dyn crate::tool::Tool>
+    ]));
+    let channels = || vec!["tools".to_string(), "tool_arguments".to_string()];
+    let (tx, mut live) = mpsc::unbounded_channel();
+    state.attach_view(session_id, tx, channels()).await;
+    let turn_id = create_placeholder_turn(&state, session_id, "gateway", "Search")
+        .await
+        .unwrap();
+    let running = tokio::spawn({
+        let state = state.clone();
+        async move { run_placeholder_turn(&state, session_id, "Search", turn_id).await }
+    });
+
+    let mut starts = Vec::new();
+    let mut preparing = std::collections::BTreeSet::new();
+    while starts.len() < 2 {
+        let frame = tokio::time::timeout(HANG_BOUND, live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match &frame {
+            ServerEvent::ToolPreparing { index, .. } => {
+                preparing.insert(*index);
+            }
+            ServerEvent::ToolPreparationEnded { index: Some(index) } => {
+                assert!(preparing.remove(index));
+            }
+            ServerEvent::ToolStart {
+                call_id, arguments, ..
+            } => {
+                let query = arguments["query"].as_u64().unwrap() as usize;
+                assert!(!preparing.contains(&[3, 5][query]));
+                starts.push((call_id.clone(), query));
+            }
+            _ => {}
+        }
+    }
+    assert_ne!(starts[0].0, starts[1].0);
+    assert_eq!(preparing.into_iter().collect::<Vec<_>>(), [6]);
+    for (id, query) in starts {
+        tool.0[query].notify_one();
+        loop {
+            let frame = tokio::time::timeout(HANG_BOUND, live.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ServerEvent::ToolEnd {
+                call_id, result, ..
+            } = frame
+            {
+                assert_eq!(call_id, id);
+                assert_eq!(result["found"], query);
+                break;
+            }
+        }
+        let (view, mut joined) = mpsc::unbounded_channel();
+        state.attach_view(session_id, view, channels()).await;
+        let replay = std::iter::from_fn(|| joined.try_recv().ok()).collect::<Vec<_>>();
+        assert!(replay.iter().any(|e| matches!(e, ServerEvent::ToolEnd { call_id, result, .. } if *call_id == id && result["found"] == query)));
+        assert_eq!(
+            replay
+                .iter()
+                .filter_map(|e| match e {
+                    ServerEvent::ToolPreparing { index, .. } => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [6]
+        );
+        assert!(replay.iter().any(|e| matches!(e, ServerEvent::ToolArguments { index: 6, replace: true, content } if content == "{")));
+        assert!(
+            !replay
+                .iter()
+                .any(|e| matches!(e, ServerEvent::ToolArguments { index: 3 | 5, .. }))
+        );
+    }
+    crate::turn::cancel_turn(&state, session_id).await.unwrap();
+    let _ = running.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_without_a_start_ends_only_its_own_preview() {
+    use crate::automated_turn::{create_placeholder_turn, run_placeholder_turn};
+    use crate::test_support::{HANG_BOUND, PendingFinalRoundProvider};
+
+    let preview = |index| StreamChunk::ToolPreparing {
+        index,
+        name: Some("echo".into()),
+        arguments: "{".into(),
+    };
+    let provider = PendingFinalRoundProvider::new(vec![vec![
+        preview(0),
+        preview(1),
+        StreamChunk::ToolUse {
+            call_id: "refused".into(),
+            name: "echo".into(),
+            arguments: serde_json::json!({"text":"first"}),
+        },
+    ]]);
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    storage.fail_tool_call_creates();
+    let (tx, mut live) = mpsc::unbounded_channel();
+    state
+        .attach_view(session_id, tx, vec!["tools".into()])
+        .await;
+    let turn_id = create_placeholder_turn(&state, session_id, "gateway", "Echo")
+        .await
+        .unwrap();
+    let running = tokio::spawn({
+        let state = state.clone();
+        async move { run_placeholder_turn(&state, session_id, "Echo", turn_id).await }
+    });
+    let mut ended = Vec::new();
+    loop {
+        match tokio::time::timeout(HANG_BOUND, live.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ServerEvent::ToolStart { .. } => panic!("a refused call started"),
+            ServerEvent::ToolPreparationEnded { index } => ended.push(index),
+            ServerEvent::ToolEnd { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(ended, [Some(0)]);
+    let (tx, mut joined) = mpsc::unbounded_channel();
+    state
+        .attach_view(session_id, tx, vec!["tools".into()])
+        .await;
+    let preparing = std::iter::from_fn(|| joined.try_recv().ok())
+        .filter_map(|event| match event {
+            ServerEvent::ToolPreparing { index, .. } => Some(index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(preparing, [1]);
+    crate::turn::cancel_turn(&state, session_id).await.unwrap();
+    let _ = running.await.unwrap();
+}

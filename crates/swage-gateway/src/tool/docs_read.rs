@@ -5,76 +5,18 @@
 //! its working directory. A document longer than the tool's output limit
 //! pages by byte offset, the same shape `url_fetch` uses.
 
-use async_trait::async_trait;
+use super::reference_read::ReferenceReadTool;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_tool::context::ToolContext;
-use swage_tool::tool::ToolDisplayHints;
 
 use crate::shipped_docs;
 use crate::tool::Tool;
 use crate::tool::output_window::text_page;
 
-pub const DOCS_READ_TOOL: &str = "docs_read";
-
-pub struct DocsReadTool {
-    pub max_output_bytes: usize,
-}
-
-#[async_trait]
-impl Tool for DocsReadTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
-    }
-
-    fn name(&self) -> &str {
-        DOCS_READ_TOOL
-    }
-
-    fn description(&self) -> &str {
-        "Read the documentation that ships with this platform, which says how its sessions, \
-         topics, agents, permissions, tools and workflows behave. Called without a `name` it \
-         lists the documents, each with its name, its title and a description of what it \
-         covers; called with a `name` it returns that document as `output`. The documents \
-         describe this installation as it is, which knowledge of other systems does not. A \
-         document longer than the installation's output limit comes back cut and marked \
-         `truncated`, with the call that carries it on in `follow_up`. A name the listing \
-         does not have fails, and the failure gives the names there are. Reading changes \
-         nothing."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "max_output_bytes": super::call_limits::page_schema(),
-                "name": {
-                    "type": "string",
-                    "description": "The document to read, by the name the listing gives it. Omit to get the listing."
-                },
-                "offset_bytes": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Where to carry on a cut document: the `offset_bytes` its `follow_up` gives."
-                }
-            },
-            "additionalProperties": false
-        })
-    }
-
-    fn display_hints(&self) -> ToolDisplayHints {
-        ToolDisplayHints {
-            summary_param: Some("name"),
-        }
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+impl ReferenceReadTool {
+    pub(super) fn document(&self, params: &Value) -> Result<Value, ToolError> {
         let name = params
-            .get("name")
+            .get("reference")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty());
@@ -87,11 +29,9 @@ impl Tool for DocsReadTool {
         let document =
             shipped_docs::find_by_name(name).ok_or_else(|| ToolError::InvalidParameters {
                 name: self.name().to_owned(),
-                message: format!(
-                    "no document named {name:?}; the documents are: {}",
-                    shipped_docs::document_names()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                message: super::reading_definitions::no_such_document(
+                    name,
+                    shipped_docs::document_names(),
                 ),
             })?;
         let summary = shipped_docs::summary(document);
@@ -100,8 +40,8 @@ impl Tool for DocsReadTool {
             document.contents,
             self.max_output_bytes,
             self.name(),
-            &params,
-            json!({"name": name}),
+            params,
+            json!({"reference": name}),
         )?;
         let object = value
             .as_object_mut()
@@ -123,7 +63,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_name_the_tool_lists_every_document() {
-        let output = DocsReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1 << 20,
         }
         .execute(json!({}), &context())
@@ -141,10 +81,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_named_document_is_returned_whole_when_it_fits() {
-        let output = DocsReadTool {
+        let output = ReferenceReadTool {
             max_output_bytes: 1 << 20,
         }
-        .execute(json!({ "name": "first-session" }), &context())
+        .execute(json!({ "reference": "first-session" }), &context())
         .await
         .expect("document");
         assert_eq!(output["name"], "first-session");
@@ -160,19 +100,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_document_pages_with_a_follow_up_naming_this_tool() {
-        let tool = DocsReadTool {
+        let tool = ReferenceReadTool {
             max_output_bytes: 512,
         };
         let first = tool
             .execute(
-                json!({ "name": "workflow-engine", "max_output_bytes": 128 }),
+                json!({ "reference": "workflow-engine", "max_output_bytes": 128 }),
                 &context(),
             )
             .await
             .expect("first page");
         assert_eq!(first["truncated"], true);
-        assert_eq!(first["follow_up"]["tool"], DOCS_READ_TOOL);
-        assert_eq!(first["follow_up"]["arguments"]["name"], "workflow-engine");
+        assert_eq!(first["follow_up"]["tool"], "reference_read");
+        assert_eq!(
+            first["follow_up"]["arguments"]["reference"],
+            "workflow-engine"
+        );
         let next = first["follow_up"]["arguments"]["offset_bytes"]
             .as_u64()
             .expect("next offset");
@@ -181,7 +124,7 @@ mod tests {
 
         let second = tool
             .execute(
-                json!({ "name": "workflow-engine", "offset_bytes": next }),
+                json!({ "reference": "workflow-engine", "offset_bytes": next }),
                 &context(),
             )
             .await
@@ -194,14 +137,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_name_names_the_documents_that_exist() {
-        let error = DocsReadTool {
+        let error = ReferenceReadTool {
             max_output_bytes: 1 << 20,
         }
-        .execute(json!({ "name": "nope" }), &context())
+        .execute(json!({ "reference": "nope" }), &context())
         .await
         .expect_err("unknown document");
-        let message = error.to_string();
-        assert!(message.contains("no document named \"nope\""), "{message}");
-        assert!(message.contains("agents-and-permissions"), "{message}");
+        let ToolError::InvalidParameters { message, .. } = error else {
+            panic!("expected a refusal of the document name, got {error}");
+        };
+        assert!(message.contains("nope"), "{message}");
+        for name in shipped_docs::document_names() {
+            assert!(message.contains(name), "missing {name} in {message}");
+        }
     }
 }

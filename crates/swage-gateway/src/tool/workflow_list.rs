@@ -98,7 +98,7 @@ pub struct WorkflowListTool;
 
 #[async_trait]
 impl Tool for WorkflowListTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -114,7 +114,7 @@ impl Tool for WorkflowListTool {
          whatever value its description asks for. Listing changes nothing. A job no listed \
          workflow does can be scripted and run from source with `workflow_run`. \
          The script interface is set out by the `workflow-authoring` skill and by the \
-         `workflow-engine` document that `docs_read` returns."
+         `workflow-engine` document that `reference_read` returns."
     }
 
     fn parameters(&self) -> Value {

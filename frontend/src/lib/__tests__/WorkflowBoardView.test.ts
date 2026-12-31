@@ -1,427 +1,242 @@
-import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
+import { flushSync } from "svelte";
+import { createClassComponent } from "svelte/legacy";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import WorkflowBoardView from "../components/WorkflowBoardView.svelte";
-import * as client from "../protocol/client";
-import type { BoardMember } from "../protocol/BoardMember";
+import { openShelf } from "../kept-in-browser";
 import type { BoardPostRequest } from "../protocol/BoardPostRequest";
 import type { WorkflowBoard } from "../protocol/WorkflowBoard";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
-import { forgetBoardDrafts } from "../stores/board-drafts";
-import {
-  deliveryStatus,
-  filterParticipants,
-  mentionQuery,
-  readBoard,
-} from "../workflow-board";
+import { forgetBoardDrafts, keepBoardDrafts } from "../stores/board-drafts";
 
-vi.mock("../protocol/client", async () => {
-  const actual = await vi.importActual<typeof import("../protocol/client")>("../protocol/client");
-  return {
-    ...actual,
-    getWorkflowBoard: vi.fn(),
-    postWorkflowBoard: vi.fn(),
-    followWorkflowDiscussion: vi.fn(),
-  };
-});
+const board: WorkflowBoard = {
+  directory: { run_id: "run", addressed_turns: "next_turn", members: [
+    { id: "me", address: "operator", responsibility: "Review", role: { kind: "operator" }, available: true },
+  ] },
+  ended: false, followers: [], deliveries: [],
+  posts: [{
+    id: "proof", run_id: "run", author_id: "me", seq: 1, source: { surface: "operator" },
+    posted_at: "2026-12-30T00:00:00Z",
+    post: { request_id: "first", destination: { kind: "open", title: "Proof" }, body: "Send today?", addressed: [] },
+  }],
+};
 
-const RUN_ID = "11111111-1111-1111-1111-111111111111";
-const OP_ID = "22222222-2222-2222-2222-222222222222";
-const SCRIPT_ID = "33333333-3333-3333-3333-333333333333";
-const DEV_ID = "44444444-4444-4444-4444-444444444444";
-const WRITER_ID = "55555555-5555-5555-5555-555555555555";
-const CLOSED_ID = "66666666-6666-6666-6666-666666666666";
-const DISC_ID = "77777777-7777-7777-7777-777777777777";
-const QUESTION_ID = "88888888-8888-8888-8888-888888888888";
-const ANSWER_ID = "99999999-9999-9999-9999-999999999999";
-const DM_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-
-function makeDetail(state = "running"): WorkflowRunDetailResponse {
-  return {
-    run: {
-      id: RUN_ID,
-      topic_id: "00000000-0000-0000-0000-000000000001",
-      state,
-      created_at: "2026-12-30T10:00:00Z",
-      args: {},
-      budget: {},
+const worker = (id: string, address: string, responsibility: string, available = true) =>
+  ({ id, address, responsibility, available, role: { kind: "worker" as const, worker_id: id } });
+// The person asked both workers on the board. One answered there, and the
+// other then put a question of their own to the person in private.
+const team: WorkflowBoard = {
+  ...board,
+  directory: {
+    ...board.directory,
+    members: [
+      ...board.directory.members,
+      worker("press", "printer", "Runs the press"),
+      worker("copy", "writer", "Prepares the copy"),
+      worker("old", "courier", "Delivers the papers", false),
+    ],
+  },
+  posts: [
+    {
+      ...board.posts[0],
+      post: { ...board.posts[0].post, addressed: [
+        { kind: "question", member_id: "press" }, { kind: "question", member_id: "copy" },
+      ] },
     },
-    journal: [],
-    holds: [],
-    pending_events: [],
-    workers: [],
-    children: [],
-  } as unknown as WorkflowRunDetailResponse;
+    {
+      ...board.posts[0], id: "yes", author_id: "press", seq: 2, source: { surface: "agent" },
+      post: { request_id: "second", destination: { kind: "discussion", discussion_id: "proof" }, body: "Yes, by noon.", addressed: [], answers: "proof" },
+    },
+    {
+      ...board.posts[0], id: "aside", author_id: "copy", seq: 3, source: { surface: "agent" },
+      post: { request_id: "third", destination: { kind: "direct" }, body: "May I name the source?", addressed: [{ kind: "question", member_id: "me" }], reply_to: "proof" },
+    },
+  ],
+  deliveries: [
+    { run_id: "run", post_id: "proof", member_id: "press", reason: "question", delivery: { kind: "sent", turn_id: "t1", notice_only: false }, answer_post_id: "yes" },
+    { run_id: "run", post_id: "proof", member_id: "copy", reason: "question", delivery: { kind: "waiting" } },
+    { run_id: "run", post_id: "yes", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:01:00Z" } },
+    { run_id: "run", post_id: "aside", member_id: "me", reason: "question", delivery: { kind: "inbox", at: "2026-12-30T00:02:00Z" } },
+  ],
+};
+
+const detail = () => ({ run: { id: "run", state: "running" } } as WorkflowRunDetailResponse);
+let page: ReturnType<typeof show> | undefined;
+function show() {
+  return createClassComponent({ component: WorkflowBoardView, target: document.body, props: { detail: detail() } });
+}
+function signal() {
+  flushSync(() => page!.$set({ detail: detail() }));
+}
+const reply = () => document.querySelector("textarea")!;
+function write(body: string) {
+  reply().value = body;
+  flushSync(() => reply().dispatchEvent(new Event("input", { bubbles: true })));
+}
+function send() {
+  flushSync(() => document.querySelector("form")!.requestSubmit());
+}
+async function reload() {
+  page?.$destroy();
+  forgetBoardDrafts();
+  const shelf = (await openShelf("reader"))!;
+  keepBoardDrafts(shelf)(await shelf.entries());
+  page = show();
+  await vi.waitFor(() => expect(reply()).toBeTruthy());
 }
 
-function makeBoard(overrides?: Partial<WorkflowBoard>): WorkflowBoard {
-  const members: BoardMember[] = [
-    {
-      id: OP_ID,
-      address: "operator",
-      responsibility: "Person using Swage",
-      role: { kind: "operator" },
-      available: true,
-    },
-    {
-      id: SCRIPT_ID,
-      address: "script",
-      responsibility: "Workflow script",
-      role: { kind: "workflow" },
-      available: true,
-    },
-    {
-      id: DEV_ID,
-      address: "workflow",
-      responsibility: "Implementation and schema",
-      role: { kind: "worker", worker_id: "00000000-0000-0000-0000-000000000011" },
-      available: true,
-    },
-    {
-      id: WRITER_ID,
-      address: "writer",
-      responsibility: "Copy and design notes",
-      role: { kind: "worker", worker_id: "00000000-0000-0000-0000-000000000012" },
-      available: true,
-    },
-    {
-      id: CLOSED_ID,
-      address: "retired",
-      responsibility: "Closed helper",
-      role: { kind: "worker", worker_id: "00000000-0000-0000-0000-000000000013" },
-      available: false,
-    },
-  ];
-  return {
-    directory: {
-      run_id: RUN_ID,
-      addressed_turns: "when_idle",
-      members,
-    },
-    ended: false,
-    posts: [
-      {
-        run_id: RUN_ID,
-        id: DISC_ID,
-        seq: 1,
-        author_id: OP_ID,
-        source: { surface: "operator" },
-        posted_at: "2026-12-30T10:01:00Z",
-        post: {
-          request_id: "10000000-0000-0000-0000-000000000001",
-          destination: { kind: "open", title: "Missing fields" },
-          body: "Opening the design thread.",
-          addressed: [],
-        },
-      },
-      {
-        run_id: RUN_ID,
-        id: QUESTION_ID,
-        seq: 2,
-        author_id: OP_ID,
-        source: { surface: "operator" },
-        posted_at: "2026-12-30T10:02:00Z",
-        post: {
-          request_id: "10000000-0000-0000-0000-000000000002",
-          destination: { kind: "discussion", discussion_id: DISC_ID },
-          body: "@workflow @writer What if the last field is missing?",
-          addressed: [
-            { kind: "question", member_id: DEV_ID },
-            { kind: "question", member_id: WRITER_ID },
-          ],
-          reply_to: DISC_ID,
-        },
-      },
-      {
-        run_id: RUN_ID,
-        id: ANSWER_ID,
-        seq: 3,
-        author_id: DEV_ID,
-        source: { surface: "agent" },
-        posted_at: "2026-12-30T10:03:00Z",
-        post: {
-          request_id: "10000000-0000-0000-0000-000000000003",
-          destination: { kind: "discussion", discussion_id: DISC_ID },
-          body: "Default it to null.",
-          addressed: [{ kind: "mention", member_id: OP_ID }],
-          reply_to: QUESTION_ID,
-          answers: QUESTION_ID,
-        },
-      },
-      {
-        run_id: RUN_ID,
-        id: DM_ID,
-        seq: 4,
-        author_id: WRITER_ID,
-        source: { surface: "agent" },
-        posted_at: "2026-12-30T10:04:00Z",
-        post: {
-          request_id: "10000000-0000-0000-0000-000000000004",
-          destination: { kind: "direct" },
-          body: "Should we mention this in the user guide?",
-          addressed: [{ kind: "question", member_id: OP_ID }],
-          reply_to: DISC_ID,
-        },
-      },
-    ],
-    followers: [{ discussion_id: DISC_ID, member_id: OP_ID }],
-    deliveries: [
-      {
-        run_id: RUN_ID,
-        post_id: QUESTION_ID,
-        member_id: DEV_ID,
-        reason: "question",
-        delivery: { kind: "sent", turn_id: "00000000-0000-0000-0000-000000000021", notice_only: false },
-        answer_post_id: ANSWER_ID,
-      },
-      {
-        run_id: RUN_ID,
-        post_id: QUESTION_ID,
-        member_id: WRITER_ID,
-        reason: "question",
-        delivery: {
-          kind: "sent",
-          turn_id: "00000000-0000-0000-0000-000000000022",
-          notice_only: false,
-          turn_failed: true,
-        },
-        answer_post_id: null,
-      },
-      {
-        run_id: RUN_ID,
-        post_id: ANSWER_ID,
-        member_id: OP_ID,
-        reason: "mention",
-        delivery: { kind: "inbox", at: "2026-12-30T10:03:00Z" },
-        answer_post_id: null,
-      },
-      {
-        run_id: RUN_ID,
-        post_id: DM_ID,
-        member_id: OP_ID,
-        reason: "question",
-        delivery: { kind: "inbox", at: "2026-12-30T10:04:00Z" },
-        answer_post_id: null,
-      },
-    ],
-    ...overrides,
-  };
-}
-
-describe("workflow-board helpers", () => {
-  it("detects @mention queries only at word boundaries and filters by responsibility", () => {
-    expect(mentionQuery("@impl", 5)).toEqual({ start: 0, end: 5, query: "impl" });
-    expect(mentionQuery("Ask @wor", 8)).toEqual({ start: 4, end: 8, query: "wor" });
-    expect(mentionQuery("mail@example.com", 16)).toBeNull();
-    expect(mentionQuery("See @workflow later", 19)).toBeNull();
-
-    const board = readBoard(makeBoard());
-    // Excludes operator, script, and closed workers.
-    expect(board.eligibleRecipients.map((m) => m.address)).toEqual(["workflow", "writer"]);
-    expect(filterParticipants(board.eligibleRecipients, "schema").map((m) => m.address)).toEqual([
-      "workflow",
-    ]);
-  });
-
-  it("formats question and delivery states clearly including failed turns and when_idle", () => {
-    expect(
-      deliveryStatus(
-        {
-          run_id: RUN_ID,
-          post_id: QUESTION_ID,
-          member_id: WRITER_ID,
-          reason: "question",
-          delivery: { kind: "sent", turn_id: "t1", notice_only: false, turn_failed: true },
-          answer_post_id: null,
-        },
-        "when_idle",
-      ),
-    ).toBe("Turn failed · still unanswered");
-    expect(
-      deliveryStatus(
-        {
-          run_id: RUN_ID,
-          post_id: QUESTION_ID,
-          member_id: DEV_ID,
-          reason: "question",
-          delivery: { kind: "waiting" },
-          answer_post_id: null,
-        },
-        "when_idle",
-      ),
-    ).toBe("Waiting (starts a turn when free) · unanswered");
-    expect(
-      deliveryStatus(
-        {
-          run_id: RUN_ID,
-          post_id: QUESTION_ID,
-          member_id: DEV_ID,
-          reason: "question",
-          delivery: { kind: "sent", turn_id: "t1", notice_only: false },
-          answer_post_id: ANSWER_ID,
-        },
-        "next_turn",
-      ),
-    ).toBe("Answered");
-  });
+beforeEach(() => {
+  history.replaceState(null, "", "/workflow-runs/run#board/proof");
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  vi.stubGlobal("indexedDB", new IDBFactory());
+  // Hold back cross-tab notifications until after the network reply.
+  vi.stubGlobal("BroadcastChannel", undefined);
+  localStorage.clear();
+});
+afterEach(() => {
+  page?.$destroy();
+  page = undefined;
+  forgetBoardDrafts();
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
 });
 
-describe("WorkflowBoardView", () => {
-  let host: HTMLDivElement;
-
-  beforeEach(() => {
-    host = document.createElement("div");
-    document.body.appendChild(host);
-    forgetBoardDrafts();
-    vi.clearAllMocks();
-    window.location.hash = "";
-    Element.prototype.scrollIntoView = vi.fn();
+it("shows each read during a burst and keeps a later decision to follow", async () => {
+  const first = Promise.withResolvers<Response>();
+  const older = Promise.withResolvers<Response>();
+  const following = { ...board, followers: [{ member_id: "me", discussion_id: "proof" }] };
+  let reads = 0;
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") return Response.json(following);
+    if (++reads === 1) return first.promise;
+    if (reads === 2) return older.promise;
+    throw new Error("Offline");
   });
+  page = show();
+  flushSync();
+  signal();
+  first.resolve(Response.json(board));
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Send today?"));
+  await vi.waitFor(() => expect(reads).toBeGreaterThan(1));
+  document.querySelector("button")!.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Leave"));
+  older.resolve(Response.json(board));
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Offline"));
+  expect(document.body.textContent).toContain("Leave");
+});
 
-  afterEach(() => {
-    host.remove();
-    forgetBoardDrafts();
+it.each([200, 429])("a late response (%i) leaves a newer draft from another tab intact", async status => {
+  const response = Promise.withResolvers<Response>();
+  let pending!: BoardPostRequest;
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "GET") return Response.json(board);
+    pending = JSON.parse(String(init.body));
+    return response.promise;
   });
+  await reload();
+  write("Tomorrow");
+  send();
+  const other = (await openShelf("reader"))!;
+  const [key] = [...(await other.entries()).keys()];
+  other.put(key, { title: "", body: "New printer" });
+  response.resolve(status === 200
+    ? Response.json({ post: { ...board.posts[0], id: "reply", post: pending }, goes_to: [], deliveries: [] })
+    : new Response("Try later", { status }));
+  await vi.waitFor(() => expect(document.body.textContent).not.toContain("Posting…"));
+  await reload();
+  expect(reply().value).toBe("New printer");
+});
 
-  async function settle() {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    flushSync();
+// Open the page at a place on the team's board, and keep what it sends.
+async function visit(place: string) {
+  const requests: BoardPostRequest[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "GET") return Response.json(team);
+    const post: BoardPostRequest = JSON.parse(String(init.body));
+    requests.push(post);
+    return Response.json({
+      post: { ...board.posts[0], id: `sent-${requests.length}`, seq: 3 + requests.length, post },
+      already_sent: false, goes_to: [], following: false, addressed_turns: "next_turn", deliveries: [],
+    });
+  });
+  history.replaceState(null, "", `/workflow-runs/run#board/${place}`);
+  page = show();
+  await vi.waitFor(() => expect(document.querySelector("nav")).toBeTruthy());
+  return requests;
+}
+const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
+const button = (name: string) => all("button").find(item => item.textContent?.trim() === name)!;
+// Each character reaches the field as a keyboard sends it.
+function type(text: string) {
+  for (const data of text) {
+    reply().setRangeText(data, reply().selectionStart, reply().selectionEnd, "end");
+    flushSync(() => reply().dispatchEvent(new InputEvent("input", { bubbles: true, data, inputType: "insertText" })));
   }
+}
 
-  it("offers autocomplete by responsibility, ignores quoted @text, and sends explicit question targets", async () => {
-    const board = makeBoard();
-    vi.mocked(client.getWorkflowBoard).mockResolvedValue(board);
-    let sentBody: BoardPostRequest | undefined;
-    vi.mocked(client.postWorkflowBoard).mockImplementation(async (_id, body) => {
-      sentBody = body;
-      return {
-        post: {
-          run_id: RUN_ID,
-          id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-          seq: 5,
-          author_id: OP_ID,
-          source: { surface: "operator" },
-          posted_at: "2026-12-30T10:05:00Z",
-          post: body,
-        },
-        already_sent: false,
-        goes_to: ["workflow"],
-        following: true,
-        addressed_turns: "when_idle",
-        deliveries: [],
-      };
-    });
+it("addresses the members a person chooses, and nobody in quoted text", async () => {
+  const requests = await visit("proof");
+  // Found by what they do. Nobody can choose a worker that has finished.
+  type("Ask @press");
+  expect(all('[role="option"]').map(item => item.id)).toEqual(["board-member-press"]);
+  flushSync(() => all('[role="option"]')[0].click());
+  await vi.waitFor(() => expect(reply().value).toBe("Ask @printer "));
+  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  reply().setSelectionRange(reply().value.length, reply().value.length);
+  type("and @writer too");
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body).toBe("Ask @printer and @writer too");
+  expect(requests[0].addressed).toEqual([
+    { kind: "question", member_id: "press" }, { kind: "mention", member_id: "copy" },
+  ]);
+  expect(requests[0].destination).toEqual({ kind: "discussion", discussion_id: "proof" });
 
-    window.location.hash = `#board/${DISC_ID}`;
-    const app = mount(WorkflowBoardView, { target: host, props: { detail: makeDetail() } });
-    await settle();
+  await vi.waitFor(() => expect(reply().value).toBe(""));
+  write("The note said “ask @printer first”.");
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1].addressed).toEqual([]);
+});
 
-    // First verify quoted @text without selecting sends addressed: [].
-    const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
-    textarea.value = "Quoting @workflow in plain text.";
-    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    expect(host.querySelector('[role="listbox"]')).toBeNull();
-    const form = host.querySelector("form") as HTMLFormElement;
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await settle();
-    expect(sentBody?.addressed).toEqual([]);
+it("offers no worker that has finished", async () => {
+  await visit("proof");
+  flushSync(() => button("Address someone").click());
+  expect(all('[role="option"]').map(item => item.id)).toEqual(["board-member-press", "board-member-copy"]);
+});
 
-    // Now type @schema to match @workflow by responsibility and pick it.
-    textarea.value = "@schema";
-    textarea.setSelectionRange(7, 7);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    const options = [...host.querySelectorAll('[role="option"]')];
-    expect(options.length).toBe(1);
-    expect(options[0].textContent).toContain("@workflow");
-    expect(options[0].textContent).toContain("Implementation and schema");
-    expect(host.textContent).not.toContain("@retired");
-
-    (options[0] as HTMLButtonElement).click();
-    flushSync();
-    expect(textarea.value).toBe("@workflow ");
-
-    // Toggle Mention -> Needs answer on the selected chip and submit.
-    const toggleBtn = [...host.querySelectorAll(".chip-btn")].find((el) =>
-      el.textContent?.includes("Mention"),
-    ) as HTMLButtonElement;
-    toggleBtn.click();
-    flushSync();
-    expect(toggleBtn.textContent).toContain("Needs answer");
-
-    textarea.value = "@workflow Please confirm?";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await settle();
-    expect(sentBody?.addressed).toEqual([{ kind: "question", member_id: DEV_ID }]);
-
-    unmount(app);
+it("takes a private question from the inbox to an answer that settles it", async () => {
+  const requests = await visit("inbox");
+  const question = all("a").find(item => item.textContent?.includes("May I name the source?"))!;
+  expect(question.getAttribute("href")).toBe("/workflow-runs/run#board/private/copy/aside");
+  history.replaceState(null, "", question.getAttribute("href"));
+  flushSync(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
+  expect(document.querySelectorAll("article")).toHaveLength(1);
+  flushSync(() => button("Answer").click());
+  write("Not yet.");
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0]).toMatchObject({
+    destination: { kind: "direct" }, body: "Not yet.", answers: "aside",
+    addressed: [{ kind: "mention", member_id: "copy" }],
   });
+});
 
-  it("shows asker status with answer links and lets the person answer a direct question in inbox", async () => {
-    const board = makeBoard();
-    vi.mocked(client.getWorkflowBoard).mockResolvedValue(board);
-    let sentBody: BoardPostRequest | undefined;
-    vi.mocked(client.postWorkflowBoard).mockImplementation(async (_id, body) => {
-      sentBody = body;
-      return {
-        post: {
-          run_id: RUN_ID,
-          id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
-          seq: 5,
-          author_id: OP_ID,
-          source: { surface: "operator" },
-          posted_at: "2026-12-30T10:05:00Z",
-          post: body,
-        },
-        already_sent: false,
-        goes_to: ["writer"],
-        following: false,
-        addressed_turns: "when_idle",
-        deliveries: [],
-      };
-    });
+it("asks a member in private when the person needs an answer", async () => {
+  const requests = await visit("private/press");
+  write("Is the ink dry?");
+  flushSync(() => all('form input[type="checkbox"]')[0].click());
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].destination).toEqual({ kind: "direct" });
+  expect(requests[0].addressed).toEqual([{ kind: "question", member_id: "press" }]);
+});
 
-    // Check Asked tab shows answered + turn-failed states and link to answer.
-    window.location.hash = "#board/asked";
-    const app = mount(WorkflowBoardView, { target: host, props: { detail: makeDetail() } });
-    await settle();
-    expect(host.textContent).toContain("Answered");
-    expect(host.textContent).toContain("View answer");
-    expect(host.textContent).toContain("Turn failed · still unanswered");
-
-    // Switch to Inbox: unanswered direct question from @writer is shown with Answer button.
-    window.location.hash = "#board/inbox";
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-    flushSync();
-    expect(host.textContent).toContain("Waiting for your answer");
-    expect(host.textContent).toContain("Should we mention this in the user guide?");
-
-    const answerBtn = [...host.querySelectorAll("button")].find(
-      (el) => el.textContent?.trim() === "Answer",
-    ) as HTMLButtonElement;
-    answerBtn.click();
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-    flushSync();
-
-    // Direct thread composer is pre-linked to answer the direct question.
-    expect(host.textContent).toContain("Answering question #4 from writer");
-    expect(host.textContent).toContain("Linked board post · #1");
-    const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
-    textarea.value = "Yes, add a short note.";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    const form = host.querySelector("form") as HTMLFormElement;
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    await settle();
-
-    expect(sentBody?.destination).toEqual({ kind: "direct" });
-    expect(sentBody?.addressed).toEqual([{ kind: "mention", member_id: WRITER_ID }]);
-    expect(sentBody?.answers).toBe(DM_ID);
-    expect(sentBody?.reply_to).toBe(DM_ID);
-
-    unmount(app);
-  });
+it("shows an asker who still owes an answer and links to the one that came", async () => {
+  await visit("asked");
+  const answers = all(".entries a").filter(item => item.getAttribute("href")?.endsWith("/yes"));
+  expect(answers).toHaveLength(1);
+  const outcomes = all(".entries p.meta").map(item => item.textContent ?? "");
+  expect(outcomes.find(text => text.includes("printer"))).toContain("Answered");
+  expect(outcomes.find(text => text.includes("writer"))).not.toContain("Answered");
 });

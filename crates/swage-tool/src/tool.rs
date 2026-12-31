@@ -132,6 +132,16 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// Top-level result fields containing calls to continue this tool's work.
+    /// Dispatch may replace each call with a [stand-in](Self::stands_in_for)
+    /// or omit it. Leave fields carrying someone else's data undeclared.
+    ///
+    /// A tool that pages two streams independently would return
+    /// `&["stdout_follow_up", "stderr_follow_up"]` even when only one was cut.
+    fn continuation_fields(&self) -> &[&str] {
+        &[]
+    }
+
     /// The arguments with which this tool does what a call of `tool` with
     /// `arguments` would, if it can. A result that names the call to make next
     /// names this one to an agent that has this tool and not that.
@@ -159,11 +169,24 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// What is known about every invocation before its arguments arrive.
+    /// A tool that can change anything must wait for its arguments.
+    fn fixed_effect(&self) -> crate::session_policy::CallEffect {
+        crate::session_policy::CallEffect::Act
+    }
+
     /// What this invocation can do outside the conversation. Classify the
     /// final arguments, after any hook rewrite and `normalise_call`.
     /// Arbitrary code is an action.
     fn effect(&self, _params: &Value) -> crate::session_policy::CallEffect {
-        crate::session_policy::CallEffect::Act
+        self.fixed_effect()
+    }
+
+    /// Whether even a read must keep its place among the turn's calls.
+    /// A tool may change shared session state, such as the browser's
+    /// current page, without needing permission to act on a site.
+    fn requires_call_order(&self) -> bool {
+        false
     }
 
     /// Rendering hints for this tool's calls. Defaults to none — override

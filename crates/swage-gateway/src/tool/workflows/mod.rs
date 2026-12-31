@@ -17,6 +17,7 @@ use swage_core::ToolError;
 use swage_tool::{
     approval_subject::{ReviewedVersion, VersionReview},
     context::ToolContext,
+    normalisation::retain_action_arguments,
     operation::{self, Operation},
     session_policy::CallEffect,
     tool::{AboutOtherTools, Tool},
@@ -97,15 +98,26 @@ pub(super) fn has(ctx: &dyn ToolContext, grant: Grant) -> bool {
 fn offers(ctx: &dyn ToolContext, key: &str) -> bool {
     ctx.as_any()
         .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::session_dispatcher)
+        .and_then(GatewayToolContext::tool_grants)
         .is_some_and(|dispatcher| dispatcher.offers_key(key))
 }
 
-pub(super) fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
-    ctx.as_any()
-        .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::session_dispatcher)
+pub(super) async fn may_read(ctx: &dyn ToolContext, grant: Grant) -> bool {
+    let Some(host) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
+        return false;
+    };
+    if !host
+        .tool_grants()
         .is_some_and(|d| d.may_include_reading(grant.name()))
+    {
+        return false;
+    }
+    // The dispatcher holds the rules at opening. The person can add a
+    // question or withdraw an answer before this result is assembled.
+    match host.turn_access() {
+        Some(access) => !access.granted_tool_waits(grant.name()).await,
+        None => true,
+    }
 }
 
 fn previous(name: &str) -> Option<Arc<dyn Tool>> {
@@ -286,6 +298,57 @@ impl Tool for WorkflowTool {
     fn requires_device_execution(&self) -> bool {
         true
     }
+    fn normalise_call(&self, mut params: Value) -> Value {
+        if params.get("previous").is_some() {
+            return params;
+        }
+        // Keep grant selectors, conflicting targets and acknowledgements
+        // for the permission and validation checks, even when padded.
+        let fields: &[&str] = match self.name {
+            WORKFLOW_SCRIPTS => match params["action"].as_str() {
+                Some("list") => &["topic_id"],
+                Some("read") => &["topic_id", "name"],
+                _ => return params,
+            },
+            WORKFLOW_CONTROL => match params["action"].as_str() {
+                Some("answer") => &["question_id", "verdict", "fields", "note"],
+                Some("post_event") => &["kind", "payload"],
+                Some("stop" | "resume") => &[],
+                Some("discussion_open") => &["title", "body", "send_id"],
+                Some("discussion_reply") => &["discussion_id", "body", "send_id", "reply_to"],
+                Some("discussion_follow" | "discussion_leave") => &["discussion_id"],
+                _ => return params,
+            },
+            WORKFLOW_INSPECT if params.get("view").is_none() => &[
+                "task",
+                "question_id",
+                "worker_id",
+                "event_seq",
+                "before_worker_seq",
+                "before_event_seq",
+            ],
+            WORKFLOW_INSPECT => match params["view"].as_str() {
+                Some("questions" | "ending" | "journal") => &[],
+                Some("discussions") => &["discussion_id", "post_id", "after_post_seq"],
+                _ => return params,
+            },
+            _ => return params,
+        };
+        // Only a board read can act for the person. Elsewhere a false
+        // flag is padding, but a request to act for them must be refused.
+        let keep_for_person = self.name != WORKFLOW_INSPECT
+            || params["view"] == "discussions"
+            || params["for_person"] != false;
+        retain_action_arguments(&mut params, &full(self.name).1, |key| {
+            matches!(
+                key,
+                "action" | "view" | "run_id" | "topic_id" | "any_topic" | "acknowledge_run_ids"
+            ) || (key == "for_person" && keep_for_person)
+                || fields.contains(&key)
+        });
+        params
+    }
+
     fn effect(&self, p: &Value) -> CallEffect {
         operation::select(self.name, p)
             .ok()

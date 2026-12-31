@@ -462,6 +462,17 @@ impl Session {
         message: &str,
         parts: impl IntoIterator<Item = Part>,
     ) -> Ran {
+        self.run_with_dispatcher(context, message, parts, Self::dispatcher(self.discover))
+            .await
+    }
+
+    async fn run_with_dispatcher(
+        &self,
+        context: Vec<ChatMessage>,
+        message: &str,
+        parts: impl IntoIterator<Item = Part>,
+        dispatcher: ToolDispatcher,
+    ) -> Ran {
         let turn = {
             use swage_storage::TurnStore;
             self.storage
@@ -507,7 +518,7 @@ impl Session {
                 "the program runs the model",
             )))
             .storage(self.state.storage.clone())
-            .tool_dispatcher(Self::dispatcher(self.discover))
+            .tool_dispatcher(dispatcher)
             .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
@@ -749,6 +760,78 @@ fn claude_replies(
         claude_says(&mut stage, "m1", reply).await;
         stage.say(claude_done()).await;
     })
+}
+
+#[tokio::test]
+async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
+    struct Fetch(tokio::sync::Barrier);
+
+    #[async_trait::async_trait]
+    impl Tool for Fetch {
+        fn name(&self) -> &str {
+            "fetch"
+        }
+        fn description(&self) -> &str {
+            "Fetch a page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn effect(&self, _: &Value) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(
+            &self,
+            args: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            self.0.wait().await;
+            Ok(args)
+        }
+    }
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let run = session.run_with_dispatcher(
+        vec![user("Fetch both pages.")],
+        "Fetch both pages.",
+        [part(|mut stage: Stage| async move {
+            stage.everything_heard().await;
+            stage.say(claude_opens("pages")).await;
+            let config: Value = serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+            let server = &config["mcpServers"]["session"];
+            let fetch = |page: &str| over_the_link(
+                server["url"].as_str().unwrap(),
+                server["headers"]["Authorization"].as_str().unwrap(),
+                "tools/call",
+                json!({"name":"fetch","arguments":{"page":page},"_meta":{"claudecode/toolUseId":"same"}}),
+            );
+            let (first, second) = tokio::join!(fetch("first"), fetch("second"));
+            for (result, page) in [(first, "first"), (second, "second")] {
+                assert_eq!(result["isError"], false);
+                assert!(result["content"][0]["text"].as_str().unwrap().contains(page));
+            }
+            claude_says(&mut stage, "m1", "Both fetched.").await;
+            stage.say(claude_done()).await;
+        })],
+        ToolDispatcher::allow_all([Arc::new(Fetch(tokio::sync::Barrier::new(2))) as Arc<dyn Tool>]),
+    );
+    let ran = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("both fetches must start before either finishes");
+    assert_eq!(ran.reply(), "Both fetched.");
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].call_id, calls[1].call_id);
+    for call in calls {
+        assert!(ran.events.iter().any(|event| matches!(event,
+            AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
+                && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
+        )));
+    }
 }
 
 #[tokio::test]
@@ -3022,6 +3105,7 @@ async fn installed_program_board_read_counts_as_delivered() {
         .send_board_post(
             NewBoardPost {
                 run_id: run.id,
+                journal_entry_id: None,
                 author_id: operator_id,
                 source: swage_protocol::client::workflow::WorkflowRunEventSource {
                     surface: "operator".into(),

@@ -434,66 +434,7 @@ async fn resumed_run_reapplies_its_persisted_dispatch_bound_after_a_grant_change
     );
 }
 
-#[tokio::test]
-async fn a_workflow_agent_call_leaves_the_question_for_a_gated_tool_and_goes_on() {
-    let rounds = vec![
-        vec![
-            swage_core::StreamChunk::ToolUse {
-                call_id: "workflow-echo".into(),
-                name: "echo".into(),
-                arguments: serde_json::json!({ "text": "workflow" }),
-            },
-            swage_core::StreamChunk::Done {
-                finish_reason: None,
-            },
-        ],
-        vec![
-            swage_core::StreamChunk::Delta {
-                content: "Workflow tool completed".into(),
-            },
-            swage_core::StreamChunk::Done {
-                finish_reason: None,
-            },
-        ],
-    ];
-    let (state, _) = crate::test_support::make_state_with_approval_gated_echo(rounds).await;
-    let topic = state
-        .topic_store
-        .general_scope()
-        .await
-        .expect("default topic");
-    let result = run_ephemeral_agent_call(
-        &state,
-        Uuid::new_v4(),
-        topic.id,
-        &[],
-        &[],
-        Uuid::new_v4(),
-        AgentCallRequest {
-            agent: Some("gateway".into()),
-            ..swage_workflow::fixtures::agent_call_request("Use echo".into())
-        },
-        None,
-        CancellationToken::new(),
-    )
-    .await
-    .expect("a workflow agent call waits for no answer");
-
-    assert_eq!(
-        result.output,
-        Value::String("Workflow tool completed".into())
-    );
-    let asked = state.storage.list_all_pending().await.unwrap();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].tool_name.as_deref(), Some("echo"));
-    let calls = state
-        .storage
-        .list_tool_calls_by_turn(result.turn_id.expect("turn id"))
-        .await
-        .unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].status.as_deref(), Some("waiting"));
-}
+mod answers;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workflow_agent_call_records_requested_skills_in_its_child_report() {
@@ -4682,6 +4623,71 @@ async fn a_worker_on_its_fallback_model_records_that_model_during_its_turn() {
         *seen.lock().expect("seen"),
         vec![Some("fallback".to_owned())]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_waiting_for_a_place_never_dispatches() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (state, provider) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let host = tokio::spawn(run_host_commands(
+        state,
+        run.id,
+        topic.id,
+        vec![],
+        vec![],
+        None,
+        None,
+        WorkflowBudget {
+            max_concurrent_agent_calls: Some(1),
+            ..Default::default()
+        },
+        vec![],
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        CancellationToken::new(),
+        PARK_TIMER_THRESHOLD_MS,
+        rx,
+    ));
+    let first = CancellationToken::new();
+    let queued = CancellationToken::new();
+    let dispatch = |prompt, cancellation| {
+        let (reply, receiver) = oneshot::channel();
+        tx.send(HostCommand::Agent {
+            request: worker_call_request(prompt),
+            resolved_working_directory: None,
+            cancellation,
+            reply,
+        })
+        .unwrap();
+        receiver
+    };
+    let busy = dispatch("busy", first.clone());
+    wait_for_provider_requests(&provider, 1).await;
+    let waiting = dispatch("queued", queued.clone());
+    queued.cancel();
+    let result = tokio::time::timeout(crate::test_support::HANG_BOUND, waiting).await;
+    first.cancel();
+    drop(tx);
+    host.await.unwrap();
+    assert!(busy.await.unwrap().is_err());
+    assert!(
+        result
+            .expect("Stop does not wait for a place")
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        storage.list_workflow_journal(run.id).await.unwrap().len(),
+        1
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

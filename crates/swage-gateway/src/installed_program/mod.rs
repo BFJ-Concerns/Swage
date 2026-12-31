@@ -41,6 +41,7 @@ use swage_agent::context::TurnExecutionContext;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
+use swage_agent::request_input::{InputOffer, InputReceipt, ReceivedBy};
 use swage_agent::schema_contract::{output_correction, output_requirements};
 use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role};
@@ -584,6 +585,7 @@ async fn run_model<'a>(
         state,
         request,
         worker,
+        has_unconfirmed_input: false,
         place: Place::of(request)?,
         calls: 0,
         own_calls: HashSet::new(),
@@ -736,7 +738,10 @@ async fn run_model<'a>(
     if turn.is_stopped() || ending != TurnState::Completed {
         return Err(AgentError::Cancelled);
     }
-    if let Some(id) = conversation.filter(|_| !history_changed) {
+    // The program may remember a user item it never sent to its model.
+    // The queue still owns that item. Rebuild from the recorded history
+    // next time so it cannot also arrive through the resumed conversation.
+    if let Some(id) = conversation.filter(|_| !history_changed && !work.has_unconfirmed_input) {
         let kept = ProgramConversation {
             id,
             setup: request.setup(worker).to_string(),
@@ -786,6 +791,7 @@ enum Ended {
 
 /// The turn's work across the rounds of it.
 struct Work<'a> {
+    has_unconfirmed_input: bool,
     state: &'a AppState,
     request: &'a ProgramTurn,
     worker: &'a dyn Worker,
@@ -806,6 +812,10 @@ struct Work<'a> {
 #[derive(Default)]
 struct Round {
     number: usize,
+    /// Each new message and the last complete call when the program took
+    /// it. By the time the response ends, more calls may have finished.
+    inputs: Vec<(InputOffer, Option<i32>)>,
+    unconfirmed_inputs: usize,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
     /// The last model anything has come of, which has served the turn.
@@ -952,6 +962,7 @@ impl Work<'_> {
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
+            round,
             launcher: request.launcher.as_ref(),
             command: &request.command,
             directory: self.place.directory(),
@@ -972,7 +983,7 @@ impl Work<'_> {
         };
         let closing = CancellationToken::new();
         let taken_up = TakenUp::default();
-        let mut serving = Box::pin(requests::serve(
+        let serving = requests::serve(
             self.state,
             turn,
             request.reach.as_deref(),
@@ -980,66 +991,65 @@ impl Work<'_> {
             &taken_up,
             &closing,
             &mut asked,
-        ));
-        let mut served = false;
-        let mut outcome = {
-            // Dropped with this block where the turn stops first, which
-            // stops the program. What it still waited for leave to do goes
-            // with it.
-            let mut working = self.worker.run(&task);
-            let mut holds_too_much = self.worker.holds_too_much();
-            loop {
-                tokio::select! {
-                    biased;
-                    () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
-                    error = &mut holds_too_much => break Err(Ended::Turn(error)),
-                    Some(heard) = hearing.recv() => {
-                        if let Err(error) = now
-                            .hear(self.state, request, heard, &mut attempt, conversation, reply)
-                            .await
-                        {
-                            break Err(Ended::Turn(error));
+        );
+        let program_loop = async {
+            let mut outcome = {
+                // Dropped with this block where the turn stops first, which
+                // stops the program. What it still waited for leave to do goes
+                // with it.
+                let mut working = self.worker.run(&task);
+                let mut holds_too_much = self.worker.holds_too_much();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
+                        error = &mut holds_too_much => break Err(Ended::Turn(error)),
+                        Some(heard) = hearing.recv() => {
+                            if let Err(error) = now
+                                .hear(self.state, request, heard, &mut attempt, conversation, reply)
+                                .await
+                            {
+                                break Err(Ended::Turn(error));
+                            }
                         }
+                        done = &mut working => break done.map_err(|failure| Ended::Program {
+                            failure,
+                            began: false,
+                        }),
                     }
-                    result = &mut serving => {
-                        served = true;
-                        break result.map_err(Ended::Turn);
-                    }
-                    done = &mut working => break done.map_err(|failure| Ended::Program {
-                        failure,
-                        began: false,
-                    }),
+                }
+            };
+            while let Ok(heard) = hearing.try_recv() {
+                if let Err(error) = now
+                    .hear(
+                        self.state,
+                        request,
+                        heard,
+                        &mut attempt,
+                        conversation,
+                        reply,
+                    )
+                    .await
+                {
+                    outcome = Err(Ended::Turn(error));
                 }
             }
-        };
-        while let Ok(heard) = hearing.try_recv() {
-            if let Err(error) = now
-                .hear(
-                    self.state,
-                    request,
-                    heard,
-                    &mut attempt,
-                    conversation,
-                    reply,
-                )
-                .await
-            {
-                outcome = Err(Ended::Turn(error));
+            // What is still being served is seen to its end: heard out where the
+            // round completed, and stopped where the turn is ending, which it is
+            // once a program has failed with anything of it taken up.
+            let took_up = taken_up.any.load(Ordering::Relaxed);
+            if match &outcome {
+                Ok(()) => false,
+                Err(Ended::Program { .. }) => took_up || now.began,
+                Err(Ended::Turn(_)) => true,
+            } {
+                turn.stop();
             }
-        }
-        // What is still being served is seen to its end: heard out where the
-        // round completed, and stopped where the turn is ending, which it is
-        // once a program has failed with anything of it taken up.
+            closing.cancel();
+            outcome
+        };
+        let (rest, outcome) = tokio::join!(serving, program_loop);
         let took_up = taken_up.any.load(Ordering::Relaxed);
-        if match &outcome {
-            Ok(()) => false,
-            Err(Ended::Program { .. }) => took_up || now.began,
-            Err(Ended::Turn(_)) => true,
-        } {
-            turn.stop();
-        }
-        closing.cancel();
-        let rest = if served { Ok(()) } else { serving.await };
         // What the program still tells of a round that is over, the last of
         // its reply and what its model took included, is the round's.
         if outcome.is_err() {
@@ -1066,7 +1076,11 @@ impl Work<'_> {
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
         self.own_calls.extend(std::mem::take(&mut now.own_calls));
         let outcome = match (outcome, rest) {
-            (Ok(()), Err(error)) => Err(Ended::Turn(error)),
+            // A fatal tool error stops sibling calls first. The turn can
+            // hear that stop before the last sibling has settled.
+            (Ok(()) | Err(Ended::Turn(AgentError::Cancelled)), Err(error)) => {
+                Err(Ended::Turn(error))
+            }
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
                 failure,
                 began: now.began || took_up,
@@ -1104,6 +1118,7 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
+        self.has_unconfirmed_input |= now.unconfirmed_inputs > 0;
         let whole = now.whole_usage();
         if outcome.is_ok() || now.usage.is_some() || now.unreported {
             self.usage = self.usage.zip(whole).map(|(turn, round)| {
@@ -1192,6 +1207,39 @@ impl Round {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),
             Heard::TookUp => self.began = true,
+            Heard::InputSent => self.unconfirmed_inputs += 1,
+            Heard::InputTaken(offer) => {
+                let calls = state.storage.list_tool_calls_by_turn(offer.turn_id).await?;
+                let after = calls
+                    .iter()
+                    .filter(|call| {
+                        call.parent_call_id.is_none()
+                            && usize::try_from(call.provider_round) == Ok(offer.round)
+                            && call.status.is_some()
+                    })
+                    .map(|call| call.position)
+                    .max();
+                self.inputs.push((offer, after));
+            }
+            Heard::InputsAnswered {
+                request_id,
+                sequence,
+            } => {
+                for (offer, after_call_position) in self.inputs.drain(..) {
+                    state
+                        .storage
+                        .confirm_program_steering(InputReceipt {
+                            offer,
+                            request: ReceivedBy::Program {
+                                request_id: request_id.clone(),
+                                sequence,
+                                after_call_position,
+                            },
+                        })
+                        .await?;
+                    self.unconfirmed_inputs -= 1;
+                }
+            }
             Heard::Model { model, provider } => {
                 self.model = Some(TurnServingModel {
                     model_id: model,

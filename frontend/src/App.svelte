@@ -42,6 +42,7 @@
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
   import type { EffortChoices } from "./lib/protocol/EffortChoices";
+  import type { BusySend } from "./lib/protocol/BusySend";
   import type { ConversationStore } from "./lib/stores/conversations";
   import { savedInstallSecurity, topicSecuritySaves } from "./lib/stores/install-security";
   import type { ChosenPermissions, ConversationDetail, MessageView } from "./lib/types";
@@ -1077,6 +1078,7 @@
   // What each offered model is called in place of its catalogue key.
   let modelNames = $state<Record<string, string>>({});
   // What each model offers someone choosing its effort, by catalogue key.
+  let busySend = $state<BusySend>("steer");
   let modelEffortChoices = $state<Record<string, EffortChoices>>({});
   let switchedOffModels = $state<string[]>([]);
   let modelCatalogueReady = $state(false);
@@ -1106,6 +1108,7 @@
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
     switchedOffModels = Object.keys(settings.models).filter((id) => settings.models[id].offered === false);
     modelNames = namesOfModels(Object.fromEntries(globalModelOptions.map((id) => [id, settings.models[id]])));
+    busySend = settings.busy_send ?? "steer";
     modelEffortChoices = settings.model_effort_choices;
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
@@ -1387,6 +1390,7 @@
     {displayPreferences}
     {modelOptions}
     {modelNames}
+    {busySend}
     {modelEffortChoices}
     {switchedOffModels}
     {modelCatalogueReady}

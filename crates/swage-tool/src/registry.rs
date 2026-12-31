@@ -21,6 +21,9 @@ use crate::tool::Tool;
 pub struct OfferedTools {
     /// The offered tools by wire name, including any listed for discovery.
     pub names: BTreeSet<String>,
+    /// Independent grants by wire name. A grant may still bear the name
+    /// of a retired tool. Use `names` for the list of tools to call.
+    pub grants: BTreeMap<String, BTreeSet<String>>,
     /// By tool name, the parameters whose values are resolved when they are a
     /// secret reference; only tools declaring at least one appear.
     pub secret_reference_parameters: BTreeMap<String, Vec<String>>,
@@ -30,6 +33,12 @@ impl OfferedTools {
     /// Whether the turn offers the named tool.
     pub fn is_offered(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// Whether this tool offers the work identified by a canonical grant
+    /// name. A sibling operation may be the only reason the tool is listed.
+    pub fn offers_grant(&self, name: &str, key: &str) -> bool {
+        self.grants.get(name).is_some_and(|keys| keys.contains(key))
     }
 }
 
@@ -108,6 +117,7 @@ pub struct CallRoute {
 ///
 /// The registry is not thread-safe by design — build it at startup, then share
 /// it behind an `Arc<RwLock<ToolRegistry>>` if concurrent access is needed.
+#[derive(Clone)]
 pub struct ToolRegistry {
     route: Option<Arc<CallRoute>>,
     /// User-registered tools, keyed by tool name.
@@ -325,27 +335,58 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
-    /// The offered set over `names`, each tool's secret-resolving parameters
-    /// read from its own declaration; a name the registry lacks resolves
-    /// nothing.
-    pub fn offered(&self, names: BTreeSet<String>) -> OfferedTools {
-        let secret_reference_parameters = names
-            .iter()
-            .filter_map(|name| {
-                let tool = self.tools.get(name)?;
-                let keys = tool.device_secret_keys();
-                (!keys.is_empty()).then(|| {
-                    (
-                        name.clone(),
-                        keys.iter().map(|key| (*key).to_owned()).collect(),
-                    )
-                })
-            })
-            .collect();
-        OfferedTools {
-            names,
-            secret_reference_parameters,
+    /// Whether one answer about this grant covers all its calls. Several
+    /// tools can share a grant and its name need not be callable itself.
+    /// A missing tool might still be registered later with its own review.
+    pub fn reviewed_as_a_whole(&self, grant: &str) -> bool {
+        let mut found = false;
+        for (name, tool) in &self.tools {
+            if !crate::operation::of_tool(name).any(|key| key == grant) {
+                continue;
+            }
+            found = true;
+            let by_action = match crate::operation::operations(name) {
+                Some(ops) => ops
+                    .iter()
+                    .any(|op| op.grant.name == grant && op.action.is_some()),
+                None => crate::approval_subject::asked_about_by_action(tool.as_ref()),
+            };
+            if by_action || tool.version_review().is_some() {
+                return false;
+            }
         }
+        found
+    }
+
+    /// Keep the grants that made each tool visible, before any selection
+    /// of definitions to send. `offers_grant` takes the wire name and the
+    /// canonical grant name, in that order. The host filter applies to
+    /// the whole tool.
+    pub fn offered(
+        &self,
+        offers_grant: impl Fn(&str, &str) -> bool,
+        advertise: impl Fn(&dyn Tool) -> bool,
+    ) -> OfferedTools {
+        let mut offered = OfferedTools::default();
+        for (name, tool) in &self.tools {
+            let grants: BTreeSet<_> = crate::operation::of_tool(name)
+                .filter(|key| offers_grant(name, key))
+                .map(str::to_owned)
+                .collect();
+            if grants.is_empty() || !advertise(tool.as_ref()) {
+                continue;
+            }
+            offered.names.insert(name.clone());
+            offered.grants.insert(name.clone(), grants);
+            let keys = tool.device_secret_keys();
+            if !keys.is_empty() {
+                offered.secret_reference_parameters.insert(
+                    name.clone(),
+                    keys.iter().map(|key| (*key).to_owned()).collect(),
+                );
+            }
+        }
+        offered
     }
 
     /// Return all registered tool names in sorted order.

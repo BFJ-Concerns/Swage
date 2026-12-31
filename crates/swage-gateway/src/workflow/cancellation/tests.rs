@@ -442,7 +442,7 @@ async fn parked_cancellation_losing_after_return_withdraws_its_retention_claim()
         .forget();
     assert!(
         placement.exists(),
-        "the stale claim makes the returned-path cleanup skip the placement"
+        "the worker’s work survives cleanup while the cancellation is pending"
     );
 
     cancellation_retained.release.add_permits(1);
@@ -452,8 +452,8 @@ async fn parked_cancellation_losing_after_return_withdraws_its_retention_claim()
         "the stale parked cancellation must lose to the returned run"
     );
     assert!(
-        !placement.exists(),
-        "a returned run must not retain a worker worktree after a stale cancellation loses"
+        placement.join("retained-marker").exists(),
+        "withdrawing a stale cancellation must leave the finished worker's changes intact"
     );
     assert!(
         !retained_marker.exists(),

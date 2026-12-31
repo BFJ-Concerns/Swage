@@ -738,6 +738,28 @@ This decides only where a conversation is shown. A message sent to a
 conversation without naming a thread, through the HTTP API or from a channel
 or a schedule, goes to the main thread as before.
 
+## Sending while the agent works
+
+**Steer** gives the agent your correction with its next model request.
+A search or other tool already running can finish first. The agent sees
+its result and then your message. If the agent finishes answering without
+another request, the message goes into the next turn instead. The
+conversation tells you which happened.
+
+Choose **Queue** for a separate job. It waits until this turn ends.
+Neither action answers an open question or gives permission. Use the
+question's controls to answer it. **Stop** remains available on its own.
+
+Choose which action **Enter** takes in **Settings → Messages**. Swage
+starts with **Steer**. Click the other button or press **Alt+Enter** to
+switch for one message. **Shift+Enter** starts a new line.
+
+The message box shows **Queue** alone when the current turn cannot take
+another message. This includes Claude Code, Antigravity, versions of
+Codex that cannot confirm receipt, and turns where a plugin admits
+messages at the start. Changing models, loading a skill with a slash
+command or sending to another thread also needs a new turn.
+
 ## A message until it is sent
 
 What you type in the message box is yours until you send it or clear it.
@@ -823,7 +845,7 @@ from any tab. It disappears from the others once you do.
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it. If there is too little room to save a message when you
-press **Send** or **Queue**, the message stays in the box. Free some
+press **Send**, **Steer** or **Queue**, the message stays in the box. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
@@ -982,8 +1004,8 @@ topic, General included: one entry per material with its title, type, size and
 id. The context quotes materials with a `text/` MIME type whole when they fit
 the 4 KiB per-material limit and the space left in the turn's 16 KiB quote
 budget. Other materials remain listed by ID. The agent reads material by ID
-with `material_read`, in parts when it exceeds the tool output limit (`[tools]
-max_output_bytes`). A turn's context and `material_read` leave out archived
+as the `reference` of `reference_read`, in parts when it exceeds the tool output limit (`[tools]
+max_output_bytes`). A turn's context and `reference_read` leave out archived
 material and material of another session or topic. Archived material is kept:
 `GET /api/sessions/{id}/materials` and an agent granted `conversation` still
 list it, with its text, and `POST /api/materials/{id}/restore` puts it back.
@@ -3334,7 +3356,7 @@ turn already cancelled keeps its cancelled state.
 
 Later turns receive long completed results as an opening preview with a hash
 and a reference to the stored result. A note explains that the earlier turn
-received the whole result. When `tool_result_read` is offered, the note tells
+received the whole result. When the agent has the `tool_result_read` grant, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
 Short results need no note, and the instructions a skill was loaded with are
@@ -3419,7 +3441,10 @@ three times by default, and its explanation names the tool and the last refusal.
 call that ran and failed counts the same way only in a turn nobody attends,
 such as a scheduled or delegated one: in a conversation you are in, a
 command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. Set
+work it checks has changed, and you can stop the turn. A successful tool
+call, including an edit or a passing test run, starts the count afresh.
+Alternating between failing commands still counts towards each command’s
+limit. Set
 `max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
 
 ## Gateway lifecycle
@@ -3655,8 +3680,8 @@ is flat, with no subdirectories.
 /api/docs/{name}` returns one document's full Markdown body. Both are in the
 [OpenAPI document](#api-reference).
 
-Agents access the same set through the `docs_read` tool: calling it with
-no arguments lists the documents, and calling it with a name reads one. A
+Agents access the same set through `reference_read`. A call with
+no arguments lists the documents. A document name as `reference` reads one. A
 long document pages by byte offset, the same continuation shape
 `url_fetch` uses.
 
@@ -3719,32 +3744,41 @@ name. It passes over hidden files and those a `.gitignore` names unless given
 `--hidden` or `--no-ignore`, but takes in any of them that a `-g` pattern
 matches.
 
-`shell_read_only` runs commands that look and change nothing, for an agent
-that isn't granted `shell`. Every agent granted a file tool has it. Its
-commands read the folders the turn may read and the machine's own programs
-and settings. They can't write or delete a file anywhere, change a file's
-permissions, or reach the network or another program. It asks about a further
-folder first when the call names it in `needs`, as `folder.read:/path`. An agent that
-has `shell` is told of `shell_read_only` only where its `shell` calls wait for
-your yes, so that it can look without asking you.
+An agent granted `file_read`, `file_write` or `file_edit` also gets two
+shells for looking at files, subject to your deny rules. A denied file
+tool gives neither shell. Where a helper and its sender have different
+file tools, the helper starts with the shells both can use.
 
-`shell_list_only` lists what files and folders are called in the turn's
-folders without reading the files inside them. It can still read the
-session's own saved tool output (for example, to continue a long listing or
-another saved result), and on Linux where the kernel holds a full shell it
-can also read the machine's own programs and system files, as in `/usr` and
-`/etc`, so commands can run. It is for an agent that may list files and not
-read them: one you grant `shell_list_only` alone, or one you deny `file_read`
-or `shell_read_only`.
+`shell_read_only` can read files in the folders the turn may read. To
+open another folder, the agent names it in `needs` as `folder.read:/path`.
 
-To withhold either, put its name on a deny list. Denying `file_read`, or
-`file_list` (the tool `shell_list_only` replaced), withholds
-`shell_read_only` as well — including where every tool is granted with `*` —
-unless the rules explicitly allow `file_search` or `shell_read_only`.
-Denying `file_read` alone still leaves `shell_list_only`. Where Swage is to
-ask you about `file_read`, `file_list` or `shell_list_only`, it asks about
-`shell_read_only` too; each tool keeps its own remembered answers, so
-allowing `file_read` does not lift the question on `shell_read_only`.
+`shell_list_only` can list names in those folders. It can also read the
+session’s saved tool output, including results from other calls in that
+session. That lets it continue a long listing. Neither shell can write
+files, change permissions or reach the network. On Linux with Landlock
+both can also read programs and system files such as those in `/usr` and
+`/etc`. Swage leaves a narrower shell off the list it shows the agent
+when a wider one can run without asking you.
+
+To withhold either shell, put its name on a deny list. The former names
+`file_list` and `file_search` still stand for `shell_list_only` and
+`shell_read_only` respectively. Denying `file_read` or `file_list` also
+withholds `shell_read_only`, even under `*`, unless you explicitly allow
+`shell_read_only` or `file_search` by name or in a bundle.
+
+Denying `file_read` leaves listing available only if another grant covers
+it, such as `file_write`, `file_edit`, `file_list`, `shell_list_only` or
+`*`. If `file_read` was the only grant, neither shell remains. Denying
+`shell` alone leaves both of these rules unchanged.
+
+To keep an agent from reading files, also deny `shell`, `python_execute`
+and any other tools that can read them, even if you granted them
+through `*`.
+
+Where Swage is to ask you about `file_read`, `file_list` or
+`shell_list_only`, it asks about `shell_read_only` too. Each tool keeps
+its own remembered answers. A helper keeps its own approval timer and
+expiry rule when the sender also requires approval.
 
 The Linux kernel holds these limits through Landlock, whether or not the
 sandbox is on. A folder closed to reading (such as a private place inside a
@@ -3828,7 +3862,13 @@ the secret and the page (see
 [Where a tool may use a secret](#where-a-tool-may-use-a-secret)).
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
-`knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
+`knowledge_cite` and `knowledge_curate_orientation`.
+With a `query`, `knowledge_search` finds passages directly. Each passage
+says whether it is `citable`. Cards give an overview and cannot be cited.
+With `search_in: "cards"`, the same tool searches the cards or shows the
+newest cards if the query is absent. An agent with both grants can also
+get the overview with an empty call. The `knowledge_search` grant covers
+evidence and `knowledge_orient` covers cards.
 
 **Workflow** — Agents have the parts their rules allow, whether or not
 Workflow Authoring is on.
@@ -3886,7 +3926,7 @@ secret grant. See
 [Installing from a conversation](#installing-from-a-conversation).
 
 **Session and memory** — `skill_activate`, `session_values`,
-`session_effort`, `tool_result_read`, `material_read` and `memory_read`.
+`session_effort`, `reference_read` and `memory_read`.
 `skill_activate` can list the session's skills without loading any of them.
 Given a name, it loads that skill and keeps it active for the rest of the
 session (see [Commands and skills](#commands-and-skills)). It belongs to no
@@ -3920,8 +3960,11 @@ network where the conversation may have that site (see
 [When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
 and never Swage's own address.
 
-**Documentation** — `docs_read` lists or reads the gateway's hosted
-documentation (see [Hosted documentation](#hosted-documentation)).
+**Reading by reference** — `reference_read` takes a [document name](#hosted-documentation),
+an active material's ID or a finished tool result's `full_result_ref` as
+`reference`. Each part except the last includes the next call in `follow_up`.
+Rules can grant all three with `reference_read` or keep them separate with
+`docs_read`, `material_read` and `tool_result_read`. Files still use `file_read`.
 
 ### Shell commands
 
@@ -3965,8 +4008,10 @@ if the source changes. An HTML page has no next
 page: the result gives the path of the saved raw body, and where the page
 was longer than the part shown, a `raw_body_follow_up` call that reads it.
 Python saves a long printout, as the bytes the program wrote, and offers a
-file read for the rest when it is text. That read needs the usual
-`file_read` grant. For output that is not plain text, Python and shell
+call for the rest when it is text. A saved stream's next call reads
+from the end of the opening text shown. Swage offers a file read or an
+available shell, preferring a call that can run without asking. Where
+neither can read it, the result has no next call. For output that is not plain text, Python and shell
 report the path of the saved file so a command can inspect it. Output
 holding bytes that are not UTF-8 is shown with those bytes replaced and
 is saved exactly, however short it is.
@@ -5251,7 +5296,7 @@ A handler's `swage.callTool` runs as a call of the reply's session. It meets the
 session's registry, grants, deny list, sandbox and file-location checks, the
 session agent's stored definition included, as a turn's call does. No turn runs
 for the action, and pressing the control answers no question. A
-`tool_result_read` reads a stored result only of the reply's own thread.
+`reference_read` reads a stored result only of the reply's own thread.
 
 **When a call needs your answer.** A call that needs approval, such as
 `file_write` where `require_approval` lists it, or that reaches a location outside

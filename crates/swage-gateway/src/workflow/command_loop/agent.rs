@@ -17,8 +17,9 @@ use uuid::Uuid;
 use super::{Outcome, Run};
 use crate::state::AppState;
 use crate::workflow::agent_call::{
-    AgentCallRouteError, WorkerBudget, choose_worker_model, classify_agent_call_failure,
-    complete_agent_entry, resolve_agent_admission, validate_agent_call,
+    AgentCallRouteError, WorkerBudget, WorkerPlace, choose_worker_model,
+    classify_agent_call_failure, complete_agent_entry, resolve_agent_admission,
+    validate_agent_call,
 };
 use crate::workflow::budget::{
     AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
@@ -106,6 +107,7 @@ pub(super) async fn dispatch(
         &run.seq,
         run.inherited_worker_placement.as_ref(),
         &request,
+        &cancellation,
     )
     .await
     {
@@ -685,13 +687,11 @@ pub(super) async fn admit(
     let held_worker_id = request.worker;
 
     Outcome::Pending(current_seq, async move {
-        let permit = match semaphore.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => {
+        let mut place = match WorkerPlace::take(semaphore, &cancellation).await {
+            Ok(place) => place,
+            Err(error) => {
                 reservations.release(&mut token_budget.lock().await.default);
-                return Err(WorkflowHostError::Message(
-                    "workflow concurrency gate closed".into(),
-                ));
+                return Err(error);
             }
         };
         let hash = request_hash;
@@ -706,6 +706,7 @@ pub(super) async fn admit(
         );
         let already_charged = existing.and_then(|entry| recovered_spend.get(&entry.id));
         let worker_budget = WorkerBudget {
+            place: &mut place,
             routes: &route_admission,
             primary: &primary_admission,
             legacy: &legacy_admission,
@@ -815,7 +816,7 @@ pub(super) async fn admit(
             accounting.live_reading(&admission_budget);
         // A prior answer may need the same ledger or worker slot.
         drop(accounting);
-        drop(permit);
+        drop(place);
         result
     })
 }

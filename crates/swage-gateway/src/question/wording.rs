@@ -1415,6 +1415,25 @@ fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
 
 async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> Option<String> {
     let action = arguments["action"].as_str()?;
+    if let Some(name) = arguments["topic"].as_str() {
+        let topic = crate::tool::agent_definition::named_topic(state, name)
+            .await
+            .ok()?;
+        let place = format!(
+            "new conversations in the topic {}",
+            quoted(topic.display_name())
+        );
+        return match action {
+            "set_default" => {
+                let agent = agent_name_in(state, arguments["id"].as_str()?, topic.id).await;
+                Some(format!("start {place} with {agent}"))
+            }
+            "clear_default" => Some(format!(
+                "start {place} with the installation’s starting agent"
+            )),
+            _ => None,
+        };
+    }
     let place = if arguments["scope"] == "topic" {
         "new conversations in this topic"
     } else {
@@ -1786,7 +1805,26 @@ pub(crate) async fn conversation_name(state: &AppState, id: Uuid) -> Option<Stri
 /// The agent as the person knows it.
 pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uuid) -> String {
     let topic_id = match state.storage.get_session(session_id).await {
-        Ok(Some(session)) => session.topic_id,
+        Ok(Some(session)) => {
+            if let swage_storage::SessionOrigin::WorkflowWorker { run_id } = session.origin {
+                let name = crate::workflow::session_agent_display_name(
+                    state.storage.as_ref(),
+                    agent_id,
+                    session.topic_id,
+                )
+                .await
+                .unwrap_or_else(|_| "Workflow worker".into());
+                if let Ok(Some(run)) = state.storage.get_workflow_run(run_id).await {
+                    return format!(
+                        "{name} on {} ({})",
+                        crate::workflow::RunName::of(state, &run),
+                        short_uuid(run_id)
+                    );
+                }
+                return name;
+            }
+            session.topic_id
+        }
         _ => Uuid::nil(),
     };
     agent_name_in(state, agent_id, topic_id).await

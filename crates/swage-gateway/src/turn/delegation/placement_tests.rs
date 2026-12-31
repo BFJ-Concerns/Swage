@@ -871,7 +871,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         !storage.result_was_created_without_working_directory(),
         "successful and failed detached Results must carry placement in their initial durable payloads"
     );
-    state.worktree_host.shutdown().await;
+    state.worktree_host.shutdown(state.storage.as_ref()).await;
     assert!(!wait_worktree.exists());
     assert!(!worktree.exists());
 }

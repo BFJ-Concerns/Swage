@@ -22,6 +22,7 @@ use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::approval_subject::{ReviewedVersion, VersionReview};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
 use swage_tool::dispatch::{ToolDispatcher, ToolExecutionStrategy};
+use swage_tool::permission::PermissionCheckResult;
 use swage_tool::tool::{SecretDestination, Tool};
 
 use crate::device::RegisteredDevice;
@@ -137,12 +138,12 @@ pub struct GatewayToolContext {
     /// resolved for it: a tool that shows its work, as a browser does in
     /// screenshots, keeps the value out of what it records.
     resolved_secret: Option<SecretForSite>,
-    /// Whether this context serves a call a host-side tool makes on the
+    /// The dispatcher of a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
     /// the dispatcher's hook left it, since a sandbox receives only a wire
-    /// context. Not carried into a context built around this one.
-    on_session_behalf: bool,
+    /// context. Also used to describe the grants the caller has.
+    calling_dispatcher: Option<Arc<ToolDispatcher>>,
     /// Where the call reports what it has done, shared with the context
     /// the agent settles the call from.
     call_progress: Option<swage_tool::context::CallProgress>,
@@ -194,7 +195,10 @@ impl GatewayToolContext {
             call_environment: Vec::new(),
             turn_access: None,
             resolved_secret: None,
-            on_session_behalf: false,
+            calling_dispatcher: ctx
+                .as_any()
+                .downcast_ref::<Self>()
+                .and_then(|parent| parent.calling_dispatcher.clone()),
             call_progress: ctx.call_progress().cloned(),
         }
     }
@@ -225,9 +229,21 @@ impl GatewayToolContext {
     }
 
     /// Mark this context as serving a call made on the session's behalf.
-    pub(crate) fn on_session_behalf(mut self) -> Self {
-        self.on_session_behalf = true;
+    pub(crate) fn on_session_behalf(mut self, dispatcher: Arc<ToolDispatcher>) -> Self {
+        self.calling_dispatcher = Some(dispatcher);
         self
+    }
+
+    /// A nested call can describe the grants of its own caller without
+    /// being given the ability to dispatch further calls.
+    pub(crate) fn tool_grants(&self) -> Option<&ToolDispatcher> {
+        self.calling_dispatcher
+            .as_deref()
+            .or(self.session_dispatcher.as_deref())
+    }
+
+    pub(crate) fn called_by_program(&self) -> bool {
+        self.calling_dispatcher.is_some()
     }
 
     /// Report what this context's call is handed to execution as into
@@ -826,7 +842,21 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             let changed =
                 tools_question::changed_by(state, ctx.session_id(), tool.name(), params).await?;
             if let Some(admission) = ctx.call_admission() {
-                admission.bind_change(changed.as_ref().map(DefinedTools::as_change));
+                // A topic name can refer to a different row by the time
+                // the answer arrives. Keep its identity with the question.
+                let change = if tool.name() == crate::tool::agent_definition::NAME
+                    && matches!(
+                        params["action"].as_str(),
+                        Some("set_default" | "clear_default")
+                    )
+                    && let Some(name) = params["topic"].as_str()
+                {
+                    let topic = crate::tool::agent_definition::named_topic(state, name).await?;
+                    Some(serde_json::json!({"topic_id":topic.id}))
+                } else {
+                    changed.as_ref().map(DefinedTools::as_change)
+                };
+                admission.bind_change(change);
             }
             if changed.is_some() {
                 return Ok(Some(QuestionSubject::for_resource(
@@ -1058,7 +1088,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
         reviewed: bool,
         refusal: ToolError,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         let Some(access) = &self.access else {
             return Err(refusal);
         };
@@ -1080,7 +1110,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             // The turn has a tool, on whichever machine a call of it runs.
             here: true,
         };
-        access.have_tool(reviewed, call).await
+        access.review_for_dispatch(reviewed, call).await
     }
 
     async fn have_granted_tool(
@@ -1089,13 +1119,13 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
         reviewed: bool,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         let Some(access) = &self.access else {
-            return Ok(());
+            return Ok(PermissionCheckResult::Allowed);
         };
         let key = swage_tool::operation::permission_name(tool.name(), params)?;
         if !access.granted_tool_waits(key).await {
-            return Ok(());
+            return Ok(PermissionCheckResult::Allowed);
         }
         if !reviewed {
             self.tell_what_else_it_needs(tool, params, ctx, access)
@@ -1107,7 +1137,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             ctx: &self.naming_context(ctx),
             here: true,
         };
-        access.have_granted_tool(reviewed, call).await
+        access.review_for_dispatch(reviewed, call).await
     }
 
     fn tools_taken(&self) -> Vec<String> {
@@ -1143,6 +1173,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         if let Some(access) = &self.access {
             access.running_in(ctx);
             of_this_call = Some(access.obtain(&needs, call).await?);
+            // A one-call approval never enters the turn's holdings. The
+            // reader must still be visible for its own next-page call.
+            access.note_tool_named(call.grant()?);
         } else if !needs.is_empty() {
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
@@ -1500,6 +1533,11 @@ impl GatewayExecutionStrategy {
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
             device_ctx.tool_output_directory = None;
+            if tool_name == "file_edit" {
+                device_ctx.file_reader =
+                    crate::tool::file_edit::reader(gateway_ctx, &resolved_params)
+                        .map(str::to_owned);
+            }
             device_ctx.allowed_paths.extend(
                 crate::turn::paths_within_device_workspaces(
                     &gateway_ctx.folders.roots,
@@ -1525,7 +1563,7 @@ impl GatewayExecutionStrategy {
         if ctx
             .as_any()
             .downcast_ref::<GatewayToolContext>()
-            .is_some_and(|caller| caller.on_session_behalf)
+            .is_some_and(GatewayToolContext::called_by_program)
         {
             crate::tool::workspace::require_native_file_write_access(
                 tool_name,

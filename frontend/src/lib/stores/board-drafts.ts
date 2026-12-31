@@ -9,9 +9,10 @@ export interface BoardDraft {
   body: string;
   requestId?: string;
   addressed?: BoardTarget[];
+  /** The question this will answer. */
   answers?: string;
-  replyTo?: string;
-  askAnswer?: boolean;
+  /** Whether a private message asks its reader for an answer. */
+  needsAnswer?: boolean;
 }
 
 const prefix = "board-draft:";
@@ -29,8 +30,7 @@ function hasContent(draft: BoardDraft) {
     draft.body ||
     draft.addressed?.length ||
     draft.answers ||
-    draft.replyTo ||
-    draft.askAnswer
+    draft.needsAnswer
   );
 }
 
@@ -69,9 +69,38 @@ function isDraft(value: unknown): value is BoardDraft {
       value.addressed === undefined ||
       (Array.isArray(value.addressed) && value.addressed.every(isTarget))) &&
     (!("answers" in value) || value.answers === undefined || typeof value.answers === "string") &&
-    (!("replyTo" in value) || value.replyTo === undefined || typeof value.replyTo === "string") &&
-    (!("askAnswer" in value) || value.askAnswer === undefined || typeof value.askAnswer === "boolean")
+    (!("needsAnswer" in value) || value.needsAnswer === undefined || typeof value.needsAnswer === "boolean")
   );
+}
+
+// A receipt may reach this tab before news of a newer draft. Clear
+// only the matching send, both here and in the shared browser record.
+export function confirmBoardDraft(run: string, slot: string, requestId: string) {
+  const key = prefix + run + ":" + slot;
+  if (drafts.get(key)?.requestId !== requestId) return false;
+  const on = shelf;
+  changes.set(key, Symbol());
+  drafts.delete(key);
+  if (on?.removeIf) {
+    void on.removeIf(key, value => isDraft(value) && value.requestId === requestId)
+      .then(removed => {
+        if (!removed && shelf === on && !drafts.has(key)) readChange(on, key);
+      })
+      .catch(error => console.warn("Could not clear a posted draft:", error));
+  } else {
+    on?.remove(key);
+  }
+  return true;
+}
+
+function readChange(on: Shelf, key: string) {
+  const change = Symbol();
+  changes.set(key, change);
+  void on.get(key).then((value) => {
+    if (changes.get(key) !== change) return;
+    if (isDraft(value)) drafts.set(key, value);
+    else if (value === undefined) drafts.delete(key);
+  }).catch((error) => console.warn("Could not read a discussion draft:", error));
 }
 
 // Share the sign-in's existing draft read. A change while a read is in
@@ -81,16 +110,7 @@ export function keepBoardDrafts(on: Shelf) {
   shelf = on;
   on.onChangedElsewhere((key) => {
     if (shelf !== on || !key.startsWith(prefix)) return;
-    const change = Symbol();
-    changes.set(key, change);
-    void on
-      .get(key)
-      .then((value) => {
-        if (changes.get(key) !== change) return;
-        if (isDraft(value)) drafts.set(key, value);
-        else if (value === undefined) drafts.delete(key);
-      })
-      .catch((error) => console.warn("Could not read a discussion draft:", error));
+    readChange(on, key);
   });
   return (entries: Map<string, unknown>) => {
     if (shelf !== on) return;

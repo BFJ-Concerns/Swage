@@ -273,16 +273,15 @@ pub const WORKFLOW_INSPECT: &str = "workflow_inspect";
 pub const WORKFLOW_CONTROL: &str = "workflow_control";
 
 /// The stretches of [`WORKFLOW_RUN`]'s description that are only about
-/// `docs_read` and `model_list`, as `Tool::about_other_tools` takes them.
+/// `reference_read` and `model_list`, as `Tool::about_other_tools` takes them.
 pub const RUN_ABOUT_DOCS_READ: &str = "Before you write a script, read `workflow-engine` with \
-     `docs_read`: it sets out the script's interface.";
+     `reference_read`: it sets out the script's interface.";
 pub const RUN_ABOUT_MODEL_LIST: &str =
     " `model_list` gives the model ids and effort levels its calls can name.";
 
 /// The stretch of [`WORKFLOW_SCRIPTS`]'s description that is only about
-/// `docs_read`.
-pub const SCRIPTS_ABOUT_DOCS_READ: &str =
-    " The script interface is set out by the `workflow-engine` document that `docs_read` returns.";
+/// `reference_read`.
+pub const SCRIPTS_ABOUT_DOCS_READ: &str = " The script interface is set out by the `workflow-engine` document that `reference_read` returns.";
 
 /// What follows the count of workflows in the refusal of a name
 /// `workflow_run` cannot find, for an agent that can list them.
@@ -902,8 +901,9 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
              (its token budget ran out) or `interrupted_without_resume`, with the error or \
              the reason beside it. `workers` \
              sorts every worker the run dispatched into `done`, `failed`, `cut_short` and \
-             `unsettled`, each with the directory it worked in. A worktree made for a \
-             worker is still there only where the run ended without returning. Such a run \
+             `unsettled`, each with the directory it worked in. A completed worker's \
+             worktree stays on disk if it has changes or new commits. An unchanged one \
+             is removed when the worker finishes. A run that ended without returning \
              has the output of its completed workers in `partial_results`: work that can \
              be recovered, and never the run's result. \
              For a run that has not ended it gives the workers' records so far.",

@@ -54,6 +54,12 @@ pub enum CallHookDecision {
 /// never slips past the permissions the original would have met.
 #[async_trait]
 pub trait ToolCallHook: Send + Sync {
+    /// Can this hook change the incoming name or arguments? A result-only
+    /// or observation-only hook leaves the tool's declared effect intact.
+    fn may_rewrite(&self, _call_id: Option<&str>, _name: &str) -> bool {
+        true
+    }
+
     async fn before_dispatch(
         &self,
         tool_name: &str,
@@ -218,7 +224,8 @@ pub trait ToolExecutionStrategy: Send + Sync {
 
     /// Have `tool` for this call of it, which the grants gave `refusal` for:
     /// `Ok` where the turn now has it. `reviewed` says that the call goes on
-    /// to a question of its own.
+    /// to a question of its own. A strategy can require that same review
+    /// when the person has listed the tool since the turn began.
     async fn have_tool(
         &self,
         _tool: &dyn Tool,
@@ -226,7 +233,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _ctx: &dyn ToolContext,
         _reviewed: bool,
         refusal: ToolError,
-    ) -> Result<(), ToolError> {
+    ) -> Result<PermissionCheckResult, ToolError> {
         Err(refusal)
     }
 
@@ -239,8 +246,8 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _params: &Value,
         _ctx: &dyn ToolContext,
         _reviewed: bool,
-    ) -> Result<(), ToolError> {
-        Ok(())
+    ) -> Result<PermissionCheckResult, ToolError> {
+        Ok(PermissionCheckResult::Allowed)
     }
 
     /// The tools the turn has beside its grants, for the model to be offered
@@ -422,6 +429,7 @@ pub fn enforced_approvals(
     let mut named;
     let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
         named = permissions.clone();
+        // A wildcard alone would lose exceptions the person named.
         named.allow.push("*".into());
         &named
     } else {
@@ -550,6 +558,48 @@ impl ToolDispatcher {
         &self.registry
     }
 
+    /// An unfinished call is a barrier unless its name alone guarantees
+    /// an independent observation. Never guess an action from {}.
+    pub fn always_observes(&self, name: &str) -> bool {
+        self.call_hook
+            .as_ref()
+            .is_none_or(|hook| !hook.may_rewrite(None, name))
+            && self.registry.get(name).is_some_and(|tool| {
+                !tool.requires_call_order()
+                    && operation::operations(name).map_or_else(
+                        || tool.fixed_effect() == CallEffect::Observe,
+                        |ops| {
+                            !ops.is_empty() && ops.iter().all(|op| op.effect == CallEffect::Observe)
+                        },
+                    )
+            })
+    }
+
+    /// Only independent reads may overlap. Check the resolved tool before
+    /// any approval wait, including when a hook can still change the call.
+    pub fn only_observes(&self, call: &swage_core::ToolCall) -> bool {
+        if self
+            .call_hook
+            .as_ref()
+            .is_some_and(|hook| hook.may_rewrite(Some(&call.call_id), &call.name))
+        {
+            return false;
+        }
+        let Ok((target, params)) = operation::adapt(&call.name, call.arguments.clone()) else {
+            return false;
+        };
+        self.registry.get(target).is_some_and(|tool| {
+            if tool.requires_call_order() {
+                return false;
+            }
+            let params = tool.normalise_call(params);
+            matches!(
+                operation::authority(tool.as_ref(), &params),
+                Ok((_, CallEffect::Observe))
+            ) && !tool.changes_limits(&params)
+        })
+    }
+
     /// Scan plain text with the dispatcher's leak detector, applying the same
     /// credential-pattern redaction as a tool call that returned normally.
     pub fn scan_output_text(&self, text: &str) -> String {
@@ -570,6 +620,9 @@ impl ToolDispatcher {
 
     fn canonical_call(&self, tool: &dyn Tool, params: Value, session: &str) -> Value {
         let mut params = tool.normalise_call(params);
+        operation::agents::bind_grant(tool.name(), &mut params, |key| {
+            self.offers_grant(tool.name(), key)
+        });
         operation::surfaces::bind_session(tool.name(), &mut params, session, |key| {
             self.grant_for_tool(tool, key)
         });
@@ -619,7 +672,7 @@ impl ToolDispatcher {
         match self.registry.get(target) {
             Some(tool) => {
                 let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
-                operation::permission_name(target, &params)?;
+                operation::grant_for_call(tool_name, target, &params)?;
                 self.bound_subject(tool.as_ref(), &params, ctx).await
             }
             None => Ok(self.approval_subject(tool_name, arguments)),
@@ -1011,18 +1064,22 @@ impl ToolDispatcher {
     /// admitted by the advertisement filter. This is the current reach used
     /// by context elements, even when only some definitions are sent whole.
     pub fn offered_tools(&self) -> std::collections::BTreeSet<String> {
-        self.registry
-            .list()
-            .into_iter()
-            .filter(|name| self.offered_tool(name).is_some())
-            .map(str::to_string)
-            .collect()
+        self.offered().names
     }
 
-    /// The offered set with each tool's secret-resolving parameters, from
-    /// the registry's own declarations.
+    /// Current grants and secret-resolving parameters, independent of the
+    /// definitions retained for a conversation.
     pub fn offered(&self) -> crate::registry::OfferedTools {
-        self.registry.offered(self.offered_tools())
+        self.registry.offered(
+            |name, key| self.offers_grant(name, key),
+            |tool| self.advertised(tool),
+        )
+    }
+
+    fn advertised(&self, tool: &dyn Tool) -> bool {
+        self.advertisement_filter
+            .as_ref()
+            .is_none_or(|filter| filter(tool))
     }
 
     /// Whether this grant contributes to an offered tool's definition.
@@ -1083,10 +1140,7 @@ impl ToolDispatcher {
 
     fn available_tool(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
         let tool = self.registry.get(tool_name)?;
-        self.advertisement_filter
-            .as_ref()
-            .is_none_or(|filter| filter(tool.as_ref()))
-            .then_some(tool)
+        self.advertised(tool.as_ref()).then_some(tool)
     }
 
     /// Returns tool schemas suitable for `ToolCompletionRequest.tool_definitions`.
@@ -1099,12 +1153,24 @@ impl ToolDispatcher {
             return self.definitions_beside(|_| false);
         };
         let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
-        // What the turn has taken since is not in the list it opened with.
-        let taken = self
-            .definitions_beside(is_sent)
-            .into_iter()
-            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
-        sent.iter().cloned().chain(taken).collect()
+        // Taking another grant can widen a tool that was already sent.
+        // Keep the opening's order and any withdrawn definitions.
+        let mut definitions = sent.clone();
+        for fresh in self.definitions_beside(is_sent) {
+            let Some(name) = fresh["name"].as_str() else {
+                continue;
+            };
+            if let Some(prior) = definitions.iter_mut().find(|d| d["name"] == name) {
+                if operation::operations(name).is_some()
+                    && operation::of_tool(name).any(|key| self.has_taken(key))
+                {
+                    *prior = fresh;
+                }
+            } else {
+                definitions.push(fresh);
+            }
+        }
+        definitions
     }
 
     /// The offered tools' definitions for a request that also lists the tools
@@ -1206,12 +1272,17 @@ impl ToolDispatcher {
         let held = |key: &str| offered.iter().any(|(_, keys)| keys.contains(&key));
         let tools = offered
             .iter()
-            .filter_map(|(tool, _)| {
+            .filter_map(|(tool, grants)| {
                 let selected = part
                     .filter(|(target, _)| *target == tool.name())
                     .map(|(_, id)| id);
                 let (description, parameters) = operation::project(tool.as_ref(), selected, held)?;
-                Some((Arc::clone(tool), description, parameters))
+                Some(definitions::SelectedTool {
+                    tool: Arc::clone(tool),
+                    description,
+                    parameters,
+                    grants: grants.iter().map(|key| (*key).to_owned()).collect(),
+                })
             })
             .collect();
         ToolSelection { tools }
@@ -1267,10 +1338,7 @@ impl ToolDispatcher {
         // every gate below checks it, an approval is asked of it, and it is
         // what is handed to execution (`crate::normalisation`).
         let params = self.canonical_call(tool.as_ref(), params, ctx.session_id());
-        let key = operation::permission_name(tool_name, &params)?;
-        if raised != tool_name && !operation::matches(raised, key) {
-            return Err(operation::invalid(raised));
-        }
+        let key = operation::grant_for_call(raised, tool_name, &params)?;
 
         // Step 2: Permission check — before rate limiting so denied calls
         // never consume a rate-limit slot.
@@ -1279,39 +1347,42 @@ impl ToolDispatcher {
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
         let policy = self.call_policy.as_ref();
-        let goes_on_to_a_question = |review: &Result<PermissionCheckResult, ToolError>| {
-            matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }))
-        };
-        let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
-            // Calling a tool names it, so a run that can take one it was not
-            // given has it now, and the call is reviewed as one of a tool it
-            // was given.
+        let review = review_call(&self.permissions, policy, tool.as_ref(), &params);
+        let (mut review, refusal) = match review {
             Err(refusal @ ToolError::PermissionDenied { .. }) => {
-                let Some(strategy) = &self.execution_strategy else {
-                    return Err(refusal);
-                };
-                if operation::named_only(key) {
+                if self.execution_strategy.is_none() || operation::named_only(key) {
                     return Err(refusal);
                 }
+                // Naming a tool can give the turn its grant. The call
+                // still meets every review it would under that grant.
                 let mut grants = self.permissions.clone();
                 grants.allow.push(key.to_owned());
-                let review = review_call(&grants, policy, tool.as_ref(), &params);
-                let reviewed = goes_on_to_a_question(&review);
-                strategy
-                    .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
-                    .await?;
-                review
+                (
+                    review_call(&grants, policy, tool.as_ref(), &params),
+                    Some(refusal),
+                )
             }
-            review => {
-                if let (Ok(_), Some(strategy)) = (&review, &self.execution_strategy) {
-                    let reviewed = goes_on_to_a_question(&review);
+            Err(error) => return Err(error),
+            other => (other, None),
+        };
+        if let Some(strategy) = &self.execution_strategy {
+            let reviewed = matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }));
+            let live = match refusal {
+                Some(reason) => {
+                    strategy
+                        .have_tool(tool.as_ref(), &params, ctx, reviewed, reason)
+                        .await?
+                }
+                None => {
                     strategy
                         .have_granted_tool(tool.as_ref(), &params, ctx, reviewed)
-                        .await?;
+                        .await?
                 }
-                review
+            };
+            if matches!(review, Ok(PermissionCheckResult::Allowed)) {
+                review = Ok(live);
             }
-        };
+        }
         match review? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
@@ -1514,7 +1585,7 @@ impl ToolDispatcher {
             None => execute_direct(tool, params, ctx).await,
         }
         .map_err(ToolError::execution_uncertain)?;
-        self.point_to_tools_held(&mut raw_output);
+        self.point_to_tools_held(tool, &mut raw_output);
         let execution = tool.execution_outcome(&raw_output);
         if let Some(stop) = ctx.call_stop() {
             stop.report_execution(execution);
@@ -1546,56 +1617,73 @@ impl ToolDispatcher {
         Ok(self.after_run(tool_name, output, ctx).await)
     }
 
-    /// Have each call that `result` says to make next be of a tool the agent
-    /// is told of: the one named or, where it is not told of that, one that
-    /// does the same (`Tool::stands_in_for`). Where there is none, the call
-    /// stays if it would run and is left out if not.
-    fn point_to_tools_held(&self, result: &mut Value) {
+    /// Find an available route that asks as little as possible. Prefer
+    /// the original call on a tie. No grant is taken just to suggest one.
+    pub fn continuation<'a>(&'a self, name: &str, args: &Value) -> Option<(&'a str, Value)> {
+        self.registry
+            .list()
+            .into_iter()
+            .filter_map(|candidate| {
+                let tool = self.registry.get(candidate)?;
+                let direct = name == candidate;
+                let arguments = if direct {
+                    args.clone()
+                } else {
+                    tool.stands_in_for(name, args)?
+                };
+                if !self.advertised(tool.as_ref()) {
+                    return None;
+                }
+                let key = operation::permission_name(candidate, &arguments).ok()?;
+                let listed = self.offers_grant(candidate, key);
+                if !listed && !direct {
+                    return None;
+                }
+                let review = |grants| {
+                    review_call(grants, self.call_policy.as_ref(), tool.as_ref(), &arguments)
+                };
+                let permission = match review(&self.permissions) {
+                    Ok(status) => status,
+                    Err(ToolError::PermissionDenied {
+                        reason: swage_core::PermissionDeniedReason::NotAllowed,
+                        ..
+                    }) if listed && self.has_taken(key) => {
+                        let mut grants = self.permissions.clone();
+                        grants.allow.push(key.to_owned());
+                        review(&grants).ok()?
+                    }
+                    Err(_) => return None,
+                };
+                let waits = matches!(permission, PermissionCheckResult::RequiresApproval { .. });
+                Some(((waits, !listed, !direct), candidate, arguments))
+            })
+            .min_by_key(|(rank, ..)| *rank)
+            .map(|(_, name, args)| (name, args))
+    }
+
+    /// A field resembling a call in somebody else's output is ordinary data.
+    fn point_to_tools_held(&self, producer: &dyn Tool, result: &mut Value) {
         let Some(fields) = result.as_object_mut() else {
             return;
         };
-        fields.retain(|field, next| {
-            let Some(tool) = next["tool"].as_str() else {
-                return true;
+        for &field in producer.continuation_fields() {
+            let Some(next) = fields.get_mut(field) else {
+                continue;
             };
-            // What a plugin's result means by such a field is its own affair.
-            if !field.ends_with("follow_up")
-                || !crate::registry::is_built_in_name(tool)
-                || self.offered_tool(tool).is_some()
-            {
-                return true;
+            let Some(name) = next["tool"].as_str() else {
+                continue;
+            };
+            match self.continuation(name, &next["arguments"]) {
+                Some((target, arguments)) if target != name => {
+                    next["tool"] = Value::from(target);
+                    next["arguments"] = arguments;
+                }
+                Some(_) => {}
+                None => {
+                    fields.remove(field);
+                }
             }
-            let stand_in = self
-                .registry
-                .list()
-                .into_iter()
-                .filter_map(|name| {
-                    let offered = self.offered_tool(name)?;
-                    let arguments = offered.stands_in_for(tool, &next["arguments"])?;
-                    Some((name, arguments))
-                })
-                .min_by_key(|(name, _)| self.waits_for_a_yes(name));
-            let Some((stand_in, arguments)) = stand_in else {
-                return self.would_run(tool);
-            };
-            *next = serde_json::json!({ "tool": stand_in, "arguments": arguments });
-            true
-        });
-    }
-
-    /// Whether a call of the tool `name` waits for a yes first.
-    fn waits_for_a_yes(&self, name: &str) -> bool {
-        matches!(
-            check_permission(&self.permissions, name),
-            Ok(PermissionCheckResult::RequiresApproval { .. })
-        )
-    }
-
-    /// Whether a call of the tool `name` by this agent would run, told of it
-    /// or not.
-    fn would_run(&self, name: &str) -> bool {
-        let is_granted = check_permission(&self.permissions, name).is_ok();
-        (is_granted || self.has_taken(name)) && self.available_tool(name).is_some()
+        }
     }
 
     /// Whether the turn has taken the tool `name` since it began.
@@ -3343,6 +3431,18 @@ mod tests {
             .dispatch("refused", json!({}), &ctx, "agent")
             .await
             .expect_err("a refused call never reaches the hook's after step");
+    }
+
+    #[tokio::test]
+    async fn a_plugins_own_follow_up_fields_are_data_even_when_they_look_like_calls() {
+        let d = make_dispatcher("echo", true, false);
+        let call = json!({"tool":"file_read","arguments":{"path":"report"}});
+        let fields = json!({"text":"saved","follow_up":call,"stdout_follow_up":call});
+        let output = d
+            .dispatch("echo", fields.clone(), &ctx(), "agent")
+            .await
+            .unwrap();
+        assert_eq!(output.result, fields);
     }
 
     struct NamedTool(&'static str);

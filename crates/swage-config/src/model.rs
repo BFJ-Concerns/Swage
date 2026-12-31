@@ -1801,6 +1801,11 @@ pub struct ResolvedConfig {
     /// joins lists and expands bundles. A tool can join the registry later.
     #[serde(skip)]
     pub original_denials: Vec<(String, Vec<String>)>,
+    /// The names on each side of a narrowed grant that can give a tool
+    /// indirectly, or name that tool itself. A later denial can remove
+    /// the last source on one side. Runtime only, like original_denials.
+    #[serde(skip)]
+    pub tool_grant_bounds: Vec<Vec<String>>,
     /// Which of the tool lists this configuration carries come from a topic's
     /// or an agent's file and not from the installation. Runtime-only, set as
     /// the layers are merged.
@@ -3238,6 +3243,7 @@ mod tests {
             compaction_threshold: Some(
                 swage_protocol::client::settings::CompactionThresholdConfig::Messages(12),
             ),
+            diagnose_failures: true,
             diagnosis_reader_model: Some("reader".to_string()),
             diagnosis_synthesis_model: Some("synthesis".to_string()),
         };

@@ -252,6 +252,15 @@ pub fn old_write(args: &Value) -> Option<Value> {
     }
     let value = fields.remove(key)?;
     let (action, renamed) = match key {
+        // Without an explicit action a title and an existing target
+        // disagree about whether this is a new page.
+        "title"
+            if ["module_id", "surface_id", "surface_name"]
+                .iter()
+                .any(|key| fields.contains_key(*key)) =>
+        {
+            return None;
+        }
         "title" => ("create", "title"),
         "rename" => ("rename", "title"),
         "source" => {

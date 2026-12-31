@@ -155,6 +155,7 @@ pub(super) trait Worker: Send + Sync {
 
 /// One prompt for a program to work on.
 pub(super) struct Task<'a> {
+    pub(super) round: usize,
     pub(super) launcher: &'a dyn Launcher,
     pub(super) command: &'a str,
     pub(super) directory: &'a Path,
@@ -194,6 +195,15 @@ pub(super) enum Heard {
     /// The program has taken the prompt up, so that asking again would
     /// repeat it.
     TookUp,
+    /// The program may have kept this message even if we never hear back.
+    InputSent,
+    /// The program recorded this input for its next model request.
+    InputTaken(swage_agent::request_input::InputOffer),
+    /// The program has a response to that request.
+    InputsAnswered {
+        request_id: String,
+        sequence: usize,
+    },
     /// The model that answers from here on, and who it is reached through
     /// where the program says.
     Model {

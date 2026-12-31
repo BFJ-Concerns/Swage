@@ -145,6 +145,8 @@ async fn submit_person_turn(
     session_id: Uuid,
     thread_id: Option<Uuid>,
     mut input: turn::TurnInput,
+    steer_turn_id: Option<Uuid>,
+    queue_only: bool,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     // A send that fails before it has a turn is that send's failure: it
@@ -158,23 +160,31 @@ async fn submit_person_turn(
             message: error.to_string(),
         });
     };
-    let found_holding = match turn::claim_person_turn(state, session_id, thread_id, &input).await {
-        Ok((turn, owner)) => {
-            // How the turn ends reaches the views open on the session
-            // as the turn hands the session on.
-            // It is not in the conversation yet: the turn records it once
-            // its hooks have passed it, and records nothing if they do not.
-            let arrival = client_id.map(|client_id| state.arrivals.take_in(session_id, client_id));
-            let state = state.clone();
-            tokio::spawn(async move {
-                let _arrival = arrival;
-                let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
-            });
-            return;
+    // Even if the intended turn ended while the frame was in flight, keep
+    // the same queued identity. The drain can take it immediately and its
+    // acknowledgement identifies the turn that actually got it.
+    let found_holding = if steer_turn_id.is_some() {
+        state.turn_ownership.session(session_id).holder().await
+    } else {
+        match turn::claim_person_turn(state, session_id, thread_id, &input).await {
+            Ok((turn, owner)) => {
+                // How the turn ends reaches the views open on the session
+                // as the turn hands the session on.
+                // It is not in the conversation yet: the turn records it once
+                // its hooks have passed it, and records nothing if they do not.
+                let arrival =
+                    client_id.map(|client_id| state.arrivals.take_in(session_id, client_id));
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _arrival = arrival;
+                    let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
+                });
+                return;
+            }
+            Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
+            Err(turn::PersonTurnRefusal::Queued) => None,
+            Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
         }
-        Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
-        Err(turn::PersonTurnRefusal::Queued) => None,
-        Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
     };
     let thread = match crate::thread_selection::resolve_thread_for_session(
         state.storage.as_ref(),
@@ -195,14 +205,45 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error),
         }
     }
-    if let Err(error) =
+    let queued = if let Some(target) = steer_turn_id {
+        let model = input.model_choice.clone();
+        crate::turn_queue::queue_input_with_options(
+            state,
+            session_id,
+            thread.id,
+            input,
+            model,
+            Some(swage_storage::QueuedTurnOptions {
+                steer_turn_id: Some(target),
+                ..Default::default()
+            }),
+            crate::turn_queue::QueueAttendance::Attended,
+            found_holding,
+        )
+        .await
+    } else {
         crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
-    {
+    };
+    if let Err(error) = queued {
         return send_failed(error);
     }
-    if let Some(holding) = found_holding
-        && let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await
-    {
+    // A queued assignment can wait for a decision. A correction lets the
+    // intended turn go on without a yes, never a successor on another thread.
+    let Some(holding) = found_holding else { return };
+    if queue_only || steer_turn_id.is_some_and(|target| target != holding) {
+        return;
+    }
+    if steer_turn_id.is_some() {
+        match state.storage.get_turn(holding).await {
+            Ok(Some(turn)) if turn.thread_id == thread.id => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not check the thread of a waiting turn");
+                return;
+            }
+        }
+    }
+    if let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
@@ -274,6 +315,8 @@ pub(crate) async fn dispatch_client_message(
         }
 
         ClientEvent::SendMessage {
+            steer_turn_id,
+            queue_only,
             client_id,
             retry_of,
             content,
@@ -298,7 +341,17 @@ pub(crate) async fn dispatch_client_message(
             // Retrying a failed turn ("Try again") or sending when the view
             // confirmed no question card was showing repeats or sends that
             // message to the agent and never answers a pending question.
-            if retry_of.is_none() && !no_question_shown {
+            if steer_turn_id.is_some() && (queue_only || retry_of.is_some()) {
+                let _ = tx.send(ServerEvent::MessageRefused {
+                    client_id,
+                    code: error_codes::REQUEST_FAILED.to_string(),
+                    message:
+                        "Choose either Steer or Queue for this message. A retry starts a new turn."
+                            .into(),
+                });
+                return;
+            }
+            if retry_of.is_none() && !no_question_shown && steer_turn_id.is_none() && !queue_only {
                 let answered = answered_in_words(
                     state,
                     session_id,
@@ -348,6 +401,8 @@ pub(crate) async fn dispatch_client_message(
                     .with_retry_of(retry_of)
                     .with_model_choice(model_choice)
                     .with_skill_names(skill_names),
+                steer_turn_id,
+                queue_only,
                 tx.clone(),
             )
             .await;

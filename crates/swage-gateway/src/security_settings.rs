@@ -3044,6 +3044,8 @@ mod tests {
         ])
         .await;
         let choices = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!choices.offers(SettingsCatalogue::Tool, "workflow_save"));
+        assert!(choices.offers(SettingsCatalogue::Tool, "workflow_scripts"));
         let tools = choices
             .catalogues
             .into_iter()
@@ -3051,6 +3053,7 @@ mod tests {
             .unwrap()
             .choices
             .into_iter()
+            .chain(choices.tool_grants)
             .map(|choice| choice.value)
             .collect::<Vec<_>>();
         let security = read_security_settings(&state, SettingsScope::Install)

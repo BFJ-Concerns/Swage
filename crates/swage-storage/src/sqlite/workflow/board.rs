@@ -19,16 +19,37 @@ use swage_protocol::client::workflow::{
 };
 use uuid::Uuid;
 
-use super::{NEVER_GOES_ON, insert_run_event, time, uuid};
-use crate::{BoardRefusal, BoardResult, BoardSendResult, NewBoardPost, NewWorkflowRunEvent};
+use super::{
+    JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry, insert_run_event, journal_row, time, uuid,
+};
+use crate::{
+    BoardPublication, BoardRefusal, BoardResult, NewBoardPost, NewWorkflowRunEvent,
+    WorkflowJournalRecord,
+};
 
 pub(super) const BOARD_WORKER_DUE_EVENT: &str = "board.worker_due";
+
+fn settle(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    entry: Uuid,
+    result: serde_json::Value,
+) -> rusqlite::Result<WorkflowJournalRecord> {
+    // Do not publish if this intent was already settled by a run ending.
+    tx.query_row(
+        "SELECT 1 FROM workflow_journal
+         WHERE id=?1 AND run_id=?2 AND kind='board' AND status='started'",
+        params![entry.to_string(), run],
+        |_| Ok(()),
+    )?;
+    complete_entry(tx, entry, result)
+}
 
 pub(super) fn open(
     conn: &Connection,
     opening_id: Uuid,
     board: BoardDirectory,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<WorkflowJournalRecord>> {
     let tx = conn.unchecked_transaction()?;
     let run = board.run_id.to_string();
     let opening = opening_id.to_string();
@@ -43,13 +64,17 @@ pub(super) fn open(
         params![run, opening, policy],
     )?;
     if inserted == 0 {
-        // The previous attempt may have committed before its journal
-        // completion. Never replace the directory or reset membership.
-        return tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_boards WHERE run_id = ?1 AND opening_id = ?2)",
-            params![run, opening],
-            |row| row.get(0),
-        );
+        return tx
+            .query_row(
+                &format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM workflow_journal
+                WHERE run_id=?1 AND id=?2 AND status='completed' AND EXISTS
+                (SELECT 1 FROM workflow_boards WHERE run_id=?1 AND opening_id=?2)"
+                ),
+                params![run, opening],
+                journal_row,
+            )
+            .optional();
     }
     for member in board.members {
         let (role, worker) = match member.role {
@@ -72,8 +97,9 @@ pub(super) fn open(
             ],
         )?;
     }
+    let entry = settle(&tx, &run, opening_id, serde_json::json!({"run_id":run}))?;
     tx.commit()?;
-    Ok(true)
+    Ok(Some(entry))
 }
 
 pub(super) fn directory(
@@ -643,7 +669,7 @@ pub(super) fn send(
     conn: &Connection,
     post: NewBoardPost,
     enrol: Vec<String>,
-) -> rusqlite::Result<BoardResult<BoardSendResult>> {
+) -> rusqlite::Result<BoardResult<BoardPublication>> {
     let request = &post.request;
     if let Some(kind) = unsupported(request) {
         return Ok(Err(BoardRefusal::Unsupported(kind)));
@@ -672,12 +698,23 @@ pub(super) fn send(
         if previous != fingerprint[..] {
             return Ok(Err(BoardRefusal::SendIdUsed));
         }
-        return receipt(&tx, original, true).map(|receipt| {
-            Ok(BoardSendResult {
-                receipt,
-                wake_provisioned: false,
-            })
-        });
+        let journal = if let Some(entry) = post.journal_entry_id {
+            Some(tx.query_row(
+                &format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM workflow_journal
+                           WHERE run_id=?1 AND id=?2 AND kind='board' AND status='completed'"
+                ),
+                params![run, entry.to_string()],
+                journal_row,
+            )?)
+        } else {
+            None
+        };
+        return Ok(Ok(BoardPublication {
+            receipt: receipt(&tx, original, true)?,
+            journal,
+            wake_provisioned: false,
+        }));
     }
     if ended(&tx, &run)? {
         return Ok(Err(BoardRefusal::Closed));
@@ -980,9 +1017,22 @@ pub(super) fn send(
 
     let wake_provisioned = provision_wakes_for_run(&tx, post.run_id, None)?;
     let receipt = receipt(&tx, lookup()?.0, false)?;
+    let journal = if let Some(entry) = post.journal_entry_id {
+        Some(settle(
+            &tx,
+            &run,
+            entry,
+            serde_json::json!({
+                "run_id":run, "discussion_id":discussion, "post_id":id
+            }),
+        )?)
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(Ok(BoardSendResult {
+    Ok(Ok(BoardPublication {
         receipt,
+        journal,
         wake_provisioned,
     }))
 }
@@ -1122,6 +1172,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {
@@ -1150,6 +1201,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: writer,
                     source: source(),
                     request: BoardPostRequest {
@@ -1183,6 +1235,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: writer,
                     source: source(),
                     request: BoardPostRequest {
@@ -1210,6 +1263,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: dev,
                     source: source(),
                     request: BoardPostRequest {
@@ -1234,6 +1288,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: dev,
                     source: source(),
                     request: BoardPostRequest {
@@ -1270,6 +1325,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: dev,
                     source: source(),
                     request: BoardPostRequest {
@@ -1306,6 +1362,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {
@@ -1363,6 +1420,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {
@@ -1393,6 +1451,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {
@@ -1415,6 +1474,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {
@@ -1477,6 +1537,7 @@ mod tests {
             .send_board_post(
                 NewBoardPost {
                     run_id: run,
+                    journal_entry_id: None,
                     author_id: op,
                     source: source(),
                     request: BoardPostRequest {

@@ -247,10 +247,10 @@ export type { SchemaValidationError } from "./protocol/SchemaValidationError";
 
 export type ClientEvent = WireClientEvent;
 
-/** A fresh message, or the same text submitted for another attempt. */
-export type TurnPrompt = string | Required<Pick<
-  Extract<ClientEvent, { type: "send_message" }>, "content" | "retry_of"
->>;
+type SendMessage = Extract<ClientEvent, { type: "send_message" }>;
+/** The choice made for this message, kept even if it waits for a connection. */
+export type SendTiming = Readonly<Pick<SendMessage, "steer_turn_id" | "queue_only">>;
+export type TurnPrompt = string | (Pick<SendMessage, "content" | "retry_of"> & SendTiming);
 export type KnownServerEvent = Exclude<WireServerEvent, { type: "unknown" }>;
 export type KnownServerEventType = KnownServerEvent["type"];
 
@@ -312,6 +312,7 @@ const serverEventKinds = {
   request_recorded: true,
   turn_failed: true,
   turn_started: true,
+  steering_available: true,
   turn_interrupted: true,
   messages_removed: true,
   message_appended: true,

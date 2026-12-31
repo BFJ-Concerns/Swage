@@ -184,10 +184,10 @@ async fn questions_reach_the_script_by_reference_and_keep_the_original_answerer(
             .is_err(),
         "cannot stand in on own work"
     );
-    assert_eq!(
-        call(WORKFLOW_CONTROL, reply(first, "yes")).await["answered"],
-        true
-    );
+    let mut padded = reply(first, "yes");
+    padded["title"] = json!("");
+    padded["body"] = json!("");
+    assert_eq!(call(WORKFLOW_CONTROL, padded).await["answered"], true);
     let watch = async |ending: bool| {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
@@ -668,7 +668,7 @@ async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
             holds["questions"][0]["question_id"],
             run["questions"][0]["question_id"]
         );
-        let mut read = json!({"run_id":run["id"]});
+        let mut read = json!({"run_id":run["id"],"for_person":false,"post_id":""});
         if reader == "workflow" {
             read["any_topic"] = json!(true);
         }
@@ -717,5 +717,237 @@ async fn listing_holds_and_reading_a_run_keep_their_own_approvals() {
         )
         .await
         .unwrap();
+    }
+}
+
+#[test]
+fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_effects() {
+    use crate::tool::{
+        login::LoginTool,
+        skill_activate::SkillActivateTool,
+        surface::{SurfaceLibraryTool, SurfaceReadTool, SurfaceWriteTool},
+        workflow_run::WorkflowRunTool,
+    };
+    use swage_core::ToolCall;
+    use swage_tool::session_policy::CallEffect;
+
+    let dispatcher = ToolDispatcher::allow_all(vec![
+        Arc::new(WorkflowRunTool) as Arc<dyn Tool>,
+        Arc::new(SCRIPTS),
+        Arc::new(INSPECT),
+        Arc::new(CONTROL),
+        Arc::new(SurfaceReadTool),
+        Arc::new(SurfaceWriteTool),
+        Arc::new(SurfaceLibraryTool),
+        Arc::new(SkillActivateTool),
+        Arc::new(LoginTool),
+    ]);
+    let call = |name: &str, arguments: Value| ToolCall {
+        call_id: "c".into(),
+        name: name.into(),
+        arguments,
+    };
+
+    // Joined workflow tools: reads may overlap, changes and acknowledgements may not.
+    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({}))));
+    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({"view": "questions"}))));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_INSPECT,
+        json!({"acknowledge_run_ids": ["00000000-0000-0000-0000-000000000001"]})
+    )));
+    assert!(!dispatcher.always_observes(WORKFLOW_INSPECT));
+    assert!(dispatcher.only_observes(&call(WORKFLOW_SCRIPTS, json!({"action": "list"}))));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_SCRIPTS,
+        json!({"action": "save", "name": "s", "source": "x"})
+    )));
+    assert!(!dispatcher.only_observes(&call(
+        WORKFLOW_CONTROL,
+        json!({"action": "stop", "run_id": "00000000-0000-0000-0000-000000000001"})
+    )));
+    assert!(!dispatcher.only_observes(&call(WORKFLOW_RUN, json!({"source": "1"}))));
+
+    // Joined surface tools: reads and library browse may overlap, writes and add may not.
+    assert!(dispatcher.always_observes("surface_read"));
+    assert!(dispatcher.only_observes(&call("surface_read", json!({}))));
+    assert!(dispatcher.only_observes(&call("surface_read", json!({"surface_name": "Notes"}))));
+    assert!(!dispatcher.always_observes("surface_write"));
+    assert!(!dispatcher.only_observes(&call(
+        "surface_write",
+        json!({"action": "create", "title": "T"})
+    )));
+    assert!(!dispatcher.always_observes("surface_library"));
+    assert!(dispatcher.only_observes(&call("surface_library", json!({"action": "list"}))));
+    assert!(!dispatcher.only_observes(&call(
+        "surface_library",
+        json!({"action": "add", "entry_id": "00000000-0000-0000-0000-000000000001"})
+    )));
+
+    // Skill activation and login keep Observe permission effect, yet stay in reply order.
+    for (name, args) in [
+        ("skill_activate", json!({"name": "email"})),
+        (
+            "login",
+            json!({"action": "ask", "name": "github", "purpose": "push"}),
+        ),
+    ] {
+        let tool = dispatcher.registry().get(name).unwrap();
+        assert_eq!(tool.effect(&args), CallEffect::Observe, "{name}");
+        assert!(!dispatcher.always_observes(name), "{name}");
+        assert!(!dispatcher.only_observes(&call(name, args)), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_lists_a_permanent_interruption_by_when_it_ended() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    let start = async || {
+        state
+            .storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+            .await
+            .unwrap()
+            .id
+    };
+    let old = start().await;
+    let newer = start().await;
+    state
+        .storage
+        .update_workflow_run_state(newer, "completed", None, None, None)
+        .await
+        .unwrap();
+    state
+        .storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_workflow_run_terminal_account(
+            old,
+            json!({
+                "ending":{"ending":"interrupted_without_resume","reason":"script gone"},
+                "settled_at":chrono::Utc::now()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let d = dispatcher(&["workflow"]);
+    let listed = d
+        .dispatch(
+            WORKFLOW_INSPECT,
+            json!({"topic_id":"current"}),
+            &context(&state, session, &d),
+            "gateway",
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(listed["ended_runs"][0]["run_id"], json!(old));
+    assert_eq!(listed["ended_runs"][1]["run_id"], json!(newer));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_workflow_actions_keep_their_targets_and_grants() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&["workflow_list", "workflow_hold"]);
+    let ctx = context(&state, session, &d);
+    for (tool, args) in [
+        (
+            WORKFLOW_SCRIPTS,
+            json!({"action":"list","source":null,"description":null}),
+        ),
+        (
+            WORKFLOW_INSPECT,
+            json!({"view":"questions","worker_id":"","before_event_seq":0}),
+        ),
+    ] {
+        d.dispatch(tool, args, &ctx, "gateway").await.unwrap();
+    }
+    for (tool, args) in [
+        (
+            WORKFLOW_SCRIPTS,
+            json!({"action":"list","topic_id":"current","source":""}),
+        ),
+        (
+            WORKFLOW_CONTROL,
+            json!({"action":"answer","question_id":format!("hold:{session}:{session}"),"for_person":true,"verdict":"yes","body":""}),
+        ),
+    ] {
+        assert!(matches!(
+            d.dispatch(tool, args, &ctx, "gateway").await,
+            Err(ToolError::PermissionDenied { .. })
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_padding_leaves_the_requested_run_view_and_scope_intact() {
+    let (state, session) = sqlite_state_with_session().await;
+    let d = dispatcher(&[
+        "workflow_run_status",
+        "workflow_hold",
+        "workflow_run_account",
+        "workflow",
+    ]);
+    let ctx = context(&state, session, &d);
+    let topic = topic(&state, &ctx, WORKFLOW_INSPECT).await.unwrap();
+    let run = state
+        .storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap();
+    let id = json!(run.id);
+    let inspect = async |args| d.dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway").await;
+    for (args, path, expected) in [
+        (
+            json!({"run_id":id,"discussion_id":"","post_id":"","after_post_seq":0}),
+            "/runs/0/run_id",
+            &id,
+        ),
+        (json!({"for_person":false}), "/runs/0/run_id", &id),
+        (
+            json!({"topic_id":"current","discussion_id":"","for_person":false}),
+            "/runs/0/run_id",
+            &id,
+        ),
+        (
+            json!({"view":"questions","for_person":false}),
+            "/questions",
+            &json!([]),
+        ),
+        (
+            json!({"view":"ending","run_id":id,"for_person":false}),
+            "/run_id",
+            &id,
+        ),
+        (
+            json!({"view":"journal","any_topic":true,"run_id":id,"for_person":false}),
+            "/run/id",
+            &id,
+        ),
+    ] {
+        let call = inspect(args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e}"));
+        assert_eq!(call.result.pointer(path), Some(expected), "{args}");
+    }
+
+    for args in [
+        json!({"run_id":id,"for_person":true}),
+        json!({"view":"questions","for_person":"false"}),
+        json!({"view":null,"run_id":id}),
+        json!({"run_id":id,"topic_id":"current","post_id":""}),
+        json!({"run_id":id,"event_seq":1,"before_worker_seq":2,"post_id":""}),
+        json!({"view":"ending","run_id":id,"acknowledge_run_ids":[id]}),
+        json!({"run_id":id,"unknown":"","for_person":false}),
+    ] {
+        let result = inspect(args.clone()).await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidParameters { .. })),
+            "{args}: {result:?}"
+        );
     }
 }

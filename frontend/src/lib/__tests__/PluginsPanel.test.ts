@@ -1088,6 +1088,34 @@ describe("PluginsPanel", () => {
     expect(form().querySelector('button[aria-label="Clear Writer model"]')).toBeNull();
   });
 
+  it("keeps a saved permission visible but only offers callable tools as replacements", async () => {
+    const writer = plugin("writer", {
+      provides: { tools: [], settings_sections: [{
+        name: "writing", label: "Writing",
+        fields: { helper: { label: "Helper tool", default: "", selector: "tool" } },
+      }] },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
+      return jsonResponse({ revision: 1, values: { helper: "workflow_save" } });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: {
+      topicId: null,
+      choices: {
+        catalogues: [{ catalogue: "tool", choices: [{ value: "workflow_scripts" }] }],
+        tool_grants: [{ value: "workflow_save" }],
+      },
+    } });
+    const field = () => document.querySelector<HTMLInputElement>('[aria-label="Helper tool"]')!;
+    await vi.waitFor(() => expect(field()?.value).toBe("workflow_save"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("no longer offered"));
+    field().focus();
+    field().click();
+    await tick();
+    const options = [...document.querySelectorAll('[role="option"] strong')];
+    expect(options.map(option => option.textContent)).toEqual(["workflow_scripts"]);
+  });
+
   it("says when what the installation offers could not be read, and reads it again when asked", async () => {
     const writer = plugin("writer", {
       provides: { tools: [], settings_sections: [{

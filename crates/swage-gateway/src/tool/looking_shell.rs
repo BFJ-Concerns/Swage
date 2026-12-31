@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_sandbox::{LookOnly, MAX_SHELL_TIMEOUT_SECS, shell_timeout};
+use swage_sandbox::{LookOnly, shell_timeout};
 use swage_tool::context::ToolContext;
 use swage_tool::permission::{LISTING_SHELL, READ_ONLY_SHELL};
 use swage_tool::tool::AboutOtherTools;
@@ -100,13 +100,16 @@ const READS: &str = "Look at files with a command that can read and can change n
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
      is false `diagnostic`, which says what ended the command. One ended at its time \
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
-     what it had written where that could be collected. A stream too long to return is \
-     cut in the middle, and one that is not UTF-8 shows the wrong bytes replaced. Its \
-     `stdout_artifact_path` or `stderr_artifact_path` then names a file holding all of \
-     it, and `stdout_follow_up` or `stderr_follow_up`, where there is one, the call that \
-     reads it: use that to see the rest, not the command again. Where that call is a \
-     `tail` and `head` command, it reads one stretch of the file, so move its start on \
-     for the next. Where output was cut and there is no such call, narrow the command.";
+     what it had written where that could be collected. A stream too long to return \
+     shows its beginning and its end, with a line between them that says how much was \
+     left out, and one that is not UTF-8 shows the wrong bytes replaced. Where it \
+     could be saved, `stdout_artifact_path` or `stderr_artifact_path` names the file \
+     that holds all of it that was collected. To read what was left out, make the \
+     call in `stdout_follow_up` or `stderr_follow_up` as it is given, with the tool and \
+     the arguments it names: it starts where the shown beginning stops, and the result \
+     of each part gives the call for the next. Do not run the command again to see its \
+     output, and do not work out a place to read from yourself. Where a stream was cut \
+     and the result gives no such call, narrow the command.";
 
 /// The stretch of [`READS`] about the ordinary shell.
 const BESIDE_A_SHELL: &str = " A `shell` call can have to wait for the person's yes where \
@@ -131,16 +134,24 @@ const LISTS: &str = "Find files by name, with a command that can list the sessio
      `output` holds stdout, then stderr under `stderr:`. Check `success`, and where it \
      is false `diagnostic`, which says what ended the command. One ended at its time \
      limit (`timed_out`), or stopped before it finished, comes back `partial`, with \
-     what it had written where that could be collected. A list too long to return is cut \
-     in the middle. `stdout_artifact_path` then names a file holding all of it, and \
-     `stdout_follow_up`, where there is one, the call that reads it, which this tool is \
-     allowed to do: use that to see the rest, not the command again. Where that call is \
-     a `tail` and `head` command, it reads one stretch of the file, so move its start on \
-     for the next. Where there is no such call, narrow the command.";
+     what it had written where that could be collected. A list too long to return shows \
+     its beginning and its end, with a line between them that says how much was left \
+     out. Where it could be saved, `stdout_artifact_path` names the file that holds all \
+     of it that was collected. To read what was left out, make the call in \
+     `stdout_follow_up` as it is given, with the tool and the arguments it names: it \
+     starts where the shown beginning stops, and the result of each part gives the call \
+     for the next. That call is allowed even where it has this tool read the kept file. \
+     Do not run the command again to see its list, and do not work out a place to read \
+     from yourself. Where the list was cut \
+     and the result gives no such call, narrow the command.";
 
 #[async_trait]
 impl Tool for LookingShellTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn continuation_fields(&self) -> &[&str] {
+        &["stdout_follow_up", "stderr_follow_up", "follow_up"]
+    }
+
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -175,6 +186,11 @@ impl Tool for LookingShellTool {
     }
 
     fn stands_in_for(&self, tool: &str, arguments: &Value) -> Option<Value> {
+        if self.sees == Sees::Names
+            && !super::lone_command::is_saved_output(arguments["path"].as_str()?)
+        {
+            return None;
+        }
         super::shell::reading_as(tool, arguments, self.max_output_bytes)
     }
 
@@ -193,12 +209,7 @@ impl Tool for LookingShellTool {
                     "type": "string",
                     "description": "Shell source for `sh`."
                 },
-                "timeout_secs": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_SHELL_TIMEOUT_SECS,
-                    "description": format!("Time limit in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for {} seconds.", self.timeout.as_secs())
-                },
+                "timeout_secs": super::call_limits::timeout_schema(Some(self.timeout)),
                 (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "additionalProperties": false,
@@ -221,6 +232,8 @@ impl Tool for LookingShellTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
         let timeout = shell_timeout(&params, self.timeout)?;
+        let page = super::lone_command::Stretch::saved_page(command, self.max_output_bytes);
+        let command = page.as_ref().map_or(command, |page| page.command.as_str());
         let failed = |message: String| {
             ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
@@ -246,6 +259,14 @@ impl Tool for LookingShellTool {
         process
             .current_dir(ctx.working_directory())
             .stdin(std::process::Stdio::null());
-        run_process(process, self.name(), timeout, self.max_output_bytes, ctx).await
+        run_process(
+            process,
+            self.name(),
+            timeout,
+            self.max_output_bytes,
+            ctx,
+            page,
+        )
+        .await
     }
 }

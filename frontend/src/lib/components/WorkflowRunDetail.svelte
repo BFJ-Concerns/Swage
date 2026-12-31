@@ -115,6 +115,8 @@
     switch (attempt.cause.cause) {
       case "first":
         return `${ordinal} — the first dispatch`;
+      case "after_answer":
+        return `${ordinal} — continued after a permission decision`;
       case "after_interruption":
         return `${ordinal} — dispatched again ${describeRedispatchCause(attempt.cause)}: attempt ${index}'s outcome is unknown and the tool calls it issued may have been applied twice`;
       case "after_provider_failure":

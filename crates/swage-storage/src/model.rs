@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
 use swage_protocol::client::question::{
-    AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
+    AlsoOpens, AnswerScope, OnceDuration, QuestionOwner, QuestionPlace, QuestionSubject,
+    RememberedAnswer,
 };
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
@@ -1319,6 +1320,7 @@ impl ExtractionDerivation {
 /// lossy search transformation prevents the passage being located exactly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSearchHit {
+    pub citable: bool,
     pub observation_id: Uuid,
     pub derivation_version: u32,
     pub origin: ObservationOrigin,
@@ -3238,6 +3240,28 @@ impl ApprovalRequest {
             .filter(|id| !id.is_empty())
     }
 
+    /// The duration offered before answering, including when reconsidering a
+    /// refusal. A closed question no longer has a live waiter.
+    pub fn once_duration(&self) -> Option<OnceDuration> {
+        self.subject.once_duration(
+            (self.state == ApprovalState::Pending).then_some(self.owner),
+            self.place.as_ref().and_then(|place| place.turn_id),
+            self.hook_name.as_deref(),
+        )
+    }
+
+    /// A one-time answer reserved for the turn that takes this work up.
+    /// A schedule question with no asking turn can instead be taken up by
+    /// a later run, which still has to match the call.
+    pub fn resumed_resource(&self) -> Option<swage_protocol::client::resource::Resource> {
+        if self.allowed_for != Some(AnswerScope::Once)
+            || self.once_duration() != Some(OnceDuration::ResumedTurn)
+        {
+            return None;
+        }
+        self.subject.resource()
+    }
+
     /// Whether this question, once allowed, allows `asked` this one time for
     /// work belonging to `schedule_id`. A question raised by a call is allowed
     /// for that call as it was shown, tool and arguments, so a late yes for a
@@ -3254,6 +3278,11 @@ impl ApprovalRequest {
         schedule_id: Option<Uuid>,
         expected_change_digest: Option<&str>,
     ) -> bool {
+        // Not even an identical call in another turn may spend a yes
+        // reserved for the resumption. Pending questions still compare calls.
+        if self.resumed_resource().is_some() {
+            return false;
+        }
         let question_schedule = self.place.as_ref().and_then(|place| place.schedule_id);
         if question_schedule != schedule_id {
             return false;
@@ -3786,6 +3815,9 @@ pub struct NewMessage {
 /// Settings kept with an input through queueing, admission and recovery.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
+    /// Only this turn may take the input before an ordinary queue drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn_id: Option<Uuid>,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
@@ -4171,7 +4203,7 @@ pub struct WorkflowNotice {
     pub run_id: Uuid,
     pub state: String,
     /// The run was interrupted and accounted for as one that cannot resume.
-    /// It has ended, though its stored state still reads `interrupted`.
+    /// It has ended, though its state still reads `parked` or `interrupted`.
     pub not_resumable: bool,
     /// A notice of continuing work belongs to the cancelled turn. A later
     /// ending stands on its own.
@@ -4343,14 +4375,6 @@ pub enum BoardRefusal {
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
 
-/// Outcome of persisting one board post, including whether an idle-worker wake
-/// was provisioned for a parked run in the same transaction.
-#[derive(Debug)]
-pub struct BoardSendResult {
-    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
-    pub wake_provisioned: bool,
-}
-
 /// The part of one board post that came with a worker's task.
 pub struct BoardPrefix {
     pub turn_id: Uuid,
@@ -4358,11 +4382,24 @@ pub struct BoardPrefix {
     pub whole: bool,
 }
 
+/// A script opening commits the journal result with the post.
+/// Other authors have only a receipt.
+#[derive(Debug)]
+pub struct BoardPublication {
+    pub receipt: swage_protocol::client::workflow::board::BoardReceipt,
+    pub journal: Option<WorkflowJournalRecord>,
+    /// The send set a parked run going again, for a script waiting to hear
+    /// that a worker has been written to.
+    pub wake_provisioned: bool,
+}
+
 /// One attributed send. Resolve recipients from this intent in the same
 /// transaction that records the post, including any specialist work due.
 #[derive(Clone, Debug)]
 pub struct NewBoardPost {
     pub run_id: Uuid,
+    /// Only script openings settle a journal entry with their post.
+    pub journal_entry_id: Option<Uuid>,
     pub author_id: Uuid,
     pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
     pub request: swage_protocol::client::workflow::board::BoardPostRequest,

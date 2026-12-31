@@ -2,6 +2,10 @@
 
 export type KnowledgeSearchResult = { observation_id: string, version: number, source?: string | null, retrieved_at: string, passage: string,
 /**
+ * Whether the passage was derived from retained source material.
+ */
+citable: boolean,
+/**
  * Byte offset of `passage` when it can be located in the derivation.
  */
 offset?: number | null, };

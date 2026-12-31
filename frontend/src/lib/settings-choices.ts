@@ -16,6 +16,14 @@ function catalogueChoices(
   return offered?.catalogues.find((entry) => entry.catalogue === catalogue)?.choices;
 }
 
+/** Rules can name individual grants as well as callable tools. */
+export function toolRuleChoices(
+  offered: SettingsChoicesResponse | null | undefined,
+): SettingsChoice[] | undefined {
+  const tools = catalogueChoices(offered, "tool");
+  return tools && [...tools, ...(offered?.tool_grants ?? [])];
+}
+
 export function choiceValues(
   offered: SettingsChoicesResponse | null | undefined,
   catalogue: SettingsCatalogue,

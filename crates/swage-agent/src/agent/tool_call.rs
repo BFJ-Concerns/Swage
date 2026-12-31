@@ -7,7 +7,7 @@
 //! before it runs, meets the hooks and the dispatcher's gates, asks the
 //! person where one asks, and settles with its result masked.
 
-use std::collections::HashMap;
+use crate::repeated_failures::{CallProgress, FailureRun};
 
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, Arc, ChatMessage, NewToolCall, PreToolUseOutcome,
@@ -15,6 +15,14 @@ use super::{
     compact_tool_result_for_model_with_reference, extract_tool_result_metadata,
     tool_dispatch_result, tool_result_reference,
 };
+
+/// Settlements and deferred `ToolEnd` events held in memory until the turn's
+/// ending commit (`end_turn`) makes them durable.
+#[derive(Default)]
+pub(super) struct CallEnding {
+    pub(super) settlements: Vec<swage_storage::model::ToolCallSettlement>,
+    pub(super) events: Vec<AgentEvent>,
+}
 
 /// A call that has settled, as the model is handed it.
 pub(super) struct SettledCall {
@@ -26,25 +34,12 @@ pub(super) struct SettledCall {
     pub(super) outcome: Option<swage_protocol::client::conversation::ToolOutcome>,
 }
 
-/// The calls of a turn that keep failing with the same arguments.
-///
-/// Keyed by the tool and its arguments with every object's keys sorted, so a
-/// call whose arguments differ only in key order is the same call. Each holds
-/// how many times it failed and whether every one of those was refused
-/// without running.
+/// Repeated refusals count in every turn. When a person is watching,
+/// leave it to them to stop a command that ran and failed.
 #[derive(Default)]
-pub(super) struct IdenticalFailures(HashMap<(String, Vec<u8>), (u32, bool)>);
+pub(super) struct IdenticalFailures(FailureRun);
 
 impl IdenticalFailures {
-    /// Count `call`, which settled as `settled`, where it failed.
-    ///
-    /// The same call failing again and again ends the turn at the bound,
-    /// saying what failed. A call refused before it ran counts in every
-    /// turn: nothing it changes can make the same arguments pass, and a
-    /// person watching cannot tell a model correcting itself from one that
-    /// will never stop. A call that ran and failed counts only in a turn
-    /// nobody attends, since a command that fails, a test run among them, can
-    /// fairly be run again once the work it checks has changed.
     pub(super) fn note(
         &mut self,
         call: &ToolCall,
@@ -52,27 +47,24 @@ impl IdenticalFailures {
         config: &AgentConfig,
     ) -> Result<(), AgentError> {
         use swage_protocol::client::conversation::ToolOutcome;
-        let Some(outcome) = settled.outcome.filter(|_| settled.is_error) else {
+        let Some(outcome) = settled.outcome else {
             return Ok(());
         };
-        let refused = outcome == ToolOutcome::Refused;
-        if !refused && config.approval_prompts_enabled {
+        if config.approval_prompts_enabled && outcome == ToolOutcome::Failed {
             return Ok(());
         }
-        let identity = (
-            call.name.clone(),
-            swage_core::canonical_json_bytes(&call.arguments),
-        );
-        let (failures, all_refused) = self.0.entry(identity).or_insert((0, true));
-        *failures += 1;
-        *all_refused &= refused;
-        if *failures < config.max_identical_tool_failures.clamp(1, 100) {
+        let CallProgress::Failure { count, all_refused } =
+            self.0.observe(&call.name, &call.arguments, outcome)
+        else {
+            return Ok(());
+        };
+        if count < config.max_identical_tool_failures.clamp(1, 100) as usize {
             return Ok(());
         }
         Err(AgentError::RepeatedToolFailure(reason_for_ending(
             &call.name,
-            *failures,
-            *all_refused,
+            count,
+            all_refused,
             &settled.content,
         )))
     }
@@ -81,7 +73,7 @@ impl IdenticalFailures {
 /// What a turn ended by the same call failing again and again tells the
 /// person: which tool, how many times, whether none of those times ran,
 /// and the last call's result.
-fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
+fn reason_for_ending(tool: &str, times: usize, all_refused: bool, last: &str) -> String {
     let times = match times {
         1 => "once".to_owned(),
         2 => "twice".to_owned(),
@@ -99,6 +91,24 @@ fn reason_for_ending(tool: &str, times: u32, all_refused: bool, last: &str) -> S
 }
 
 impl Agent {
+    /// Tokio queues readers and writers fairly. A change waits for all
+    /// earlier observations and holds back later calls until it settles.
+    pub(super) async fn call_slot<'a>(
+        &self,
+        order: &'a tokio::sync::RwLock<()>,
+        call: &ToolCall,
+    ) -> impl Send + use<'a> {
+        if self
+            .tool_dispatcher
+            .as_ref()
+            .is_some_and(|dispatcher| dispatcher.only_observes(call))
+        {
+            (Some(order.read().await), None)
+        } else {
+            (None, Some(order.write().await))
+        }
+    }
+
     /// Read a call before the steps after the model call see it. The provider
     /// owns the id, even when the arguments supply the tool to call.
     pub(super) fn resolve_call(&self, call: &ToolCall) -> Option<ToolCall> {
@@ -138,7 +148,7 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
+        ending_calls: &mut CallEnding,
     ) -> Result<SettledCall, AgentError> {
         // A stopped turn starts no further call. Whoever holds the turn's
         // partial reply ends it.
@@ -248,7 +258,12 @@ impl Agent {
                             Ok(question) => question,
                             Err(refusal) => return tool_dispatch_result(Err(refusal)),
                         };
-                        if approval_scope.passes_hook_review(&subject) {
+                        let asking = approval_scope
+                            .review_needed(self.tool_dispatcher.as_ref(), cancel_token, |scope| {
+                                scope.passes_hook_review(&subject)
+                            })
+                            .await?;
+                        if asking.is_none() {
                             self.dispatch_tool_call_in_turn(
                                 call,
                                 execution,
@@ -280,6 +295,7 @@ impl Agent {
                             };
                             match self
                                 .ask_about_call(
+                                    asking,
                                     execution,
                                     Some(&call.call_id),
                                     subject,
@@ -452,17 +468,19 @@ impl Agent {
             &dispatch_result.execution,
         ));
         let settled = if interruption.is_some() {
-            ending_calls.push(swage_storage::model::ToolCallSettlement {
-                id: record.id,
-                result: result_content.clone(),
-                model_result: model_result.clone(),
-                status: status.clone(),
-                duration_ms: duration_ms as i64,
-                truncated: result_metadata.truncated,
-                total_bytes: result_metadata.total_bytes,
-                execution: Some(dispatch_result.execution),
-                admitted_as: admitted_as.clone(),
-            });
+            ending_calls
+                .settlements
+                .push(swage_storage::model::ToolCallSettlement {
+                    id: record.id,
+                    result: result_content.clone(),
+                    model_result: model_result.clone(),
+                    status: status.clone(),
+                    duration_ms: duration_ms as i64,
+                    truncated: result_metadata.truncated,
+                    total_bytes: result_metadata.total_bytes,
+                    execution: Some(dispatch_result.execution),
+                    admitted_as: admitted_as.clone(),
+                });
             Ok(())
         } else {
             self.storage
@@ -493,7 +511,7 @@ impl Agent {
         } else if let Some(outputs) = dispatch_result.outputs {
             outputs.retain_named(&immediate_result);
         }
-        let _ = event_tx.send(AgentEvent::ToolEnd {
+        let end_event = AgentEvent::ToolEnd {
             admitted_as,
             execution: Some(dispatch_result.execution),
             call_id: call.call_id.clone(),
@@ -501,14 +519,23 @@ impl Agent {
             result: end_result,
             status: end_status,
             duration_ms: Some(duration_ms),
-        });
+        };
+        if interruption.is_some() {
+            // Settlement is held in `ending_calls` until the turn's ending
+            // commits; announce `ToolEnd` only once that write succeeds.
+            ending_calls.events.push(end_event);
+        } else {
+            let _ = event_tx.send(end_event);
+        }
+        // Keep the interrupting cause (e.g. approval/question timeout or a
+        // required step failure) ahead of sibling cancellation while unwinding.
+        if let Some(error) = interruption.or_else(|| self.required_step_error()) {
+            return Err(error);
+        }
         // The call's own result is saved even if it answered a Stop.
         // Settle the partial reply before processing any further work.
         if cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
-        }
-        if let Some(error) = interruption.or_else(|| self.required_step_error()) {
-            return Err(error);
         }
 
         if !is_error && let Some(dispatcher) = &self.tool_dispatcher {

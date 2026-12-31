@@ -35,6 +35,7 @@
   import { conversationPath, libraryPath, shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
+  import type { BusySend } from "../protocol/BusySend";
   import type { Route } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
   import type { ConnectionStore } from "../stores/connection";
@@ -79,6 +80,7 @@
     modelNames?: Record<string, string>;
     /** What each model offers someone choosing its effort, by catalogue key, from the settings catalogue the model list falls back to. */
     modelEffortChoices?: Record<string, EffortChoices>;
+    busySend?: BusySend;
     /** Catalogue keys switched off in Settings. */
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
@@ -115,6 +117,7 @@
     modelOptions = [],
     modelNames = {},
     modelEffortChoices = {},
+    busySend,
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
@@ -542,6 +545,7 @@
             {modelOptions}
             {modelNames}
             {modelEffortChoices}
+            {busySend}
             {switchedOffModels}
             {modelCatalogueReady}
             {topicConfigurationError}

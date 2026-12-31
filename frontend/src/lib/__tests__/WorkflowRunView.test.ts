@@ -465,7 +465,7 @@ describe("run page completeness", () => {
         started_at: started, request: { ms: 30000 },
       });
     }
-    if (kind === "hold") parked.holds = [{ id: "decision", run_id: "run-1", seq: 1, content: "Ship the findings?", verdicts: ["approve", "postpone"], state: "open", raised_at: started, rejections: [] }];
+    if (kind === "hold") parked.holds = [{ id: "decision", run_id: "run-1", journal_entry_id: "wait", seq: 1, content: "Ship the findings?", verdicts: ["approve", "postpone"], state: "open", raised_at: started, rejections: [] }];
     page = mount(WorkflowRunView, { target: document.body, props: { detail: parked, loadState: "loaded", errorMessage: "" } });
     if (kind === "hold") {
       // A decision is answered in its own section, so nothing is left to
@@ -541,7 +541,7 @@ describe("a run's decisions", () => {
   function parkedOnHold(): WorkflowRunDetailResponse {
     const parked = detail({ ...run(null), state: "parked" });
     parked.holds = [{
-      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship the **findings**?",
+      id: "hold-1", run_id: "run-1", journal_entry_id: "raise-1", seq: 1, content: "Ship the **findings**?",
       verdicts: ["approve", "postpone"], state: "open", raised_at: raised, rejections: [],
     }];
     return parked;
@@ -930,6 +930,20 @@ describe("a run's decisions", () => {
     expect(told()).toBe("");
   });
 
+  it("keeps a different second verdict visible when the first counted despite a lost reply", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const updates = show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    flushSync(() => verdictButton("postpone").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    flushSync(() => updates.set(answeredByAPerson()));
+    expect(document.querySelector(".decision .answered")?.textContent).toContain("Answered approve");
+    expect(told()).toContain("postpone");
+    expect(told()).toContain("did not count");
+  });
+
   it("keeps what was written after an answer whose reply was lost, when that answer is the one taken", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     const updates = show(parkedOnHold());
@@ -1078,7 +1092,7 @@ describe("a run that is still going", () => {
     ];
     // The question names the work and leaves out what the worker wrote.
     parked.holds = [{
-      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship what the reviewer found?",
+      id: "hold-1", run_id: "run-1", journal_entry_id: "raise-1", seq: 1, content: "Ship what the reviewer found?",
       verdicts: ["approve", "postpone"], state: "open", raised_at: "2026-09-02T10:01:00Z", rejections: [],
     }];
     return parked;
@@ -1102,6 +1116,17 @@ describe("a run that is still going", () => {
     expect(document.querySelector(".decisions")!.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("distinguishes interrupted work from a call refused before dispatch", () => {
+    const interrupted = waitingOnADecision();
+    interrupted.run.state = "interrupted";
+    interrupted.journal.push(worker("refused", "never started", { status: "failed", agent_call: null }));
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: interrupted, loadState: "loaded", errorMessage: "" } });
+    const workers = document.querySelector(".workers")!.textContent;
+    expect(workers).toContain("interrupted");
+    expect(workers).not.toContain("still working");
+    expect(workers).not.toContain("never started");
+  });
+
   it("lists no workers where the run has dispatched none", () => {
     page = mount(WorkflowRunView, { target: document.body, props: { detail: detail(run(null)), loadState: "loaded", errorMessage: "" } });
     expect(document.querySelector(".workers")).toBeNull();
@@ -1115,6 +1140,28 @@ describe("a run the gateway stopped under", () => {
     page = undefined;
     document.body.replaceChildren();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["parked", "interrupted"] as const)("offers no way to resume or cancel a %s run without its script", (state) => {
+    page = render({ ...run(emptyAccount({ ending: "interrupted_without_resume", reason: "Missing script" })), state });
+    expect(document.querySelector("header button")).toBeNull();
+    expect(document.body.textContent).toContain("Missing script");
+  });
+
+  it("lets the person try again after a later wake fails without a gateway restart", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    const interrupted = detail({ ...run(null), state: "interrupted" });
+    const shown = writable(interrupted);
+    const current = fromStore(shown);
+    page = mount(WorkflowRunView, { target: document.body, props: {
+      get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
+    } });
+    const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("header button"));
+    flushSync(() => buttons().find((button) => button.textContent === "Resume run")!.click());
+    await vi.waitFor(() => expect(buttons().every((button) => button.disabled)).toBe(true));
+    flushSync(() => shown.set(detail(run(null))));
+    flushSync(() => shown.set(interrupted));
+    expect(buttons().filter((button) => !button.disabled)).toHaveLength(2);
   });
 
   it("is resumed from its page", async () => {

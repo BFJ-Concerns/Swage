@@ -195,6 +195,7 @@ pub struct PostWorkflowRunEventResponse {
 pub struct WorkflowRunHold {
     pub id: Uuid,
     pub run_id: Uuid,
+    pub journal_entry_id: Uuid,
     #[ts(type = "number")]
     pub seq: u64,
     /// What is being decided, in the raising script's words. Data for the
@@ -417,8 +418,10 @@ pub struct WorkflowWorkerAccount {
     pub seq: u64,
     pub label: Option<String>,
     pub agent_definition_id: Option<String>,
-    /// The directory the worker ran in — the worktree kept rather than torn
-    /// down when the run did not return, so its work is still on disk.
+    /// The worker's directory, if kept. A successful worker keeps a Git
+    /// worktree with changes or new commits however the run ends, and
+    /// removes an unchanged one when it finishes. A run that does not
+    /// return also keeps unfinished work for inspection.
     pub placement: Option<String>,
     /// The final Git state recorded when an isolated worker settled.
     pub worktree: Option<WorkflowWorktreeCompletion>,
@@ -806,6 +809,8 @@ pub struct WorkflowWorkerPlacementRecord {
 pub enum WorkflowAttemptCause {
     /// The call's first dispatch.
     First,
+    /// The worker continued after a permission decision.
+    AfterAnswer,
     /// Replay re-dispatched the call after a gateway death cut the attempt
     /// before it off: that attempt's outcome is unknown, and the tool calls
     /// it issued may have been applied.
@@ -848,6 +853,7 @@ pub struct WorkflowAttemptResolution {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowAgentCallDetail {
+    pub waiting_for_permission: Option<bool>,
     pub agent_definition_id: Option<String>,
     pub session_id: Option<Uuid>,
     pub thread_id: Option<Uuid>,
@@ -1085,6 +1091,10 @@ pub struct WorkflowJournalEntry {
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunStanding {
     pub state: WorkflowRunState,
+    /// A parked or interrupted run can end without resuming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub cannot_resume: bool,
     pub open_decisions: u32,
 }
 

@@ -8,6 +8,10 @@ import type { MessageOrigin } from "./MessageOrigin";
  */
 export type QueuedMessageView = {
 /**
+ * The turn this input should reach if it makes another request.
+ */
+steer_turn_id?: string | null,
+/**
  * Identifies the client's optimistic send, when supplied.
  */
 client_id?: string | null, id: string, thread_id: string, origin: MessageOrigin, content: string, attachments?: Array<MessageAttachment>, queued_at: string, };

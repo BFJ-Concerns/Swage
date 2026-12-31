@@ -28,10 +28,14 @@ pub struct FileReadTool {
 
 #[async_trait]
 impl Tool for FileReadTool {
+    fn continuation_fields(&self) -> &[&str] {
+        &["follow_up"]
+    }
+
     fn name(&self) -> &str {
         "file_read"
     }
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
         swage_tool::session_policy::CallEffect::Observe
     }
 
@@ -265,13 +269,52 @@ fn read_window(
         .seek(SeekFrom::Start((offset - before) as u64))
         .map_err(|e| failure(e.to_string()))?;
     let mut around = Vec::with_capacity(before + max_bytes.min(8192));
-    // Include one byte of lookahead even when a single wide character exceeds the budget.
-    let window_bytes = max_bytes.saturating_add(3).max(5);
-    let wanted = window_bytes.saturating_add(before + AROUND);
+    let wanted = window_size(max_bytes, before);
     source
         .take(wanted as u64)
         .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
+    Ok(page(
+        Window {
+            bytes: &around,
+            goes_on: around.len() == wanted,
+            stdout: false,
+        },
+        path,
+        offset,
+        max_bytes,
+        selection.line_count,
+        known_total,
+    ))
+}
+
+/// Always read past the first character, even on a one-byte budget.
+pub(super) fn window_size(limit: usize, before: usize) -> usize {
+    limit
+        .saturating_add(3)
+        .max(5)
+        .saturating_add(before + AROUND)
+}
+
+pub(super) struct Window<'a> {
+    pub bytes: &'a [u8],
+    /// The window filled or the read ended before reaching EOF.
+    pub goes_on: bool,
+    pub stdout: bool,
+}
+
+/// Decode the same byte window whether a file handle or a confined
+/// command read it. The bytes either side are for masking at both cuts.
+pub(super) fn page(
+    window: Window<'_>,
+    path: &str,
+    mut offset: usize,
+    max_bytes: usize,
+    line_count: Option<usize>,
+    known_total: Option<u64>,
+) -> Value {
+    let before = offset.min(AROUND);
+    let around = window.bytes;
     let mut begins = before.min(around.len());
     // A place inside a character is read from the start of it: neither half
     // is part of any text, and so of no stored value.
@@ -291,7 +334,7 @@ fn read_window(
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
     let mut consumed = 0;
-    let mut remaining_lines = selection.line_count;
+    let mut remaining_lines = line_count;
     'window: for chunk in bytes.utf8_chunks() {
         let invalid = (!chunk.invalid().is_empty()).then_some(('\u{fffd}', chunk.invalid().len()));
         for (ch, source_width) in chunk
@@ -317,17 +360,23 @@ fn read_window(
         }
     }
     let next = offset + consumed;
-    let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
+    let has_more =
+        remaining_lines != Some(0) && (bytes.len() > consumed || (window.goes_on && consumed > 0));
     let mut result = json!({"output": output});
     let left = &bytes[consumed..];
     let after = whole_characters(&left[..left.len().min(AROUND)]);
-    if !before.is_empty() || !left.is_empty() {
+    if !before.is_empty() || !left.is_empty() || window.goes_on {
         note_cut(
             &mut result,
             TextCut::Page {
+                stdout_bytes: window.stdout.then_some(output.len()),
+                replacement_widths: super::cut_edges::replacement_widths(&[
+                    &bytes[..consumed],
+                    after,
+                ]),
                 before: String::from_utf8_lossy(before).into_owned(),
                 after: String::from_utf8_lossy(after).into_owned(),
-                goes_on: around.len() == wanted || after.len() < left.len(),
+                goes_on: window.goes_on || after.len() < left.len(),
             },
         );
     }
@@ -344,7 +393,7 @@ fn read_window(
         }
         result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
     }
-    Ok(result)
+    result
 }
 
 // ---------------------------------------------------------------------------

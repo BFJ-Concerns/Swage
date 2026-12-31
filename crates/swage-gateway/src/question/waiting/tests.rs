@@ -420,20 +420,21 @@ async fn an_answer_as_a_turn_lets_go_is_followed_once() {
         .unwrap();
     assert!(heard.await.is_err(), "the turn had gone on");
     assert_eq!(gateway.work_told("The user said yes").await, 1);
-    let call = read.tool_name.zip(read.tool_arguments);
+    // The yes went to the queued work. The original call cannot take
+    // it as well, even with exactly the same arguments.
     assert!(
         use_answer(
             &gateway.state,
             gateway.session_id,
-            None,
+            read.owner.turn_id(),
             None,
             &folder(),
-            call,
+            read.tool_name.zip(read.tool_arguments),
             &[],
         )
         .await
         .unwrap()
-        .is_some()
+        .is_none()
     );
 }
 

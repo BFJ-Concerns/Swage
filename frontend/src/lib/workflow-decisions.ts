@@ -26,6 +26,7 @@ export interface RefusedAnswer {
 export interface RunDecision {
   /** Stable for the life of the question, whichever way it was asked. */
   key: string;
+  journalId: string;
   /** The hold to answer, where the question is a hold. */
   holdId: string | null;
   /** The nonce to echo, where the question was posted as an event. */
@@ -49,11 +50,12 @@ export interface RunDecision {
 const ENDED: ReadonlySet<WorkflowRunState> = new Set(["completed", "failed", "cancelled"]);
 
 /**
- * Whether a run can still take an answer. An interrupted run with an account
- * of its ending can never go on.
+ * Whether a run can still take an answer. A parked or interrupted run
+ * whose script is missing can never go on.
  */
 export function runTakesAnswers({state, terminal_account: account}: Pick<WorkflowRun, "state" | "terminal_account">): boolean {
-  return !ENDED.has(state) && !(state === "interrupted" && account);
+  return !ENDED.has(state) && !((state === "interrupted" || state === "parked") &&
+    account?.ending.ending === "interrupted_without_resume");
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -132,6 +134,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
     const answer = answerTo(detail.journal, index, nonce, verdicts);
     decisions.push({
       key: `event:${nonce}`,
+      journalId: entry.id,
       holdId: null,
       nonce,
       stage: typeof payload.stage === "string" && payload.stage !== "" ? payload.stage : null,
@@ -150,11 +153,12 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
   return decisions;
 }
 
-/** Every decision the run has asked for: its holds, then what it posted as events. */
+/** Every decision in the order the script asked, as in Activity. */
 export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
   const live = runTakesAnswers(detail.run);
   const holds: RunDecision[] = detail.holds.map((hold) => ({
     key: `hold:${hold.id}`,
+    journalId: hold.journal_entry_id,
     holdId: hold.id,
     nonce: null,
     stage: null,
@@ -175,7 +179,9 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
       at: rejection.rejected_at,
     })),
   }));
-  return [...holds, ...eventDecisions(detail)];
+  const positions = new Map(detail.journal.map((entry, index) => [entry.id, index]));
+  const position = (decision: RunDecision) => positions.get(decision.journalId) ?? detail.journal.length;
+  return [...holds, ...eventDecisions(detail)].sort((left, right) => position(left) - position(right));
 }
 
 /** Who gave an answer, as a reader would say it. */
@@ -199,7 +205,8 @@ export interface RunStanding {
 }
 
 /** How a run stands, in a word or two, for a card that links to it. */
-export function runStanding({state, open_decisions: waiting}: WorkflowRunStanding): RunStanding {
+export function runStanding({ state, open_decisions: waiting, cannot_resume }: WorkflowRunStanding): RunStanding {
+  if (cannot_resume) return { label: "Cannot resume", tone: "trouble", ended: true };
   switch (state) {
     case "completed":
       return { label: "Finished", tone: "done", ended: true };

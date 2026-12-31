@@ -558,12 +558,34 @@ mod tests {
     /// The installation has one tool and lists no voice model.
     fn offered() -> SettingsChoicesResponse {
         SettingsChoicesResponse {
+            tool_grants: vec![],
             unavailable_tool_names: None,
             catalogues: vec![OfferedCatalogue {
                 catalogue: SettingsCatalogue::Tool,
                 choices: vec![SettingsChoice::named("web_search")],
             }],
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_can_keep_an_old_grant_but_can_only_select_a_callable_tool() {
+        let (state, _) = crate::test_support::sqlite_state_with_session().await;
+        state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all([
+            std::sync::Arc::new(crate::tool::workflows::SCRIPTS)
+                as std::sync::Arc<dyn crate::tool::Tool>,
+        ]));
+        let offered = crate::settings::choices::read(&state).await.unwrap();
+        let change = |old, new| {
+            validate_settings(
+                &section(),
+                &values(new, "", "edited"),
+                &saved(old, ""),
+                &offered,
+            )
+        };
+        assert!(change("", "workflow_save").is_err());
+        assert!(change("workflow_save", "workflow_save").is_ok());
+        assert!(change("workflow_save", "workflow_scripts").is_ok());
     }
 
     #[test]

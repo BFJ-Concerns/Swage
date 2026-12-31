@@ -460,11 +460,10 @@ async fn anthropic_rejects_malformed_tool_arguments() {
             .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
         "{chunks:?}"
     );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+    )));
 }
 
 #[tokio::test]
@@ -487,11 +486,10 @@ async fn anthropic_rejects_an_unfinished_tool_block_at_eof() {
         matches!(chunks.last(), Some(StreamChunk::Error { .. })),
         "{chunks:?}"
     );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. }
+    )));
 }
 
 #[tokio::test]
@@ -698,7 +696,7 @@ fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
     assert!(
         !chunks.iter().any(|chunk| matches!(
             chunk,
-            StreamChunk::ToolUse { .. } | StreamChunk::Error { .. }
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } | StreamChunk::Error { .. }
         )),
         "{chunks:?}"
     );
@@ -709,6 +707,66 @@ fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
         }),
         "{chunks:?}"
     );
+}
+
+#[tokio::test]
+async fn a_cut_off_call_needs_explicit_arguments_even_for_a_tool_with_no_required_fields() {
+    for (reason, expected) in [
+        ("length", FinishReason::Length),
+        ("content_filter", FinishReason::ContentFilter),
+    ] {
+        let calls = json!([
+            {"index":0,"type":"function","id":"opening","function":{"name":"knowledge_orient","arguments":""}},
+            {"index":1,"type":"function","id":"whole","function":{"name":"knowledge_orient","arguments":"{}"}},
+            {"index":2,"type":"function","id":"partial","function":{"name":"knowledge_orient","arguments":""}}
+        ]);
+        let body = events(
+            &[
+                json!({"choices":[{"delta":{"tool_calls":calls}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":reason}]}),
+            ],
+            false,
+        ) + "data: [DONE]\n\n";
+        let (config, task) = server("text/event-stream", body);
+        let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
+        task.join().unwrap();
+        assert_eq!(
+            chunks.last(),
+            Some(&StreamChunk::Done {
+                finish_reason: Some(expected.clone())
+            })
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolUseAt { call, .. } => Some(call.call_id.as_str()),
+                    StreamChunk::ToolUse { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["whole"]
+        );
+
+        let body = json!({"choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":reason}]}).to_string();
+        let (config, task) = server("application/json", body);
+        let result = OpenAiProvider::from_config(config)
+            .complete_with_tools(swage_core::ToolCompletionRequest {
+                messages: request().messages,
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert_eq!(result.finish_reason, expected);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].call_id, "whole");
+    }
 }
 
 #[tokio::test]
@@ -1243,5 +1301,1098 @@ async fn gemini_counts_thoughts_once_on_whole_and_streamed_replies() {
             })
             .unwrap();
         assert_eq!(attempt.usage, whole.usage);
+    }
+}
+
+#[tokio::test]
+async fn a_complete_call_reaches_the_turn_while_the_provider_holds_the_next_back() {
+    async fn check<P: LlmProvider>(provider: fn(ProviderConfig) -> P, frames: String) {
+        let (config, release, server) = held_open_server(frames);
+        let mut stream = provider(config).stream(request());
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    StreamChunk::ToolUse {
+                        name, arguments, ..
+                    } => return Some((name, arguments)),
+                    StreamChunk::ToolUseAt { call, .. } => {
+                        return Some((call.name, call.arguments));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await;
+        drop(stream);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(first.unwrap(), Some(("search".into(), json!({"q":"a"}))));
+    }
+    check(OpenAiProvider::from_config, events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"search","arguments":"{\"q\":"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}),
+    ], false)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"a\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{"q":"a"}}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.function_call_arguments.done","output_index":3,"item_id":"item","arguments":"{\"q\":\"a\"}"}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"first","name":"search","arguments":""}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"item","call_id":"first","name":"search","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":\"a\"}"}),
+        json!({"type":"response.function_call_arguments.done","output_index":1,"item_id":"item","arguments":"{\"q\":\"a\"}"}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"first","name":"search"}}),
+        json!({"type":"response.function_call_arguments.done","item_id":"item","arguments":"{\"q\":\"a\"}"}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"first","name":"search"}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"a\"}"}),
+    ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"first","name":"search","arguments":"{\"q\":\"a\"}"}}),
+    ], true)).await;
+    check(GoogleProvider::from_config, events(&[
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"q":"a"}}}]}}]}),
+    ], false)).await;
+}
+
+fn delivered_calls(chunks: &[StreamChunk]) -> Vec<(&str, Value)> {
+    chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUseAt { call, .. } => {
+                Some((call.call_id.as_str(), call.arguments.clone()))
+            }
+            StreamChunk::ToolUse {
+                call_id, arguments, ..
+            } => Some((call_id.as_str(), arguments.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn interleaved_chat_calls_arrive_once_as_each_finishes() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"search","arguments":"{\"q\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"search","arguments":"{}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("second", json!({})), ("first", json!({"q":"a"}))]
+    );
+}
+
+#[tokio::test]
+async fn a_search_finishing_first_is_delivered_while_the_earlier_search_stays_open() {
+    async fn check<P: LlmProvider>(provider: fn(ProviderConfig) -> P, frames: String) {
+        let (config, release, server) = held_open_server(frames);
+        let mut stream = provider(config).stream(request());
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    StreamChunk::ToolUseAt { earlier, call, .. } => return Some((earlier, call)),
+                    StreamChunk::ToolUse { .. } | StreamChunk::Error { .. } => return None,
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await;
+        drop(stream);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        let (earlier, call) = first.unwrap().unwrap();
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].1, "knowledge_search");
+        assert_eq!(call.call_id, "second");
+        assert_eq!(call.arguments, json!({"query":"second"}));
+    }
+    check(OpenAiProvider::from_config, events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"knowledge_search","arguments":"{\"query\":"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"second","function":{"name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}]}}]}),
+    ], false)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"first","name":"knowledge_search"}}),
+        json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"second","name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}),
+    ], true)).await;
+    check(ResponsesProvider::from_config, events(&[
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item-1","call_id":"first","name":"knowledge_search"}}),
+        json!({"type":"response.output_item.done","item":{"type":"function_call","id":"item-2","call_id":"second","name":"knowledge_search","arguments":"{\"query\":\"second\"}"}}),
+    ], true)).await;
+    check(AnthropicProvider::from_config, events(&[
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"first","name":"knowledge_search","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"second","name":"knowledge_search","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"second\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ], true)).await;
+}
+
+#[tokio::test]
+async fn responses_confirms_each_interleaved_call_once_even_when_call_ids_repeat() {
+    let first = json!({"type":"function_call","id":"one","call_id":"same","name":"search","arguments":"{\"q\":1}"});
+    let second = json!({"type":"function_call","id":"two","call_id":"same","name":"search","arguments":"{\"q\":2}"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"one","call_id":"same","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"two","call_id":"same","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"one","delta":"{\"q\":"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"two","arguments":second["arguments"]}),
+            json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":second["arguments"]}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"one","delta":"1}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"one","arguments":first["arguments"]}),
+            json!({"type":"response.output_item.done","item":first}),
+            json!({"type":"response.output_item.done","item":second}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[first,second]}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("same", json!({"q":2})), ("same", json!({"q":1}))]
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+}
+
+#[tokio::test]
+async fn responses_needs_a_complete_identified_call_before_a_cut_off() {
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"search","call_id":"partial","arguments":"{}"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"q\":"}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"search","id":"item-id-only"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":"{}"}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"search","call_id":"empty"}}),
+            json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":""}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn anthropic_block_stops_confirm_streamed_arguments_or_finish_an_empty_call() {
+    let body = events(
+        &[
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"first","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":" "}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"second","name":"list","input":{}}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(AnthropicProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("first", json!({"q":1})), ("second", json!({}))]
+    );
+}
+
+#[tokio::test]
+async fn responses_does_not_attribute_unknown_item_id_arguments_to_another_unnamed_call() {
+    let body = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"first_tool"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"second_tool"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"a\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"first_tool","arguments":"{\"a\":1}"}}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_2","call_id":"c2","name":"second_tool","arguments":"{\"b\":2}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    server.join().unwrap();
+    let calls: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUseAt { index, call, .. } => Some((
+                *index,
+                call.call_id.as_str(),
+                call.name.as_str(),
+                call.arguments.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (0, "c1", "first_tool", json!({"a":1})),
+            (1, "c2", "second_tool", json!({"b":2})),
+        ],
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_late_item_id_on_output_item_done_confirms_without_duplicating() {
+    // 1. One unnamed call opened at output_index 0, arguments complete at index 0,
+    // then output_item.done carries item.id for the first time without output_index.
+    let done_item = json!({"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"});
+    let single = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","item":done_item}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[done_item]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", single);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"q":"a"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 2. Two unnamed calls with distinct call_ids: late item.id on output_item.done
+    // without output_index binds unambiguously to its own slot.
+    let item0 = json!({"type":"function_call","id":"fc0","call_id":"c0","name":"search","arguments":"{\"q\":\"a\"}"});
+    let item1 = json!({"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"b\"}"});
+    let pair = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c0","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":\"b\"}"}),
+            json!({"type":"response.output_item.done","item":item0}),
+            json!({"type":"response.output_item.done","item":item1}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item0,item1]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", pair);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c0", json!({"q":"a"})), ("c1", json!({"q":"b"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 3. Two unnamed calls sharing the same call_id: late item.id without output_index
+    // is ambiguous and must error rather than emit a duplicate third call.
+    let ambiguous = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"same","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"same","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"q\":\"b\"}"}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc_amb","call_id":"same","name":"search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", ambiguous);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("same", json!({"q":"a"})), ("same", json!({"q":"b"}))],
+        "{chunks:?}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Error { .. })),
+        "expected error on ambiguous late item.id: {chunks:?}"
+    );
+
+    // 4. Repeated output_item.done supplying item.id after an unnamed output_item.done
+    // already closed index 0 must confirm index 0 instead of duplicating at index 1.
+    let repeated_done = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.output_item.done","item":done_item}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[done_item]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", repeated_done);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"q":"a"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 5. A conflicting repeated output_item.done with late item.id on a closed unnamed
+    // call must report an error instead of duplicating.
+    let conflicting_repeat = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"different\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", conflicting_repeat);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":"a"}))]);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Error { .. })),
+        "expected error on conflicting repeat: {chunks:?}"
+    );
+    assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+
+    // 6. A genuinely new second call with a distinct call_id after a closed unnamed call
+    // still delivers both calls.
+    let new_second = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc2","call_id":"c2","name":"search","arguments":"{\"q\":\"b\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", new_second);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"q":"a"})), ("c2", json!({"q":"b"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 7. Repeated output_item.done containing only call_id (neither output_index nor
+    // item.id) after output_item.done closed index 0 must not execute the call twice.
+    for with_initial_id in [false, true] {
+        let added_item = if with_initial_id {
+            json!({"type":"function_call","id":"fc1","call_id":"c1","name":"search"})
+        } else {
+            json!({"type":"function_call","call_id":"c1","name":"search"})
+        };
+        let done_item_0 = if with_initial_id {
+            json!({"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"})
+        } else {
+            json!({"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"})
+        };
+        let bare_repeat = events(
+            &[
+                json!({"type":"response.output_item.added","output_index":0,"item":added_item}),
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":done_item_0}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"}}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[done_item_0]}}),
+            ],
+            true,
+        );
+        let (config, endpoint) = server("text/event-stream", bare_repeat);
+        let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+        endpoint.join().unwrap();
+        assert_eq!(
+            delivered_calls(&chunks),
+            [("c1", json!({"q":"a"}))],
+            "with_initial_id={with_initial_id}: {chunks:?}"
+        );
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse)
+            })
+        ));
+    }
+
+    // 8. A conflicting repeated output_item.done with neither output_index nor item.id
+    // must report an error without duplicating.
+    let conflicting_bare_repeat = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"search","arguments":"{\"q\":\"different\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", conflicting_bare_repeat);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":"a"}))]);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Error { .. })),
+        "expected error on conflicting bare repeat: {chunks:?}"
+    );
+    assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+}
+
+#[tokio::test]
+async fn responses_preserves_buffered_middle_argument_deltas_when_item_id_binds() {
+    // 1. Middle delta buffered under item_id alone must be spliced before the final
+    // delta that binds item_id to output_index 0.
+    let bound_on_final_delta = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"knowledge_search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\"red "}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"and blue "}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc1","delta":"cars\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search","arguments":"{\"query\":\"red and blue cars\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", bound_on_final_delta);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"query":"red and blue cars"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 2. If the closing delta omits item_id while unplaced fragments are buffered,
+    // do not emit the partial "red cars" early before output_item.done resolves fc1.
+    let bound_only_on_done = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"knowledge_search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\"red "}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"and blue "}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"cars\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search","arguments":"{\"query\":\"red and blue cars\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", bound_only_on_done);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"query":"red and blue cars"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 3. Alternating indexed and unidentified fragments must keep their exact
+    // arrival order when item_id binds on the final delta.
+    let alternating = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"knowledge_search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\"red "}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"and "}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"blue "}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc1","delta":"cars\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search","arguments":"{\"query\":\"red and blue cars\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", alternating);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"query":"red and blue cars"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+}
+
+#[tokio::test]
+async fn responses_completed_delivers_pending_call_resolved_by_final_output() {
+    // 1. Two unnamed searches: c1 completes by index, c2's arguments arrive under fc2
+    // alone, and response.completed resolves and delivers c2 alongside c1.
+    let item1 = json!({"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"one\"}"});
+    let item2 = json!({"type":"function_call","id":"fc2","call_id":"c2","name":"search","arguments":"{\"q\":\"two\"}"});
+    let resolved_in_completed = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"one\"}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc2","arguments":"{\"q\":\"two\"}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item1,item2]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", resolved_in_completed);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("c1", json!({"q":"one"})), ("c2", json!({"q":"two"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 2. If response.completed contradicts buffered arguments.done for pending c2,
+    // report an error and do not emit c2 or finish Done.
+    let conflicting_in_completed = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"one\"}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc2","arguments":"{\"q\":\"two\"}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"one\"}"},
+                {"type":"function_call","id":"fc2","call_id":"c2","name":"search","arguments":"{\"q\":\"other\"}"}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", conflicting_in_completed);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":"one"}))]);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Error { .. })),
+        "expected error when response.completed conflicts with buffered c2: {chunks:?}"
+    );
+    assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+
+    // 3. response.completed supplying two calls sharing call_id c1 (without item.ids)
+    // must assign them distinct provider positions 0 and 1.
+    let shared_call_id = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"knowledge_search"}}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","call_id":"c1","name":"knowledge_search","arguments":"{\"q\":\"a\"}"},
+                {"type":"function_call","call_id":"c1","name":"knowledge_search","arguments":"{\"q\":\"b\"}"}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", shared_call_id);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    let indexed: Vec<_> = chunks
+        .iter()
+        .filter_map(|c| match c {
+            StreamChunk::ToolUseAt { index, call, .. } => {
+                Some((*index, call.call_id.as_str(), call.arguments.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        indexed,
+        [(0, "c1", json!({"q":"a"})), (1, "c1", json!({"q":"b"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+
+    // 4. With fc1 already confirmed at index 0, response.completed adding fc2 with the
+    // same call_id c1 must emit fc2 at index 1 rather than claiming index 0 was reused.
+    let shared_call_id_with_ids = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc1","delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search","arguments":"{\"q\":\"a\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"knowledge_search","arguments":"{\"q\":\"a\"}"},
+                {"type":"function_call","id":"fc2","call_id":"c1","name":"knowledge_search","arguments":"{\"q\":\"b\"}"}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", shared_call_id_with_ids);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    let indexed: Vec<_> = chunks
+        .iter()
+        .filter_map(|c| match c {
+            StreamChunk::ToolUseAt { index, call, .. } => {
+                Some((*index, call.call_id.as_str(), call.arguments.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        indexed,
+        [(0, "c1", json!({"q":"a"})), (1, "c1", json!({"q":"b"}))],
+        "{chunks:?}"
+    );
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
+    ));
+}
+
+#[tokio::test]
+async fn responses_failed_or_refused_final_output_releases_no_unstarted_calls() {
+    // 1. response.completed with status failed and an error must not emit an
+    // unstarted call whose arguments first appear in response.output.
+    let failed = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"edit_file"}}),
+            json!({"type":"response.completed","response":{"status":"failed","error":{"message":"upstream failure"},"output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"edit_file","arguments":"{\"path\":\"a\"}"}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", failed);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert!(
+        delivered_calls(&chunks).is_empty(),
+        "failed response emitted unstarted call: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+        )),
+        "expected failure chunk: {chunks:?}"
+    );
+    assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+
+    // 2. response.completed with a refusal content part and an unstarted call must
+    // not emit the unstarted call and must end as Refusal.
+    let refused_unstarted = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"edit_file"}}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"edit_file","arguments":"{\"path\":\"a\"}"},
+                {"type":"message","content":[{"type":"refusal","refusal":"I cannot do that."}]}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", refused_unstarted);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert!(
+        delivered_calls(&chunks).is_empty(),
+        "refused response emitted unstarted call: {chunks:?}"
+    );
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal)
+            })
+        ),
+        "expected Done(Refusal): {chunks:?}"
+    );
+
+    // 3. Even when an earlier call already emitted before a refusal content part
+    // arrives in response.completed, finish_reason must be Refusal (not ToolUse).
+    let refused_after_started = events(
+        &[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc1","delta":"{\"q\":\"a\"}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"q\":\"a\"}"},
+                {"type":"message","content":[{"type":"refusal","refusal":"Cannot continue."}]}
+            ]}}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", refused_after_started);
+    let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+    endpoint.join().unwrap();
+    assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":"a"}))]);
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal)
+            })
+        ),
+        "refusal must take precedence over ToolUse: {chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_rejects_split_argument_contradiction_on_pending_binding() {
+    for binding in [
+        // Bound via function_call_arguments.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\""}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"b\"}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc1","arguments":"{\"query\":\"a\"}"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        // Bound via output_item.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\""}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"b\"}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"query\":\"a\"}"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        // Bound via response.completed
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\""}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc1","delta":"b\"}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"function_call","id":"fc1","call_id":"c1","name":"search","arguments":"{\"query\":\"a\"}"}
+            ]}}),
+        ],
+    ] {
+        let (config, endpoint) = server("text/event-stream", events(&binding, true));
+        let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+        endpoint.join().unwrap();
+        assert!(
+            delivered_calls(&chunks).is_empty(),
+            "contradicted pending call must not be delivered: {chunks:?}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "expected error for split argument contradiction: {chunks:?}"
+        );
+        assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+    }
+}
+
+#[tokio::test]
+async fn responses_reports_conflicting_or_malformed_continuations_after_early_delivery() {
+    for conflicting in [
+        // Extra non-whitespace delta after complete arguments
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":",\"extra\":2}"}),
+        ],
+        // Non-string delta after complete arguments
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":{"q":1}}),
+        ],
+        // Conflicting arguments on arguments.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"q\":2}"}),
+        ],
+        // Non-string arguments (JSON object) on arguments.done after early delivery
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":{"q":1}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        // Conflicting arguments on output_item.done
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"other","arguments":"{\"q\":1}"}}),
+        ],
+        // Conflicting arguments in response.completed output after confirmation
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search","arguments":"{\"q\":1}"}}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"c1","name":"search","arguments":"{\"q\":2}"}]}}),
+        ],
+        // response.incomplete marking already-emitted call as incomplete
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","id":"fc_1","call_id":"c1","name":"search","status":"incomplete","arguments":"{\"q\":1}"}]}}),
+        ],
+        // Buffered conflicting arguments.done later bound via tool_progress confirmation
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"q\":2}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"q\":1}"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        // Buffered conflicting arguments.done later bound only via response.completed
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"q\":2}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"c1","name":"search","arguments":"{\"q\":1}"}]}}),
+        ],
+        // output_item.done changing emitted function_call's index to a message
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"fc_1","content":[]}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        // response.completed changing emitted function_call's item type to a message
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"fc_1","content":[]}]}}),
+        ],
+        // response.completed replacing unnamed emitted function_call at position 0 with labelled message
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":1}"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"msg1","content":[]}]}}),
+        ],
+        // Orphan unbound arguments.done remaining at response.completed
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"search"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":1}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_orphan","arguments":"{\"q\":2}"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+    ] {
+        let (config, server) = server("text/event-stream", events(&conflicting, true));
+        let chunks = reply_chunks(ResponsesProvider::from_config(config).stream(request())).await;
+        server.join().unwrap();
+        assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":1}))]);
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "expected error for conflicting continuation: {chunks:?}"
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })),
+            "conflicting continuation must not finish Done: {chunks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_reports_conflicting_continuations_and_keeps_interleaved_byte_counts() {
+    // 1. Conflicting non-whitespace delta before or after content_block_stop must report an error.
+    for bad_events in [
+        // Before content_block_stop
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":2}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        // After content_block_stop (single block, inputs map empty)
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":",\"extra\":2}"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        // After content_block_stop while another block is open
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c2","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"extra"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        // Reusing a tool_use block index as a text block
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+    ] {
+        let (config, endpoint) = server("text/event-stream", events(&bad_events, true));
+        let chunks = reply_chunks(AnthropicProvider::from_config(config).stream(request())).await;
+        endpoint.join().unwrap();
+        assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":1}))]);
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "expected error for conflicting Anthropic continuation: {chunks:?}"
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })),
+            "conflicting Anthropic continuation must not finish Done: {chunks:?}"
+        );
+    }
+
+    // 2. Closing block 1 must not stop byte counting for still-open block 0.
+    let frag0a = "{\"q\":";
+    let frag1 = "{\"q\":2}";
+    let frag0b = "1}";
+    let interleaved = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c0","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":frag0a}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":frag1}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":frag0b}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", interleaved);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    endpoint.join().unwrap();
+    let witness = chunks
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            StreamChunk::ProviderResponseWitness(w) => Some(w),
+            _ => None,
+        })
+        .expect("witness");
+    let tool_block = witness
+        .content_blocks
+        .iter()
+        .find(|b| b.block_type == "tool_use")
+        .expect("tool_use witness");
+    assert_eq!(tool_block.count, 2);
+    assert_eq!(
+        tool_block.bytes,
+        (frag0a.len() + frag1.len() + frag0b.len()) as u64,
+        "{witness:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_reports_conflicting_id_or_name_after_early_delivery() {
+    for second in [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"other_id"}]},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"other_tool"}}]},"finish_reason":null}]}),
+    ] {
+        let body = events(
+            &[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"search","arguments":"{\"q\":1}"}}]},"finish_reason":null}]}),
+                second,
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ],
+            false,
+        );
+        let (config, endpoint) = server("text/event-stream", body);
+        let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
+        endpoint.join().unwrap();
+        assert_eq!(delivered_calls(&chunks), [("c1", json!({"q":1}))]);
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "expected error for conflicting Chat Completions continuation: {chunks:?}"
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })),
+            "conflicting Chat Completions continuation must not finish Done: {chunks:?}"
+        );
     }
 }

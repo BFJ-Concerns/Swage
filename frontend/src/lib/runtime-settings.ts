@@ -50,7 +50,11 @@ export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSel
   return input.value.trim();
 }
 
-const generalSections = settingsControls
+// Only tables have fields. A top-level choice has its own control.
+const sectionControls = settingsControls.filter(
+  (control): control is Extract<typeof control, { fields: object }> => control.fields !== null,
+);
+const generalSections = sectionControls
   .filter(({ saveRoute }) => saveRoute === "general")
   .map(({ section, panel, fields }) => ({
     section, panel,
@@ -160,6 +164,11 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
   return refusals;
 }
 
+// A reading from before the choice was introduced has the initial default.
+function sendingPreferences(settings: RuntimeSettings) {
+  return { busy_send: settings.busy_send ?? "steer" };
+}
+
 // Each refused draft keeps its last saved value in the request. Copy only
 // declared sections, since the response also carries read-only information.
 // A section on no panel is left out: the gateway keeps a section a save
@@ -167,7 +176,7 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
 // its own saved since this page was read (Appearance, Accessibility), is
 // never sent back as this page last read it.
 export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSettings, refusals: RuntimeRefusals) {
-  const update: Pick<SaveSettingsRequest, keyof RuntimeSettings & keyof SaveSettingsRequest> = {};
+  const update: Pick<SaveSettingsRequest, keyof RuntimeSettings & keyof SaveSettingsRequest> = sendingPreferences(current);
   for (const { section, panel, fields } of generalSections) {
     if (panel === "none") continue;
     const saved: Record<string, unknown> = last[section];
@@ -181,9 +190,12 @@ export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSe
   return update;
 }
 
-/** Every runtime section of a settings answer or draft, by name. */
-export function runtimeSections(settings: RuntimeSettings): Record<string, object> {
-  return Object.fromEntries(settingsControls.map(({ section }) => [section, settings[section]]));
+/** Every runtime setting of a settings answer or draft, by name. */
+export function runtimeSections(settings: RuntimeSettings): Record<string, unknown> {
+  return {
+    ...sendingPreferences(settings),
+    ...Object.fromEntries(sectionControls.map(({ section }) => [section, settings[section]])),
+  };
 }
 
 /** The accepted range a field's hint opens with, where it declares a unit. */

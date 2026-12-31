@@ -301,7 +301,7 @@ function makeSettings(
     },
     hitl: { timeout: 300, timeout_policy: "reject" },
     sandbox: { enabled: true, allow_degraded_execution: false, network: "open", egress_hosts: [], environment_passthrough: [], local_sockets: [] },
-    context: { assembly: "default", alternatives: [], timeout: 5, budget: null },
+    context: { diagnose_failures: true, assembly: "default", alternatives: [], timeout: 5, budget: null },
     pricing: { models: {} },
     observability: { force_on: false },
     communication: {
@@ -2212,6 +2212,72 @@ describe("App", () => {
 
     expect(websocketHarness.client.connect).toHaveBeenCalledTimes(1);
     expect(websocketHarness.client.connect).toHaveBeenCalledWith(linked.id);
+  });
+
+  it("follows saved send choices during work and keeps the question for its own controls", async ({ onTestFinished }) => {
+    // The waiting question measures the space it occupies above the composer.
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    await withSignals(async (signal) => {
+      const model = { provider_id: "local", model_id: "wire", aliases: [], generation_preset: null };
+      const settings = makeSettings({ model });
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...settings, busy_send: "queue" });
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([makeTopic({ effective_default_model: "model" })]);
+      vi.mocked(conversationsApi.listConversations).mockResolvedValue([makeConversationSummary({ id: reconnectId })]);
+      setPath("/conversations/" + reconnectId);
+      component = mount(App, { target: document.body });
+      await settleUi();
+      websocketHarness.fireStatus("connected");
+      submitReconnectMessage("First request");
+      websocketHarness.acknowledgeTurn("working");
+      websocketHarness.fireEvent({ type: "steering_available", turn_id: "working", thread_id: rootThread });
+      websocketHarness.fireEvent({
+        type: "approval_required", approval_id: "ask", turn_id: "working", agent_id: "gateway",
+        subject: { kind: "tool_call", tool: "shell" }, offered: ["once"], tool_name: "shell",
+        prompt: "May I run this command?", timeout_policy: "reject",
+      });
+      await settleUi();
+      const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+      const button = (name: string) => Array.from(document.querySelectorAll("button"))
+        .find((control) => control.textContent?.trim() === name);
+      const type = () => flushSync(() => {
+        field.value = "allow";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      for (const primary of ["Queue", "Steer"]) {
+        if (primary === "Steer") {
+          vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...settings, busy_send: "steer" });
+          signal({ type: "settings_changed" });
+          await settleUi();
+        }
+        const other = primary === "Steer" ? "Queue" : "Steer";
+        expect(button("Stop")).toBeDefined();
+        expect(button(primary)?.disabled).toBe(true);
+        expect(button(other)?.disabled).toBe(true);
+        expect(button(primary)?.getAttribute("aria-keyshortcuts")).toBe("Enter");
+        expect(button(other)?.getAttribute("aria-keyshortcuts")).toBe("Alt+Enter");
+        expect(document.body.textContent).toContain("Alt+Enter");
+        for (const key of ["Enter", "Alt+Enter", "click", "Enter"]) {
+          type();
+          const previous = websocketHarness.submittedClientId();
+          flushSync(() => {
+            if (key === "click") button(other)!.click();
+            else field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: key === "Alt+Enter", bubbles: true }));
+          });
+          const action = key === "Enter" ? primary : other;
+          expect(websocketHarness.submittedClientId()).not.toBe(previous);
+          expect(websocketHarness.client.send).toHaveBeenLastCalledWith({
+            type: "send_message", client_id: expect.any(String), content: "allow", no_question_shown: true,
+            ...(action === "Steer" ? { steer_turn_id: "working" } : { queue_only: true }),
+          });
+          expect(field.value).toBe("");
+        }
+        expect(document.querySelector('[aria-label="Your answer is needed"] button')).not.toBeNull();
+      }
+    });
   });
 
   it("sends a message and finalises a streamed reply through the full app stack", async () => {

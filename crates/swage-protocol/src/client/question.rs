@@ -80,6 +80,16 @@ impl QuestionOwner {
     }
 }
 
+/// What a one-time permission lasts for when it extends beyond one use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OnceDuration {
+    Command,
+    Action,
+    Turn,
+    ResumedTurn,
+}
+
 /// One invocation of a control on a stored reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ReplyActionRef {
@@ -678,6 +688,38 @@ impl QuestionSubject {
             | Self::Unsandboxed
             | Self::Unrestricted
             | Self::KeepChange { .. } => None,
+        }
+    }
+
+    /// How long a yes for this once lasts. A hook handles its own answer.
+    /// Only places on this machine can be opened to the turn. Questions
+    /// about a call, including anything opened beside it, stay with that call.
+    pub fn once_duration(
+        &self,
+        waiting: Option<QuestionOwner>,
+        asked_in_turn: Option<Uuid>,
+        hook: Option<&str>,
+    ) -> Option<OnceDuration> {
+        let resource = self.resource()?;
+        if hook.is_some() {
+            return None;
+        }
+        match resource.item {
+            ResourceItem::Login { .. } => Some(OnceDuration::Command),
+            ResourceItem::Folder { .. }
+            | ResourceItem::Site { .. }
+            | ResourceItem::LocalService { .. }
+                if resource.machine.is_none() =>
+            {
+                match waiting {
+                    Some(QuestionOwner::ReplyAction(_)) => Some(OnceDuration::Action),
+                    Some(QuestionOwner::Turn(_)) => Some(OnceDuration::Turn),
+                    Some(QuestionOwner::Session(_)) | None => {
+                        asked_in_turn.map(|_| OnceDuration::ResumedTurn)
+                    }
+                }
+            }
+            _ => None,
         }
     }
 

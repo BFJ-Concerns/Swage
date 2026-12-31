@@ -575,7 +575,7 @@ impl GatewayDelegatedContextAssembler {
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
         let offered_tools_read_results =
-            offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL);
+            offered_tools.offers_grant("reference_read", "tool_result_read");
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -615,7 +615,7 @@ impl GatewayDelegatedContextAssembler {
             session.id,
             &self.topic,
             swage_context::materials::MaterialReach::for_tools(
-                offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+                offered_tools.offers_grant("reference_read", "material_read"),
             ),
             context_choices.material_quoting,
         )
@@ -2266,13 +2266,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_sandbox_guard = target_dispatcher_build.sandbox_guard;
         let target_dispatcher = target_dispatcher_build.dispatcher;
 
-        // The child's dispatcher determines whether replay can offer a full read.
+        // A fresh opening uses this history directly. Offer retrieval
+        // only if the child's model will receive the reader.
         let existing_child = if let Some(existing) = existing_named_child {
             let name = child.expect("resolved child has a name");
             let retrieval = swage_core::ReplayRetrieval::with_read_tool(
-                target_dispatcher
-                    .offered_tools()
-                    .contains(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
+                super::runtime_launch::tools_withheld(&target_resolved).is_none()
+                    && target_dispatcher.offers_key("tool_result_read"),
             );
             // A delegated child serves the authored delivered-material frame.
             let history = match super::history::rebuild_thread_history_messages_with_retrieval(

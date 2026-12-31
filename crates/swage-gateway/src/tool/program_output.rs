@@ -91,6 +91,11 @@ impl Capture {
         Self::new(cap + 4, 0, cap, filename)
     }
 
+    /// A bounded read of an existing file needs no second saved copy.
+    pub(super) fn page_bytes(&self) -> &[u8] {
+        &self.head
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.total_bytes == 0
     }
@@ -281,11 +286,13 @@ impl Capture {
         if self.not_utf8 {
             result[format!("{stream}_not_utf8")] = json!(true);
         }
+        let head = whole_characters(&self.head[..leading_cut(&self.head, kept.div_ceil(2))]);
+        let from = head.len();
         if let Some(path) = self.flush_artifact(ctx).await {
             result[format!("{stream}_artifact_path")] = json!(path);
             if self.sample.is_text() {
                 result[format!("{stream}_follow_up")] = json!({
-                    "tool": "file_read", "arguments": { "path": path }
+                    "tool": "file_read", "arguments": { "path": path, "offset_bytes": from }
                 });
             }
         } else {
@@ -302,15 +309,17 @@ impl Capture {
             // Nothing was let go between them.
             end = [self.head.as_slice(), &end].concat();
         }
-        let head = whole_characters(&self.head[..leading_cut(&self.head, kept.div_ceil(2))]);
+        let head = &self.head[..from];
         let rest_from = trailing_cut(&end, kept / 2);
         let rest = shown_to_the_end(&end[rest_from..], broken_off);
         let before_rest = &end[rest_from.saturating_sub(AROUND)..rest_from];
         let bytes = self.total_bytes - head.len() - rest.len();
+        let replacement_widths = super::cut_edges::replacement_widths(&[head, rest]);
         let head = String::from_utf8_lossy(head);
         let rest = String::from_utf8_lossy(rest);
         let note = left_out_note(stream, bytes, self.total_bytes);
         let left_out = LeftOutMiddle {
+            replacement_widths,
             stream: stream.to_owned(),
             note: head.len()..head.len() + note.len(),
             before_rest: String::from_utf8_lossy(before_rest).into_owned(),
@@ -341,19 +350,29 @@ impl Capture {
         self.settle();
         let broken_off = result["partial"] == true;
         if self.total_bytes <= limit {
-            if broken_off {
-                note_cut(result, TextCut::Leading {});
-            }
             let said = shown_to_the_end(&self.head, broken_off);
+            if broken_off {
+                note_cut(
+                    result,
+                    TextCut::Leading {
+                        replacement_widths: Vec::new(),
+                    },
+                );
+            }
             result["output"] = json!(String::from_utf8_lossy(said));
             self.report_exact_bytes(ctx, "stdout", result).await;
             return;
         }
         let end = leading_cut(&self.head, limit);
-        if end < self.total_bytes || broken_off {
-            note_cut(result, TextCut::Leading {});
-        }
         let said = shown_to_the_end(&self.head[..end], broken_off);
+        if end < self.total_bytes || broken_off {
+            note_cut(
+                result,
+                TextCut::Leading {
+                    replacement_widths: super::cut_edges::replacement_widths(&[said]),
+                },
+            );
+        }
         result["output"] = json!(String::from_utf8_lossy(said));
         result["truncated"] = json!(end < self.total_bytes);
         result["total_bytes"] = json!(self.total_bytes);
@@ -364,13 +383,14 @@ impl Capture {
         if self.not_utf8 {
             result["stdout_not_utf8"] = json!(true);
         }
+        let from = said.len();
         match self.flush_artifact(ctx).await {
             Some(path) => {
                 result["stdout_artifact_path"] = json!(path);
                 if self.sample.is_text() {
                     result["follow_up"] = json!({
                         "tool": "file_read",
-                        "arguments": { "path": path, "offset_bytes": end }
+                        "arguments": { "path": path, "offset_bytes": from }
                     });
                 }
             }
@@ -392,17 +412,25 @@ impl Capture {
 /// character the limit splits, or after the first character where that
 /// one alone is longer than the limit.
 fn leading_cut(bytes: &[u8], limit: usize) -> usize {
-    let is_continuation = |byte: u8| byte & 0b1100_0000 == 0b1000_0000;
-    let most = limit.min(bytes.len());
-    let mut end = most;
-    while end > 0 && end < bytes.len() && is_continuation(bytes[end]) && most - end < 3 {
-        end -= 1;
-    }
-    if end == 0 {
-        end = 1;
-        while end < bytes.len().min(4) && is_continuation(bytes[end]) {
-            end += 1;
+    // Decode invalid sequences the same way as the page that follows.
+    // A stray continuation byte need not belong to the character before it.
+    let mut end = 0;
+    for chunk in bytes.utf8_chunks() {
+        let text = chunk.valid();
+        if end + text.len() > limit {
+            let cut = end + text.floor_char_boundary(limit - end);
+            return if cut == 0 {
+                text.ceil_char_boundary(1)
+            } else {
+                cut
+            };
         }
+        end += text.len();
+        let next = end + chunk.invalid().len();
+        if next > limit {
+            return if end == 0 { next } else { end };
+        }
+        end = next;
     }
     end
 }
@@ -451,7 +479,7 @@ impl swage_python::PrintoutSink for Printout<'_> {
 pub(super) async fn report_streams(
     ctx: &dyn ToolContext,
     mut stdout: Capture,
-    mut stderr: Capture,
+    stderr: Capture,
     cap: usize,
     result: &mut Value,
 ) {
@@ -462,25 +490,70 @@ pub(super) async fn report_streams(
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let (mut output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
-    let (errors, err_left) = stderr.report(ctx, "stderr", err, broken_off, result).await;
+    let (output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
     note_stream(result, 0, output.len(), broken_off, out_left);
-    let mislabelled = labelled_lines(&output);
-    if mislabelled > 0 {
-        result[STDOUT_LINES_LABELLED] = json!(mislabelled);
-    }
-    if !errors.is_empty() {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(STDERR_LABEL);
-        let from = output.len();
-        output.push_str(&errors);
-        note_stream(result, from, output.len(), broken_off, err_left);
-    }
-    result["output"] = Value::String(output);
+    stderr
+        .finish_streams(ctx, err, output, broken_off, result)
+        .await;
     stdout.retain(ctx, "stdout", result);
-    stderr.retain(ctx, "stderr", result);
+}
+
+/// The saved file is already the full stdout artifact. Decode its page
+/// before joining the streams so neither the private context around it
+/// nor a second, truncated copy of the file can reach the caller.
+pub(super) async fn report_page(
+    ctx: &dyn ToolContext,
+    page: super::lone_command::SavedPage,
+    stdout: Capture,
+    stderr: Capture,
+    cap: usize,
+    result: &mut Value,
+) {
+    let interrupted = result["partial"] == true || result["success"] != true;
+    let bytes = stdout.page_bytes();
+    let (out, err) = share_output_limit(page.available(bytes), stderr.total_bytes, cap);
+    let mut fields = page.result(bytes, out, interrupted);
+    let fields = fields.as_object_mut().expect("a file page is an object");
+    let Some(Value::String(output)) = fields.remove("output") else {
+        unreachable!("file pages have text output")
+    };
+    result
+        .as_object_mut()
+        .expect("command results are objects")
+        .append(fields);
+    stderr
+        .finish_streams(ctx, err, output, interrupted, result)
+        .await;
+}
+
+impl Capture {
+    /// Append stderr after the decoded stdout, labelling the two streams
+    /// for scripts and recording any cuts in their final positions.
+    async fn finish_streams(
+        mut self,
+        ctx: &dyn ToolContext,
+        limit: usize,
+        mut output: String,
+        broken_off: bool,
+        result: &mut Value,
+    ) {
+        let (errors, err_left) = self.report(ctx, "stderr", limit, broken_off, result).await;
+        let mislabelled = labelled_lines(&output);
+        if mislabelled > 0 {
+            result[STDOUT_LINES_LABELLED] = json!(mislabelled);
+        }
+        if !errors.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(STDERR_LABEL);
+            let from = output.len();
+            output.push_str(&errors);
+            note_stream(result, from, output.len(), broken_off, err_left);
+        }
+        result["output"] = Value::String(output);
+        self.retain(ctx, "stderr", result);
+    }
 }
 
 /// Say of the stream at `from..to` of the output where it was cut.
@@ -600,6 +673,29 @@ mod tests {
             report_streams(&ctx, stdout, stderr, 1_000, &mut result).await;
             assert_eq!(split_streams(&result), (written, errors), "{result}");
         }
+    }
+
+    #[tokio::test]
+    async fn saved_page_after_a_stray_byte_keeps_each_character_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let mut stream = Capture::leading(5, "stdout.txt");
+        let bytes = b"A\xf0\x9f\x8d\x8e\x80 and some more text";
+        stream.read(&ctx, &bytes[..]).await.unwrap();
+        let mut result = json!({});
+        stream.report_leading(&ctx, 5, &mut result).await;
+        let reader = super::super::file_read::FileReadTool {
+            max_output_bytes: 100,
+        };
+        use swage_tool::tool::Tool;
+        let rest = reader
+            .execute(result["follow_up"]["arguments"].clone(), &ctx)
+            .await
+            .unwrap();
+        let joined =
+            result["output"].as_str().unwrap().to_owned() + rest["output"].as_str().unwrap();
+        assert_eq!(joined, String::from_utf8_lossy(bytes));
     }
 
     // The writer can put one more byte into the full pipe only once

@@ -148,6 +148,9 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
+    /// The place a one-time answer opens for this turn, including when
+    /// sandbox setup has to be retried.
+    pub(super) resumed: Option<super::access::Taken>,
     judge: Option<Arc<JudgeSlot>>,
     pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
@@ -170,6 +173,7 @@ pub(super) async fn session_tool_surface(
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let active = state.active_config();
+    let runs_here = runs_here(device.as_ref());
     // The session identifies an admitted worker. Neither an agent definition
     // nor a tool grant gives a session a place on the board.
     let board_member = match &attribution {
@@ -188,6 +192,7 @@ pub(super) async fn session_tool_surface(
         state.active_tool_dispatcher().registry(),
         &active.runtime.tools,
         config,
+        runs_here,
         browser,
         board_member,
     );
@@ -198,10 +203,6 @@ pub(super) async fn session_tool_surface(
         &base_registry,
         &state.tool_names(),
     );
-    base_registry.leave_unlisted(shells_with_no_use(config, &permissions).map(str::to_owned));
-    let runs_here = device
-        .as_ref()
-        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local);
     // An agent this one hands work to starts from the same tools.
     if runs_here {
         base_registry = base_registry.working_here();
@@ -224,6 +225,7 @@ pub(super) async fn session_tool_surface(
             .await;
     }
     SessionToolSurface {
+        resumed: None,
         judge,
         skill_files: Default::default(),
         registry: Arc::new(registry),
@@ -236,19 +238,29 @@ pub(super) async fn session_tool_surface(
 /// that does more and waits for nobody. Where that one does wait, looking is
 /// worth having without a question.
 fn shells_with_no_use(
-    config: &swage_config::ResolvedConfig,
+    registry: &swage_tool::registry::ToolRegistry,
     permissions: &swage_tool::permission::PermissionConfig,
-) -> impl Iterator<Item = &'static str> {
-    use swage_tool::permission::{
-        LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL, check_permission,
+    policy: swage_tool::session_policy::TurnCallPolicy,
+    filter: Option<&GatewayToolAdvertisementFilter>,
+) -> impl Iterator<Item = &'static str> + use<> {
+    use swage_tool::permission::{LISTING_SHELL, PermissionCheckResult, READ_ONLY_SHELL};
+    let waits_for_nobody = |name| {
+        registry.is_listed(name)
+            && registry.get(name).is_some_and(|tool| {
+                filter.is_none_or(|available| available(tool.as_ref()))
+                    && matches!(
+                        policy.session.check_call(
+                            permissions,
+                            tool.as_ref(),
+                            &serde_json::json!({"command":"ls"}),
+                            policy.sandboxed,
+                            |_| false
+                        ),
+                        Ok(PermissionCheckResult::Allowed)
+                    )
+            })
     };
-    let waits_for_nobody = |tool| {
-        matches!(
-            check_permission(permissions, tool),
-            Ok(PermissionCheckResult::Allowed)
-        )
-    };
-    let changes = !config.ask_before_changes && waits_for_nobody("shell");
+    let changes = waits_for_nobody("shell");
     let reads = changes || waits_for_nobody(READ_ONLY_SHELL);
     [(changes, READ_ONLY_SHELL), (reads, LISTING_SHELL)]
         .into_iter()
@@ -1667,6 +1679,7 @@ fn scoped_builtin_registry(
     base: &swage_tool::registry::ToolRegistry,
     installed: &swage_config::ToolConfig,
     config: &swage_config::ResolvedConfig,
+    runs_here: bool,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
     board_member: bool,
 ) -> swage_tool::registry::ToolRegistry {
@@ -1680,26 +1693,33 @@ fn scoped_builtin_registry(
         replacements.push(Arc::new(INSPECT.for_board_member()));
         replacements.push(Arc::new(CONTROL.for_board_member()));
     }
-    // The advertised deadline and the host executor follow the same
-    // session settings as the sandbox child.
     let settings = &config.runtime.tools;
-    if settings.shell_timeout_secs != installed.shell_timeout_secs
-        || settings.max_output_bytes != installed.max_output_bytes
+    // The host and sandbox use the session settings. The paired client
+    // builds its workspace tools from the defaults in cli/device.rs.
+    let paired;
+    let shells = if runs_here {
+        settings
+    } else {
+        paired = swage_config::ToolConfig::default();
+        &paired
+    };
+    if shells.shell_timeout_secs != installed.shell_timeout_secs
+        || shells.max_output_bytes != installed.max_output_bytes
     {
         use crate::tool::looking_shell::{LookingShellTool, Sees};
         use crate::tool::shell::{ShellEnvironment, ShellTool};
-        replacements.push(Arc::new(
-            crate::tool::administrator::AdministratorTool::new(settings),
-        ));
         replacements.push(Arc::new(ShellTool::new(
-            settings,
+            shells,
             ShellEnvironment::Constructed,
         )));
         for sees in [Sees::Contents, Sees::Names] {
-            replacements.push(Arc::new(LookingShellTool::new(sees, settings)));
+            replacements.push(Arc::new(LookingShellTool::new(sees, shells)));
         }
     }
     if settings.max_output_bytes != installed.max_output_bytes {
+        replacements.push(Arc::new(
+            crate::tool::administrator::AdministratorTool::new(settings),
+        ));
         replacements.push(Arc::new(crate::tool::file_read::FileReadTool {
             max_output_bytes: settings.max_output_bytes,
         }));
@@ -1759,6 +1779,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let install_config = state.active_config();
 
     let SessionToolSurface {
+        resumed,
         judge,
         skill_files,
         registry,
@@ -1846,6 +1867,9 @@ pub(crate) async fn build_gateway_dispatcher(
         taken: super::access::SinceItBegan::new(judge, unreviewed),
         logins: Default::default(),
     });
+    if let Some(grant) = resumed {
+        access.take(grant).await;
+    }
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -2133,6 +2157,19 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
+        // Only now do we know whether this machine will run a command
+        // inside the requested sandbox, and which shells it can run.
+        let mut registry = registry;
+        let mut hidden = shells_with_no_use(
+            &registry,
+            &permissions,
+            call_policy,
+            self.advertisement_filter.as_deref(),
+        )
+        .peekable();
+        if hidden.peek().is_some() {
+            Arc::make_mut(&mut registry).leave_unlisted(hidden.map(str::to_owned));
+        }
         let strategy = || {
             GatewayExecutionStrategy::new(
                 self.inner_strategy.clone(),
@@ -2221,6 +2258,10 @@ impl DispatcherEnvironment {
             false,
         )
         .with_call_policy(call_policy);
+        let session_dispatcher_base = match &self.advertisement_filter {
+            Some(filter) => session_dispatcher_base.with_advertisement_filter(filter.clone()),
+            None => session_dispatcher_base,
+        };
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
         let nested_registry = Arc::new(
@@ -2466,7 +2507,7 @@ pub(crate) fn call_hook_for(
     ))
 }
 
-/// The tools the model will be offered on this turn, by name, read before
+/// The tools and grants the model will be offered on this turn, read before
 /// the turn's dispatcher exists — context is assembled first, and text in it
 /// that names a tool must not name one the model cannot call. The gates are
 /// the ones the turn applies: the tool registered for the agent
@@ -2475,7 +2516,7 @@ pub(crate) fn call_hook_for(
 /// build builds it), and admitted by the device advertisement filter for the
 /// session's host (`build_gateway_advertisement_filter`). A granted tool that
 /// still needs approval is offered: the turn asks when it is called. Where
-/// the dispatcher already exists, ask it (`ToolDispatcher::offered_tools`)
+/// the dispatcher already exists, ask it (`ToolDispatcher::offered`)
 /// instead.
 pub(crate) fn turn_offered_tools(
     state: &AppState,
@@ -2496,21 +2537,16 @@ pub(crate) fn turn_offered_tools(
         &state.tool_names(),
     );
     let filter = build_gateway_advertisement_filter(device, agent_config);
-    let names = registry
-        .list()
-        .into_iter()
-        .filter(|name| registry.is_listed(name))
-        .filter(|name| {
-            registry.get(name).is_some_and(|tool| {
-                swage_tool::operation::of_tool(name).any(|key| {
-                    tool.offers_grant(key)
-                        && swage_tool::permission::check_permission(&permissions, key).is_ok()
-                }) && filter.as_ref().is_none_or(|filter| filter(tool.as_ref()))
-            })
-        })
-        .map(str::to_string)
-        .collect();
-    registry.offered(names)
+    registry.offered(
+        |name, key| {
+            registry.is_listed(name)
+                && registry
+                    .get(name)
+                    .is_some_and(|tool| tool.offers_grant(key))
+                && swage_tool::permission::check_permission(&permissions, key).is_ok()
+        },
+        |tool| filter.as_ref().is_none_or(|filter| filter(tool)),
+    )
 }
 
 /// Whether the grants reach the tool `name`, asked about or not.

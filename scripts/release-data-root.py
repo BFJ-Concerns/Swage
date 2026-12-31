@@ -199,6 +199,9 @@ class StubModel(BaseHTTPRequestHandler):
             part.get("text", "") for part in content)
         if call_for := CALL_FOR.search(asked):
             name, arguments = call_for[1], call_for[2]
+        elif PLUGIN_QUESTION in asked and PLUGIN_TOOL not in offered and "tool_call" in offered:
+            name = "tool_call"
+            arguments = json.dumps({"tool": PLUGIN_TOOL, "arguments": CALLS[PLUGIN_TOOL]})
         else:
             name = next((name for name in CALLS if name in offered
                          and (name != PLUGIN_TOOL or PLUGIN_QUESTION in asked)), None)

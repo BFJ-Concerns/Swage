@@ -35,6 +35,11 @@ export default defineConfig({
           "node_modules/svelte/src/index-client.js",
         ),
       },
+      // Mounted composers depend on reactive maps for shared drafts.
+      {
+        find: /^svelte\/reactivity$/,
+        replacement: path.resolve(frontendRoot, "node_modules/svelte/src/reactivity/index-client.js"),
+      },
       // The app-level tests exercise fromStore() in mounted components.
       // Point Vitest at the client store entry so those helpers participate
       // in browser-side reactivity instead of the server fallback module.

@@ -10,7 +10,7 @@ import { SETTINGS_GROUPS, SETTINGS_PAGES, settingsPage } from "../settings-pages
 import type { Topic } from "../types";
 
 const routerTabs = [
-  "providers", "generation", "voice", "agents", "skills", "commands", "memory",
+  "providers", "generation", "voice", "agents", "messages", "skills", "commands", "memory",
   "plugins", "turn-graph", "tools", "security", "logins", "recovery", "channels", "devices",
   "appearance", "accessibility",
 ] as const satisfies readonly SettingsTab[];

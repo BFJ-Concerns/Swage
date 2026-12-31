@@ -17,7 +17,7 @@ import type { SearchProviderConfig } from "./SearchProviderConfig";
  */
 export type ToolConfig = {
 /**
- * Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
+ * End the turn after this many failures of the same tool with the same arguments since the last successful tool call. Refusals count in every turn. Calls that ran and failed count only in unattended turns.
  */
 max_identical_failures: number,
 /**

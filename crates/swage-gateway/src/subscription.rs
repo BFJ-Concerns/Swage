@@ -154,7 +154,7 @@ impl SubscriptionState {
             ServerEvent::ToolArguments { .. } => {
                 self.is_subscribed(ObservabilityChannel::ToolArguments)
             }
-            ServerEvent::ToolPreparationEnded
+            ServerEvent::ToolPreparationEnded { .. }
             | ServerEvent::ToolPreparing { .. }
             | ServerEvent::SkillsLoaded { .. }
             | ServerEvent::ToolStart { .. }
@@ -227,6 +227,7 @@ impl SubscriptionState {
             | ServerEvent::MessageRefused { .. }
             | ServerEvent::MessageAnswered { .. }
             | ServerEvent::TurnFailed { .. }
+            | ServerEvent::SteeringAvailable { .. }
             | ServerEvent::TurnStarted { .. }
             | ServerEvent::TurnInterrupted { .. }
             | ServerEvent::Cancelled { .. }
@@ -507,7 +508,7 @@ mod tests {
         assert!(view.should_deliver(&argument));
         view.unsubscribe(&["tool_arguments".into()]);
         assert!(!view.should_deliver(&argument));
-        assert!(view.should_deliver(&ServerEvent::ToolPreparationEnded));
+        assert!(view.should_deliver(&ServerEvent::ToolPreparationEnded { index: None }));
     }
 
     #[test]

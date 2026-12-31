@@ -116,6 +116,7 @@ impl ModelCallSite {
             serves_after,
             choices: choices.clone(),
             image_context: SerializableToolContext {
+                file_reader: None,
                 agent_id: String::new(),
                 session_id: turn.session_id.to_string(),
                 working_directory: output_directory.to_owned(),
@@ -344,6 +345,7 @@ mod image_tests {
     async fn a_model_request_step_records_the_copy_of_an_inline_result_image() {
         let dir = tempfile::tempdir().unwrap();
         let context = SerializableToolContext {
+            file_reader: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: dir.path().to_owned(),
@@ -375,6 +377,7 @@ mod image_tests {
         let unavailable = dir.path().join("unavailable");
         std::fs::write(&unavailable, "a file, so no output can be written here").unwrap();
         let context = SerializableToolContext {
+            file_reader: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: unavailable,
@@ -413,6 +416,7 @@ mod image_tests {
     async fn the_step_keeps_an_inherited_inline_image_in_its_audit_value() {
         let dir = tempfile::tempdir().unwrap();
         let context = SerializableToolContext {
+            file_reader: None,
             agent_id: "agent".into(),
             session_id: Uuid::new_v4().to_string(),
             working_directory: dir.path().to_owned(),

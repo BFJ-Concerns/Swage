@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord, WorkflowRunWorkerPlacement};
 use swage_workflow::{AgentCallRequest, ResolvedWorkerPlacement, journal_args_hash};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -73,6 +74,7 @@ pub(super) async fn provision_worker_command(
     inherited_worker_placement: Option<&ResolvedWorkerPlacement>,
     cwd: Option<String>,
     isolation: swage_protocol::client::workflow::WorkerIsolation,
+    cancellation: &CancellationToken,
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
     let inherited_worker_placement = match inherited_worker_placement {
         Some(placement) => {
@@ -80,6 +82,9 @@ pub(super) async fn provision_worker_command(
         }
         None => None,
     };
+    if cancellation.is_cancelled() && journal_entry_at(replay, current_seq).is_none() {
+        return Err("WorkflowCancelledError".into());
+    }
     let request = serde_json::json!({"cwd": cwd, "isolation": isolation});
     let hash = journal_args_hash(&request);
     let existing = journal_entry_at(replay, current_seq);
@@ -118,6 +123,14 @@ pub(super) async fn provision_worker_command(
                 },
             )
             .await?;
+            // A successful call has already finished its checkout. Replaying
+            // the answer must neither recreate a clean worktree nor put a
+            // changed one back under this generation's cleanup.
+            if journal_entry_at(replay, current_seq + 1)
+                .is_some_and(|call| call.kind == "agent_call" && call.status == "completed")
+            {
+                return Ok(Some(placement));
+            }
             let restored = state
                 .worktree_host
                 .restore(
@@ -126,6 +139,7 @@ pub(super) async fn provision_worker_command(
                     std::path::Path::new(&placement.authority_path),
                     std::path::Path::new(&placement.path),
                     placement.worktree_base_commit.clone(),
+                    cancellation,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -145,8 +159,10 @@ pub(super) async fn provision_worker_command(
                 topic_id,
                 current_seq,
                 entry.id,
+                true,
                 inherited_worker_placement.as_ref(),
                 cwd.as_deref(),
+                cancellation,
             )
             .await
         }
@@ -171,8 +187,10 @@ pub(super) async fn provision_worker_command(
                     topic_id,
                     current_seq,
                     intent.id,
+                    false,
                     inherited_worker_placement.as_ref(),
                     cwd.as_deref(),
+                    cancellation,
                 )
                 .await
             }
@@ -277,6 +295,7 @@ pub(super) async fn resolve_agent_placement_command(
     seq: &AtomicU64,
     inherited_worker_placement: Option<&ResolvedWorkerPlacement>,
     request: &AgentCallRequest,
+    cancellation: &CancellationToken,
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
     if request.session.is_some() && (request.cwd.is_some() || request.isolation.is_some()) {
         return Err(
@@ -297,6 +316,7 @@ pub(super) async fn resolve_agent_placement_command(
                 inherited_worker_placement,
                 request.cwd.clone(),
                 isolation,
+                cancellation,
             )
             .await
         }
@@ -394,13 +414,29 @@ async fn complete_worker_placement(
     topic_id: Uuid,
     seq: u64,
     entry_id: Uuid,
+    retry: bool,
     inherited_worker_placement: Option<&ResolvedWorkerPlacement>,
     cwd: Option<&str>,
+    cancellation: &CancellationToken,
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
-    let repo = cwd.ok_or_else(|| {
-        "WorkerPlacementError: isolation=worktree requires cwd to name the git repository"
-            .to_string()
-    })?;
+    let repo =
+        match cwd {
+            _ if cancellation.is_cancelled() => {
+                let error = "WorkflowCancelledError".to_owned();
+                if state.workflow_shutdown.is_cancelled() {
+                    return Err(error);
+                }
+                return fail_placement(state, entry_id, error).await;
+            }
+            Some(repo) => repo,
+            None => return fail_placement(
+                state,
+                entry_id,
+                "WorkerPlacementError: isolation=worktree requires cwd to name the git repository"
+                    .into(),
+            )
+            .await,
+        };
     let inherited_worker_placement = inherited_worker_placement.map(worker_placement_directory);
     let authorised = resolve_authorised_worker_directory(
         state,
@@ -423,11 +459,14 @@ async fn complete_worker_placement(
         Ok(repo) => repo,
         Err(error) => {
             let error = format!("WorkerPlacementError: {error}");
-            let _ = state.fail_workflow_journal_entry(entry_id, &error).await;
-            return Err(error);
+            return fail_placement(state, entry_id, error).await;
         }
     };
-    match state.worktree_host.provision(run_id, seq, &repo.path).await {
+    match state
+        .worktree_host
+        .provision_placement(run_id, seq, &repo.path, retry, cancellation)
+        .await
+    {
         Ok(worktree) => {
             let path = worktree.path.to_string_lossy().into_owned();
             state
@@ -452,11 +491,23 @@ async fn complete_worker_placement(
                 worktree_base_commit: Some(worktree.base_commit),
             }))
         }
-        Err(error) => {
-            let _ = state.fail_workflow_journal_entry(entry_id, &error).await;
+        Err(error) if cancellation.is_cancelled() && state.workflow_shutdown.is_cancelled() => {
             Err(error)
         }
+        Err(error) => fail_placement(state, entry_id, error).await,
     }
+}
+
+async fn fail_placement(
+    state: &AppState,
+    entry_id: Uuid,
+    error: String,
+) -> Result<Option<ResolvedWorkerPlacement>, String> {
+    state
+        .fail_workflow_journal_entry(entry_id, &error)
+        .await
+        .map_err(|failure| failure.to_string())?;
+    Err(error)
 }
 
 async fn complete_worker_directory_resolution(

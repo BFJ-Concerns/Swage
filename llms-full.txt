@@ -31,8 +31,7 @@ the choice that applies names an agent that is gone or not selectable, it
 starts on `gateway`. Read the one in force from `is_default` in `GET
 /api/agent-definitions` or a topic's list. To change it use
 `agent_definition`'s `set_default` and `clear_default` (see [Creating and
-editing definitions](#creating-and-editing-definitions)), `topic`'s
-`set_default_agent`, or `PUT /api/agent-definitions/default`. `agent_id` on
+editing definitions](#creating-and-editing-definitions)), or `PUT /api/agent-definitions/default`. `agent_id` on
 `POST /api/conversations` names another agent for that conversation alone.
 
 ### How the overlay works
@@ -89,10 +88,11 @@ delegation grants still apply; this tool cannot grant itself access.
 | `create` | Requires `id`, `display_name`, `description`, and `instructions`; refuses an existing id at the chosen scope |
 | `update` | Requires `id` at the chosen scope; changes only supplied fields and refuses a missing definition. Supplied text replaces the whole field. |
 | `delete` | Requires `id` at the chosen scope; permanently removes the definition and refuses a missing one. Schedules that run as it stop until it is restored at that scope, and the answer lists them in `schedules_that_no_longer_run` (`id`, `message`) |
-| `list` | Returns the session's effective definitions, built-ins included, each with `selectable` and with `is_default` on the one new conversations in this topic start with. Reads no other argument |
+| `list` | Returns the effective definitions for the selected place, built-ins included, with `selectable` and `is_default`. The response includes `default_agent` only where that place has a choice of its own. The global list excludes definitions local to General |
 | `set_default` | Requires `id`, as `list` shows it; makes that agent the one new conversations start with. `global` scope sets the installation's choice (a global definition or the built-in assistant), `topic` the calling session's topic's own (any selectable agent). Changes no definition |
-| `clear_default` | Reads `scope` alone; removes the choice there. A topic then follows the installation's, and the installation uses the built-in assistant |
-| `scope` | `global` by default; `topic` targets the calling session's topic (or the general scope when no topic is selected), never another topic. Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `clear_default` | Removes the choice at the selected place. A topic then follows the installation's, and the installation uses the built-in assistant |
+| `scope` | `topic` by default for `list`, `global` otherwise. `topic` targets the calling session’s topic (General when no topic is selected). Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `topic` | With the `topic` grant, a topic name or id for `list`, `set_default` and `clear_default` only. Incompatible with global scope. This grant alone offers those actions for any topic and the installation, with no editing rights. |
 | `model_id`, `tool_permissions`, `skills`, `output_schema`, `output_max_retries` | Optional on create. On update, omission preserves the field; `null` clears it (`skills` becomes empty). |
 | `light_work` | `true` or `false`; `false` when omitted on create. On update, omission keeps the mark, `false` removes it, and `null` is refused. |
 
@@ -216,7 +216,7 @@ parameters and body schema and runs nothing.
 | `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's [Settings document](#settings-from-an-agent) and [provider call wrappers](#editing-provider-call-wrappers) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
-| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
+| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
 | `secret` (not in the bundle) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
@@ -240,7 +240,7 @@ only reads too. `settings`' `discover_provider_models` is a `POST`, since it
 saves the listing it reads.
 
 After the call hook and before validation, `Tool::normalise_call` drops
-the declared arguments other than `action` for `agent_definition`'s `list`.
+the declared arguments other than `action`, `scope` and `topic` for `agent_definition`'s `list`.
 For `model_provider`, `session_effort`, `security_settings`, `plugin_settings`
 and `plugin_package`, it drops the arguments in the tool's `IGNORED` table
 for that action (`swage-tool/src/normalisation.rs`). Unknown arguments remain
@@ -513,8 +513,8 @@ question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”
-or “don't allow” as the whole message in the conversation that asked or a
-linked chat that received it. “Allow” alone takes the first scope in
+or “don't allow” by voice or as the whole message in a linked chat that
+received it. The browser’s message box sends those words to the agent. “Allow” alone takes the first scope in
 `offered`. Suggest a wider scope only if the question offers it. If several
 questions are open in a linked chat, point them to the
 [choice Swage offers there](#questions-that-wait-and-answers-in-words).
@@ -558,7 +558,8 @@ dispatching one as `acted_on_session_id`.
   folder, and `set_default_agent`.
 - `list_topics` gives an agent no `security` or `security_error`. Read a topic's
   checks with `security_settings`.
-- `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
+- Existing calls to the three starting-agent operations still work. Only `agent_definition` advertises the choice.
+  `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
   installation's starting agent with no `topic_id`, and a topic's with one.
   `list_general_agent_definitions` and `list_topic_agent_definitions` give the
   agents it can choose, by id and display name, with the current one marked
@@ -2024,13 +2025,12 @@ closed `<details>`.
 | When | What happens |
 |---|---|
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
-| The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
+| The person steers while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on. Queue leaves the turn waiting |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
+| The answer comes | A one-time yes to a folder or local service a turn asked about goes to the turn started by that answer. `validity::for_resumed_turn` takes the question id from the admitted platform input. `use_answer` leaves those answers alone and matches a call's own yes by its arguments. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. Both paths record which turn spent the answer (`answer_used`). Only a call that did not run gives its answer back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
-In the conversation, an answer in words goes to the question shown on the
-page. A question a turn waits on comes before one the conversation keeps,
+In the browser, the person answers on the question itself. A question a turn waits on comes before one the conversation keeps,
 then the first asked takes precedence (`in_words::open_in`). `unrestricted`
 is answered in the control that raised it, never in words.
 
@@ -2043,7 +2043,7 @@ even after another question was answered in this chat. One reply answers
 at most one question, however often the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
-(`question/in_words.rs`): over the WebSocket, from a channel and from
+(`question/in_words.rs`) on WebSocket sends that allow answers, from a channel and from
 transcribed speech, never from `POST /api/turns`. The client is told with
 `message_answered`. A bare yes or no goes to the agent instead where the
 agent's latest reply in the message's thread asks something the person has
@@ -2204,6 +2204,7 @@ The `[context]` section of the configuration cascade (Global → Topic → Agent
 | `timeout` | positive integer | `5` | Assembly timeout in seconds |
 | `budget` | integer or absent | absent | Context token budget; must be positive when set |
 | `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (100 messages) | Size past which a turn's context is compacted; `N` must be positive |
+| `diagnose_failures` | boolean | true | Whether repeated failures trigger diagnosis and replacement of older messages |
 | `diagnosis_reader_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis synthesis during wall succession |
 
@@ -2588,11 +2589,12 @@ tool result and not marked `delivered`) wherever the history holds one:
 
 A wall is a repeated failure. Where a session meets one, whatever the
 context's size, a diagnosis of the older history written by models replaces
-it. Swage checks two triggers across the six most recent turns in
+it. With `context.diagnose_failures = false` only the usual compaction
+threshold applies. Otherwise Swage counts failures since the last
+successful tool call across the six most recent turns in
 `TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
 
-- 3 failures of the identical tool call (same tool, same arguments) anywhere in
-  that window, or
+- 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.
 
 The first trigger is checked first; when both are present, the repeated-call
@@ -3951,11 +3953,11 @@ From a conversation, the `conversation` tool's `create_material`,
 Each turn's context lists the active material of its session and of its
 topic: title, type, size and id. A material with a `text/` MIME type is
 quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
-budget. Read any other with `material_read`: `id`, optional `offset_bytes`
+budget. Read any other with `reference_read` using the id as `reference`, optional `offset_bytes`
 (the last result's `next_offset_bytes`) and optional `max_output_bytes`,
 bounded by `[tools] max_output_bytes`. Archived material, and material of
 another session or topic, is left out of the context and refused by
-`material_read`. The requests above, and the `conversation` tool's
+`reference_read`. The requests above, and the `conversation` tool's
 `list_session_materials`, still return archived material with its text;
 only the `attached` listing leaves both out.
 
@@ -4449,10 +4451,11 @@ everything else is shared:
   with `ProgramAction` (`turn/access/program.rs`) and reviews it with
   `HostedTurn::review`, all but one on files the program keeps for itself
   (Antigravity's notes on the conversation, the descriptions of the session's
-  tools), which is let go ahead. Requests are served one at a time in arrival
-  order. Each answer is recorded first as an `installed_program_action` audit
-  event (`request`, `reviewed_as` with each tool and its arguments, `allowed`,
-  `reason`); if the record cannot be written, the action is declined.
+  tools), which is let go ahead. Requests for leave wait for earlier calls,
+  and the turn asks one question at a time. Each answer is recorded first as
+  an `installed_program_action` audit event (`request`, `reviewed_as` with
+  each tool and its arguments, `allowed`, `reason`); if the record cannot be
+  written, the action is declined.
 - **What nobody waits for.** An action or a call the program no longer waits
   on is stopped and settled as cancelled, and its question withdrawn, so
   neither holds the turn open.
@@ -4708,8 +4711,9 @@ Antigravity and Claude Code are started once for each prompt:
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
   answers) at a loopback port with a bearer token, both made for one run of the
-  program. The server is named `session`. Calls run one at a time, and one
-  still open when the program fails is stopped with the turn.
+  program. The server is named `session`. Calls known to be observations
+  can run together, and every call still open when the program fails is
+  stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
   `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
   the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
@@ -6058,8 +6062,10 @@ the provider attempt. To show arguments in an open preview, subscribe to
 `replace: true`. Replace the preview with that frame’s `content` and append
 subsequent fragments with `replace: false`. Unsubscribe when the preview
 closes, with `{"type":"unsubscribe","channels":["tool_arguments"]}`, which is
-not acknowledged. The text may be incomplete or truncated. Clear all previews
-on `tool_preparation_ended` or when the turn ends. A provider can abandon a
+not acknowledged. The text may be incomplete or truncated. When `tool_preparation_ended` carries
+an `index`, retire only the preview with that index so other calls still being
+prepared remain visible; when `index` is absent or the turn ends, clear all
+previews. A provider can abandon a
 call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A `tool_progress` frame gives a running
 call's latest `message` on what it has done so far, in place of any before it.
@@ -6078,6 +6084,21 @@ sending a message. `activate_skill` answers as above, or with an `error` of
 code `skill_not_found` for a name the session cannot use; `deactivate_skill`
 answers `skill_deactivated`, or an `error` of code `request_failed`, which is
 what an agent-level skill always gets.
+
+While a turn runs, `steering_available` identifies a `turn_id` and
+`thread_id` that can take further input. It is replayed on reconnect.
+A `send_message` with `steer_turn_id` set to that turn can reach its
+next request on the same thread. A message with `queue_only: true`
+waits until the turn ends. Neither can answer a question. Retries,
+changes of model and slash commands require a new turn.
+Clients that omit both fields keep the existing send behaviour.
+
+The browser starts with `busy_send` set to `steer`. The setting also
+accepts `queue`. A message waits durably in either case. The
+`message_queued.queued.id` matches `queued_message_sent.queued_id`.
+If the recorded message's `turn_id` matches the target, the correction
+reached that turn after the preceding tool results. Otherwise it ran
+as queued input. A queued acknowledgement alone confirms no delivery.
 
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
@@ -6138,8 +6159,8 @@ application/json` and a body such as
 HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
 including when `status` is `queued`, and polling it always says what became of
 the request. Polling returns `state: "queued"` while the request waits behind
-a running turn or earlier messages; requests from every route reach turns in
-the order they were accepted. A turn that ends `cancelled` or `interrupted`
+a running turn or earlier messages. Requests waiting for a new turn reach
+turns in the order they were accepted. A turn that ends `cancelled` or `interrupted`
 does not start the queue: a request behind it stays `queued` until another
 message is sent to the conversation or the gateway restarts. When the queue
 drains, an API submission starts its own unattended turn with the same ID and
@@ -6331,7 +6352,7 @@ Long completed results replay as a preview with `bytes`, `sha384` and an
 optional `full_result_ref`. The SHA-384 digest is of the whole model-facing
 result, and a stored result replaces the preview only where its digest is
 that one. When the reference is present and the current
-turn offers `tool_result_read`, the replay note gives the retrieval call.
+turn offers `reference_read` with the `tool_result_read` grant, the replay note gives the retrieval call.
 Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
 note says the preview is the extent available in the turn. The replay note
 depends on the reading turn's tool set and is generated when history is
@@ -6372,7 +6393,8 @@ The partial text the model produced is retained on the assistant message.
 
 The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
 once one call, the same tool with the same arguments, has failed
-`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+`tools.max_identical_failures` times (default 3, from 1 to 100) since the
+last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and
@@ -6702,8 +6724,8 @@ is flat: no subdirectories.
 | `GET /api/docs` | `DocumentListResponse`: each document's `name`, `title`, and `description` |
 | `GET /api/docs/{name}` | `DocumentResponse`: the document's Markdown body, front matter included |
 
-The `docs_read` tool (`tool/docs_read.rs`) exposes this to agents: call with
-no arguments to list the documents with descriptions; call with a `name` to
+The `reference_read` tool (`tool/reference_read.rs`) exposes this to agents: call with
+no arguments to list the documents with descriptions; call with a name as `reference` to
 read one. A document longer than the tool's output limit pages by byte offset
 (`offset_bytes`), the same continuation shape `url_fetch` uses. On the
 local device, the tool executes in the gateway process
@@ -6816,9 +6838,10 @@ grants it (`permission::withholds`). A review asked for on `file_read`,
 `file_list` or `shell_list_only` holds for `shell_read_only` too, with each
 tool checked against its own remembered answers.
 
-A result's `follow_up` fields name a tool the agent holds: where it lacks
-`file_read`, the dispatcher gives the same read as a command of a shell it
-has (`Tool::stands_in_for`), or leaves the field out where none can.
+Only fields declared by the producer as continuations are adapted. A saved
+text read uses `file_read` or a shell the agent holds (`Tool::stands_in_for`),
+preferring a call that goes ahead without asking on the target machine.
+Where neither can read it, the field is absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
@@ -7036,11 +7059,10 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `knowledge_search` | Search the knowledge base visible to the session. |
+| `knowledge_search` | A `query` searches evidence (grant `knowledge_search`), returning passages with `citable`. With `search_in: "cards"`, search the cards or omit the query for the newest cards (grant `knowledge_orient`). With both grants, an empty call gives that overview. |
 | `knowledge_record` | Record a source-backed observation. |
 | `knowledge_curate` | Mark a captured observation as duplicate, superseded or stale. |
 | `knowledge_cite` | Record a verified citation using the observation, version and exact quote. |
-| `knowledge_orient` | Read orientation before searching or interpreting evidence. |
 | `knowledge_curate_orientation` | Author, supersede or retire orientation cards. |
 
 ### Workflow
@@ -7114,8 +7136,6 @@ Former calls keep their arguments and results. For the grants see
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |
 | `memory_edit` | `memory.rs` — replaces or removes one quoted passage of an entry, citing the operator message for new text; `Tool::person_conversation_only` |
 | `memory_delete` | `memory.rs` — removes an entry whole and returns what it held, recorded as `memory_entry_deleted`; `Tool::person_conversation_only` |
-| `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
-| `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
 ### Email
 
@@ -7149,11 +7169,11 @@ alone does not establish failure.
 | `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
-### Documentation
+### Reading by reference
 
 | Tool | Use |
 |---|---|
-| `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
+| `reference_read` | `reference` selects a [document](#hosted-documentation) by name (omit to list), active [material](#reference-material) by id or a finished result of this conversation by `full_result_ref`. Each part except the last includes `follow_up`. The grants are `docs_read`, `material_read` and `tool_result_read` respectively, or `reference_read` for all three. |
 
 ### Images in tool results
 
@@ -7360,7 +7380,7 @@ collected, as when a process outside the group holds it open, sets
 `partial` and `output_incomplete`, the reason. Check for changes before
 repeating. A truncated text stream saved at `stdout_artifact_path` or
 `stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
-to `file_read`. A stream that is not plain text — a NUL byte anywhere, or
+where an available reader can continue from the end of the shown beginning. A stream that is not plain text — a NUL byte anywhere, or
 text `file_read` would refuse — keeps its path without a follow-up. A
 stream holding bytes that are not UTF-8, however short, shows them
 replaced in `output`, sets `stdout_not_utf8` or `stderr_not_utf8`, and is

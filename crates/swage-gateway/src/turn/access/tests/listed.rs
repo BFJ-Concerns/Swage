@@ -28,7 +28,7 @@ pub(super) async fn take_off_the_list(state: &AppState, name: &str) {
     save(state, json!({ "waits_for_yes": list })).await;
 }
 
-async fn save(state: &AppState, change: Value) {
+pub(super) async fn save(state: &AppState, change: Value) {
     let change: SaveSecuritySettingsRequest = serde_json::from_value(change).unwrap();
     crate::security_settings::save_security_settings(
         state,
@@ -425,4 +425,118 @@ async fn a_private_place_off_the_list_opens_to_the_command_that_names_it() {
         assert!(result["output"].as_str().unwrap().contains("a kept word"));
         turn.end().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_surface_widens_the_tools_already_sent_once() {
+    let Some(mut turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow =
+            vec!["surface_read".into(), "surface_write".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let opened = turn.dispatcher.tool_definitions();
+    assert!(
+        opened
+            .iter()
+            .filter(|d| d["name"] == "surface_read")
+            .any(|d| d["parameters"]["properties"].get("session_id").is_none())
+    );
+    turn.dispatcher = turn.dispatcher.with_sent_definitions(opened);
+    turn.call("surface_read", json!({"session_id":turn.ctx.session_id()}))
+        .await
+        .unwrap();
+    let definitions = turn.dispatcher.tool_definitions();
+    for name in ["surface_read", "surface_write", "surface_library"] {
+        let mut matching = definitions.iter().filter(|d| d["name"] == name);
+        assert!(
+            matching.next().unwrap()["parameters"]["properties"]
+                .get("session_id")
+                .is_some(),
+            "{name}"
+        );
+        assert!(matching.next().is_none());
+    }
+    turn.end().await;
+}
+
+pub(super) struct CallFromProgram;
+#[async_trait::async_trait]
+impl Tool for CallFromProgram {
+    fn name(&self) -> &str {
+        "program"
+    }
+    fn description(&self) -> &str {
+        "Test program"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let gateway = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+            .unwrap();
+        let dispatcher = if params["python"] == true {
+            &gateway.python_execution.as_ref().unwrap().dispatcher
+        } else {
+            gateway.session_dispatcher().unwrap()
+        };
+        use swage_python::NestedToolHost;
+        let host = crate::tool::nested_tool_runtime::NestedToolRuntime::for_call(
+            gateway,
+            Arc::clone(dispatcher),
+            ctx.turn_id().unwrap(),
+            ctx.call_id().unwrap().into(),
+        );
+        Ok(host
+            .dispatch_tool(params["tool"].as_str().unwrap(), params["args"].clone())
+            .await
+            .unwrap())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_readers_remember_each_whole_grant_separately() {
+    let grants = [
+        "docs_read",
+        "material_read",
+        "tool_result_read",
+        "knowledge_orient",
+        "knowledge_search",
+    ];
+    let Some(mut turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.runtime.tools.permissions.allow = vec!["*".into()];
+        config.runtime.tools.permissions.require_approval = grants
+            .iter()
+            .map(|name| serde_json::from_value(json!(name)).unwrap())
+            .collect();
+    })
+    .await
+    else {
+        return;
+    };
+    let mut waiting = Vec::new();
+    for grant in grants {
+        turn = turn.next_remembering(&tool_named(grant)).await;
+        waiting.push(
+            turn.dispatcher
+                .enforced_approvals()
+                .into_iter()
+                .filter(|entry| grants.contains(&entry.tool_name.as_str()))
+                .map(|entry| entry.tool_name)
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (index, actual) in waiting.iter().enumerate() {
+        let mut expected = grants[index + 1..].to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, &expected, "{waiting:?}");
+    }
+    turn.end().await;
 }

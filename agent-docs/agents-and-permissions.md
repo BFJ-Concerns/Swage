@@ -30,8 +30,7 @@ the choice that applies names an agent that is gone or not selectable, it
 starts on `gateway`. Read the one in force from `is_default` in `GET
 /api/agent-definitions` or a topic's list. To change it use
 `agent_definition`'s `set_default` and `clear_default` (see [Creating and
-editing definitions](#creating-and-editing-definitions)), `topic`'s
-`set_default_agent`, or `PUT /api/agent-definitions/default`. `agent_id` on
+editing definitions](#creating-and-editing-definitions)), or `PUT /api/agent-definitions/default`. `agent_id` on
 `POST /api/conversations` names another agent for that conversation alone.
 
 ### How the overlay works
@@ -88,10 +87,11 @@ delegation grants still apply; this tool cannot grant itself access.
 | `create` | Requires `id`, `display_name`, `description`, and `instructions`; refuses an existing id at the chosen scope |
 | `update` | Requires `id` at the chosen scope; changes only supplied fields and refuses a missing definition. Supplied text replaces the whole field. |
 | `delete` | Requires `id` at the chosen scope; permanently removes the definition and refuses a missing one. Schedules that run as it stop until it is restored at that scope, and the answer lists them in `schedules_that_no_longer_run` (`id`, `message`) |
-| `list` | Returns the session's effective definitions, built-ins included, each with `selectable` and with `is_default` on the one new conversations in this topic start with. Reads no other argument |
+| `list` | Returns the effective definitions for the selected place, built-ins included, with `selectable` and `is_default`. The response includes `default_agent` only where that place has a choice of its own. The global list excludes definitions local to General |
 | `set_default` | Requires `id`, as `list` shows it; makes that agent the one new conversations start with. `global` scope sets the installation's choice (a global definition or the built-in assistant), `topic` the calling session's topic's own (any selectable agent). Changes no definition |
-| `clear_default` | Reads `scope` alone; removes the choice there. A topic then follows the installation's, and the installation uses the built-in assistant |
-| `scope` | `global` by default; `topic` targets the calling session's topic (or the general scope when no topic is selected), never another topic. Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `clear_default` | Removes the choice at the selected place. A topic then follows the installation's, and the installation uses the built-in assistant |
+| `scope` | `topic` by default for `list`, `global` otherwise. `topic` targets the calling session’s topic (General when no topic is selected). Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
+| `topic` | With the `topic` grant, a topic name or id for `list`, `set_default` and `clear_default` only. Incompatible with global scope. This grant alone offers those actions for any topic and the installation, with no editing rights. |
 | `model_id`, `tool_permissions`, `skills`, `output_schema`, `output_max_retries` | Optional on create. On update, omission preserves the field; `null` clears it (`skills` becomes empty). |
 | `light_work` | `true` or `false`; `false` when omitted on create. On update, omission keeps the mark, `false` removes it, and `null` is refused. |
 
@@ -215,7 +215,7 @@ parameters and body schema and runs nothing.
 | `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's [Settings document](#settings-from-an-agent) and [provider call wrappers](#editing-provider-call-wrappers) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
-| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
+| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
 | `secret` (not in the bundle) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
@@ -239,7 +239,7 @@ only reads too. `settings`' `discover_provider_models` is a `POST`, since it
 saves the listing it reads.
 
 After the call hook and before validation, `Tool::normalise_call` drops
-the declared arguments other than `action` for `agent_definition`'s `list`.
+the declared arguments other than `action`, `scope` and `topic` for `agent_definition`'s `list`.
 For `model_provider`, `session_effort`, `security_settings`, `plugin_settings`
 and `plugin_package`, it drops the arguments in the tool's `IGNORED` table
 for that action (`swage-tool/src/normalisation.rs`). Unknown arguments remain
@@ -512,8 +512,8 @@ question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”
-or “don't allow” as the whole message in the conversation that asked or a
-linked chat that received it. “Allow” alone takes the first scope in
+or “don't allow” by voice or as the whole message in a linked chat that
+received it. The browser’s message box sends those words to the agent. “Allow” alone takes the first scope in
 `offered`. Suggest a wider scope only if the question offers it. If several
 questions are open in a linked chat, point them to the
 [choice Swage offers there](#questions-that-wait-and-answers-in-words).
@@ -557,7 +557,8 @@ dispatching one as `acted_on_session_id`.
   folder, and `set_default_agent`.
 - `list_topics` gives an agent no `security` or `security_error`. Read a topic's
   checks with `security_settings`.
-- `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
+- Existing calls to the three starting-agent operations still work. Only `agent_definition` advertises the choice.
+  `set_default_agent` (`PUT /api/agent-definitions/default`) sets the
   installation's starting agent with no `topic_id`, and a topic's with one.
   `list_general_agent_definitions` and `list_topic_agent_definitions` give the
   agents it can choose, by id and display name, with the current one marked
@@ -2023,13 +2024,12 @@ closed `<details>`.
 | When | What happens |
 |---|---|
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
-| The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
+| The person steers while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on. Queue leaves the turn waiting |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
+| The answer comes | A one-time yes to a folder or local service a turn asked about goes to the turn started by that answer. `validity::for_resumed_turn` takes the question id from the admitted platform input. `use_answer` leaves those answers alone and matches a call's own yes by its arguments. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. Both paths record which turn spent the answer (`answer_used`). Only a call that did not run gives its answer back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
-In the conversation, an answer in words goes to the question shown on the
-page. A question a turn waits on comes before one the conversation keeps,
+In the browser, the person answers on the question itself. A question a turn waits on comes before one the conversation keeps,
 then the first asked takes precedence (`in_words::open_in`). `unrestricted`
 is answered in the control that raised it, never in words.
 
@@ -2042,7 +2042,7 @@ even after another question was answered in this chat. One reply answers
 at most one question, however often the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
-(`question/in_words.rs`): over the WebSocket, from a channel and from
+(`question/in_words.rs`) on WebSocket sends that allow answers, from a channel and from
 transcribed speech, never from `POST /api/turns`. The client is told with
 `message_answered`. A bare yes or no goes to the agent instead where the
 agent's latest reply in the message's thread asks something the person has
@@ -2203,6 +2203,7 @@ The `[context]` section of the configuration cascade (Global → Topic → Agent
 | `timeout` | positive integer | `5` | Assembly timeout in seconds |
 | `budget` | integer or absent | absent | Context token budget; must be positive when set |
 | `compaction_threshold` | `{ messages = N }` or `{ tokens = N }`, or absent | absent (100 messages) | Size past which a turn's context is compacted; `N` must be positive |
+| `diagnose_failures` | boolean | true | Whether repeated failures trigger diagnosis and replacement of older messages |
 | `diagnosis_reader_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | string or absent | absent (session's own model) | Model entry or alias for the diagnosis synthesis during wall succession |
 
@@ -2587,11 +2588,12 @@ tool result and not marked `delivered`) wherever the history holds one:
 
 A wall is a repeated failure. Where a session meets one, whatever the
 context's size, a diagnosis of the older history written by models replaces
-it. Swage checks two triggers across the six most recent turns in
+it. With `context.diagnose_failures = false` only the usual compaction
+threshold applies. Otherwise Swage counts failures since the last
+successful tool call across the six most recent turns in
 `TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
 
-- 3 failures of the identical tool call (same tool, same arguments) anywhere in
-  that window, or
+- 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.
 
 The first trigger is checked first; when both are present, the repeated-call

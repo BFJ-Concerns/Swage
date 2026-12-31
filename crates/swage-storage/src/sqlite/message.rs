@@ -375,7 +375,7 @@ impl MessageStore for SqliteStorage {
             if saved.role == Role::Assistant
                 && let Some(turn_id) = saved.turn_id
             {
-                super::workflow::record_deliveries(&tx, &turn_id.to_string(), None, None)?;
+                super::workflow::record_deliveries(&tx, turn_id, None, None)?;
             }
             tx.commit()?;
             Ok(saved)

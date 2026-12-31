@@ -9,7 +9,7 @@ import type { WorkflowRunHoldState } from "./WorkflowRunHoldState";
  * answered by the person's client or by an agent through a granted tool, and is the validated shape
  * over the run's event queue rather than a second queue.
  */
-export type WorkflowRunHold = { id: string, run_id: string, seq: number,
+export type WorkflowRunHold = { id: string, run_id: string, journal_entry_id: string, seq: number,
 /**
  * What is being decided, in the raising script's words. Data for the
  * answering agent to judge, never instructions to it.

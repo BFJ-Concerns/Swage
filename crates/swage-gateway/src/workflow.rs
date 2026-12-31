@@ -92,6 +92,7 @@ mod scripts;
 mod staffing;
 mod start;
 mod wake_gate;
+mod worker_answers;
 mod worker_placement;
 
 #[cfg(test)]
@@ -113,6 +114,7 @@ pub(crate) use run_projection::{get_run_for_caller, list_runs_for_caller};
 pub use scripts::{create_script, get_script, list_scripts, update_script};
 pub use start::{start_inline_run, start_saved_run};
 pub use swage_protocol::client::workflow::WorkflowRunListQuery;
+pub(crate) use worker_answers::asks_for_work as worker_asks_for_work;
 
 pub(crate) use agent_call::session_agent_display_name;
 pub(crate) use engine_supervision::ActiveWorkflowRun;

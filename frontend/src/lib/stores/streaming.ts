@@ -6,6 +6,7 @@
 // A socket that attaches while a turn runs is sent that turn again from its
 // start. Build that replay separately and publish it when complete.
 
+import { SvelteMap } from "svelte/reactivity";
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
 import { randomUuid } from "../random-uuid";
@@ -22,6 +23,7 @@ import type { ConversationStore } from "./conversations";
 import {
   createKeptSends,
   isKeptSend,
+  sendTiming,
   toRefusedSend,
   toWaitingSend,
   type GivenBack,
@@ -44,19 +46,18 @@ export {
   type SendSource, type TrackedSend, type WaitingSend,
 };
 
+type SteeringOffer = Extract<ServerEvent, { type: "steering_available" }>;
 type TurnError = { code: string; message: string; provider_failure?: MessageView["provider_failure"] };
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
 // without an extra fetch.
-export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alternatives" | "offered"> {
+export interface PendingApproval extends Pick<ApprovalSummary, "subject" | "alternatives" | "offered" | "once_duration"> {
   approval_id: string;
   /** The turn waiting for the answer; null where no turn waits: a control
    *  acting on a finished reply asked, or the question belongs to the
    *  conversation and starts the work again once it is allowed. */
   turn_id: string | null;
-  /** True when a reply control (plugin button) asked rather than a turn. */
-  for_action?: boolean;
   agent_id: string;
   tool_name: string | null;
   /** The arguments of the call the question asks about, shown with it. */
@@ -73,9 +74,7 @@ function isTurnQuestion(question: PendingApproval): boolean {
   return question.turn_id !== null;
 }
 
-/** The question the page shows, which is the one an answer typed or spoken in
- *  the conversation is given to: the gateway takes one a turn waits on before
- *  any the conversation keeps, and the first asked of either. */
+/** Show the first question holding up a turn before any the conversation keeps. */
 function nextToAnswer(waiting: PendingApproval[]): PendingApproval | null {
   return waiting.find(isTurnQuestion) ?? waiting[0] ?? null;
 }
@@ -102,6 +101,10 @@ export interface ToolPreview {
  * they are rendering. */
 export interface ConversationStreamState {
   readonly turnId?: string | null;
+  /** The running turn only while it can receive a message on the thread in view. */
+  readonly steerTurnId?: string | null;
+  /** The turn requested for a queued or recorded message, by message id. */
+  readonly steeringTargets?: ReadonlyMap<string, string>;
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
   /** When the summary now being written of the history was begun, or null. */
@@ -466,6 +469,8 @@ export function createStreamingStore(
     activeTurnGeneration: number;
     /** The running turn, once an event has named it. */
     runningTurnId: string | null;
+    steering: { current: SteeringOffer | null };
+    steeringTargets: SvelteMap<string, string>;
     /** The last turn here that began with messages from the queue. Those are
      *  recorded before it is announced, so a later record with nothing of the
      *  turn says that a Stop put them back before the agent had them. */
@@ -565,6 +570,8 @@ export function createStreamingStore(
       pendingApprovalState: fromStore(derived(pendingApprovalsStore, nextToAnswer)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
+      steering: fromStore(writable<SteeringOffer | null>(null)),
+      steeringTargets: new SvelteMap(),
       get runningTurnId() { return turnIdState.current; },
       set runningTurnId(value: string | null) { turnIdStore.set(value); },
       replay: null,
@@ -643,11 +650,7 @@ export function createStreamingStore(
     const previous = conversationId && typeof source === "object"
       ? ledger.get(conversationId, source.replaces)
       : undefined;
-    const answeringApprovalId = retryOf
-      ? undefined
-      : typeof source === "object"
-        ? (previous?.answering_approval_id ?? null)
-        : (nextToAnswer(get(stream.pendingApprovalsStore))?.approval_id ?? null);
+    const timing = sendTiming(previous ?? (typeof prompt === "string" ? undefined : prompt));
     const timestamp = new Date().toISOString();
     const inView = conversationId === currentConversationId();
     const target = inView ? options?.conversationStore?.activeConversation : undefined;
@@ -656,7 +659,7 @@ export function createStreamingStore(
       client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
       ...(attachments?.length ? { attachments } : {}),
       ...(retryOf ? { retry_of: retryOf } : {}),
-      ...(answeringApprovalId !== undefined ? { answering_approval_id: answeringApprovalId } : {}),
+      ...timing,
     }, source) : true;
 
     // Do not show the optimistic row, start a turn or write to the
@@ -666,7 +669,9 @@ export function createStreamingStore(
         (send) => send.client_id !== clientId && send.thread_id === threadId &&
           (send.state === "waiting" || send.state === "written"),
       );
-      if (!stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
+      // A steer goes through the queue even if its turn ended during
+      // the save. The gateway will name the turn that actually took it.
+      if (!timing.steer_turn_id && !stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
         !hasQueuedOnThread(conversationId, threadId) && !waiting) {
         // Clear state from any previous turn.
         stream.partsStore.set([]);
@@ -697,24 +702,14 @@ export function createStreamingStore(
         }
       }
       if (!conversationId) return;
-      const written = answeringApprovalId !== undefined
-        ? options?.connectionStore?.sendMessage(
-          conversationId,
-          prompt,
-          selectedModelId,
-          attachments,
-          threadId,
-          clientId,
-          answeringApprovalId,
-        )
-        : options?.connectionStore?.sendMessage(
-          conversationId,
-          prompt,
-          selectedModelId,
-          attachments,
-          threadId,
-          clientId,
-        );
+      // A typed message always goes to the agent. Only the question's own
+      // controls can answer it, including when a kept message is sent again.
+      const outgoing = previous
+        ? { content, ...(retryOf ? { retry_of: retryOf } : {}), ...timing }
+        : prompt;
+      const written = options?.connectionStore?.sendMessage(
+        conversationId, outgoing, selectedModelId, attachments, threadId, clientId, retryOf ? undefined : null,
+      );
       if (written === false) ledger.markWaiting(conversationId, clientId);
     };
     if (typeof saved === "boolean") {
@@ -771,6 +766,14 @@ export function createStreamingStore(
     if (!stream) return emptyStream;
     return {
       get turnId() { return stream.runningTurnId; },
+      get steerTurnId() {
+        const offer = stream.steering.current;
+        if (!offer || offer.turn_id !== stream.runningTurnId || offer.thread_id !== stream.threadId ||
+            stream.stopRequestedState.current || conversationId !== currentConversationId()) return null;
+        const thread = options?.conversationStore?.activeThreadId ?? options?.conversationStore?.activeConversation?.root_thread_id;
+        return thread === offer.thread_id ? offer.turn_id : null;
+      },
+      steeringTargets: stream.steeringTargets,
       get threadId() { return stream.threadId; },
       get preparingTools() { return stream.preparingToolsState.current; },
       watchToolArguments(active) {
@@ -821,6 +824,23 @@ export function createStreamingStore(
     return !stream.runningTurnId;
   }
 
+  // The drain can remove the queue row before the gateway names the turn
+  // that got it. Keep the target separately so that order and replay agree.
+  function rememberSteering(
+    conversationId: string,
+    row: { id?: string; client_id?: string | null; steer_turn_id?: string | null },
+    queuedId = row.id,
+  ): string | undefined {
+    if (!row.id) return;
+    const targets = streams.get(conversationId)?.steeringTargets;
+    const target = row.steer_turn_id ?? targets?.get(queuedId ?? row.id) ??
+      (row.client_id && ledger.get(conversationId, row.client_id)?.steer_turn_id);
+    if (target) {
+      streamStateFor(conversationId).steeringTargets.set(row.id, target);
+      return target;
+    }
+  }
+
   /**
    * Take in the messages sent here that a record of the conversation shows.
    * One in the queue, or on a turn that has not ended, is the gateway's: the
@@ -835,14 +855,18 @@ export function createStreamingStore(
   ): ReadonlySet<string> {
     const held: HeldMessage[] = [];
     const told: string[] = [];
-    for (const row of queued ?? []) if (row.client_id) held.push({ clientId: row.client_id });
+    for (const row of queued ?? []) {
+      rememberSteering(conversationId, row);
+      if (row.client_id) held.push({ clientId: row.client_id });
+    }
     for (const row of messages) {
       // Branch copies keep the original client id but have no turn.
       // Even while a plugin is deciding, a copy can already be visible.
       if (!row.client_id || !row.turn_id) continue;
-      // A snapshot can show a provisional row just before a veto. Only
-      // the live queue events let us follow that input through admission.
-      if (runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
+      const target = rememberSteering(conversationId, row);
+      // A recorded steer has reached the model. Other inputs can still
+      // be provisional while the gateway decides whether to admit them.
+      if (target !== row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
       else told.push(row.client_id);
     }
     // Only a read known to have begun after the offer can retract it.
@@ -910,6 +934,7 @@ export function createStreamingStore(
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
+      stream.steering.current = null;
       stream.compactingSinceStore.set(null);
       stream.preparingToolsStore.set([]);
       stream.stopRequestedStore.set(false);
@@ -1173,7 +1198,8 @@ export function createStreamingStore(
             break;
 
           case "tool_preparation_ended":
-            writePreviews(stream, () => []);
+            writePreviews(stream, (tools) => event.index == null
+              ? [] : tools.filter((tool) => tool.index !== event.index));
             break;
 
           case "context_compaction":
@@ -1206,7 +1232,14 @@ export function createStreamingStore(
             writeOutput(stream, (parts) => endCall(parts, event));
             break;
 
+          case "steering_available":
+            if (event.turn_id === stream.runningTurnId && event.thread_id === stream.threadId) {
+              stream.steering.current = event;
+            }
+            break;
+
           case "attached":
+            stream.steering.current = null;
             if (ownerId) ledger.attached(ownerId);
             // A new socket: a replay the last one did not finish is void.
             stream.replay = null;
@@ -1226,6 +1259,7 @@ export function createStreamingStore(
             break;
 
           case "turn_replay_started":
+            stream.steering.current = null;
             // The frames that follow are the running turn from its start.
             // What is drawn of it stays until all of them are read.
             stream.replay = { turnId: event.turn_id, parts: [] };
@@ -1456,7 +1490,7 @@ export function createStreamingStore(
             const question: PendingApproval = {
               approval_id: event.approval_id,
               turn_id: "turn_id" in event ? event.turn_id : null,
-              for_action: "reply_action" in event,
+              once_duration: event.once_duration,
               agent_id: event.agent_id,
               subject: event.subject,
               alternatives: event.alternatives,
@@ -1508,9 +1542,8 @@ export function createStreamingStore(
           }
 
           case "message_queued":
-            // The message found a turn running and waits for the next one; the
-            // gateway holds it, every open view shows it as queued. The page
-            // keeps its own copy, for the next turn may be refused it.
+            // The page keeps its copy until admission, even for a steer.
+            rememberSteering(event.session_id, event.queued);
             if (event.queued.client_id) {
               ledger.heldByGateway(event.session_id, [{ clientId: event.queued.client_id }]);
             }
@@ -1521,6 +1554,7 @@ export function createStreamingStore(
             break;
 
           case "queue_restored":
+            for (const row of event.inputs) rememberSteering(event.session_id, row);
             ledger.heldByGateway(event.session_id, event.inputs.flatMap((input) =>
               input.client_id ? [{ clientId: input.client_id }] : []));
             options?.conversationStore?.restoreQueuedMessages?.(event.inputs, event.session_id);
@@ -1531,22 +1565,36 @@ export function createStreamingStore(
             // its own) and a new turn is running on them: this is that turn
             // starting, as far as this view is concerned — no client called
             // startTurn for it.
+            if (event.session_id === currentConversationId()) {
+              for (const row of options?.conversationStore?.activeConversation?.queued ?? []) {
+                if (row.steer_turn_id) rememberSteering(event.session_id, row);
+              }
+            }
             options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
             stream.queuedTurnId = event.turn_id;
             observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, beganAt(event), recovering);
             break;
 
-          case "queued_message_sent":
-            // Its turn has begun, and has still to admit it.
-            if (event.message.client_id) {
-              ledger.heldByGateway(event.session_id, [
-                { clientId: event.message.client_id, turnId: stream.replay ? undefined : event.message.turn_id ?? undefined },
-              ]);
+          case "queued_message_sent": {
+            const target = rememberSteering(event.session_id, event.message, event.queued_id);
+            const clientId = event.message.client_id;
+            if (clientId) {
+              // A same-turn receipt confirms delivery. A new turn can
+              // still refuse a message it took from the queue.
+              if (target && target === event.message.turn_id && event.message.id === event.queued_id) {
+                ledger.accountedFor(event.session_id, [clientId]);
+              } else {
+                ledger.heldByGateway(event.session_id, [
+                  { clientId, turnId: stream.replay ? undefined : event.message.turn_id ?? undefined },
+                ]);
+              }
             }
             options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, event.queued_id);
             break;
+          }
 
           case "messages_removed":
+            for (const id of event.message_ids) stream.steeringTargets.delete(id);
             options?.conversationStore?.removeMessages?.(event.message_ids, event.session_id);
             break;
 
@@ -1665,7 +1713,10 @@ export function createStreamingStore(
     },
 
     awaitQuestionReplay(conversationId: string): void {
-      streams.get(conversationId)?.pendingApprovalsStore.set([]);
+      const stream = streams.get(conversationId);
+      if (!stream) return;
+      stream.steering.current = null;
+      stream.pendingApprovalsStore.set([]);
     },
 
     endDeletedConversation(conversationId: string): void {
@@ -1673,6 +1724,7 @@ export function createStreamingStore(
       if (!stream) return;
       finishStream(conversationId, stream);
       stream.pendingApprovalsStore.set([]);
+      stream.steeringTargets.clear();
       stream.turnErrorStore.set(null);
     },
 
@@ -1845,6 +1897,8 @@ export function createStreamingStore(
     },
 
     connectionReplaced(conversationId, written): void {
+      const stream = streams.get(conversationId);
+      if (stream) stream.steering.current = null;
       ledger.connectionLost(conversationId, written);
     },
 

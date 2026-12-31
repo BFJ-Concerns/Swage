@@ -121,10 +121,12 @@ impl Post<'_> {
 
 pub(in crate::sqlite) fn record_deliveries(
     conn: &Connection,
-    turn: &str,
+    turn_id: uuid::Uuid,
     report: Option<&str>,
     answered: Option<i64>,
 ) -> rusqlite::Result<()> {
+    let id = turn_id.to_string();
+    let turn = id.as_str();
     let mut query = conn.prepare_cached(&format!(
         "WITH recipient AS (SELECT m.run_id,m.id {WORKER_CALL}
             AND s.id=(SELECT th.session_id FROM turns t JOIN threads th ON th.id=t.thread_id WHERE t.id=?1))
@@ -163,43 +165,17 @@ pub(in crate::sqlite) fn record_deliveries(
     let snapshot: Value = serde_json::from_str(text).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    // A failed or interrupted attempt counts only when the turn produced
-    // surviving output (an assistant reply or a tool call), so a primary
-    // model that streamed only reasoning before failing does not consume the
-    // delivery ahead of a fallback.
+    let mut requests = crate::request_input::answered_requests(turn_id, &snapshot, answered);
+    // A request that broke off counts only when the turn kept something it
+    // produced (a reply or a tool call). A model that streamed only reasoning
+    // before it failed must not take the post from the one tried next.
     let turn_has_output: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant')
              OR EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1)",
         [turn],
         |row| row.get(0),
     )?;
-    let mut requests: Vec<_> = snapshot["provider_attempts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| match a["outcome"].as_str() {
-            Some("succeeded") => true,
-            Some("failed" | "interrupted") => a["contributed_output"] == true && turn_has_output,
-            _ => false,
-        })
-        .filter_map(|a| a.get("request"))
-        .collect();
-    // A generic provider can implement stream() without transport-level
-    // attempts. Only a response to this exact round confirms its request.
-    if let Some(round) = answered
-        && snapshot["provider_attempts"]
-            .as_array()
-            .is_none_or(|attempts| !attempts.iter().any(|a| a["round"] == round))
-    {
-        requests.extend(
-            snapshot["provider_visible"]["requests"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["round"] == round && r["request"]["provider"] == "generic")
-                .map(|r| &r["request"]),
-        );
-    }
+    requests.retain(|answer| turn_has_output || !answer.broke_off());
     for (run, member, id, discussion, body, seq) in pending {
         let post = Post {
             run: &run,
@@ -209,8 +185,8 @@ pub(in crate::sqlite) fn record_deliveries(
             body: &body,
         };
         let mut receipt = Receipt::default();
-        for request in &requests {
-            post.evidence(request, &mut receipt);
+        for answer in &requests {
+            post.evidence(answer.request, &mut receipt);
         }
         if receipt.whole || receipt.prefix_body.is_some() {
             let prefix_whole = receipt.prefix_body.map(|shown| shown == body.as_str());

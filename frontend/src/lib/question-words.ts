@@ -2,6 +2,7 @@
 // reaches, in the words the page shows: the approval card's answers and the
 // list of remembered answers both read them from here.
 import type { AnswerScope } from "./protocol/AnswerScope";
+import type { OnceDuration } from "./protocol/OnceDuration";
 import type { QuestionSubject } from "./protocol/QuestionSubject";
 import type { RememberedFor } from "./protocol/RememberedFor";
 import type { Resource } from "./protocol/Resource";
@@ -17,28 +18,16 @@ const REACH: Record<AnswerScope, string> = {
   everywhere: "for every agent, everywhere",
 };
 
-/** How long a yes for `scope` to `subject` lasts, or whom it is for. */
-export function reachWords(scope: AnswerScope, subject: QuestionSubject, forAction = false): string {
-  return (scope === "once" ? onceWords(subject, forAction) : null) ?? REACH[scope];
-}
+const ONCE: Record<OnceDuration, string> = {
+  command: "for this command",
+  action: "for this action",
+  turn: "until the agent has finished this turn",
+  resumed_turn: "for the turn your answer starts",
+};
 
-/** What a yes for this once comes to where it is more than one act: a login is
- *  given to the whole command, and a place is open for as long as the agent
- *  works in it (or for the duration of a reply control's action). */
-function onceWords(subject: QuestionSubject, forAction: boolean): string | null {
-  const untilDone = forAction ? "for this action" : "until the agent has finished this turn";
-  if (subject.kind === "location") return untilDone;
-  if (subject.kind !== "resource") return null;
-  switch (subject.resource.item.kind) {
-    case "login":
-      return "for this command";
-    case "folder":
-    case "site":
-    case "local_service":
-      return untilDone;
-    default:
-      return null;
-  }
+/** The duration the question offers, or whom a remembered answer covers. */
+export function reachWords(scope: AnswerScope, duration?: OnceDuration | null): string {
+  return scope === "once" && duration ? ONCE[duration] : REACH[scope];
 }
 
 /** The two answers to a question about `subject`, and each while it is on
@@ -150,10 +139,10 @@ export function allowedWords(subject: QuestionSubject): string {
 
 /** What a yes for `scope` lets the agent do again, unasked: more than the call
  *  the question shows, and nothing where the yes is for this once. */
-export function standingYesWords(subject: QuestionSubject, scope: AnswerScope, forAction = false): string | null {
+export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
   if (scope === "once") return null;
   const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
-  return `Allows, ${reachWords(scope, subject, forAction)}: ${allows}`;
+  return `Allows, ${reachWords(scope)}: ${allows}`;
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`,

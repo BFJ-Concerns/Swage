@@ -1861,6 +1861,27 @@ CREATE TABLE provider_rounds (
 
 CREATE INDEX idx_provider_rounds_turn ON provider_rounds(turn_id, round);
 
+-- A retry shares its offer. A later round may offer the same pending
+-- message again. Both settlement and ordinary drain remove all its offers.
+CREATE TABLE steering_offers (
+    queued_id TEXT NOT NULL REFERENCES turn_queue(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    preview_count INTEGER,
+    PRIMARY KEY (queued_id, turn_id, round)
+);
+CREATE INDEX idx_steering_offers_turn ON steering_offers(turn_id, round, position);
+
+CREATE TABLE steering_receipts (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    request TEXT NOT NULL CHECK (json_valid(request))
+);
+CREATE INDEX idx_steering_receipts_turn ON steering_receipts(turn_id, round, position);
+
 -- The reasoning each provider round returned, in the provider's own form, so
 -- that later requests can send it back to the model that produced it. Kept
 -- apart from provider_rounds: the agent writes it as part of the
