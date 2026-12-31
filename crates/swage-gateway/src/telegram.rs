@@ -3165,6 +3165,180 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_reporting_conversation_keeps_the_schedule_question_and_reply() {
+        for between_parts in [false, true] {
+            let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
+            let state = &gateway.state;
+            telegram.hold_receipt.store(between_parts, Ordering::SeqCst);
+            ask_in_telegram(state, run.turn_id, "Where next? ".repeat(500)).await;
+            if between_parts {
+                tokio::time::timeout(Duration::from_secs(5), telegram.polling.notified())
+                    .await
+                    .unwrap();
+                assert!(state.storage.delete_session(reporting).await.unwrap());
+                telegram.resume.notify_one();
+            }
+            state.drain_sends().await;
+            let parts = telegram.sent.lock().unwrap().clone();
+            assert_eq!(parts.len(), 2);
+            let code = parts[1]
+                .text
+                .split_whitespace()
+                .find(|w| w.starts_with("#q"))
+                .unwrap();
+            state
+                .storage
+                .update_turn_state(run.turn_id, TurnState::Completed)
+                .await
+                .unwrap();
+            state
+                .occupy_session(run.session_id, Default::default())
+                .await;
+            if !between_parts {
+                assert!(state.storage.delete_session(reporting).await.unwrap());
+            }
+            // The first reply opens the chat's replacement conversation.
+            for (id, answer) in [(10, "Bristol"), (10, "Bristol"), (11, "Bath")] {
+                telegram.push_update(id, 777, &format!("{code} {answer}"));
+                Box::pin(poll_once(state, &client)).await.unwrap();
+            }
+            let replacement = state
+                .storage
+                .get_channel_link("telegram", "12345", "777")
+                .await
+                .unwrap()
+                .unwrap()
+                .session_id
+                .unwrap();
+            assert_ne!(replacement, reporting);
+            assert_ne!(replacement, run.session_id);
+            let queued = state
+                .storage
+                .list_queued_turn_inputs(run.session_id)
+                .await
+                .unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued[0].content.contains("Bristol"));
+            assert!(
+                state
+                    .storage
+                    .list_queued_turn_inputs(replacement)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            crate::agent_questions::tests::finish_answer(&gateway, "The itinerary").await;
+            let sent = telegram.sent.lock().unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|m| m.chat_id == "777" && m.text == "The itinerary")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_answer_reports_while_the_reporting_conversation_is_absent() {
+        use crate::agent_questions::tests::{answer_in_browser, finish_answer};
+        let (gateway, _, telegram, reporting, run) = fresh_reporting_run().await;
+        let queued = answer_in_browser(&gateway, &run).await;
+        let state = &gateway.state;
+        assert!(state.storage.delete_session(reporting).await.unwrap());
+        let targets =
+            crate::channel_gateway::reply_targets(state, run.session_id, (&queued).into())
+                .await
+                .unwrap();
+        assert!(targets.withheld_output.is_empty());
+        assert_eq!(targets.output.len(), 1);
+        finish_answer(&gateway, "The itinerary").await;
+        let sent = telegram.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].chat_id, "777");
+        assert_eq!(sent[1].text, "The itinerary");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicitly_linking_in_the_same_topic_does_not_restore_the_exchange() {
+        use crate::agent_questions::tests::{answer_in_browser, finish_answer};
+        for browser in [false, true] {
+            let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
+            let state = &gateway.state;
+            if browser {
+                answer_in_browser(&gateway, &run).await;
+            } else {
+                ask_in_telegram(state, run.turn_id, "Where next?".into()).await;
+                state.drain_sends().await;
+                state
+                    .storage
+                    .update_turn_state(run.turn_id, TurnState::Completed)
+                    .await
+                    .unwrap();
+                state
+                    .occupy_session(run.session_id, Default::default())
+                    .await;
+            }
+            assert!(state.storage.delete_session(reporting).await.unwrap());
+            Box::pin(link_chat(state, &client, &telegram, 10, 777)).await;
+            let linked = state
+                .storage
+                .get_channel_link("telegram", "12345", "777")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                linked.topic_id,
+                state.topic_store.general_scope().await.unwrap().id
+            );
+            assert_eq!(linked.agent_id, gateway.agent_id);
+            if browser {
+                // Even deleting the new conversation cannot revive the old link.
+                assert!(
+                    state
+                        .storage
+                        .delete_session(linked.session_id.unwrap())
+                        .await
+                        .unwrap()
+                );
+                finish_answer(&gateway, "The itinerary").await;
+                assert!(
+                    telegram
+                        .sent
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|m| m.text != "The itinerary")
+                );
+            } else {
+                let question = telegram.sent.lock().unwrap()[0].text.clone();
+                let code = question
+                    .split_whitespace()
+                    .find(|w| w.starts_with("#q"))
+                    .unwrap();
+                telegram.push_update(11, 777, &format!("{code} Bristol"));
+                Box::pin(poll_once(state, &client)).await.unwrap();
+                assert!(
+                    state
+                        .storage
+                        .list_queued_turn_inputs(run.session_id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    state
+                        .storage
+                        .agent_questions(swage_storage::agent_questions::Scope::Open)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn replies_to_a_deleted_runs_question_never_instruct_the_reporting_conversation() {
         let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
         let state = &gateway.state;
@@ -3292,7 +3466,7 @@ mod tests {
     async fn a_question_stops_between_parts_and_before_another_chat() {
         use crate::agent_questions::tests::{change_destinations, scheduled_run};
         use swage_storage::agent_questions::{Change, Edit};
-        for reason in ["unlink", "schedule", "withdraw", "stop"] {
+        for reason in ["unlink", "relink", "schedule", "withdraw", "stop"] {
             let (mut gateway, _, telegram) = linked_questions().await;
             let targets = ["777", "888"].map(|chat| DeliveryTarget::Channel {
                 integration: ExternalChannelIntegration::Telegram,
@@ -3336,6 +3510,23 @@ mod tests {
                                 .await
                                 .unwrap()
                         );
+                    }
+                }
+                "relink" => {
+                    for chat in ["777", "888"] {
+                        crate::onboarding::create_channel_link(
+                            state,
+                            CreateChannelLinkRequest {
+                                integration: "telegram".into(),
+                                account: "12345".into(),
+                                conversation: chat.into(),
+                                topic_id: None,
+                                agent_id: Some(gateway.agent_id.clone()),
+                                home_target: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
                     }
                 }
                 "withdraw" => {

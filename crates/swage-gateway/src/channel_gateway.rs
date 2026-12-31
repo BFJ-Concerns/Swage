@@ -398,19 +398,25 @@ async fn linked_session(
         Some(session) => session.id,
         None => create_channel_session(state, origin, link.topic_id, &link.agent_id).await?,
     };
-    state
+    if state
         .storage
-        .upsert_channel_link(swage_storage::NewChannelLink {
-            integration: integration.to_string(),
-            account: origin.account.clone(),
-            conversation: origin.conversation.clone(),
-            topic_id: link.topic_id,
-            agent_id: link.agent_id,
-            session_id: Some(session_id),
-            home_target: link.home_target,
-        })
-        .await?;
-    Ok(session_id)
+        .bind_channel_session(&link, session_id)
+        .await?
+    {
+        return Ok(session_id);
+    }
+    // Another message may already have opened the conversation. Never
+    // write back a link the person changed or removed while we opened it.
+    let current = state
+        .storage
+        .get_channel_link(integration, &origin.account, &origin.conversation)
+        .await?
+        .ok_or_else(|| GatewayError::ValidationError("This chat is no longer linked.".into()))?;
+    current.session_id.ok_or_else(|| {
+        GatewayError::RuntimeError(
+            "The chat changed while its conversation was opening. Please try again.".into(),
+        )
+    })
 }
 
 /// Both channel opening routes establish the root thread before applying a
@@ -804,22 +810,7 @@ async fn current_question_link(
     else {
         return Ok(None);
     };
-    if !link.matches(&live) {
-        return Ok(None);
-    }
-    // An unused link can acquire its own conversation on first contact.
-    // A different conversation in the same topic is still a new audience.
-    if link.session_id.is_none()
-        && let Some(session) = live.session_id
-        && state
-            .storage
-            .find_session_by_channel_origin(&chat.integration, &chat.account, &chat.conversation)
-            .await?
-            .is_none_or(|opened| opened.id != session)
-    {
-        return Ok(None);
-    }
-    Ok(Some(live))
+    Ok(link.matches(&live).then_some(live))
 }
 
 /// A prepared copy addressed through the link's home must still have

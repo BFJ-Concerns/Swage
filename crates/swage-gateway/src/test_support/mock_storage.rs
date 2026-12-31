@@ -2228,12 +2228,15 @@ impl ChannelLinkStore for MockStorage {
             link.account.clone(),
             link.conversation.clone(),
         );
-        let linked_at = self
-            .db
-            .lock()
-            .await
+        let mut db = self.db.lock().await;
+        let linked_at = db
             .channel_links
             .get(&key)
+            .filter(|existing| {
+                existing.topic_id == link.topic_id
+                    && existing.agent_id == link.agent_id
+                    && existing.session_id == link.session_id
+            })
             .map(|existing| existing.linked_at)
             .unwrap_or(now);
         let created = ChannelLink {
@@ -2247,12 +2250,31 @@ impl ChannelLinkStore for MockStorage {
             linked_at,
             updated_at: now,
         };
-        self.db
-            .lock()
-            .await
-            .channel_links
-            .insert(key, created.clone());
+        db.channel_links.insert(key, created.clone());
         Ok(created)
+    }
+
+    async fn bind_channel_session(
+        &self,
+        link: &ChannelLink,
+        session_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let key = (
+            link.integration.clone(),
+            link.account.clone(),
+            link.conversation.clone(),
+        );
+        let mut db = self.db.lock().await;
+        let Some(current) = db
+            .channel_links
+            .get_mut(&key)
+            .filter(|current| current.linked_at == link.linked_at && current.session_id.is_none())
+        else {
+            return Ok(false);
+        };
+        current.session_id = Some(session_id);
+        current.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn get_channel_link(

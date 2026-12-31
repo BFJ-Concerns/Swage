@@ -93,7 +93,7 @@ pub(super) async fn route(
         }
         links.push(QuestionLink {
             chat: address(&chat),
-            session_id: link.session_id,
+            asking_session: link.session_id.filter(|id| *id == session),
             linked_at: link.linked_at,
             topic_id: link.topic_id,
             agent_id: link.agent_id,

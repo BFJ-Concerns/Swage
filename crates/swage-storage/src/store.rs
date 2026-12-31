@@ -419,7 +419,15 @@ pub trait ChannelLinkStore: Send + Sync {
         audit: NewAuditEvent,
     ) -> Result<Option<ChannelLink>, StorageError>;
 
+    /// Redirecting a chat starts a new link, even within the same topic.
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError>;
+    /// Fill an empty conversation on the same link. Return false if another
+    /// message or a change to the link got there first.
+    async fn bind_channel_session(
+        &self,
+        link: &ChannelLink,
+        session_id: Uuid,
+    ) -> Result<bool, StorageError>;
     async fn get_channel_link(
         &self,
         integration: &str,
@@ -4058,6 +4066,13 @@ mod tests {
             &self,
             _: NewChannelLink,
         ) -> Result<ChannelLink, StorageError> {
+            unimplemented!()
+        }
+        async fn bind_channel_session(
+            &self,
+            _: &ChannelLink,
+            _: Uuid,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn get_channel_link(

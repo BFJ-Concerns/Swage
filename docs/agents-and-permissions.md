@@ -1743,6 +1743,8 @@ answer takes the work up again. To get its questions in a linked chat, choose
 that chat as a destination for the schedule before the run starts. Removing
 the chat from the schedule stops it receiving or answering the run’s questions.
 Clearing the run history leaves the question with the same destinations.
+If the chat has a separate conversation, deleting that conversation leaves
+the chat linked. You can still answer there and receive the report.
 Unlinking a chat or linking it to another conversation stops further parts
 of a question and the reply to your answer going there.
 Helpers and workflow workers cannot ask you.

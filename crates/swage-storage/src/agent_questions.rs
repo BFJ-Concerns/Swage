@@ -47,7 +47,9 @@ pub struct QuestionRoute {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionLink {
     pub chat: crate::model::PendingChannelOrigin,
-    pub session_id: Option<Uuid>,
+    /// Only a chat linked to the asking conversation depends on that
+    /// conversation. A reporting chat may lose and reopen its own.
+    pub asking_session: Option<Uuid>,
     pub linked_at: DateTime<Utc>,
     pub topic_id: Uuid,
     pub agent_id: String,
@@ -56,11 +58,11 @@ pub struct QuestionLink {
 impl QuestionLink {
     pub fn matches(&self, link: &crate::model::ChannelLink) -> bool {
         self.linked_at == link.linked_at
-            && match self.session_id {
-                Some(id) => link.session_id == Some(id),
-                // A link can open its conversation on the first inbound message.
-                None => self.topic_id == link.topic_id && self.agent_id == link.agent_id,
-            }
+            && self.topic_id == link.topic_id
+            && self.agent_id == link.agent_id
+            && self
+                .asking_session
+                .is_none_or(|id| link.session_id == Some(id))
     }
 }
 

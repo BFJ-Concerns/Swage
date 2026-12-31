@@ -616,6 +616,9 @@ async fn scheduled_question(fresh: bool) {
         )
     };
     send("conversation").await.unwrap();
+    if !fresh {
+        assert!(gateway.storage.delete_session(other.id).await.unwrap());
+    }
     prune_run(&gateway, run.turn_id).await;
     super::restore(&gateway.state).await.unwrap();
     // A delivered copy alone cannot answer once its chat has been removed.
@@ -631,7 +634,9 @@ async fn scheduled_question(fresh: bool) {
         1
     );
     change_destinations(&gateway, schedule, std::slice::from_ref(&reports)).await;
-    send("reports").await.unwrap();
+    let reporting = send("reports").await.unwrap().session_id;
+    assert_eq!(reporting == other.id, fresh);
+    assert_ne!(reporting, run.session_id);
     let queued = gateway
         .state
         .storage
@@ -644,7 +649,7 @@ async fn scheduled_question(fresh: bool) {
         gateway
             .state
             .storage
-            .list_queued_turn_inputs(other.id)
+            .list_queued_turn_inputs(reporting)
             .await
             .unwrap()
             .is_empty()
