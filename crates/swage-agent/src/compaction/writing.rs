@@ -3,10 +3,7 @@
 //! is too long for the writer. Never replace the stored originals with these
 //! intermediate results.
 
-use super::{
-    Agent, AgentError, ChatMessage, CompletionRequest, ConversationStretch, SuccessionCall,
-    succession,
-};
+use super::{Agent, AgentError, ChatMessage, CompletionRequest, SuccessionCall, succession};
 use swage_context::succession::SuccessionError;
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 
@@ -51,14 +48,11 @@ impl<'a> Writer<'a> {
         self.write(&transcript, carried).await
     }
 
-    pub async fn account(
+    pub async fn account<'s>(
         &mut self,
-        stretches: &[ConversationStretch],
+        summaries: impl Iterator<Item = &'s String>,
     ) -> Result<String, AgentError> {
-        let summaries = stretches
-            .iter()
-            .map(|s| s.summary.as_str())
-            .collect::<Vec<_>>();
+        let summaries = summaries.map(String::as_str).collect::<Vec<_>>();
         self.write(&summaries.join("\n\n"), &[]).await
     }
 

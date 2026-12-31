@@ -6444,10 +6444,8 @@ mod conversation_compaction {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_busy_turn_compacts_repeatedly_without_repeating_or_separating_calls() {
-        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-        let mut steps = (1..=16)
+    fn counting_rounds(count: usize) -> Vec<Vec<StreamChunk>> {
+        let mut steps = (1..=count)
             .map(|i| {
                 vec![
                     StreamChunk::ToolUse {
@@ -6462,6 +6460,13 @@ mod conversation_compaction {
             })
             .collect::<Vec<_>>();
         steps.push(done());
+        steps
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_turn_compacts_repeatedly_without_repeating_or_separating_calls() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let steps = counting_rounds(16);
         let provider = Arc::new(StreamingProvider::new(steps));
         let counting = Arc::new(CountingTool::new());
         let mut config = resolved_config("agent-a");
@@ -6527,6 +6532,76 @@ mod conversation_compaction {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn temporary_history_leaves_the_first_saved_stretch_for_tool_rounds() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut steps = counting_rounds(5);
+        steps.push(done());
+        let provider = Arc::new(StreamingProvider::new(steps));
+        let writer = Arc::new(Notes::default());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(4);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count five times", None);
+        // History supplied by the caller has no corresponding message rows.
+        for i in 1..=4 {
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(
+                    Role::Assistant,
+                    format!("Temporary working notes for this turn, part {i}."),
+                ),
+            );
+        }
+        let response = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(response.response, "Finished.");
+        let history = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(history.len() >= 2);
+        assert_eq!(history[0].sequence, 1);
+        assert!(history[0].account.is_none());
+        assert_eq!(history[1].sequence, 2);
+        assert!(history[1].account.is_some());
+        let sent = provider.requests();
+        for request in &sent {
+            let body = swage_core::transcript_for_model_context(&request.messages);
+            assert!(body.contains("Progress 1") && !body.contains("Temporary working notes"));
+        }
+        // The temporary material is available to this turn alone, including
+        // when a later account is made from saved tool rounds.
+        assert!(
+            writer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .all(|r| !r.contains("Progress 1"))
+        );
+        agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "What happened?", None),
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        let next = swage_core::transcript_for_model_context(&requests.last().unwrap().messages);
+        assert!(next.contains(history.last().unwrap().account.as_ref().unwrap()));
+        assert!(!next.contains("Progress 1"));
     }
 
     struct Journal {
