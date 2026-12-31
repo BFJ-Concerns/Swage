@@ -6390,6 +6390,7 @@ mod conversation_compaction {
     use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
     use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
     use swage_context::succession::compacting::CompactionWording;
+    use swage_protocol::plugin::isolate::TextRole;
     use swage_storage::{ContextSnapshotStore, ProviderRoundStore};
 
     #[derive(Default)]
@@ -6577,6 +6578,90 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_retry_keeps_the_request_and_the_platforms_follow_up_whole() {
+        for correct_output in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let mut config = resolved_config("agent-a");
+            let mut rounds = if correct_output {
+                config = config.with_output_schema(json!({"type": "object"}), 1);
+                vec![done()]
+            } else {
+                let mut rounds = counting_rounds(1);
+                // An empty answer after a tool call prompts a closing request.
+                rounds[1] = vec![StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                }];
+                rounds
+            };
+            rounds.push(vec![StreamChunk::Error {
+                message: "maximum context length exceeded".into(),
+            }]);
+            rounds.push(vec![
+                StreamChunk::Delta {
+                    content: r#"{"count":1}"#.into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ]);
+            let provider = Arc::new(StreamingProvider::new(rounds));
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .compaction_summariser(Arc::new(Notes::default()))
+                .model_call_steps(Arc::new(ScriptedRequestStep {
+                    given: Mutex::default(),
+                    stop: None,
+                    edit: |round, mut request| {
+                        if round == 1 {
+                            // A step may replace the original request entirely.
+                            let original = request.messages.iter_mut().find(|message| {
+                                matches!(message, swage_agent::StepMessage::Whole(m) if m.role == Role::User)
+                            }).expect("the original request");
+                            *original = swage_agent::StepMessage::Text {
+                                role: TextRole::User,
+                                content: "Count the deliveries.".into(),
+                                delivered: false,
+                                supplied_reasoning: None,
+                            };
+                        }
+                        request
+                    },
+                }))
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "Count", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(Role::Assistant, "Previous deliveries. ".repeat(500)),
+            );
+            let result = agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .unwrap();
+            assert_eq!(result.response, r#"{"count":1}"#);
+            let sent = provider.requests();
+            let [.., refused, retry] = sent.as_slice() else {
+                panic!("expected a retry")
+            };
+            let follow_up = refused.messages.last().unwrap();
+            assert!(follow_up.is_delivered());
+            assert_eq!(
+                retry.messages.last().unwrap().text_content(),
+                follow_up.text_content()
+            );
+            let text = swage_core::transcript_for_model_context(&retry.messages);
+            assert_eq!(text.matches("Count the deliveries.").count(), 1);
+            assert_eq!(text.matches(&follow_up.text_content()).count(), 1);
+            assert!(!text.contains("Previous deliveries."));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_full_opening_leaves_short_rounds_alone_until_there_is_room_to_gain() {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let provider = Arc::new(StreamingProvider::new(counting_rounds(20)));
@@ -6747,6 +6832,7 @@ mod conversation_compaction {
     async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
         // Enforce the actual limit on every send, including the one retry.
         // A provider may also have less room than its advertised window.
+        #[derive(Clone, Copy)]
         enum History {
             Empty,
             Stored(usize),
@@ -6754,6 +6840,7 @@ mod conversation_compaction {
             Temporary(usize),
             EarlierCut,
         }
+        #[derive(Clone, Copy)]
         enum Note {
             Absent,
             Short,
@@ -6762,7 +6849,7 @@ mod conversation_compaction {
         }
         use History::{EarlierCut, Empty, Stored, Temporary, User};
         use Note::{Absent, Long, Oversized, Short};
-        for (window, limit, history, through_step, supplied) in [
+        for ((window, limit, history, through_step, supplied), speaker) in [
             (Some(8192), 8192, User(RULE), false, Oversized),
             (None, 8192, User(ONCE), true, Oversized),
             (Some(32768), 4096, User(DECISION), false, Oversized),
@@ -6788,8 +6875,18 @@ mod conversation_compaction {
             (Some(32768), 4096, Stored(100), false, Absent),
             (Some(8192), 8192, Empty, false, Short),
             (None, 8192, Empty, true, Short),
+            (Some(32768), 4096, Empty, false, Short),
             (Some(32768), 4096, Stored(100), false, Short),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| {
+            let speakers = if matches!(case.4, Absent) {
+                &NOTE_SPEAKERS[..1]
+            } else {
+                &NOTE_SPEAKERS[..]
+            };
+            speakers.iter().map(move |&speaker| (case, speaker))
+        }) {
             let stored = matches!(history, Stored(_) | User(_) | EarlierCut);
             let (role, original) = match history {
                 User(text) => (Role::User, text),
@@ -6838,6 +6935,7 @@ mod conversation_compaction {
                 ]));
             let builder = if note {
                 builder.model_call_steps(Arc::new(SuppliesNote {
+                    speaker,
                     before_request: None,
                     after_results: &[1],
                     padding: if oversized {
@@ -7028,10 +7126,15 @@ mod conversation_compaction {
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
             if earlier > 0 {
                 assert_eq!(transcript.matches("previous deliveries").count(), 1);
-                if note {
-                    let (before, after) = transcript.split_once(marker).unwrap();
+            }
+            if note {
+                let (before, after) = transcript.split_once(marker).unwrap();
+                assert!(
+                    after.contains("invoice-01-paid"),
+                    "{speaker:?} note followed the invoices"
+                );
+                if earlier > 0 {
                     assert!(before.contains("previous deliveries"));
-                    assert!(after.contains("invoice-01-paid"));
                     if earlier == 1 {
                         check_speaker(before);
                     }
@@ -7044,7 +7147,7 @@ mod conversation_compaction {
                 }
             };
             check_receipts(&transcript);
-            if earlier_cut || (stored && note) {
+            if earlier_cut || note {
                 // On the next turn the complete record stands alone.
                 let next = AgentBuilder::new()
                     .config(resolved_config("agent-a"))
@@ -7061,7 +7164,10 @@ mod conversation_compaction {
                 let sent = provider.conversation.requests();
                 let resumed =
                     swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
-                assert_eq!(resumed.matches("previous deliveries").count(), 1);
+                assert_eq!(
+                    resumed.matches("previous deliveries").count(),
+                    usize::from(stored)
+                );
                 if role == Role::User {
                     assert_eq!(resumed.matches(original).count(), 1);
                 }
@@ -7828,7 +7934,14 @@ mod conversation_compaction {
         }
     }
 
+    const NOTE_SPEAKERS: [(TextRole, bool); 3] = [
+        (TextRole::Assistant, false),
+        (TextRole::User, false),
+        (TextRole::User, true),
+    ];
+
     struct SuppliesNote {
+        speaker: (TextRole, bool),
         padding: usize,
         before_request: Option<usize>,
         after_results: &'static [usize],
@@ -7836,25 +7949,34 @@ mod conversation_compaction {
 
     #[async_trait]
     impl swage_agent::ModelCallSteps for SuppliesNote {
-        async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        async fn before(&self, round: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+            let mut request = swage_agent::model_request(&messages);
+            let (role, delivered) = self.speaker;
             let note = |name| {
                 let mut text = format!("A {name} note.");
                 text.push_str(&" It says a little more.".repeat(self.padding));
-                ChatMessage::new(Role::Assistant, text)
+                swage_agent::StepMessage::Text {
+                    role,
+                    content: text,
+                    delivered,
+                    supplied_reasoning: None,
+                }
             };
             if self.before_request == Some(round) {
                 let at = messages
                     .iter()
                     .position(|m| m.role() == Role::User)
                     .expect("the person's request");
-                messages.insert(at, note("passing"));
+                request.messages.insert(at, note("passing"));
             }
             if self.after_results.contains(&round) {
                 let first =
                     self.before_request.is_none() && self.after_results.first() == Some(&round);
-                messages.push(note(if first { "passing" } else { "later" }));
+                request
+                    .messages
+                    .push(note(if first { "passing" } else { "later" }));
             }
-            messages
+            swage_agent::accept_request(request).expect("valid note from the plugin")
         }
 
         fn serves_after(&self) -> bool {
@@ -7874,12 +7996,15 @@ mod conversation_compaction {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_was_supplied_for_one_turn_is_never_saved_and_stays_in_its_place() {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
-        for (wording, short) in [
+        for ((wording, short), speaker) in [
             (&SUMMARY_AND_ACCOUNT, true),
             (&SINGLE_SUMMARY, true),
             (&SUMMARY_AND_ACCOUNT, false),
             (&SINGLE_SUMMARY, false),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| NOTE_SPEAKERS.map(|speaker| (case, speaker)))
+        {
             // A note before any work, between two results, after the latest
             // result held whole, or between results taken in the same cut.
             for (before_request, after_results, threshold) in [
@@ -7910,6 +8035,7 @@ mod conversation_compaction {
                         .compaction_summariser(Arc::new(Covers(wording)));
                     if steps {
                         builder.model_call_steps(Arc::new(SuppliesNote {
+                            speaker,
                             padding: if short { 0 } else { 20 },
                             before_request,
                             after_results,

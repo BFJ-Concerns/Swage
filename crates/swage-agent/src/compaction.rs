@@ -154,6 +154,21 @@ impl Conversation {
         self.pinned.insert(id);
     }
 
+    /// A step can replace the request, but adding a note under the user
+    /// role must not turn that note into the request we keep whole.
+    fn pin_request(&mut self, messages: &[ChatMessage]) {
+        if self
+            .current
+            .is_some_and(|id| messages.iter().any(|m| m.id() == id))
+        {
+            return;
+        }
+        self.current = request_position(messages).map(|at| messages[at].id());
+        if let Some(id) = self.current {
+            self.pin(id);
+        }
+    }
+
     /// Restore before asking sources what has arrived or running plugins.
     /// Use durable record identities, since edits, retries, and tool replay
     /// can all change the number and positions of messages.
@@ -167,10 +182,7 @@ impl Conversation {
             return Ok(());
         }
         self.restored = true;
-        if let Some(at) = request_position(messages) {
-            self.current = Some(messages[at].id());
-            self.pin(messages[at].id());
-        }
+        self.pin_request(messages);
         let stretches = agent.storage.conversation_stretches(thread_id).await?;
         let covered: HashSet<_> = stretches
             .iter()
@@ -345,6 +357,7 @@ impl Conversation {
         refused: bool,
         events: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), AgentError> {
+        self.pin_request(&request.messages);
         let config = &agent.config;
         let capacity = crate::config::input_capacity(config.planning_window(), request.max_tokens);
         let exceeds_window = |tokens| config.context_window.is_some() && tokens > capacity;
@@ -771,9 +784,6 @@ impl Conversation {
     ) -> Result<Cut, AgentError> {
         let mut cut = Cut::default();
         let mut pinned = self.pinned.clone();
-        if let Some(at) = request_position(messages) {
-            pinned.insert(messages[at].id());
-        }
         // All rows in the batched request, and any corrections, stay whole.
         let rows = agent
             .storage
@@ -811,7 +821,7 @@ impl Conversation {
             {
                 // A later correction must stay behind the whole exchange.
                 cut.held_latest = true;
-            } else if range.start < last_request || first.role() != Role::User {
+            } else {
                 let recorded = stored.contains(&first.id())
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
