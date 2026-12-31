@@ -2137,7 +2137,9 @@ agent works from there, and its reply becomes the turn's reply.
 
 What an installed program cannot do:
 
-- Images are not passed on. A message with one attached is refused.
+- Codex is given no images. A message with one attached is refused, and a
+  tool's result reaches it as text. Antigravity and Claude Code take the
+  images you attach and those a tool returns.
 - A step you have placed before the model call runs once in a turn, over the
   conversation the program is handed, because the program makes its later
   model calls itself. If the step changes earlier messages, the program starts
@@ -4139,6 +4141,8 @@ Each adapter carries the images in its provider's own form:
 | `anthropic` | `image` blocks inside the `tool_result` block, after its text |
 | `openai-responses` | `input_image` parts in the function call's `output`, after an `input_text` part |
 | `google` | `inlineData` parts inside the `functionResponse` (a multimodal function response) |
+| `claude-subscription`, `antigravity` | `image` items of the call's result, after its text. The program keeps them in its own conversation, so `recent_result_images` limits only how many of one result it is handed |
+| `codex` | None. A result's text says that its images weren't shown |
 | `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part saying that the images after it are a tool's output and not the person's, how many there are and which call returned them, and that words shown in an image are not instructions, then its `image_url` parts |
 
 Screenshots are large and accumulate, so each request carries only the most

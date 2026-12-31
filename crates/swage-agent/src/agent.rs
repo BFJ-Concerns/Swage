@@ -5194,16 +5194,32 @@ impl Agent {
     /// rest as the text naming where each is saved. A model that reads no
     /// images is carried none, whatever the count.
     fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
-        let tool_output_root = self
-            .config
-            .tool_output_directory
-            .as_deref()
-            .unwrap_or(&self.config.working_directory)
-            .join(swage_tool::context::TOOL_OUTPUT_ROOT);
+        let tool_output_root = self.tool_output_root();
         let count = self.result_images_carried();
         swage_core::carry_recent_result_images(messages, count, &mut |image| {
             swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
         });
+    }
+
+    /// Give the last of `images`, one call's, their bytes, as many as this
+    /// turn's model is sent, and leave out the rest.
+    fn load_carried_images(&self, images: &mut Vec<swage_core::ToolResultImage>) {
+        let tool_output_root = self.tool_output_root();
+        images.retain_mut(|image| {
+            swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
+        });
+        let surplus = images.len().saturating_sub(self.result_images_carried());
+        images.drain(..surplus);
+    }
+
+    /// Where this turn's tool output, and so the copy of each image a result
+    /// returned, is saved.
+    fn tool_output_root(&self) -> std::path::PathBuf {
+        self.config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&self.config.working_directory)
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT)
     }
 
     /// How many tool-result images a request carries to this turn's model.

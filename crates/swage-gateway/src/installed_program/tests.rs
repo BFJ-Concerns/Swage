@@ -256,6 +256,8 @@ struct Session<S = MockStorage> {
     limits: crate::turn::Limits,
     /// Stop the turn once this piece of its reply is shown.
     stops_once_shown: Option<&'static str>,
+    /// Whether the turns' model reads images.
+    reads_images: bool,
 }
 
 struct Ran {
@@ -404,6 +406,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
             stops_once_shown: None,
+            reads_images: true,
         }
     }
 
@@ -503,6 +506,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         let workspace = self.workspace();
         let mut config =
             AgentConfig::new("gateway").with_workspace(&workspace, vec![workspace.clone()]);
+        config.reads_images = self.reads_images;
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
@@ -838,6 +842,94 @@ async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
             AgentEvent::ToolEnd { call_id, result, .. } if *call_id == call.call_id
                 && result == &serde_json::from_str::<Value>(&call.arguments).unwrap()
         )));
+    }
+}
+
+/// The program's model sees what a tool returned to be looked at, and one
+/// that reads no images is told that it did not.
+#[tokio::test]
+async fn an_installed_program_is_handed_the_pictures_of_a_result() {
+    struct Look(PathBuf);
+
+    #[async_trait::async_trait]
+    impl Tool for Look {
+        fn name(&self) -> &str {
+            "look"
+        }
+        fn description(&self) -> &str {
+            "Look at the page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(
+            &self,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            // As the gateway leaves an image once it has saved it.
+            Ok(json!({
+                "output": "the page",
+                "images": [{"path": self.0, "media_type": "image/png"}],
+            }))
+        }
+    }
+
+    for reads_images in [true, false] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.reads_images = reads_images;
+        let saved = session
+            .workspace()
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT)
+            .join("call/image-1.png");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        image::RgbImage::new(3, 2).save(&saved).unwrap();
+        let picture = std::fs::read(&saved).unwrap();
+        let ran = session
+            .run_with_dispatcher(
+                vec![user("Look.")],
+                "Look.",
+                [part(move |mut stage: Stage| async move {
+                    stage.claude_prompt().await;
+                    stage.say(claude_opens("looking")).await;
+                    let config: Value =
+                        serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                    let server = &config["mcpServers"]["session"];
+                    let result = over_the_link(
+                        server["url"].as_str().unwrap(),
+                        server["headers"]["Authorization"].as_str().unwrap(),
+                        "tools/call",
+                        json!({"name": "look", "arguments": {}}),
+                    )
+                    .await;
+                    let content = result["content"].as_array().unwrap();
+                    let told = content[0]["text"].as_str().unwrap();
+                    assert!(told.contains("the page"), "{told}");
+                    assert_eq!(
+                        told.contains(swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD),
+                        !reads_images
+                    );
+                    if reads_images {
+                        use base64::Engine as _;
+                        assert_eq!(content[1]["type"], "image");
+                        assert_eq!(content[1]["mimeType"], "image/png");
+                        let data = content[1]["data"].as_str().unwrap();
+                        assert_eq!(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(data)
+                                .unwrap(),
+                            picture
+                        );
+                    } else {
+                        assert_eq!(content.len(), 1);
+                    }
+                    claude_says(&mut stage, "m1", "Seen.").await;
+                    stage.say(claude_done()).await;
+                })],
+                ToolDispatcher::allow_all([Arc::new(Look(saved)) as Arc<dyn Tool>]),
+            )
+            .await;
+        assert_eq!(ran.reply(), "Seen.");
     }
 }
 

@@ -7241,7 +7241,12 @@ the `images` of a process's `result` value
   (`result_images_carried`), a result with images gains `images_not_shown`
   (`note_images_not_shown`). The result is the stored record and the `ToolEnd`
   content; a record that cannot be settled drops the call's images with its
-  result. Each image becomes a `ToolResultImage` on the round's
+  result. An installed program's call is handed its images at once, with their
+  bytes (`HostedToolResult.images`, `load_carried_images`, the last
+  `result_images_carried` of them), which the tool link sends as MCP `image`
+  items (`installed_program/link.rs`); Codex's models read none, so it has
+  text and `images_not_shown`. Otherwise each image becomes a
+  `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
   result's place in the round (`ChatMessage::with_images_at_result`), since
   calls can share an id.
