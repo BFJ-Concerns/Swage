@@ -141,14 +141,13 @@ impl<'a> Mailbox<'a> {
 
     fn incoming(&self, post: &'a BoardPost, body: PostBody<'a>) -> IncomingPost<'a> {
         let author = self.members[&post.author_id];
-        let from_person = matches!(author.role, BoardRole::Operator);
         IncomingPost {
             post_id: post.id,
             seq: post.seq,
             author: &author.address,
             responsibility: &author.responsibility,
-            from_person,
-            sent_by: if from_person {
+            author_role: &author.role,
+            sent_by: if matches!(author.role, BoardRole::Operator) {
                 post.source.agent_display_name.as_deref()
             } else {
                 None

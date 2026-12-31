@@ -67,7 +67,7 @@
 //! - Read on that role and in that place, it could be taken for the person's
 //!   next instruction or for part of a tool's result. It says which it is:
 //!   a member's word, or the person's own where they wrote it
-//!   ([`IncomingPost::from_person`]).
+//!   ([`IncomingPost::author_role`]).
 //! - The turn's task is not replaced. The worker takes the post into account
 //!   and carries on from where it is, and its reply to the turn still goes to
 //!   the run's script.
@@ -83,7 +83,7 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use swage_core::board_post::{heading, marked_body};
-use swage_protocol::client::workflow::board::BoardDeliveryReason;
+use swage_protocol::client::workflow::board::{BoardDeliveryReason, BoardRole};
 use uuid::Uuid;
 
 /// One delivery to one member worker.
@@ -137,7 +137,7 @@ impl ArrivingPost<'_> {
             "[A post from the board of the workflow run you are working in, delivered while you \
              are at work. ",
         );
-        text.push_str(if post.from_person {
+        text.push_str(if matches!(post.author_role, BoardRole::Operator) {
             "It is the person's own word, put on the board, where they are `operator`, and not \
              a tool's result."
         } else {
@@ -254,8 +254,8 @@ pub struct IncomingPost<'a> {
     /// The author's address on the board, and what they are there to do.
     pub author: &'a str,
     pub responsibility: &'a str,
-    /// Whether the author is the person, and not a worker.
-    pub from_person: bool,
+    /// A script can open a discussion but cannot receive a request for missing text.
+    pub author_role: &'a BoardRole,
     /// The agent that sent the post in the person's place, by the name the
     /// person knows it by, where one did.
     pub sent_by: Option<&'a str>,
@@ -473,7 +473,7 @@ mod tests {
                     seq: 7,
                     author: "operator",
                     responsibility: "Person using Swage",
-                    from_person: true,
+                    author_role: &BoardRole::Operator,
                     sent_by: Some("Assistant"),
                     posted_at: at(0),
                     reason: BoardDeliveryReason::Question,
@@ -604,6 +604,9 @@ mod tests {
         reason: BoardDeliveryReason,
         body: PostBody<'_>,
     ) -> ArrivingPost<'_> {
+        const WRITER: BoardRole = BoardRole::Worker {
+            worker_id: Uuid::from_u128(4),
+        };
         ArrivingPost {
             run_id: Uuid::from_u128(1),
             address: "checker",
@@ -618,7 +621,7 @@ mod tests {
                 seq: 7,
                 author: "writer",
                 responsibility: "Writes the guidance",
-                from_person: false,
+                author_role: &WRITER,
                 sent_by: None,
                 posted_at: at(0),
                 reason,
