@@ -348,6 +348,25 @@ describe("the thread a conversation opens on", () => {
     expect(streaming.givenBackIn).toEqual([]);
   });
 
+  it("keeps compactions with their thread on opening, refreshing and switching branches", async () => {
+    const root = withBranches("branch-1", [makeBranch("branch-1"), makeBranch("branch-2")]);
+    const first = { sequence: 1, turn_id: "turn", round: 1, reason: "The model needed room.", summary: "Main" };
+    const copied = { ...first, turn_id: "copied-turn", summary: "Branch" };
+    vi.mocked(api.getConversation).mockResolvedValue({ ...root, compactions: [first] });
+    vi.mocked(api.getThread).mockResolvedValueOnce({ ...makeThread("branch-1"), compactions: [copied] });
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+    expect(store.activeConversation?.compactions).toEqual([copied]);
+    const next = { ...copied, sequence: 2, round: 3, summary: "Continued", account: "Branch so far" };
+    vi.mocked(api.getThread).mockResolvedValueOnce({ ...makeThread("branch-1"), compactions: [copied, next] });
+    await store.refreshActiveConversation!();
+    expect(store.activeConversation?.compactions).toEqual([copied, next]);
+    await store.selectThread!(null);
+    expect(store.activeConversation?.compactions).toEqual([first]);
+    await store.selectThread!("branch-2");
+    expect(store.activeConversation?.compactions).toBeUndefined();
+  });
+
   it("checks a branch against the queue read with it when Stop has returned a message", async () => {
     withBranches("branch-1", [makeBranch("branch-1")]);
     const queued = [{

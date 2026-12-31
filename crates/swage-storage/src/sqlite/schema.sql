@@ -150,6 +150,22 @@ CREATE INDEX idx_channel_links_topic_id
 CREATE INDEX idx_channel_links_session_id
         ON channel_links(session_id);
 
+-- Inbound link commands committed alongside the poll cursor so a shutdown
+-- cannot lose an acknowledged command. Stores only the SHA-384 hex digest of
+-- the link code until the command is decided, never the code itself.
+CREATE TABLE pending_channel_link_commands (
+    id           TEXT NOT NULL PRIMARY KEY,
+    integration  TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    code_digest  TEXT,
+    outcome      TEXT CHECK (outcome IN ('linked', 'invalid')),
+    sending      INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
+    received_at  TEXT NOT NULL,
+    UNIQUE (integration, account, external_id)
+);
+
 CREATE TABLE schedules (
     id             TEXT NOT NULL PRIMARY KEY,
     message        TEXT NOT NULL,
@@ -188,7 +204,7 @@ CREATE INDEX idx_schedules_session_id
 -- Independent of run retention and of other unresolved problems.
 CREATE TABLE schedule_notices_sent (
     schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
-    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing', 'agent_failed')),
     PRIMARY KEY (schedule_id, trouble)
 );
 
@@ -206,10 +222,15 @@ CREATE TABLE schedule_runs (
     gate_reasoning TEXT,
     -- Which unresolved problem this run tried to report. Cleared when
     -- it ends, so retrying an old notice cannot silence a new incident.
-    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing', 'agent_failed')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
+    -- The schedule's instructions and destinations as authorised when this run began.
+    instructions   TEXT,
+    delivery_json  TEXT,
     output_text    TEXT,
+    sending_notice INTEGER NOT NULL DEFAULT 0 CHECK (sending_notice IN (0, 1)),
+    delivery_interruption TEXT,
     error_message  TEXT,
     created_at     TEXT NOT NULL,
     started_at     TEXT,
@@ -255,6 +276,8 @@ CREATE TABLE turns (
     completed_at       TEXT,
     attended           INTEGER NOT NULL DEFAULT 0,
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
+    -- From accepting chat input until its replies have destinations.
+    reply_pending      TEXT CHECK (reply_pending IN ('all', 'refused')),
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
@@ -286,6 +309,8 @@ CREATE TABLE turns (
 CREATE INDEX idx_turns_thread_id ON turns(thread_id);
 
 CREATE INDEX idx_turns_agent_id  ON turns(agent_id);
+
+CREATE INDEX idx_turns_reply_pending ON turns(reply_pending) WHERE reply_pending IS NOT NULL;
 
 CREATE INDEX idx_turns_state     ON turns(state);
 
@@ -345,10 +370,33 @@ CREATE TABLE schedule_deliveries (
     PRIMARY KEY (run_id, position)
 );
 
+-- Keep only the return addresses of a message deleted while queued.
+CREATE TABLE discarded_chat_inputs (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    message_ids TEXT NOT NULL
+);
+
+-- A reply leaves here in the same transaction that logs the receipt.
+-- Outlives its conversation or turn so a prepared reply still finishes
+-- sending once, while settling with empty text once detached.
+CREATE TABLE pending_chat_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    schedule_id TEXT,
+    target_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     run_id       TEXT REFERENCES schedule_runs(id) ON DELETE SET NULL,
+    -- A schedule's receipts can outlive its run.
+    scheduled    INTEGER NOT NULL DEFAULT 0 CHECK (scheduled IN (0, 1)),
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,
@@ -588,6 +636,37 @@ CREATE TABLE workflow_script_versions (
     source     TEXT NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE (script_id, version)
+);
+
+-- A summary stays as written. Its account may finish later, so a cut
+-- through the conversation must be able to keep just the summary.
+CREATE TABLE conversation_stretches (
+    thread_id          TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    sequence           INTEGER NOT NULL CHECK (sequence > 0),
+    turn_id            TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round              INTEGER NOT NULL CHECK (round >= 0),
+    summary            TEXT NOT NULL CHECK (trim(summary) <> ''),
+    reason             TEXT NOT NULL,
+    written_at         TEXT NOT NULL,
+    account            TEXT,
+    account_written_at TEXT,
+    CHECK ((account IS NULL) = (account_written_at IS NULL)),
+    CHECK (account IS NULL OR (sequence > 1 AND trim(account) <> '')),
+    PRIMARY KEY (thread_id, sequence)
+);
+
+CREATE INDEX idx_conversation_stretches_turn ON conversation_stretches(turn_id);
+
+-- A message or tool round can belong to only one stretch in a thread.
+CREATE TABLE conversation_stretch_records (
+    thread_id TEXT NOT NULL,
+    sequence  INTEGER NOT NULL,
+    position  INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY (thread_id, sequence, position),
+    UNIQUE (thread_id, record_id),
+    FOREIGN KEY (thread_id, sequence)
+        REFERENCES conversation_stretches(thread_id, sequence) ON DELETE CASCADE
 );
 
 CREATE TABLE context_snapshots (
@@ -1127,6 +1206,43 @@ CREATE TRIGGER trg_delivery_record_audit
         );
     END;
 
+-- When a turn or thread is deleted on its own, scrub any chat reply text that
+-- was already logged in delivery_records and its delivery_recorded audit event
+-- before ON DELETE SET NULL clears delivery_records.turn_id.
+CREATE TRIGGER trg_turn_delete_clear_chat_delivery_text
+    BEFORE DELETE ON turns
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT id FROM delivery_records
+              WHERE turn_id = OLD.id AND run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE turn_id = OLD.id AND run_id IS NULL;
+    END;
+
+CREATE TRIGGER trg_thread_delete_clear_chat_delivery_text
+    BEFORE DELETE ON threads
+    BEGIN
+        UPDATE audit_events
+        SET metadata_json = json_set(metadata_json, '$.content', '')
+        WHERE entity_kind = 'delivery_record'
+          AND event_kind = 'delivery_recorded'
+          AND entity_id IN (
+              SELECT dr.id FROM delivery_records dr
+              JOIN turns t ON t.id = dr.turn_id
+              WHERE t.thread_id = OLD.id AND dr.run_id IS NULL
+          );
+        UPDATE delivery_records
+        SET content = ''
+        WHERE run_id IS NULL
+          AND turn_id IN (SELECT id FROM turns WHERE thread_id = OLD.id);
+    END;
+
 CREATE TRIGGER trg_channel_inbound_state_audit
     AFTER UPDATE OF state ON channel_inbound_messages
     WHEN OLD.state <> NEW.state
@@ -1249,6 +1365,9 @@ CREATE TABLE login_requests (
     -- The schedules whose run asked, as a JSON list of ids, so that the reply
     -- still goes where theirs do once their history is cleared.
     schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+    -- The authorised delivery routing captured for each schedule when the
+    -- request was made. NULL only for rows carried from an earlier release.
+    schedule_routing_json TEXT,
     state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
     secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
     created_at    TEXT NOT NULL,

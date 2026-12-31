@@ -73,12 +73,8 @@ fn check_order(messages: &[ChatMessage]) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn steering_during_a_tool_call_keeps_the_work_and_its_order_after_reopening() {
-    let _home = SwageHomeGuard::isolate();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("conversation.sqlite");
-    let storage = Arc::new(SqliteStorage::open(&path).unwrap());
+async fn measuring(path: &std::path::Path) -> (AppState, Uuid, Uuid, Arc<HeldTool>) {
+    let storage = Arc::new(SqliteStorage::open(path).unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
         .create_session(swage_storage::fixtures::new_session(topic.id))
@@ -134,6 +130,89 @@ async fn steering_during_a_tool_call_keeps_the_work_and_its_order_after_reopenin
         None,
     )
     .with_test_sandbox();
+    (state, session, thread, tool)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_during_a_tool_call_sends_once_before_earlier_work() {
+    let _home = SwageHomeGuard::isolate();
+    let root = tempfile::tempdir().unwrap();
+    let (state, session, thread, tool) = measuring(&root.path().join("conversation.sqlite")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (tx, mut events) = mpsc::unbounded_channel();
+        state.attach_view(session, tx, vec![]).await;
+        submit(
+            &state,
+            session,
+            json!({"type":"send_message","content":"Measure it"}),
+        )
+        .await;
+        tool.started.notified().await;
+        let turn = state
+            .turn_ownership
+            .session(session)
+            .holder()
+            .await
+            .unwrap();
+        submit(
+            &state,
+            session,
+            json!({"type":"send_message", "queue_only":true, "content":"Separate job"}),
+        )
+        .await;
+        submit(
+            &state,
+            session,
+            json!({"type":"send_message", "interrupt_turn_id":turn,
+            "content":"Report the previous width", "client_id":Uuid::new_v4()}),
+        )
+        .await;
+        // Never release the tool. Stop must withdraw it and hand on the session.
+        let mut replies = 0;
+        let mut stopped = false;
+        while replies < 2 {
+            match events.recv().await.unwrap() {
+                ServerEvent::Cancelled { turn_id } if turn_id == turn => stopped = true,
+                ServerEvent::QueuedMessageSent { .. } => {
+                    assert!(stopped, "sent before the interrupted turn ended")
+                }
+                ServerEvent::TurnComplete { .. } => replies += 1,
+                ServerEvent::TurnFailed { message, .. } | ServerEvent::Error { message, .. } => {
+                    panic!("{message}")
+                }
+                _ => {}
+            }
+        }
+        let rows = state.storage.list_messages_by_thread(thread).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            [
+                "Measure it",
+                "Report the previous width",
+                "32 mm",
+                "Separate job",
+                "Separate job complete"
+            ]
+        );
+        assert!(
+            state
+                .storage
+                .list_queued_turn_inputs(session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await
+    .expect("the tool was stopped and both later turns finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_during_a_tool_call_keeps_the_work_and_its_order_after_reopening() {
+    let _home = SwageHomeGuard::isolate();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("conversation.sqlite");
+    let (state, session, thread, tool) = measuring(&path).await;
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         submit(&state, session, json!({"type":"send_message","content":"Measure it"})).await;
         tool.started.notified().await;

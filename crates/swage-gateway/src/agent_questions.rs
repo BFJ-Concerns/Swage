@@ -293,6 +293,7 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             id: notice.id,
             asked_in: Some(view.turn_id),
             schedules: &[],
+            schedule_routing: None,
             asked_at: row
                 .chats
                 .iter()

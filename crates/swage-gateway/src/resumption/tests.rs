@@ -25,6 +25,7 @@ fn login_there(id: Uuid, asked_in: Uuid) -> Answered<'static> {
         id,
         asked_in: Some(asked_in),
         schedules: &[],
+        schedule_routing: None,
         asked_at: Vec::new(),
         word: "The login is there.",
         shown: None,
@@ -58,7 +59,7 @@ async fn sent_to(
     targets
         .replied
         .into_iter()
-        .chain(targets.output)
+        .chain(targets.output.into_iter().map(|(_, target)| target))
         .map(|target| match target {
             swage_protocol::client::delivery::DeliveryTarget::Channel { conversation, .. } => {
                 conversation
@@ -371,6 +372,7 @@ async fn ask_in(state: &AppState, session_id: Uuid, turn_id: Uuid) -> Uuid {
             username: None,
             site: None,
             schedule_ids: Vec::new(),
+            schedule_routing: Vec::new(),
         },
     )
     .await
@@ -1327,4 +1329,394 @@ async fn a_message_run_again_after_a_stop_is_answered() {
     // A Stop of this attempt counts.
     stopped_by_the_person(&state, again).await;
     assert!(waiting(&state, conversation).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_schedule_work_after_login_or_approval_never_sends_to_destinations_added_during_the_wait()
+ {
+    use crate::channel_gateway::{DeliveryRoutingRequest, DeliveryTarget};
+    use swage_protocol::client::question::QuestionOwner;
+    use swage_storage::NewApprovalRequest;
+
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
+    let target_a = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9001/a".into(),
+    };
+    let target_b = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9002/b".into(),
+    };
+    let routing_of = |targets: Vec<DeliveryTarget>| {
+        serde_json::to_value(DeliveryRoutingRequest {
+            deliver_to_origin: false,
+            home_target: None,
+            explicit_targets: targets,
+            store_local_output: false,
+        })
+        .unwrap()
+    };
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "report status".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: conversation,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: routing_of(vec![target_a.clone()]),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: FIXTURE_AGENT_ID.into(),
+            state: TurnState::Completed,
+            user_input: Some("report status".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_schedule_run(
+            run.id,
+            swage_storage::ScheduleRunUpdate {
+                session_id: Some(conversation),
+                turn_id: Some(turn.id),
+                state: Some(swage_storage::ScheduleRunState::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Login request path: capture authorised routing A, edit schedule to B,
+    //    then settle the login. B must never receive the resumed answer, and A
+    //    must be withheld once removed.
+    hold(&state, conversation).await;
+    let request = ask_in(&state, conversation, turn.id).await;
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(vec![target_b.clone()])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    crate::login::request::decline(&state, request)
+        .await
+        .unwrap();
+    let queued = waiting(&state, conversation).await;
+    assert_eq!(queued.len(), 1);
+    let resolved_b_only =
+        crate::channel_gateway::reply_targets(&state, conversation, (&queued[0]).into())
+            .await
+            .unwrap();
+    assert!(
+        resolved_b_only.output.is_empty(),
+        "neither added B nor withdrawn A may receive the resumed answer: {:?}",
+        resolved_b_only.output
+    );
+    assert!(
+        resolved_b_only
+            .withheld_output
+            .iter()
+            .any(|note| note.contains("removed from the schedule")),
+        "withdrawn destination must be surfaced: {:?}",
+        resolved_b_only.withheld_output
+    );
+
+    // If A is restored alongside added B, ONLY A is eligible — never B.
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(vec![target_a.clone(), target_b.clone()])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resolved_a_and_b =
+        crate::channel_gateway::reply_targets(&state, conversation, (&queued[0]).into())
+            .await
+            .unwrap();
+    assert_eq!(
+        resolved_a_and_b.output,
+        vec![(schedule.id, target_a.clone())]
+    );
+    assert!(resolved_a_and_b.withheld_output.is_empty());
+
+    // 2. Sibling approval-question path: stamp routing snapshot on an approval
+    //    context, edit schedule to A+B, and verify approval resumption never
+    //    routes to B.
+    let mut context = swage_storage::model::with_schedule_work(None, &schedule);
+    context = swage_storage::model::with_schedule_routing(
+        context,
+        &[swage_storage::ResumedScheduleRouting {
+            schedule_id: schedule.id,
+            delivery_routing: Some(routing_of(vec![target_a.clone()])),
+        }],
+    );
+    let approval = state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(conversation),
+            agent_id: FIXTURE_AGENT_ID.into(),
+            subject: swage_protocol::client::question::QuestionSubject::Site {
+                host: "example.org".into(),
+            },
+            offered: Vec::new(),
+            alternatives: Vec::new(),
+            tool_name: Some("http".into()),
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow example.org?".into(),
+            context,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(swage_protocol::client::question::QuestionPlace {
+                session_id: conversation,
+                turn_id: Some(turn.id),
+                schedule_id: Some(schedule.id),
+                agent_id: Some(FIXTURE_AGENT_ID.into()),
+                topic_id: None,
+                task_id: None,
+            }),
+        })
+        .await
+        .unwrap();
+    let saved_routing =
+        swage_storage::model::schedule_routing_of_context(approval.context.as_ref());
+    assert!(saved_routing.is_some());
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(vec![target_a.clone(), target_b.clone()])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    crate::resumption::take_up(
+        &state,
+        conversation,
+        crate::resumption::Answered {
+            kind: "approval",
+            id: approval.id,
+            asked_in: Some(turn.id),
+            schedules: &[schedule.id],
+            schedule_routing: saved_routing.as_deref(),
+            asked_at: Vec::new(),
+            word: "Allowed.",
+            shown: None,
+        },
+    )
+    .await
+    .unwrap();
+    let queued_after = waiting(&state, conversation).await;
+    assert_eq!(queued_after.len(), 2);
+    let approval_targets =
+        crate::channel_gateway::reply_targets(&state, conversation, (&queued_after[1]).into())
+            .await
+            .unwrap();
+    assert_eq!(approval_targets.output, vec![(schedule.id, target_a)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_upgrade_continuation_leaving_a_waiting_approval_never_sends_to_a_newly_added_destination()
+ {
+    use crate::channel_gateway::{DeliveryRoutingRequest, DeliveryTarget};
+    use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::question::QuestionSubject;
+    use swage_tool::question::ToolQuestion;
+
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
+    let target_a = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9011/a".into(),
+    };
+    let target_b = DeliveryTarget::Webhook {
+        url: "http://127.0.0.1:9012/b".into(),
+    };
+    let routing_of = |targets: Vec<DeliveryTarget>| {
+        serde_json::to_value(DeliveryRoutingRequest {
+            deliver_to_origin: false,
+            home_target: None,
+            explicit_targets: targets,
+            store_local_output: false,
+        })
+        .unwrap()
+    };
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "check inbox".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: conversation,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: routing_of(vec![target_a.clone()]),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Simulate a 0.5.0 scheduled login continuation queued before upgrade:
+    //    it carries resume_schedules with no routing snapshot and no schedule_run_id,
+    //    and the schedule has since been edited from A to B.
+    state
+        .storage
+        .enqueue_turn_input(NewQueuedTurnInput {
+            session_id: conversation,
+            thread_id: thread,
+            origin: MessageOrigin::Platform,
+            content: "The login is stored.".into(),
+            attended: false,
+            turn_options: Some(QueuedTurnOptions {
+                resume_schedules: vec![schedule.id],
+                resume_schedule_routing: Vec::new(),
+                ..Default::default()
+            }),
+            delivery_targets: Vec::new(),
+            own_turn: false,
+            client_id: None,
+            requested_model: None,
+            skill_names: Vec::new(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            channel_message_ids: Vec::new(),
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_schedule(
+            schedule.id,
+            swage_storage::UpdateSchedule {
+                delivery_routing: Some(routing_of(vec![target_b.clone()])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let drained = state
+        .storage
+        .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .storage
+        .settle_queued_input(
+            drained.turn.id,
+            swage_storage::QueuedInputAdmission::Admitted(vec![(
+                drained.messages[0].id,
+                "The login is stored.".into(),
+            )]),
+        )
+        .await
+        .unwrap();
+
+    // Call the real `question::waiting::leave` and `decide_discarding` paths.
+    let left = crate::question::waiting::leave(
+        &state,
+        conversation,
+        FIXTURE_AGENT_ID,
+        Some(drained.turn.id),
+        ToolQuestion {
+            subject: QuestionSubject::Site {
+                host: "api.example.org".into(),
+            },
+            tool_name: "http".into(),
+            arguments: json!({"url": "https://api.example.org"}),
+            prompt: "Allow api.example.org?".into(),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+            under_way: None,
+            gone: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(left, swage_tool::question::QuestionError::Waiting));
+    let pending = state.storage.list_all_pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        swage_storage::model::schedule_routing_of_context(pending[0].context.as_ref()).is_none(),
+        "leave must never stamp the edited live schedule B onto a pre-upgrade continuation"
+    );
+
+    hold(&state, conversation).await;
+    crate::question::waiting::decide_discarding(
+        &state,
+        &pending[0],
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: pending[0].offered[0],
+            alternative: None,
+            reason: None,
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let queued = waiting(&state, conversation).await;
+    assert_eq!(queued.len(), 1);
+    let targets = crate::channel_gateway::reply_targets(&state, conversation, (&queued[0]).into())
+        .await
+        .unwrap();
+    assert!(
+        targets.output.is_empty(),
+        "pre-upgrade continuation resumed after approval must never send to B: {:?}",
+        targets.output
+    );
+    assert!(
+        targets
+            .withheld_output
+            .iter()
+            .any(|note| note.contains("before Swage recorded its authorised destinations")),
+        "missing routing snapshot must be explained: {:?}",
+        targets.withheld_output
+    );
 }

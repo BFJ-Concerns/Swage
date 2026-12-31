@@ -273,7 +273,7 @@ pub(crate) async fn access_at(
         config,
         handed_on,
         ..
-    } = configure(state, place, work).await?;
+    } = Box::pin(configure(state, place, work)).await?;
     let place = asked_at(session.as_ref(), &topic, &agent_id, schedule_id);
     Ok(TurnAccess::before_it_begins(
         state,

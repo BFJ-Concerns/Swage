@@ -1,35 +1,116 @@
-//! A turn whose context is over its threshold runs on a successor: when
-//! the pass runs, what it records, and what is left to the runtime's
-//! compactor when it cannot.
+//! The runtime's summaries as the person, the provider and the turn graph see them.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use swage_core::ChatMessage;
+use swage_protocol::client::settings::CompactionThresholdConfig;
 use swage_provider::LlmProvider;
 use swage_storage::model::TurnState;
-use swage_storage::store::{AuditStore, MessageStore, ThreadStore, TurnStore};
-use tokio::sync::{Mutex, mpsc};
+use swage_storage::store::{
+    AuditStore, ContextSnapshotStore, MessageStore, ThreadStore, TurnStore,
+};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::test_support::{
     SUCCESSOR_SUMMARY, SummarisingCapturingProvider, only_snapshot_records, run_continue_turn,
     seed_history,
 };
-use crate::subscription::SubscriptionState;
+use crate::state::AppState;
 use crate::test_support::{
     MockProvider, MockStorage, make_state_with_config_and_storage,
     make_state_with_provider_and_root, make_state_with_storage, provider_witness_chunks,
 };
-use crate::turn::{TurnInput, process_turn};
 
 /// Seed enough history to cross the compaction threshold on the next turn.
-async fn seed_history_over_threshold(storage: &MockStorage, session_id: Uuid) -> Uuid {
+async fn seed_history_over_threshold(
+    state: &AppState,
+    storage: &MockStorage,
+    session_id: Uuid,
+) -> Uuid {
+    let mut config = state.active_config();
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Messages(32));
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
     seed_history(storage, session_id, 101).await
 }
 
 #[tokio::test]
-async fn continuity_messages_route_summary_produces_succession_instead_of_fallback() {
+async fn assembly_leaves_the_count_and_instruction_selection_to_the_runtime() {
+    use swage_context::{element::ContextElement, history::HistoryElement, report::AssemblyOutput};
+    use swage_storage::TopicStore;
+
+    let storage = Arc::new(MockStorage::new());
+    let (requests, mut pending) = mpsc::unbounded_channel();
+    let provider = Arc::new(SummarisingCapturingProvider {
+        hold: Some(requests),
+        hold_counts: true,
+        ..Default::default()
+    });
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider, storage.clone(), None).await;
+    let topic_id = storage.general_scope().await.unwrap().id;
+    let mut config = state.active_config();
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(1));
+    config.experimentation.locations.insert(
+        crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("unregistered".into()),
+        },
+    );
+    let history = vec![
+        ChatMessage::new(swage_core::Role::User, "earlier"),
+        ChatMessage::new(swage_core::Role::User, "continue"),
+    ];
+    let mut assemble = |_: &[Box<dyn ContextElement>]| -> AssemblyOutput {
+        panic!("ordinary compaction must not reassemble the turn")
+    };
+    let output = AssemblyOutput::new_unchecked(history.clone(), Default::default());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::apply_succession(
+            super::SuccessionTurn {
+                state: &state,
+                graph: &state.turn_graph.active(),
+                config: &config,
+                context: &crate::plugin::slot::slot_context(
+                    Some(session_id),
+                    "gateway",
+                    std::path::Path::new("/work"),
+                ),
+                topic_id,
+                session_id,
+                turn_id: Uuid::new_v4(),
+                diagnosis_thread: None,
+                focus: None,
+                variables: &Default::default(),
+                tokeniser: &crate::turn::assembly_tokeniser(&config),
+                stop: None,
+                failures: None,
+            },
+            vec![Box::new(HistoryElement::new(history))],
+            output,
+            &mut assemble,
+        ),
+    )
+    .await
+    .expect("assembly finishes without a provider response")
+    .unwrap();
+    assert_eq!(outcome.output.messages.len(), 2);
+    assert!(outcome.output.report.compaction_applied.is_empty());
+    assert!(pending.try_recv().is_err());
+    let step = outcome.compaction_summariser.expect("the captured step");
+    let refusal = step.instructions().await.unwrap_err();
+    assert!(refusal.contains("unregistered"));
+}
+
+#[tokio::test]
+async fn continuity_messages_route_records_the_summary_and_its_cost() {
     use axum::{Json, Router, response::IntoResponse, routing::post};
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let requests = Arc::clone(&captured);
@@ -92,15 +173,11 @@ async fn continuity_messages_route_summary_produces_succession_instead_of_fallba
         *state.runtime_provider.write().unwrap() = Arc::new(
             swage_provider::retry::RetryProvider::new(recording, Default::default()),
         );
-        seed_history_over_threshold(&storage, session_id).await;
+        seed_history_over_threshold(&state, &storage, session_id).await;
         run_continue_turn(&state, session_id).await;
 
         let records = only_snapshot_records(&*storage.db.lock().await);
-        assert_eq!(
-            records.len(),
-            1,
-            "one succession without fallback: {records:?}"
-        );
+        assert_eq!(records.len(), 1, "one summary: {records:?}");
         assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
         let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
         let turn = storage
@@ -121,10 +198,8 @@ async fn continuity_messages_route_summary_produces_succession_instead_of_fallba
     assert!(requests.iter().any(|request| request["stream"] == true));
 }
 
-/// A revision without the succession step runs no succession pass over
-/// the threshold, and the turn's record says the step was removed.
 #[tokio::test]
-async fn a_revision_without_the_succession_step_runs_no_succession() {
+async fn removing_the_graph_step_leaves_the_runtime_its_own_summariser() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) =
@@ -140,20 +215,9 @@ async fn a_revision_without_the_succession_step_runs_no_succession() {
         RevisionActivation::Active,
         "{revision:?}"
     );
-    seed_history_over_threshold(&storage, session_id).await;
+    seed_history_over_threshold(&state, &storage, session_id).await;
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs");
+    run_continue_turn(&state, session_id).await;
 
     let db = storage.db.lock().await;
     let (report_json, _) = db
@@ -167,35 +231,26 @@ async fn a_revision_without_the_succession_step_runs_no_succession() {
         report["turn_graph"]["succession"]["removed"], true,
         "{report}"
     );
+    assert_eq!(
+        report["compaction_applied"][0]["actual_strategy"],
+        "succession"
+    );
+    drop(db);
     assert!(
-        !report["compaction_applied"]
-            .as_array()
-            .expect("compaction records")
-            .iter()
-            .any(|record| record["requested_strategy"] == "succession"),
-        "no succession pass ran"
+        summary_instruction_draws(&storage, session_id)
+            .await
+            .is_empty()
     );
 }
 
 #[tokio::test]
-async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elements() {
+async fn a_summary_is_counted_once_and_uses_the_sessions_instruction_variant() {
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) =
         make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
-    let thread_id = seed_history_over_threshold(&storage, session_id).await;
+    let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs on its successor");
+    run_continue_turn(&state, session_id).await;
 
     let db = storage.db.lock().await;
     let (report_json, _) = db
@@ -207,34 +262,14 @@ async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elemen
     let records = report["compaction_applied"]
         .as_array()
         .expect("compaction records");
-    assert_eq!(
-        records.len(),
-        1,
-        "succession ran once and the agent runtime's compactor stayed idle: {records:?}"
-    );
+    assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["element"], "history");
     assert_eq!(records[0]["actual_strategy"], "succession");
-    // 101 seeded messages plus the turn's own: the older half of 102, up to
-    // the person's message the retained half opens on.
-    assert_eq!(records[0]["messages_removed"], 52);
-    let names: Vec<&str> = report["elements"]
-        .as_array()
-        .expect("element reports")
-        .iter()
-        .map(|element| element["name"].as_str().expect("element name"))
-        .collect();
-    assert!(
-        names.contains(&"orientation")
-            && names.contains(&"succession")
-            && names.contains(&"history"),
-        "the successor carries the elements afresh, the summary, and the retained history: {names:?}"
-    );
-    let succession_position = names.iter().position(|name| *name == "succession");
-    let history_position = names.iter().position(|name| *name == "history");
-    assert!(
-        succession_position < history_position,
-        "the summary opens the conversation: {names:?}"
-    );
+    assert!(records[0]["messages_removed"].as_u64().unwrap() > 0);
+    let calls = records[0]["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["stage"], "summary");
+    assert!(calls[0]["duration_ms"].is_u64());
     drop(db);
 
     // The summary's instruction is the session's recorded variant, drawn by
@@ -264,6 +299,50 @@ async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elemen
     assert_eq!(draws[0].metadata["turn_id"], turn_id.to_string());
 }
 
+#[tokio::test]
+async fn the_same_step_writes_each_stretch_and_the_joint_account() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+    let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
+    run_continue_turn(&state, session_id).await;
+    let first = storage.conversation_stretches(thread_id).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].account.is_none());
+
+    seed_history(&storage, session_id, 40).await;
+    run_continue_turn(&state, session_id).await;
+    let stretches = storage.conversation_stretches(thread_id).await.unwrap();
+    assert_eq!(stretches.len(), 2);
+    assert_eq!(stretches[0].summary, first[0].summary);
+    assert_eq!(stretches[1].account.as_deref(), Some(SUCCESSOR_SUMMARY));
+    assert_eq!(
+        summary_instruction_draws(&storage, session_id).await.len(),
+        1
+    );
+    let events = storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    for (stretch, expected) in stretches.iter().zip([1, 2]) {
+        let visits = events.iter().filter(|event| {
+            event.event_kind == "turn_graph_step"
+                && event.metadata["turn_id"] == stretch.turn_id.to_string()
+                && event.metadata["site"] == "compaction"
+                && event.metadata["outcome"] == "completed"
+        });
+        assert_eq!(visits.count(), expected);
+    }
+    let asked = provider.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    let text = |index: usize| swage_core::transcript_for_model_context(&asked[index].messages);
+    assert!(text(0).contains("history message 99"));
+    assert!(!text(1).contains("history message 99"));
+    assert_eq!(text(2).matches(SUCCESSOR_SUMMARY).count(), 2);
+    assert!(!text(2).contains("history message"));
+}
+
 async fn summary_instruction_draws(
     storage: &MockStorage,
     session_id: Uuid,
@@ -284,21 +363,11 @@ async fn a_turn_within_its_room_records_no_summary_instruction_selection() {
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) =
         make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
-    seed_history(&storage, session_id, 4).await;
+    seed_history(&storage, session_id, 101).await;
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs");
+    run_continue_turn(&state, session_id).await;
 
+    assert!(only_snapshot_records(&*storage.db.lock().await).is_empty());
     assert!(
         summary_instruction_draws(&storage, session_id)
             .await
@@ -311,8 +380,7 @@ async fn a_turn_within_its_room_records_no_summary_instruction_selection() {
 async fn token_threshold_triggers_succession_for_a_turn() {
     let storage = Arc::new(MockStorage::new());
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.context.compaction_threshold =
-        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
     let (state, session_id) =
         make_state_with_config_and_storage(provider_witness_chunks(), config, Arc::clone(&storage))
             .await;
@@ -322,7 +390,7 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             Arc::clone(&state.storage),
             (*state.secret_manager).clone(),
         ));
-    seed_history(&storage, session_id, 90).await;
+    seed_history(&storage, session_id, 600).await;
     // A registered value the summarised history holds is masked in the
     // summary's recorded request as everywhere else in the report.
     let secret = "history message 1";
@@ -342,18 +410,7 @@ async fn token_threshold_triggers_succession_for_a_turn() {
         })
         .await
         .unwrap();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("turn completes after token-triggered succession");
+    run_continue_turn(&state, session_id).await;
     let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
     let turn_id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
     let summary = tokio::time::timeout(Duration::from_secs(5), async {
@@ -406,57 +463,7 @@ async fn token_threshold_triggers_succession_for_a_turn() {
 }
 
 #[tokio::test]
-async fn a_long_thread_s_successor_is_sized_to_the_threshold_so_the_runtime_stays_idle() {
-    let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
-    seed_history(&storage, session_id, 300).await;
-
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs on its successor");
-
-    let db = storage.db.lock().await;
-    let (report_json, _) = db
-        .snapshots
-        .values()
-        .next()
-        .expect("the turn's context snapshot");
-    let report: serde_json::Value = serde_json::from_str(report_json).expect("report JSON");
-    let records = report["compaction_applied"]
-        .as_array()
-        .expect("compaction records");
-    assert_eq!(
-        records.len(),
-        1,
-        "one succession, no runtime pass over the successor: {records:?}"
-    );
-    let removed = records[0]["messages_removed"].as_u64().expect("count");
-    assert!(
-        removed > 151,
-        "301 history messages: the midpoint would keep 151, more than the threshold holds; removed {removed}"
-    );
-    let retained_history = report["elements"]
-        .as_array()
-        .expect("element reports")
-        .iter()
-        .find(|element| element["name"] == "history")
-        .and_then(|element| element["token_count"].as_u64())
-        .expect("the retained history's report");
-    assert!(retained_history > 0);
-}
-
-#[tokio::test]
-async fn a_failed_summariser_leaves_the_runtime_record_beside_the_attempt() {
+async fn a_failed_summary_is_recorded_once() {
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) = make_state_with_provider_and_root(
         Arc::new(MockProvider::with_failing_completions(
@@ -466,20 +473,9 @@ async fn a_failed_summariser_leaves_the_runtime_record_beside_the_attempt() {
         None,
     )
     .await;
-    seed_history_over_threshold(&storage, session_id).await;
+    seed_history_over_threshold(&state, &storage, session_id).await;
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs on the runtime's compaction");
+    run_continue_turn(&state, session_id).await;
 
     let db = storage.db.lock().await;
     let (report_json, _) = db
@@ -491,74 +487,20 @@ async fn a_failed_summariser_leaves_the_runtime_record_beside_the_attempt() {
     let records = report["compaction_applied"]
         .as_array()
         .expect("compaction records");
-    let strategies: Vec<(&str, &str)> = records
-        .iter()
-        .map(|record| {
-            (
-                record["element"].as_str().expect("element"),
-                record["actual_strategy"].as_str().expect("strategy"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        strategies.first(),
-        Some(&("history", "none")),
-        "the failed attempt is recorded first: {strategies:?}"
-    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["element"], "history");
+    assert_ne!(records[0]["actual_strategy"], "succession");
+    assert_eq!(records[0]["calls"].as_array().unwrap().len(), 1);
     assert!(
         records[0]["failure_reason"]
             .as_str()
             .is_some_and(|reason| reason.contains("completions are down")),
         "{records:?}"
     );
-    assert_eq!(
-        strategies.get(1).map(|(element, _)| *element),
-        Some("agent_history"),
-        "the runtime's own pass follows: {strategies:?}"
-    );
 }
 
 #[tokio::test]
-async fn a_configured_message_threshold_succeeds_a_short_thread() {
-    let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
-    let mut config = state.active_config();
-    config.runtime.context.compaction_threshold =
-        Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(6));
-    state.replace_runtime(
-        config,
-        state.active_provider(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-    );
-    seed_history(&storage, session_id, 12).await;
-
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs on its successor");
-
-    let db = storage.db.lock().await;
-    let records = only_snapshot_records(&db);
-    assert_eq!(
-        records.len(),
-        1,
-        "thirteen messages are over a threshold of six, far under the default of 100: {records:?}"
-    );
-    assert_eq!(records[0]["requested_strategy"], "succession");
-    assert_eq!(records[0]["actual_strategy"], "succession");
-}
-
-#[tokio::test]
-async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
+async fn a_message_threshold_keeps_the_pending_request_and_rendered_briefing() {
     let storage = Arc::new(MockStorage::new());
     let provider = Arc::new(SummarisingCapturingProvider::default());
     let root = tempfile::tempdir().expect("config root");
@@ -576,9 +518,7 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
     .await;
     let mut config = state.active_config();
     // Leave room for the baseline, briefing, summary and retained input.
-    // A six-message limit is smaller than that minimum once the clock is present.
-    config.runtime.context.compaction_threshold =
-        Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(16));
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Messages(16));
     state.replace_runtime(
         config,
         state.active_provider(),
@@ -598,18 +538,7 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
             updated_at: chrono::Utc::now(),
         });
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("the turn runs on its successor");
+    run_continue_turn(&state, session_id).await;
 
     let records = only_snapshot_records(&*storage.db.lock().await);
     assert_eq!(records.len(), 1, "{records:?}");
@@ -622,6 +551,9 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains(SUCCESSOR_SUMMARY), "the successor: {text}");
+    let pending = streamed[0].messages.last().unwrap();
+    assert!(pending.is_from_person());
+    assert_eq!(pending.text_content().lines().next(), Some("continue"));
     assert!(
         text.contains("Project codename: HEXAGON-MARIGOLD-77"),
         "the operator's briefing, rendered from the variable store: {text}"
@@ -634,32 +566,13 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
 
 #[tokio::test]
 async fn compaction_snapshot_failure_records_reconstruction_gap_through_turn_loop() {
-    // With the summariser down, succession cannot run and the agent
-    // runtime's own compactor takes the turn — the seam this test watches.
     let storage = Arc::new(MockStorage::new());
     storage.fail_snapshot_writes();
-    let (state, session_id) = make_state_with_provider_and_root(
-        Arc::new(MockProvider::with_failing_completions(
-            provider_witness_chunks(),
-        )),
-        Arc::clone(&storage),
-        None,
-    )
-    .await;
-    seed_history_over_threshold(&storage, session_id).await;
+    let (state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    seed_history_over_threshold(&state, &storage, session_id).await;
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("a recorded reconstruction gap should allow the turn to complete");
+    run_continue_turn(&state, session_id).await;
 
     let db = storage.db.lock().await;
     assert!(db.audit_events.iter().any(|event| {
@@ -688,14 +601,24 @@ async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_a
         post(move |Json(body): Json<serde_json::Value>| {
             let sent = sent.clone();
             async move {
-                assert!(body["stream"] != true);
+                if body["stream"] == true {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": {"message": "reply unavailable"}
+                        })),
+                    );
+                }
                 sent.send(body).unwrap();
-                Json(serde_json::json!({
-                    "model": "served-snapshot",
-                    "status": "failed",
-                    "error": {"message": "summary failed upstream"},
-                    "usage": {"input_tokens": 37, "output_tokens": 0},
-                }))
+                (
+                    axum::http::StatusCode::OK,
+                    Json(serde_json::json!({
+                        "model": "served-snapshot",
+                        "status": "failed",
+                        "error": {"message": "summary failed upstream"},
+                        "usage": {"input_tokens": 37, "output_tokens": 0},
+                    })),
+                )
             }
         }),
     );
@@ -705,8 +628,7 @@ async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_a
 
     let storage = Arc::new(MockStorage::new());
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.context.compaction_threshold =
-        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
     let native = ResponsesProvider::from_config(ProviderConfig::keyless("requested", url));
@@ -722,19 +644,8 @@ async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_a
             ..Default::default()
         },
     ));
-    seed_history(&storage, session_id, 90).await;
-    let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::from("continue"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .unwrap();
+    seed_history(&storage, session_id, 600).await;
+    run_continue_turn(&state, session_id).await;
 
     let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
     let turn = storage

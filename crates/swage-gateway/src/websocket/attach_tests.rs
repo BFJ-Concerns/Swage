@@ -825,6 +825,7 @@ async fn read_record(
 ) -> swage_protocol::client::conversation::ConversationDetail {
     let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
+        crate::config_change::RouteCaller::PERSON,
         crate::error::Path(session_id),
     )
     .await

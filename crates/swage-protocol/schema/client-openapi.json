@@ -2883,6 +2883,14 @@
               "content": {
                 "type": "string"
               },
+              "interrupt_turn_id": {
+                "description": "Stop only this turn and run this message first, in a turn of its own.\nIf that turn cannot be stopped, the message is refused.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "no_question_shown": {
                 "description": "True when the view confirmed no question card was showing at send\ntime, so a delayed, reloaded or retried message is never captured\nby a question that appeared afterwards.",
                 "type": "boolean"
@@ -3365,7 +3373,7 @@
                 "type": "null"
               }
             ],
-            "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
+            "description": "Compact after a chosen number of messages or tokens. Unset,\nuse 80% of the model's input capacity after allowing for a reply.\nAn unknown context window is taken to be 32,768 tokens."
           },
           "diagnose_failures": {
             "default": true,
@@ -3593,6 +3601,49 @@
         ],
         "type": "object"
       },
+      "ConversationCompaction": {
+        "description": "What was written when the model needed room to carry on.",
+        "properties": {
+          "account": {
+            "description": "The joint account as it stood then, once there were several summaries.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "round": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sequence": {
+            "description": "Numbered from one within this thread.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "description": "Only the part newly summarised.",
+            "type": "string"
+          },
+          "turn_id": {
+            "description": "The turn and upcoming request when the summary was written.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sequence",
+          "turn_id",
+          "round",
+          "reason",
+          "summary"
+        ],
+        "type": "object"
+      },
       "ConversationDeletionResponse": {
         "description": "What deleting a conversation did besides removing it and its messages.",
         "properties": {
@@ -3660,6 +3711,13 @@
             "description": "Whether what the session's agent would change waits for the person's\nyes.",
             "type": "boolean"
           },
+          "compactions": {
+            "description": "Summaries written on the main thread, for the person reading it.",
+            "items": {
+              "$ref": "#/components/schemas/ConversationCompaction"
+            },
+            "type": "array"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -3709,7 +3767,7 @@
             "description": "How much the session asks before it acts."
           },
           "queued": {
-            "description": "Messages accepted while a turn was running, waiting in arrival order\nto be the next turn's input. Empty when nothing waits.",
+            "description": "Messages accepted while a turn was running, waiting in delivery order\nto be the next turn's input. Empty when nothing waits.",
             "items": {
               "$ref": "#/components/schemas/QueuedMessageView"
             },
@@ -4146,6 +4204,13 @@
                 "type": "null"
               }
             ]
+          },
+          "compactions": {
+            "description": "Summaries written on this thread, for the person reading it in full.",
+            "items": {
+              "$ref": "#/components/schemas/ConversationCompaction"
+            },
+            "type": "array"
           },
           "id": {
             "format": "uuid",
@@ -7989,6 +8054,14 @@
           "role": {
             "type": "string"
           },
+          "steer_turn_id": {
+            "description": "The turn the person tried to steer. A different turn took a late correction from the queue.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "steering_sent_to": {
             "description": "A correction sent to this program without confirmation that its model read it.",
             "type": [
@@ -11677,6 +11750,14 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "interrupt_turn_id": {
+            "description": "This message goes first after stopping the named turn.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "origin": {
             "$ref": "#/components/schemas/MessageOrigin"

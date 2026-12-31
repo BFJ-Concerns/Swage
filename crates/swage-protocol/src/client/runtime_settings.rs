@@ -377,7 +377,7 @@ impl SettingsField for CompactionThresholdConfig {
     }
 }
 
-/// The runtime's own threshold when none is configured: 100 messages.
+/// A starting value for an explicit override. The unset setting follows the model.
 impl Default for CompactionThresholdConfig {
     fn default() -> Self {
         Self::Messages(100)
@@ -864,9 +864,9 @@ runtime_settings! {
             at_least: 1,
             input_label: "Context token budget",
         },
-        /// When a turn's context is too large and the turn continues on a
-        /// successor: a message count or a token count. Unset, a turn compacts
-        /// once its thread holds more than 100 messages.
+        /// Compact after a chosen number of messages or tokens. Unset,
+        /// use 80% of the model's input capacity after allowing for a reply.
+        /// An unknown context window is taken to be 32,768 tokens.
         compaction_threshold: Option<CompactionThresholdConfig> = None,
         /// When calls or turns keep failing, replace older messages with notes and a diagnosis. Switch off to keep the usual conversation history and size limits.
         diagnose_failures: bool = true => {

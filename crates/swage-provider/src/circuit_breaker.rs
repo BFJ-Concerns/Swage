@@ -148,7 +148,7 @@ impl CircuitBreakerInner {
     /// Only transient errors affect circuit state — permanent errors pass
     /// through without changing the breaker.
     fn record_failure(&mut self, admitted: Admission, error: &ProviderError) {
-        if !error.is_retriable() || !self.concerns(admitted) {
+        if !crate::retry::transient(error) || !self.concerns(admitted) {
             return;
         }
         match &self.state {

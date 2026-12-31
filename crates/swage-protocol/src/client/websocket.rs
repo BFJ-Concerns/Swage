@@ -241,6 +241,10 @@ pub const fn gateway_silence_limit_ms(heartbeat_interval_ms: u64, silence_limit_
 pub enum ClientEvent {
     /// Send a message to the conversation, triggering a provider turn.
     SendMessage {
+        /// Stop only this turn and run this message first, in a turn of its own.
+        /// If that turn cannot be stopped, the message is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interrupt_turn_id: Option<Uuid>,
         /// Deliver with this turn's next request, or queue if the turn finishes first.
         /// A message addressed to a turn cannot answer a question.
         #[serde(default, skip_serializing_if = "Option::is_none")]

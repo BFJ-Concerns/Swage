@@ -82,6 +82,8 @@ pub(super) async fn run_continue_turn(state: &AppState, session_id: Uuid) {
 #[derive(Default)]
 pub(super) struct SummarisingCapturingProvider {
     pub(super) completions: AtomicUsize,
+    pub(super) hold_counts: bool,
+    pub(super) hold_stream: bool,
     /// Each held count or completion waits for a reply. Closing the
     /// receiver tells the test when it was answered or dropped.
     pub(super) hold: Option<mpsc::UnboundedSender<mpsc::Sender<()>>>,
@@ -109,8 +111,11 @@ impl LlmProvider for SummarisingCapturingProvider {
     }
 
     async fn count_tokens(&self, _: &CompletionRequest) -> Result<Option<u64>, ProviderError> {
-        self.hold_request().await;
-        Ok(self.hold.as_ref().map(|_| 1))
+        if self.hold_counts {
+            self.hold_request().await;
+            return Ok(Some(1));
+        }
+        Ok(None)
     }
 
     async fn complete(
@@ -146,6 +151,9 @@ impl LlmProvider for SummarisingCapturingProvider {
             .lock()
             .expect("streamed requests")
             .push(request);
+        if self.hold_stream {
+            return Box::pin(stream::pending());
+        }
         Box::pin(stream::iter(provider_witness_chunks()))
     }
 }

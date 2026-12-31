@@ -1031,6 +1031,15 @@ impl GoogleProvider {
     fn parse_response(
         response: &GenerateContentResponse,
     ) -> Result<(String, Vec<ToolCall>, FinishReason), ProviderError> {
+        if response
+            .error
+            .as_ref()
+            .is_some_and(crate::context_length::refused)
+        {
+            return Err(ProviderError::InvalidResponse(
+                crate::context_length::FULL_CONTEXT.into(),
+            ));
+        }
         // A prompt Google blocked has no candidates: it is filtered, not
         // malformed.
         if response.candidates.is_empty() && response.prompt_block().is_some() {

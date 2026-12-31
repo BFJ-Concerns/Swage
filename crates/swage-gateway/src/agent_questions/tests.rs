@@ -293,6 +293,115 @@ async fn unattended_work_leaves_a_wait_for_the_conversation() {
     gateway.state.shutdown_signal.cancel();
 }
 
+/// The answer comes after the person has added a place to the schedule. What
+/// the run goes on to say reaches only the place it was begun for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_report() {
+    use crate::channel_gateway::DeliveryTarget;
+    use swage_storage::model::{
+        NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunTrigger,
+        ScheduleRunUpdate, ScheduleStatus, SessionPolicy, UpdateSchedule,
+    };
+
+    let gateway = started().await;
+    let run = running(&gateway, false).await;
+    let hook = |name: &str| DeliveryTarget::Webhook {
+        url: format!("http://127.0.0.1:9001/{name}"),
+    };
+    let reports_to = |targets: &[DeliveryTarget]| serde_json::json!({ "deliver_to_origin": false, "explicit_targets": targets });
+    let schedule = gateway
+        .state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "find a place".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: run.session_id,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: reports_to(&[hook("first")]),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
+    let fired = gateway
+        .state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    gateway
+        .state
+        .storage
+        .update_schedule_run(
+            fired.id,
+            ScheduleRunUpdate {
+                turn_id: Some(run.turn_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let asked = ask(&gateway, &run, vec![question(true)]).await;
+    gateway
+        .storage
+        .update_turn_state(run.turn_id, TurnState::Completed)
+        .await
+        .unwrap();
+    gateway
+        .state
+        .storage
+        .update_schedule(
+            schedule.id,
+            UpdateSchedule {
+                delivery_routing: Some(reports_to(&[hook("first"), hook("added")])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Other work holds the conversation, so the answer stays where it can be
+    // looked at.
+    gateway
+        .state
+        .occupy_session(run.session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let _given = respond(
+        State(gateway.state.clone()),
+        RouteCaller::PERSON,
+        Path(asked[0].view.id),
+        Json(answer()),
+    )
+    .await
+    .unwrap();
+
+    let queued = gateway
+        .state
+        .storage
+        .list_queued_turn_inputs(run.session_id)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    let replies =
+        crate::channel_gateway::reply_targets(&gateway.state, run.session_id, (&queued[0]).into())
+            .await
+            .unwrap();
+    assert_eq!(replies.output, vec![(schedule.id, hook("first"))]);
+    gateway.state.shutdown_signal.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permission() {
     use crate::channel_gateway::{DevDmInboundRequest, handle_dev_dm_inbound};

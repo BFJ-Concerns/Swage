@@ -684,3 +684,101 @@ async fn a_pause_after_the_claim_keeps_the_claimed_work_and_prevents_the_next_ru
     assert_eq!(history[0].state, ScheduleRunState::Completed);
     assert_eq!(history[0].output_text.as_deref(), Some("done"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_between_an_empty_turn_and_its_run_ending_keeps_the_success() {
+    let (state, id, session_id, _) = interval().await;
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    let turn =
+        crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Read")
+            .await
+            .unwrap();
+    state
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                turn_id: Some(turn),
+                session_id: Some(session_id),
+                state: Some(ScheduleRunState::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_turn_state(turn, swage_storage::TurnState::Completed)
+        .await
+        .unwrap();
+    crate::shutdown::recover_orphaned_background_runs(&*state.storage)
+        .await
+        .unwrap();
+    let ended = fetch_run(&state, run.id).await.unwrap();
+    assert_eq!(ended.state, ScheduleRunState::CompletedEmpty);
+    assert_eq!(ended.output_text.as_deref(), Some(""));
+    assert_eq!(ended.error_message, None);
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].status, "not_delivered");
+    assert!(log[0].error.as_deref().unwrap().contains("nothing"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_between_an_empty_script_and_its_run_ending_keeps_the_success() {
+    let (state, id, _, _) = interval().await;
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            id,
+            ScheduleRunTrigger::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    state
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                script: Some(ScriptRun {
+                    script: ScheduleScript {
+                        command: "true".into(),
+                        then: ScriptFollowUp::DeliverOutput,
+                        timeout_secs: Some(30),
+                        needs: Vec::new(),
+                    },
+                    started_at: now,
+                    ended_at: Some(now),
+                    result: Some(ScriptResult::Done),
+                    exit_code: Some(0),
+                    output: String::new(),
+                    errors: String::new(),
+                    problem: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    crate::shutdown::recover_orphaned_background_runs(&*state.storage)
+        .await
+        .unwrap();
+    let ended = fetch_run(&state, run.id).await.unwrap();
+    assert_eq!(ended.state, ScheduleRunState::CompletedEmpty);
+    assert_eq!(ended.output_text.as_deref(), Some(""));
+    assert_eq!(ended.error_message, None);
+    let log = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].status, "not_delivered");
+    assert!(log[0].error.as_deref().unwrap().contains("nothing"));
+}
