@@ -757,15 +757,23 @@ Choose **Queue** for a separate job. It waits until this turn ends.
 Neither action answers an open question or gives permission. Use the
 question's controls to answer it. **Stop** remains available on its own.
 
-Choose which action **Enter** takes in **Settings → Messages**. Swage
-starts with **Steer**. Click the other button or press **Alt+Enter** to
-switch for one message. **Shift+Enter** starts a new line.
+Choose **Steer** or **Queue** for **Enter** in **Settings → Messages**.
+Swage starts with **Steer**. Press **Alt+Enter** for the other action.
+**Shift+Enter** starts a new line.
 
-The message box shows **Queue** alone when the current turn cannot take
-another message. **Steer** needs Antigravity 1.5.0 or later, Claude Code
+If the agent needs to stop now, choose **Interrupt and send** or press
+**Alt+Shift+Enter**. Swage stops the turn on this thread and sends your
+message first. Earlier queued work waits until the new turn ends. An
+open question on the stopped turn closes without giving permission.
+If that turn has already ended, Swage keeps your message and pictures
+for you to send again and leaves any new turn running.
+
+The message box leaves out **Steer** when the current turn cannot take
+another message. You can still queue your message or interrupt the turn.
+**Steer** needs Antigravity 1.5.0 or later, Claude Code
 2.1.248 or later that identifies the opening message in its request, or
 a version of Codex that echoes the opening message’s identifier. A turn
-where a plugin admits messages at the start offers **Queue** alone.
+where a plugin admits messages at the start cannot be steered.
 Changing models, loading a skill with a slash command or sending to
 another thread also needs a new turn.
 
@@ -806,15 +814,16 @@ agent has it:
 - **not sent** beside a message means it was written to a connection that
   was lost (including during a gateway shutdown), or that its turn was
   stopped or failed before Swage had stored it, and Swage has no record of
-  it. The text and pictures are all there: **Send again** sends them, and
-  **Clear** removes them.
+  it. **Send again** sends the text and pictures. It won’t stop a turn,
+  even if you originally chose **Interrupt and send**. **Clear** removes them.
 - **delivery uncertain** means another tab did not answer. The browser may
   have paused that tab. Check the conversation before sending the message
   again, as it may already have arrived.
 - **held for the next turn** beside a message sent while a reply was running
-  means Swage has it and will hand it over when that turn ends. After
-  **Stop**, or a turn that was interrupted, it stays there until you send
-  another message, which sends it too. A plugin may refuse it at that point.
+  means Swage has it. **Stop** leaves it waiting until you send another
+  message, which sends it too. **Interrupt and send** runs your new message
+  first, then Swage takes the waiting messages in order. A plugin may
+  refuse a message at that point.
   The message then comes back to the message box with its pictures, and the
   conversation says why it was refused. If you missed the refusal while away,
   look for **Send again** when the turn finishes, even if another message in
@@ -853,8 +862,8 @@ from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
-or reload it. If there is too little room to save a message when you
-press **Send**, **Steer** or **Queue**, the message stays in the box. Free some
+or reload it. If there is too little room to save a message when you try
+to send it, the message stays in the box and no turn is stopped. Free some
 space and try again. Swage does not send it automatically. If **Clear** or
 a move to a new draft fails, the original stays where it was. Free some
 space, then use **Clear** or **Retry move**.
@@ -5582,8 +5591,8 @@ ID. A saved workflow receives the same input as a plugin at that position.
 Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
-An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available.
+An invalid or failed transform stops the pass. The same steps apply to
+a summary of one stretch and to the account made from the summaries.
 
 Every other slot but `judge` takes added steps, each a plugin or a saved
 workflow:

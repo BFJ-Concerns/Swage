@@ -312,7 +312,7 @@ impl LlmProvider for FailoverProvider {
                     self.clear_cooldown(idx);
                     return Ok(response);
                 }
-                Err(err) if err.is_retriable() => {
+                Err(err) if crate::retry::transient(&err) => {
                     // Transient failure — put provider in cooldown and continue.
                     self.set_cooldown(idx);
                     last_error = Some(err);
@@ -363,7 +363,7 @@ impl LlmProvider for FailoverProvider {
                     self.clear_cooldown(idx);
                     return Ok(response);
                 }
-                Err(err) if err.is_retriable() => {
+                Err(err) if crate::retry::transient(&err) => {
                     self.set_cooldown(idx);
                     last_error = Some(err);
                 }
@@ -467,6 +467,10 @@ impl LlmProvider for FailoverProvider {
                         StreamChunk::ProviderClientUnavailable { .. }
                         | StreamChunk::ProviderRedirected { .. }
                         | StreamChunk::ProviderCallStopped { .. } => {
+                            let _ = tx.send(chunk);
+                            return;
+                        }
+                        ref failure if crate::retry::stream_length_refusal(failure) => {
                             let _ = tx.send(chunk);
                             return;
                         }

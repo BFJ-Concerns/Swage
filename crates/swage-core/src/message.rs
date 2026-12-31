@@ -301,6 +301,12 @@ impl ChatMessage {
         self
     }
 
+    /// Keep the source row's identity across live delivery and history replay.
+    pub fn with_record_id(mut self, id: Uuid) -> Self {
+        self.0.id = id;
+        self
+    }
+
     pub fn id(&self) -> Uuid {
         self.0.id
     }

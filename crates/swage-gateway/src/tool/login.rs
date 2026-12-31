@@ -227,6 +227,7 @@ async fn ask(
             username: text("username"),
             site: text("site"),
             schedule_ids: Vec::new(),
+            schedule_routing: Vec::new(),
         },
     )
     .await

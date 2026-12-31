@@ -116,6 +116,8 @@ enum Slot {
         /// Who asked for the Stop, in the words its questions are settled
         /// with, once one is accepted.
         stop_requested: Option<Cow<'static, str>>,
+        /// An accepted interrupt has already reserved the next message.
+        interrupted_for_message: bool,
     },
     /// The owner has chosen its terminal state and is delivering it. Stop
     /// is no longer acknowledged; the session is not yet free.
@@ -124,6 +126,7 @@ enum Slot {
         token: CancellationToken,
         state: TurnState,
         failure: Option<TurnFailure>,
+        interrupted_for_message: bool,
     },
 }
 
@@ -140,6 +143,13 @@ pub(crate) struct SessionTurns {
     id: Uuid,
     slot: Arc<Mutex<Slot>>,
     stopped: StoppedSlots,
+}
+
+pub(crate) fn interrupt_missed() -> swage_core::GatewayError {
+    swage_core::GatewayError::ValidationError(
+        "That turn has ended or is stopping. Your message was not sent. You can send it again."
+            .into(),
+    )
 }
 
 impl SessionTurns {
@@ -215,13 +225,59 @@ impl SessionTurns {
         record_stop: impl AsyncFnOnce(Uuid),
     ) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
+        self.stop_locked(&mut slot, only, reason, record_stop).await
+    }
+
+    /// Hold the same slot as Stop through acceptance. Nothing can replace
+    /// this turn between the target check and cancellation. A failed write
+    /// leaves it running and a second interrupt cannot reserve another row.
+    pub async fn interrupt<T>(
+        &self,
+        target: Uuid,
+        reserve: impl Future<Output = Result<T, swage_core::GatewayError>>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Result<T, swage_core::GatewayError> {
+        let mut slot = self.slot.lock().await;
+        let Slot::Running {
+            turn_id,
+            stop_requested: None,
+            token,
+            interrupted_for_message,
+            ..
+        } = &mut *slot
+        else {
+            return Err(interrupt_missed());
+        };
+        if *turn_id != target || token.is_cancelled() {
+            return Err(interrupt_missed());
+        }
+        let queued = reserve.await?;
+        *interrupted_for_message = true;
+        self.stop_locked(
+            &mut slot,
+            Some(target),
+            super::STOPPED_BY_PERSON.into(),
+            record_stop,
+        )
+        .await;
+        Ok(queued)
+    }
+
+    async fn stop_locked(
+        &self,
+        slot: &mut Slot,
+        only: Option<Uuid>,
+        reason: Cow<'static, str>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Option<Uuid> {
         let Slot::Running {
             turn_id,
             token,
             withdrawal,
             stopped,
             stop_requested,
-        } = &mut *slot
+            ..
+        } = slot
         else {
             return None;
         };
@@ -373,6 +429,7 @@ impl SessionTurns {
                 turn_id: running,
                 token,
                 stop_requested,
+                interrupted_for_message,
                 ..
             } if *running == turn_id => {
                 let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
@@ -382,6 +439,7 @@ impl SessionTurns {
                     proposed
                 };
                 *slot = Slot::Ending {
+                    interrupted_for_message: *interrupted_for_message,
                     turn_id,
                     token: token.clone(),
                     state: state.clone(),
@@ -434,6 +492,7 @@ impl TurnClaim {
             withdrawal: withdrawal.clone(),
             stopped,
             stop_requested: None,
+            interrupted_for_message: false,
         };
         OwnedTurn {
             session: self.session,
@@ -505,7 +564,14 @@ impl OwnedTurn {
     pub async fn release(mut self, recorded: TurnState) -> Option<DrainPermission> {
         let mut slot = self.session.slot.lock().await;
         self.released = true;
-        let drains = crate::turn_queue::drains_queue_after(recorded);
+        let drains = crate::turn_queue::drains_queue_after(recorded)
+            || matches!(
+                &*slot,
+                Slot::Ending {
+                    interrupted_for_message: true,
+                    ..
+                }
+            );
         self.session.record_release(
             &mut slot,
             Released {

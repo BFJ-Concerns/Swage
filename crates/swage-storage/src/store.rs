@@ -14,34 +14,34 @@ use swage_protocol::hosting::SecretProblem;
 use crate::model::{
     ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
-    ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
-    DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
-    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginAnswer,
-    LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
-    NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage,
-    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
-    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
-    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleDelivery,
-    ScheduleRun, ScheduleRunUpdate, ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord,
-    SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
-    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost,
-    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    UpdateWorkflowScript, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, ConversationStretch,
+    CurationAssertion, DeliveryRecord, DeviceRegistration, DrainedTurnQueue, ExtractionDerivation,
+    GatewayInterruptionCounts, InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit,
+    LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding,
+    LoginAnswer, LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory,
+    ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
+    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
+    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial,
+    NewMessage, NewOrientationCard, NewPendingChannelLinkCommand, NewPluginRevision, NewSchedule,
+    NewScheduleDeliveries, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation,
+    NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall,
+    NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun,
+    NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript,
+    NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle, PendingChannelLinkCommand,
+    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
+    PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
+    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, ResumedScheduleRouting, Schedule, ScheduleDelivery, ScheduleRun,
+    ScheduleRunUpdate, ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation,
+    Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime,
+    SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer,
+    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost, TurnGraphRevisionRecord,
+    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, UpdateWorkflowScript,
+    VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -408,6 +408,17 @@ pub trait ChannelLinkStore: Send + Sync {
         link: NewChannelLink,
     ) -> Result<Option<ChannelLink>, StorageError>;
 
+    /// Atomically redeem a still-valid code, save its validated link, mark the
+    /// pending link command `command_id` as linked while clearing its digest,
+    /// and record the redemption audit event.
+    async fn redeem_channel_link_code_for_command(
+        &self,
+        command_id: Uuid,
+        code: &str,
+        link: NewChannelLink,
+        audit: NewAuditEvent,
+    ) -> Result<Option<ChannelLink>, StorageError>;
+
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError>;
     async fn get_channel_link(
         &self,
@@ -436,8 +447,71 @@ pub struct ChannelDeliverySummary {
     pub conversation: String,
 }
 
+/// A chat input deleted before a turn took it. Its content went with it.
+pub struct DiscardedChatInput {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub targets: Vec<serde_json::Value>,
+    pub message_ids: Vec<Uuid>,
+}
+
+/// A settled turn still owing its chats an answer.
+pub struct PendingChatTurn {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    /// After a delegation continues, only refused neighbours remain here.
+    pub refused_only: bool,
+}
+
+/// What still needs to be resolved into individual chat deliveries.
+pub enum ReplySource {
+    Turn(Uuid),
+    Discarded(Uuid),
+}
+
+/// One destination of a chat reply. A request already under way when
+/// Swage stopped cannot safely be repeated.
+#[derive(Clone)]
+pub struct ChatDelivery {
+    pub id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    /// Present when this delivery carries resumed schedule output, so mid-send
+    /// or across-restart destination withdrawals are respected.
+    pub schedule_id: Option<Uuid>,
+    /// A stored address that can no longer be read must not prevent
+    /// startup or silence the other destinations.
+    pub target: Option<swage_protocol::client::delivery::DeliveryTarget>,
+    pub content: String,
+    pub sending: bool,
+}
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
+    /// Conversations and ended turns whose destinations are still to be resolved.
+    async fn pending_chat_turns(&self) -> Result<Vec<PendingChatTurn>, StorageError>;
+    /// Chat messages that disappeared with a queue.
+    async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError>;
+    /// Replace the source with all its destinations in one write. False if the source has gone.
+    async fn prepare_chat_deliveries(
+        &self,
+        source: ReplySource,
+        deliveries: &[ChatDelivery],
+    ) -> Result<bool, StorageError>;
+    /// Replies left over from the previous process, read before sending starts.
+    async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError>;
+    /// Claim a waiting request before it leaves. False if it has already gone.
+    async fn begin_chat_delivery(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Undo a provisional claim when shutdown stopped sending before any
+    /// request left the gateway.
+    async fn reset_chat_delivery(&self, id: Uuid) -> Result<(), StorageError>;
+    /// Move an attempt to the delivery log with its outcome.
+    async fn settle_chat_delivery(
+        &self,
+        id: Uuid,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), StorageError>;
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
@@ -631,6 +705,14 @@ pub trait TurnQueueStore: Send + Sync {
         _receipt: crate::request_input::InputReceipt,
     ) -> Result<(), StorageError> {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
+    }
+
+    /// Corrections taken by the queue, keyed by their recorded message ids.
+    async fn queued_steering_targets(
+        &self,
+        _messages: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, StorageError> {
+        Ok(Default::default())
     }
 
     /// The first requests that took queued messages, in replay order.
@@ -1036,6 +1118,13 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
     /// The schedules whose run made the request.
     async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError>;
+    /// The authorised schedule delivery routing captured when the request was
+    /// recorded. `None` only for requests carried from a release that did not
+    /// snapshot routing.
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<ResumedScheduleRouting>>, StorageError>;
     /// The logins `session_id` is waiting for, or with none every session,
     /// oldest first.
     async fn waiting_login_requests(
@@ -1705,6 +1794,34 @@ pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str
 /// storage layer to the `AssemblyReport` type.
 #[async_trait]
 pub trait ContextSnapshotStore: Send + Sync {
+    /// All of a thread's summaries and accounts, earliest first.
+    async fn conversation_stretches(
+        &self,
+        _thread_id: Uuid,
+    ) -> Result<Vec<ConversationStretch>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Append the next stretch without replacing an earlier summary.
+    async fn save_stretch(&self, _stretch: ConversationStretch) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "This store cannot save conversation summaries".into(),
+        ))
+    }
+
+    /// Complete a stretch whose account was still missing. A recorded
+    /// account stays as it was at that point in the conversation.
+    async fn save_stretch_account(
+        &self,
+        _thread_id: Uuid,
+        _sequence: usize,
+        _account: String,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "This store cannot save conversation accounts".into(),
+        ))
+    }
+
     /// Persist an assembly report for `turn_id`. Replaces any existing entry.
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError>;
     /// Persist a first turn's assembly report and, where its session still
@@ -2794,6 +2911,38 @@ pub trait ChannelQueueStore: Send + Sync {
         cursor: &str,
     ) -> Result<usize, StorageError>;
 
+    /// Commit inbound messages, link commands, and the poll cursor in one
+    /// transaction. Returns `(messages_inserted, link_commands_inserted)`.
+    async fn ingest_channel_inbound_with_link_commands(
+        &self,
+        messages: Vec<NewChannelInboundMessage>,
+        link_commands: Vec<NewPendingChannelLinkCommand>,
+        cursor_integration: &str,
+        cursor_account: &str,
+        cursor: &str,
+    ) -> Result<(usize, usize), StorageError>;
+
+    async fn list_pending_link_commands(
+        &self,
+        integration: &str,
+    ) -> Result<Vec<PendingChannelLinkCommand>, StorageError>;
+
+    async fn mark_pending_link_command_invalid(
+        &self,
+        id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
+
+    async fn begin_pending_link_reply(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    async fn reset_pending_link_reply(&self, id: Uuid) -> Result<(), StorageError>;
+
+    async fn finish_pending_link_command(
+        &self,
+        id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
+
     async fn get_channel_cursor(
         &self,
         integration: &str,
@@ -3821,6 +3970,15 @@ mod tests {
         ) -> Result<Option<ChannelLink>, StorageError> {
             unimplemented!()
         }
+        async fn redeem_channel_link_code_for_command(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: NewChannelLink,
+            _: NewAuditEvent,
+        ) -> Result<Option<ChannelLink>, StorageError> {
+            unimplemented!()
+        }
 
         async fn upsert_channel_link(
             &self,
@@ -3851,6 +4009,36 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
+        async fn pending_chat_turns(&self) -> Result<Vec<PendingChatTurn>, StorageError> {
+            unimplemented!()
+        }
+        async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError> {
+            unimplemented!()
+        }
+        async fn prepare_chat_deliveries(
+            &self,
+            _: ReplySource,
+            _: &[ChatDelivery],
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn pending_chat_deliveries(&self) -> Result<Vec<ChatDelivery>, StorageError> {
+            unimplemented!()
+        }
+        async fn begin_chat_delivery(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn reset_chat_delivery(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn settle_chat_delivery(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn create_delivery_record(
             &self,
             _: NewDeliveryRecord,
@@ -3920,6 +4108,48 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<usize, StorageError> {
+            unimplemented!()
+        }
+
+        async fn ingest_channel_inbound_with_link_commands(
+            &self,
+            _: Vec<NewChannelInboundMessage>,
+            _: Vec<NewPendingChannelLinkCommand>,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(usize, usize), StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_pending_link_commands(
+            &self,
+            _: &str,
+        ) -> Result<Vec<PendingChannelLinkCommand>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn mark_pending_link_command_invalid(
+            &self,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn begin_pending_link_reply(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+
+        async fn reset_pending_link_reply(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        async fn finish_pending_link_command(
+            &self,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
 
@@ -4409,6 +4639,12 @@ mod tests {
             unimplemented!()
         }
         async fn login_request_schedules(&self, _: Uuid) -> Result<Vec<Uuid>, StorageError> {
+            unimplemented!()
+        }
+        async fn login_request_schedule_routing(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<Vec<ResumedScheduleRouting>>, StorageError> {
             unimplemented!()
         }
         async fn waiting_login_requests(

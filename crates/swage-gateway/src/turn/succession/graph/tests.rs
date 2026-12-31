@@ -543,7 +543,7 @@ async fn steps_at_site(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step() {
+async fn the_runtime_summarises_a_context_programs_additions_through_the_captured_step() {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -574,10 +574,8 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
     state.turn_graph.load().await.unwrap();
     let router = crate::server::build_router(state.clone());
 
-    // The context program adds a note to every assembly, so a successor is
-    // still over the threshold however its history was summarised. The body
-    // answers the successor's request and the runtime's own differently, so
-    // the model's context shows which wrote each summary.
+    // Only the context program's contribution takes the request over
+    // its threshold. The step must see it on both ordinary and child turns.
     let path = root.path().join("notes");
     std::fs::create_dir(&path).unwrap();
     std::fs::write(
@@ -604,11 +602,11 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
                 .sort((a, b) => b.priority - a.priority)
                 .flatMap((element) => element.rendered_messages);
             const conversation = messages.findIndex((message) => message.role !== "system");
-            messages.splice(conversation, 0, {role: "user", content: "field notes ".repeat(3000)});
+            messages.splice(conversation, 0, {role: "user", content: "field notes ".repeat(5500)});
             return {messages};
         });
         swage.provide.slot("succession", (input) => ({
-            summary: input.messages[0].role === "system" ? "successor notes" : "runtime notes"
+            summary: input.messages.some(m => m.content.includes("field notes")) ? "survey notes" : "missing notes"
         }));
         swage.provide.slot("add_title", ({summary}) => ({summary: summary + " → titled"}));
     "#,
@@ -745,21 +743,23 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
         .remove(0);
 
     for session_id in [session.id, child.id] {
-        for site in ["succession", "compaction"] {
-            let mut steps = steps_at_site(&storage, session_id, site).await;
-            steps.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
-            assert_eq!(
-                steps
-                    .iter()
-                    .map(|event| event.entity_id.as_str())
-                    .collect::<Vec<_>>(),
-                ["add_title", "succession"],
-                "{site}"
-            );
-            for step in steps {
-                assert_eq!(step.metadata["outcome"], "completed");
-                assert_eq!(step.metadata["revision"], revision.revision);
-            }
+        assert!(
+            steps_at_site(&storage, session_id, "succession")
+                .await
+                .is_empty()
+        );
+        let mut steps = steps_at_site(&storage, session_id, "compaction").await;
+        steps.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        assert_eq!(
+            steps
+                .iter()
+                .map(|event| event.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            ["add_title", "succession"],
+        );
+        for step in steps {
+            assert_eq!(step.metadata["outcome"], "completed");
+            assert_eq!(step.metadata["revision"], revision.revision);
         }
     }
     let requests = captured.lock().unwrap();
@@ -773,13 +773,7 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
         assert!(
             texts
                 .iter()
-                .any(|text| text.contains("successor notes → titled")),
-            "{texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == "Summary of earlier conversation: runtime notes → titled"),
+                .any(|text| text.contains("survey notes → titled")),
             "{texts:?}"
         );
         assert!(!texts.iter().any(|text| text.contains("field notes")));
@@ -932,17 +926,12 @@ async fn stop_ends_a_turn_waiting_on_its_succession_step() {
         .remove(0);
     assert_eq!(turn.state, swage_storage::TurnState::Cancelled);
     assert!(captured.lock().unwrap().is_empty());
-    let report: Value =
-        serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    let steps = steps_at_site(&storage, session.id, "compaction").await;
+    assert!(steps.iter().any(|step| step.entity_id == "prepare_notes"));
     assert!(
-        report["compaction_applied"]
-            .as_array()
-            .unwrap()
+        !steps
             .iter()
-            .any(|record| record["failure_reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("the turn was stopped"))),
-        "{report}"
+            .any(|step| step.entity_id == "succession" && step.metadata["outcome"] == "completed")
     );
 }
 
@@ -1083,6 +1072,10 @@ async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
     assert_eq!(runs.len(), 2);
     for run in runs {
         assert_eq!(run.state, "completed");
+        assert!(
+            run.models.graph_step.is_some(),
+            "the worker must skip the step it serves"
+        );
         assert_eq!(run.args["model"], key);
         assert_eq!(run.models.inherited.as_deref(), Some(key));
         assert_eq!(run.models.roles["summary"].as_deref(), Some(key));
@@ -1098,7 +1091,7 @@ async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_reply() {
+async fn a_required_step_failure_stops_compaction_before_the_model_reply() {
     use swage_protocol::client::turn_graph::{StepFailureAction, TurnStep};
 
     let root = tempfile::tempdir().unwrap();
@@ -1222,12 +1215,7 @@ async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_rep
         Some("The notes are unavailable.")
     );
     assert!(captured.lock().unwrap().is_empty());
-    assert!(
-        steps_at_site(&storage, session.id, "compaction")
-            .await
-            .is_empty()
-    );
-    let steps = steps_at_site(&storage, session.id, "succession").await;
+    let steps = steps_at_site(&storage, session.id, "compaction").await;
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].metadata["stopped"], true);
 }

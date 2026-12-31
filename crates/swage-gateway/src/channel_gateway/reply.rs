@@ -23,6 +23,10 @@ pub(crate) struct Reply {
     /// Whether the text is the agent's answer, rather than word that none
     /// came.
     pub answered: bool,
+    /// True only when this notice tells a chat that Swage's own shutdown
+    /// interrupted its turn, so `drain_sends` still delivers it after
+    /// `turn_shutdown_started` is set.
+    pub shutdown_notice: bool,
 }
 
 impl Reply {
@@ -30,6 +34,7 @@ impl Reply {
         Self {
             text: format!("No answer came to your message. {why}"),
             answered: false,
+            shutdown_notice: false,
         }
     }
 
@@ -53,6 +58,7 @@ impl Reply {
             (TurnState::Completed, Some(text)) => Self {
                 text: text.to_owned(),
                 answered: true,
+                shutdown_notice: false,
             },
             (TurnState::Incomplete, Some(text)) => Self {
                 text: format!(
@@ -60,6 +66,7 @@ impl Reply {
                     cut_short(state, turn).await
                 ),
                 answered: true,
+                shutdown_notice: false,
             },
             (TurnState::Incomplete, None) => Self::none_came(cut_short(state, turn).await),
             (TurnState::Completed, None) if state.is_restart_completing_turn(turn.id) => {
@@ -83,9 +90,12 @@ impl Reply {
                 if turn.failure_message.as_deref()
                     == Some(crate::shutdown::TURN_SHUTDOWN_REASON) =>
             {
-                Self::none_came(
-                    "Swage was shut down before the agent finished. Send your message again once Swage is running.",
-                )
+                Self {
+                    shutdown_notice: true,
+                    ..Self::none_came(
+                        "Swage was shut down before the agent finished. Send your message again once Swage is running.",
+                    )
+                }
             }
             // Every wait for a person's decision that runs out says so.
             (TurnState::Interrupted, _)

@@ -2496,65 +2496,13 @@ impl Agent {
                 .map(ChatMessage::without_images)
                 .collect();
         }
-        // The compactor checks the threshold before it tries a summary.
-        // Stop covers that first count and every subsequent tier together.
-        let prepare = crate::compaction::compact_restating(
-            request.assembled_context,
-            self.standing_changes.as_deref(),
-            &self.config.compaction_threshold,
-            self.provider.as_ref(),
-            self.storage.as_ref(),
-            thread_id,
-            compaction_focus.as_deref(),
-            self.config.model_id.as_deref(),
-            crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning),
-            self.compaction_summariser.as_deref(),
-        );
-        let prepared = crate::compaction::while_active(Some(&cancel_token), prepare).await;
-
         let mut reply_events = ReplyEvents {
             sender: &event_tx,
             shown_since_record: String::new(),
         };
 
-        let assembled_context = match prepared {
-            None => {
-                return Err(self
-                    .settle_stopped_turn(thread_id, turn.id, "", &mut reply_events)
-                    .await);
-            }
-            Some(Ok((context, record))) => {
-                if let Some(record) = record {
-                    if let Some(dispatcher) = &self.tool_dispatcher {
-                        dispatcher.conversation_compacted(&context);
-                    }
-                    let _ = event_tx.send(AgentEvent::CompactionApplied {
-                        turn_id: turn.id,
-                        record,
-                    });
-                }
-                context
-            }
-            Some(Err(error)) => {
-                let failed = match error.key_failure(
-                    self.config
-                        .model_id
-                        .as_deref()
-                        .unwrap_or_else(|| self.provider.model_id()),
-                    self.provider.configured_provider_id(),
-                ) {
-                    Some(failure) => AgentEvent::ProviderFailure(failure),
-                    None => AgentEvent::Error {
-                        message: error.to_string(),
-                        provider_failure: false,
-                    },
-                };
-                self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
-                    .await;
-                let _ = event_tx.send(failed);
-                return Err(error);
-            }
-        };
+        let assembled_context = request.assembled_context;
+        let mut conversation = crate::compaction::Conversation::new(compaction_focus);
 
         // 4. Build initial CompletionRequest from the assembled context.
         let output_requirements = self
@@ -2629,7 +2577,8 @@ impl Agent {
                     &mut totals,
                     &mut cached_input,
                     Some(&mut calls),
-                    round,
+                    &mut round,
+                    &mut conversation,
                 )
                 .await?;
             incomplete_reason = round_outcome.incomplete_reason;
@@ -2675,6 +2624,7 @@ impl Agent {
                 break 'outer;
             }
 
+            let round_id = round_outcome.results.iter().find_map(|call| call.record_id);
             let mut round_result_images = Vec::new();
             let mut tool_results = Vec::with_capacity(round_tool_calls.len());
             for (call, settled) in round_tool_calls.iter().zip(round_outcome.results) {
@@ -2701,6 +2651,9 @@ impl Agent {
                 &round_text,
                 native_replay,
             );
+            if let Some(id) = round_id {
+                tool_messages[0] = tool_messages[0].clone().with_record_id(id);
+            }
             if let Some(results) = tool_messages.last_mut() {
                 for (position, images) in round_result_images {
                     *results = results.clone().with_images_at_result(position, images);
@@ -2832,6 +2785,7 @@ impl Agent {
                     ..llm_request.clone()
                 };
 
+                round += 1;
                 let retry_outcome = self
                     .consume_provider_stream(
                         &mut llm_request,
@@ -2843,7 +2797,8 @@ impl Agent {
                         &mut totals,
                         &mut cached_input,
                         None,
-                        round + attempt as usize,
+                        &mut round,
+                        &mut conversation,
                     )
                     .await?;
                 incomplete_reason = retry_outcome.incomplete_reason;
@@ -3013,59 +2968,128 @@ impl Agent {
         accumulated_prefix: &str,
         totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
+        mut turn_calls: Option<&mut round_calls::TurnCalls>,
+        round_number: &mut usize,
+        conversation: &mut crate::compaction::Conversation,
+    ) -> Result<StreamRoundOutcome, AgentError> {
+        let mut batches = Vec::new();
+        let mut refused = false;
+        loop {
+            let round = *round_number;
+            let prepare = async {
+                if !refused {
+                    conversation
+                        .restore(self, execution.thread_id, &mut request.messages)
+                        .await?;
+                    for inputs in &self.request_inputs {
+                        let arrivals = inputs.pending(execution, round, &request.messages).await?;
+                        for arrival in &arrivals {
+                            conversation.pin(arrival.message().id());
+                        }
+                        crate::request_input::append(&mut request.messages, &arrivals);
+                        batches.push((inputs, arrivals));
+                    }
+                    if let Some(steps) = &self.model_call_steps {
+                        request.messages = steps
+                            .before(round, std::mem::take(&mut request.messages))
+                            .await;
+                    }
+                    self.carry_recent_result_images(&mut request.messages);
+                    if let Some(error) = self.required_step_error() {
+                        return Err(error);
+                    }
+                }
+                conversation
+                    .fit(
+                        self,
+                        execution,
+                        request,
+                        round,
+                        refused,
+                        reply_events.sender,
+                    )
+                    .await?;
+                // Record the actual positions after each cut. A refusal retries
+                // exactly this batch, without asking sources or steps again.
+                for (inputs, arrivals) in &batches {
+                    let offers = crate::request_input::offers(
+                        execution,
+                        round,
+                        &request.messages,
+                        arrivals.clone(),
+                    );
+                    if !offers.is_empty() {
+                        inputs.offered(offers).await?;
+                    }
+                }
+                Ok(())
+            };
+            match crate::compaction::while_active(Some(cancel_token), Box::pin(prepare)).await {
+                None => {
+                    return Err(self
+                        .settle_stopped_turn(
+                            execution.thread_id,
+                            execution.turn_id,
+                            accumulated_prefix,
+                            reply_events,
+                        )
+                        .await);
+                }
+                Some(Err(error)) => {
+                    self.fail_reply(execution, accumulated_prefix, reply_events, &error)
+                        .await;
+                    return Err(error);
+                }
+                Some(Ok(())) => {}
+            }
+            let outcome = self
+                .stream_prepared(
+                    request,
+                    execution,
+                    reply_events,
+                    cancel_token,
+                    withdrawal,
+                    accumulated_prefix,
+                    totals,
+                    cached_input,
+                    turn_calls.as_deref_mut(),
+                    round,
+                )
+                .await;
+            if !matches!(outcome, Err(AgentError::ContextTooLong)) {
+                return outcome;
+            }
+            if refused {
+                self.fail_reply(
+                    execution,
+                    accumulated_prefix,
+                    reply_events,
+                    &AgentError::ContextTooLong,
+                )
+                .await;
+                return outcome;
+            }
+            refused = true;
+            *round_number += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_prepared(
+        &self,
+        request: &CompletionRequest,
+        execution: &TurnExecutionContext,
+        reply_events: &mut ReplyEvents<'_>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        withdrawal: &tokio_util::sync::CancellationToken,
+        accumulated_prefix: &str,
+        totals: &mut TurnUsage,
+        cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         turn_calls: Option<&mut round_calls::TurnCalls>,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
-
         let event_tx = reply_events.sender;
-        // Each visit starts with the last round's complete results. Keep
-        // what the steps return in the request the next round builds on.
-        let prepare = async {
-            let mut batches = Vec::new();
-            for inputs in &self.request_inputs {
-                let arrivals = inputs.pending(execution, round, &request.messages).await?;
-                crate::request_input::append(&mut request.messages, &arrivals);
-                batches.push((inputs, arrivals));
-            }
-            if let Some(steps) = &self.model_call_steps {
-                request.messages = steps
-                    .before(round, std::mem::take(&mut request.messages))
-                    .await;
-            }
-            // The most recent tool-result images travel as images. Older
-            // ones are read as the text naming where each is saved.
-            self.carry_recent_result_images(&mut request.messages);
-            if let Some(error) = self.required_step_error() {
-                return Err(error);
-            }
-            for (inputs, arrivals) in batches {
-                let offers =
-                    crate::request_input::offers(execution, round, &request.messages, arrivals);
-                if !offers.is_empty() {
-                    inputs.offered(offers).await?;
-                }
-            }
-            Ok(())
-        };
-        match crate::compaction::while_active(Some(cancel_token), prepare).await {
-            None => {
-                return Err(self
-                    .settle_stopped_turn(
-                        execution.thread_id,
-                        execution.turn_id,
-                        accumulated_prefix,
-                        reply_events,
-                    )
-                    .await);
-            }
-            Some(Err(error)) => {
-                self.fail_reply(execution, accumulated_prefix, reply_events, &error)
-                    .await;
-                return Err(error);
-            }
-            Some(Ok(())) => {}
-        }
         let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
@@ -3495,6 +3519,17 @@ impl Agent {
                                             totals.output_tokens.map(i64::from),
                                         )
                                         .await;
+                                }
+                                if started_before_failure == 0 && !saw_tool_calls && text.is_empty()
+                                    && held.as_ref().is_none_or(String::is_empty)
+                                    && !stopped_by_plugin && !error.is_key_failure()
+                                    && swage_provider::is_context_length_refusal(&message)
+                                {
+                                    let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                                        turn_id: execution.turn_id, round,
+                                        outcome: ProviderRoundOutcome::Failed { message },
+                                    });
+                                    return Err(AgentError::ContextTooLong);
                                 }
                                 let persisted_reasoning = self
                                     .persist_terminal_reasoning(
@@ -6629,10 +6664,19 @@ impl Agent {
         self.record_failed_reply(
             execution,
             text,
-            AgentEvent::Error {
-                message: message.clone(),
-                provider_failure: false,
-            },
+            error
+                .key_failure(
+                    self.config
+                        .model_id
+                        .as_deref()
+                        .unwrap_or_else(|| self.provider.model_id()),
+                    self.provider.configured_provider_id(),
+                )
+                .map(AgentEvent::ProviderFailure)
+                .unwrap_or_else(|| AgentEvent::Error {
+                    message: message.clone(),
+                    provider_failure: false,
+                }),
             &message,
             reply_events,
         )

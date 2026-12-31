@@ -7,6 +7,10 @@ import type { TurnState } from "./TurnState";
 
 export type MessageView = {
 /**
+ * The turn the person tried to steer. A different turn took a late correction from the queue.
+ */
+steer_turn_id?: string | null,
+/**
  * The run a workflow notice links to, even if its starting call never returned.
  */
 workflow_run_id?: string | null,

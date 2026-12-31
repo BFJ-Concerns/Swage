@@ -228,7 +228,21 @@ pub(crate) async fn completion_json<R: DeserializeOwned>(
     let reply: Value = reply_json(response, address, ProviderError::InvalidResponse).await?;
     check_reply_key(&reply, provider)?;
     let reply = unwrap_error_list(reply);
-    serde_json::from_value(reply).map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+    // An error envelope may have none of the fields a successful reply
+    // needs. Where the adapter can read it, let it keep any usage as well.
+    let too_long = reply_error(&reply).is_some_and(crate::context_length::refused);
+    if too_long && reply.get("error").is_none() {
+        return Err(ProviderError::InvalidResponse(
+            crate::context_length::FULL_CONTEXT.into(),
+        ));
+    }
+    serde_json::from_value(reply).map_err(|error| {
+        ProviderError::InvalidResponse(if too_long {
+            crate::context_length::FULL_CONTEXT.into()
+        } else {
+            error.to_string()
+        })
+    })
 }
 
 pub(crate) fn check_reply_key(reply: &Value, provider: &str) -> Result<(), ProviderError> {
@@ -972,6 +986,7 @@ pub fn reply_error(reply: &Value) -> Option<&Value> {
         .filter(|error| !error.is_null())
         .or_else(|| {
             let bare_error = reply["type"] == "error"
+                || crate::context_length::has_length_code(reply)
                 || matches!(
                     reply["status"].as_str(),
                     Some("INVALID_ARGUMENT" | "PERMISSION_DENIED")
@@ -1039,7 +1054,7 @@ pub(crate) fn stream_failure(
         StreamChunk::ProviderFailure(error)
     } else {
         StreamChunk::Error {
-            message: fallback(),
+            message: crate::context_length::with_reason(error, fallback()),
         }
     }
 }
