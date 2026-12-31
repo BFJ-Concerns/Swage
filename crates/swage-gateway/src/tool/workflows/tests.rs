@@ -522,8 +522,20 @@ async fn a_topic_listing_reaches_every_ending_independently_of_session_notices()
         .unwrap()
         .result
     };
-    let listed = inspect(session, json!({"topic_id":other,"task":"release"})).await;
-    let ended = listed["ended_runs"].as_array().unwrap();
+    let endings = async |session, args| {
+        let mut listed = inspect(session, args).await;
+        let mut all = vec![];
+        loop {
+            all.extend(listed["ended_runs"].as_array().unwrap().iter().cloned());
+            let Some(next) = listed["follow_up"].get("arguments") else {
+                break;
+            };
+            assert!(next.get("acknowledge_run_ids").is_none());
+            listed = inspect(session, next.clone()).await;
+        }
+        (all, listed)
+    };
+    let (ended, listed) = endings(session, json!({"topic_id":other,"task":"release"})).await;
     assert_eq!(ended.len(), releases.len());
     assert!(
         releases
@@ -542,20 +554,14 @@ async fn a_topic_listing_reaches_every_ending_independently_of_session_notices()
         .await
         .unwrap()
         .id;
-    let notices = inspect(local, json!({})).await;
-    let ids: Vec<_> = notices["ended_runs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| &e["run_id"])
-        .collect();
+    let (pending, notices) = endings(local, json!({})).await;
+    let ids: Vec<_> = pending.iter().map(|e| &e["run_id"]).collect();
     assert_eq!(ids.len(), 100);
     assert_eq!(notices["more_ended_runs"], true);
     let rest = inspect(local, json!({"acknowledge_run_ids":ids})).await;
     assert_eq!(rest["ended_runs"].as_array().unwrap().len(), 2);
     assert_eq!(rest["more_ended_runs"], false);
-    let all = inspect(local, json!({"topic_id":"current"})).await;
-    let ended = all["ended_runs"].as_array().unwrap();
+    let (ended, _) = endings(local, json!({"topic_id":"current"})).await;
     assert_eq!(ended.len(), 102);
     assert!(ended.iter().any(|e| e["run_id"] == docs));
 }
@@ -949,5 +955,112 @@ async fn board_padding_leaves_the_requested_run_view_and_scope_intact() {
             matches!(result, Err(ToolError::InvalidParameters { .. })),
             "{args}: {result:?}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inspection_reads_a_large_workers_result_in_masked_parts_under_the_original_grant() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state
+        .storage
+        .get_session(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let run = state
+        .storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic))
+        .await
+        .unwrap()
+        .id;
+    let request = json!({"label":"inventory"});
+    let entry = state
+        .storage
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 1,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let result = "🔩 iron nail private-spool-value ".repeat(650);
+    state
+        .storage
+        .complete_workflow_journal_entry(
+            entry.id,
+            json!({
+                "output":result,
+                "usage":{"availability":"known","input_tokens":1,"output_tokens":1}
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["private-spool-value".into()]);
+    for (grant, request) in [
+        (
+            "workflow_run_status",
+            json!({"run_id":run,"worker_id":entry.id}),
+        ),
+        (
+            "workflow",
+            json!({"run_id":run,"view":"journal","any_topic":true}),
+        ),
+        (
+            "workflow_run_account",
+            json!({"run_id":run,"view":"ending"}),
+        ),
+    ] {
+        let d = dispatcher(&[grant]);
+        let ctx = context(&state, session, &d);
+        let mut args = request.clone();
+        args["page"] = json!({"max_output_bytes":768});
+        let mut read = String::new();
+        for i in 0..100 {
+            let page = d
+                .dispatch(WORKFLOW_INSPECT, args, &ctx, "gateway")
+                .await
+                .unwrap()
+                .result;
+            assert!(!page.to_string().contains("private-spool"), "{grant}");
+            let fragment = page["output"].as_str().expect("part of a worker");
+            assert!(fragment.len() < 1100);
+            let frame = swage_core::DeliveredMaterialFrame::authored();
+            read.push_str(
+                fragment
+                    .strip_prefix(&format!("{}\n\n", frame.opening))
+                    .unwrap()
+                    .strip_suffix(&format!("\n\n{}", frame.closing))
+                    .unwrap(),
+            );
+            let Some(next) = page["follow_up"].get("arguments") else {
+                assert!(i > 1);
+                break;
+            };
+            args = next.clone();
+            if i == 0 {
+                let denied = dispatcher(&["workflow_hold"]);
+                assert!(
+                    denied
+                        .dispatch(
+                            WORKFLOW_INSPECT,
+                            args.clone(),
+                            &context(&state, session, &denied),
+                            "gateway"
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        assert_eq!(read.matches("iron nail").count(), 650, "{grant}");
     }
 }

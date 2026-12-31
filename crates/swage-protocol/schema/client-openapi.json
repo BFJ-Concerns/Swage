@@ -3653,7 +3653,7 @@
             "type": "boolean"
           },
           "compactions": {
-            "description": "Summaries written on the main thread, for the person reading it.",
+            "description": "Summaries written on the main thread, in order.",
             "items": {
               "$ref": "#/components/schemas/ConversationCompaction"
             },
@@ -4147,7 +4147,7 @@
             ]
           },
           "compactions": {
-            "description": "Summaries written on this thread, for the person reading it in full.",
+            "description": "Summaries written on this thread, in order. Absent from a part of it.",
             "items": {
               "$ref": "#/components/schemas/ConversationCompaction"
             },

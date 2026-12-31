@@ -353,7 +353,8 @@ impl Tool for WorkflowTool {
             matches!(
                 key,
                 "action" | "view" | "run_id" | "topic_id" | "any_topic" | "acknowledge_run_ids"
-            ) || (key == "for_person" && keep_for_person)
+            ) || (key == "page" && self.name == WORKFLOW_INSPECT)
+                || (key == "for_person" && keep_for_person)
                 || fields.contains(&key)
         });
         params
@@ -403,6 +404,9 @@ impl Tool for WorkflowTool {
     }
     async fn execute(&self, p: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let op = operation::select(self.name, &p)?.expect("joined workflow tool");
+        if self.name == WORKFLOW_INSPECT && p.get("previous").is_none() {
+            return inspect::paged(op, p, ctx).await;
+        }
         if let Some(usage) = board::usage(op.grant.name) {
             let state =
                 super::require_gateway_state(ctx, self.name, "This tool needs a gateway session.")?;
@@ -415,7 +419,6 @@ impl Tool for WorkflowTool {
         }
         match self.name {
             WORKFLOW_SCRIPTS => scripts(op, p, ctx).await,
-            WORKFLOW_INSPECT => inspect::execute(op, p, ctx).await,
             WORKFLOW_CONTROL => control::execute(op, p, ctx).await,
             _ => unreachable!(),
         }

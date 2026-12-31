@@ -7,7 +7,7 @@
 
 use axum::{
     body::Body,
-    http::{Method as HttpMethod, Request, header},
+    http::{Extensions, Method as HttpMethod, Request, header},
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
@@ -114,8 +114,9 @@ fn scalar_text(value: &Value) -> Option<String> {
 
 /// Give `request` to its handler on `caller`'s behalf and read the answer.
 ///
-/// A success is the handler's JSON, or `status` alone where it answered
-/// with no body. A failure carries the wire contract's error body, and is
+/// On success keep the handler's response extensions beside its JSON (or
+/// `status` alone for an empty body) for the tool's reading of the answer.
+/// A failure carries the wire contract's error body, and is
 /// reported as every configuration tool reports its service's failure
 /// (`crate::tool::configuration_failure`).
 pub(super) async fn send(
@@ -123,7 +124,7 @@ pub(super) async fn send(
     state: &AppState,
     caller: AgentCaller,
     mut request: Request<Body>,
-) -> Result<Value, ToolError> {
+) -> Result<(Value, Extensions), ToolError> {
     let unread = |detail: String| ToolError::ExecutionFailed {
         name: tool.to_owned(),
         message: format!(
@@ -138,15 +139,18 @@ pub(super) async fn send(
         Ok(response) => response,
         Err(never) => match never {},
     };
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+    let (parts, body) = response.into_parts();
+    let status = parts.status;
+    let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .map_err(|error| unread(error.to_string()))?;
     if status.is_success() {
-        if bytes.is_empty() {
-            return Ok(json!({ "status": "done" }));
-        }
-        return serde_json::from_slice(&bytes).map_err(|error| unread(error.to_string()));
+        let value = if bytes.is_empty() {
+            json!({ "status": "done" })
+        } else {
+            serde_json::from_slice(&bytes).map_err(|error| unread(error.to_string()))?
+        };
+        return Ok((value, parts.extensions));
     }
     let failure: ApiErrorBody =
         serde_json::from_slice(&bytes).map_err(|_| unread(format!("HTTP {status}")))?;

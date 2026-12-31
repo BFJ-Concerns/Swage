@@ -1293,6 +1293,7 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
             }),
         );
     }
+    properties.insert("page".into(), super::record_read::schema());
     (text, object(properties, &required))
 }
 

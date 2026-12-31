@@ -1677,12 +1677,6 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
         ("schedule", "list", "action", "action"),
         (
             "schedule",
-            "runs",
-            "action schedule_id",
-            "action schedule_id",
-        ),
-        (
-            "schedule",
             "pause",
             "action schedule_id",
             "action schedule_id",
@@ -1739,6 +1733,22 @@ async fn discovery_help_gives_just_the_fields_the_operation_takes() {
         );
         jsonschema::validator_for(schema).unwrap();
     }
+
+    // The help for run history must accept both an initial read and a
+    // smaller continuation, without offering to send another delivery.
+    let history = help
+        .execute(json!({"tool":"schedule","operation":"runs"}), &ctx)
+        .await
+        .unwrap();
+    let schema = &history["arguments_schema"];
+    let validator = jsonschema::validator_for(schema).unwrap();
+    let mut request = json!({"action":"runs","schedule_id":"fdf9915a-1b59-4dfe-a3b1-03d1147a8034"});
+    assert!(validator.is_valid(&request));
+    request["page"] = json!({"cursor":"place","max_output_bytes":200});
+    assert!(validator.is_valid(&request));
+    assert!(!validator.is_valid(&json!({"action":"runs"})));
+    assert!(schema["properties"].get("destination").is_none());
+    assert!(schema["properties"].get("run_id").is_none());
 
     // Narrowing reads and deletions must leave writes complete.
     for (tool, operation, call) in [

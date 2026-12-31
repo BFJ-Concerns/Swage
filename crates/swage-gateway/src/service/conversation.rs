@@ -1,6 +1,8 @@
 mod search;
 pub(crate) mod steering;
 
+pub(crate) use search::{matches_in_thread, result_from_match, text_from_match};
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -30,6 +32,54 @@ pub use swage_protocol::client::conversation::{
 };
 use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
+
+/// Facts of a thread that the wire leaves out and an agent's reading needs,
+/// from the same snapshot as its messages.
+#[derive(Clone, Default)]
+pub(crate) struct MessageProvenance {
+    /// Messages that were delivered to the conversation. The author alone
+    /// does not say so, and a model must still be able to tell.
+    delivered: std::collections::HashSet<Uuid>,
+    /// The message that carries each recorded call.
+    calls: HashMap<Uuid, Uuid>,
+}
+
+impl MessageProvenance {
+    fn in_snapshot(messages: &[swage_storage::Message], accounts: &TurnAccounts) -> Self {
+        Self {
+            delivered: messages
+                .iter()
+                .filter(|m| m.delivered)
+                .map(|m| m.id)
+                .collect(),
+            calls: accounts
+                .tool_calls_by_message
+                .iter()
+                .flat_map(|(message, calls)| calls.iter().map(|call| (call.id, *message)))
+                .collect(),
+        }
+    }
+
+    pub fn is_delivered(&self, id: Uuid) -> bool {
+        self.delivered.contains(&id)
+    }
+
+    /// The message that holds a record, which is a message or a call.
+    pub fn holding(&self, record: Uuid) -> Uuid {
+        self.calls.get(&record).copied().unwrap_or(record)
+    }
+}
+
+/// Which result a search hit belongs to. A provider can reuse a call
+/// id in different rounds on one message.
+#[derive(Clone, Default)]
+pub(crate) struct SearchHits(pub Vec<SearchHit>);
+
+#[derive(Clone)]
+pub(crate) struct SearchHit {
+    pub number: Option<usize>,
+    pub delivered: bool,
+}
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -109,6 +159,7 @@ fn parts_in_no_recorded_order(
 /// outermost call it was made under.
 #[derive(Clone)]
 struct PlacedCall {
+    id: Uuid,
     round: i32,
     view: ToolCallView,
 }
@@ -338,6 +389,7 @@ fn place_tool_calls(
                     .entry(owner)
                     .or_default()
                     .push(PlacedCall {
+                        id: call.id,
                         round: rounds[root],
                         view: tool_call_record_to_view(call),
                     });
@@ -351,6 +403,7 @@ fn place_tool_calls(
                 .entry(placed[roots[index]])
                 .or_default()
                 .push(PlacedCall {
+                    id: call.id,
                     round: rounds[index],
                     view: tool_call_record_to_view(call),
                 });
@@ -1001,6 +1054,13 @@ impl ConversationService {
 
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
+        Ok(self.conversation_with_provenance(id).await?.0)
+    }
+
+    pub(crate) async fn conversation_with_provenance(
+        &self,
+        id: Uuid,
+    ) -> Result<(ConversationDetail, MessageProvenance), GatewayError> {
         let session = self
             .storage
             .get_session(id)
@@ -1030,6 +1090,7 @@ impl ConversationService {
         });
 
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut all_messages).await?;
+        let provenance = MessageProvenance::in_snapshot(&all_messages, &accounts);
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -1048,7 +1109,7 @@ impl ConversationService {
             .collect::<Result<Vec<_>, _>>()?;
         let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
-        Ok(ConversationDetail {
+        let detail = ConversationDetail {
             compactions: Vec::new(),
             queued,
             id: session.id,
@@ -1078,7 +1139,8 @@ impl ConversationService {
             // What the gateway's sockets know, which its route adds.
             arriving: Vec::new(),
             view: None,
-        })
+        };
+        Ok((detail, provenance))
     }
 
     /// List sessions belonging to a specific topic.
@@ -1436,6 +1498,13 @@ impl ConversationService {
         &self,
         thread_id: Uuid,
     ) -> Result<ConversationThreadDetail, GatewayError> {
+        Ok(self.thread_with_provenance(thread_id).await?.0)
+    }
+
+    pub(crate) async fn thread_with_provenance(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<(ConversationThreadDetail, MessageProvenance), GatewayError> {
         let thread = self.storage.get(thread_id).await?.ok_or_else(|| {
             GatewayError::Storage(StorageError::NotFound {
                 entity: "thread".into(),
@@ -1452,6 +1521,7 @@ impl ConversationService {
             .thread_snapshot(thread.session_id, thread.id)
             .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &mut messages).await?;
+        let provenance = MessageProvenance::in_snapshot(&messages, &accounts);
         let mut views = Vec::with_capacity(messages.len());
         for message in messages {
             tokio::task::consume_budget().await;
@@ -1462,7 +1532,7 @@ impl ConversationService {
             None => None,
         };
 
-        Ok(ConversationThreadDetail {
+        let detail = ConversationThreadDetail {
             compactions: Vec::new(),
             queued: waiting
                 .iter()
@@ -1474,7 +1544,8 @@ impl ConversationService {
             state: thread.state.to_string(),
             messages: views,
             branch,
-        })
+        };
+        Ok((detail, provenance))
     }
 
     // ---------------------------------------------------------------------------
@@ -1691,6 +1762,7 @@ mod message_part_tests {
 
     fn placed(round: i32, call_id: &str) -> PlacedCall {
         PlacedCall {
+            id: Uuid::new_v4(),
             round,
             view: call(call_id),
         }
