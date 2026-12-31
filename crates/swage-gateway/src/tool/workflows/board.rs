@@ -433,8 +433,8 @@ fn targets(
                 .map(|m| m.address.as_str())
                 .collect();
             let mut refusal = format!(
-                "Nobody who takes messages on this board has the address `{}`. Nothing was \
-                 posted. The members who do: {}.",
+                "Nothing was posted. `{}` is not the address of a member of this board who \
+                 can be sent a post. Those who can be: {}.",
                 member_address(address),
                 known.join(", ")
             );

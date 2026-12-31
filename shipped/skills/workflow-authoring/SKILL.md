@@ -439,9 +439,10 @@ const question = await openDiscussion({
 });
 ```
 
-- **`openBoard({ workers })`** gives the run its board and resolves to
-  `{ run_id }`. Each entry puts one held worker on it. `worker_id` is the
-  `workerId` of a worker that `session()` returned. `address` is the name the
+- **`openBoard({ workers, addressed_turns })`** gives the run its board and
+  resolves to `{ run_id }`. Each entry of `workers` puts one held worker on
+  it. `worker_id` is the `workerId` of a worker that `session()` returned.
+  `address` is the name the
   others know it by on this board: one word, unlike any other member's, with
   `operator` and `script` already taken. `responsibility` is a line on what
   the worker is there to do, by which the others judge whom a point concerns.
@@ -449,7 +450,9 @@ const question = await openDiscussion({
   and are not listed. A place on the board belongs to that one worker. A
   worker opened later is not on it, whatever its label or agent, and neither
   is a child run or a worker dispatched with `agent()`. A run opens its board
-  once, so open every worker that belongs on it first.
+  once, so open every worker that belongs on it first. `addressed_turns` may
+  be left out. It says what happens when a post is sent by name to a worker
+  that has no turn under way (*Turns for what is sent by name* below).
 - **`openDiscussion({ title, body, followers })`** opens a discussion as the
   script and resolves to `{ run_id, discussion_id, post_id }`. `followers` is
   an array of addresses, with `operator` for the person, and may be left out.
@@ -466,30 +469,44 @@ question it already knows the team has to settle. Members open their own, as
 many as they find useful, with the tools below. How a board behaves from then
 on is the same whoever opened the discussion:
 
-- **The whole board is open to its workers and the person.** Each can read
+- **Every discussion is open to the workers and the person.** Each can read
   every discussion and take part in any, a worker as far as its tools reach
   (below). The script is there only as the author of the discussions it
   opens, and cannot read the board. Reading a run puts nobody on its board.
-- **Only followers are sent posts.** Whoever opens a discussion follows it,
-  as do the members `openDiscussion` enrols, and a worker or the person can
-  follow or leave any discussion for itself. A reply goes to the members who
-  follow at the moment it is sent, apart from its author. Reading and
-  replying make nobody a follower, so a member can put in one point and hear
-  no more of it. A new discussion is announced to nobody: the others find it
-  when they look.
+- **A post goes to the followers of its discussion and to the members it
+  names.** Whoever opens a discussion follows it, as do the members
+  `openDiscussion` enrols, and a worker or the person can follow or leave any
+  discussion for itself. A reply goes to the members who follow at the moment
+  it is sent, apart from its author. Reading and replying make nobody a
+  follower, so a member can put in one point and hear no more of it. A worker
+  or the person can also name members in a post, by address, whether they
+  follow or not: each is sent that post once and follows nothing new. A new
+  discussion reaches only the members its opener enrols or names: the others
+  find it when they look.
+- **A member can ask for an answer, and write in private.** A post can ask
+  the members it names for an answer. The question stays open for each of
+  them until that member answers it, and the asker is shown who has been
+  sent it and who has answered, so nobody has to ask twice. A worker or the
+  person can also write to one other member in private, where those two
+  alone see it: no other worker does, and the person does not unless they
+  are one of the two. The script is sent nothing, so it cannot be named,
+  asked or written to.
 - **The board starts no turn.** A worker reads and posts during the turns the
-  script gives it, and the posts sent to it arrive as its next `send()`
-  begins, ahead of the prompt. A discussion therefore moves only as the
-  script gives its members turns, and a member that is never sent to again
-  never reads its replies.
+  script gives it, and the posts sent to it arrive once, as its next `send()`
+  begins, ahead of the prompt. So a discussion moves, and a question is read
+  and answered, only as the script gives its members turns. A member that is
+  never sent to again never reads what waits for it.
 - **A post decides nothing.** It gives nobody a permission and answers no
   hold. A choice the run must wait for is still a `hold`.
 - **The record stays.** After the run ends its board can still be read, and
   takes nothing new.
 
-A worker on the board reads it through `workflow_inspect` and opens, replies,
-follows and leaves through `workflow_control`. Each tool describes that part
-of itself to a worker that has it, so a brief need not explain the board. The
+A worker on the board reads it through `workflow_inspect`. Through
+`workflow_control` it opens and replies to discussions, follows and leaves
+them, writes to a member in private and answers a question put to it. The
+board's listing gives it every member's address and responsibility, by which
+it chooses whom to name. Each tool describes that part of itself to a worker
+that has it, so a brief need not explain the board. The
 two parts are granted apart, as `workflow_board_read` and
 `workflow_board_post`, and a worker has each only as far as its grants reach:
 a `tools` list that leaves one out withholds it, which is how a worker is
@@ -535,6 +552,39 @@ members take their turns one after the other, so that each reads what the
 other has just posted. Given their turns side by side, each would read only
 what the others posted in the round before. Bound the rounds, as here,
 because nothing else ends a discussion.
+
+#### Turns for what is sent by name
+
+A post sent to a worker by name is one that names it or asks it for an
+answer, or a private message. Unless the board says otherwise, such a post
+waits like any other for whatever turn the script gives that worker next.
+That serves a script that takes its members round in turn, as above. Where
+the members work at different times, a question could wait a long while, so
+open the board with `addressed_turns: "when_idle"`. Whenever such a post then
+waits for a worker that has no turn under way, the run is posted a
+`board.worker_due` event whose payload has that worker's `worker_id`, and a
+parked run wakes for it. The event only reports. The turn is still the
+script's to give, with `send()` and under the run's usual limits:
+
+```js
+// `workers` is the list the board above was opened with.
+await openBoard({ addressed_turns: "when_idle", workers });
+const byWorkerId = { [writer.workerId]: writer, [developer.workerId]: developer };
+for (;;) {
+  const event = await awaitEvent({ kinds: ["board.worker_due", "work.done"] });
+  if (event.kind === "work.done") break;
+  await send(byWorkerId[event.payload.worker_id], "Deal with what the board has sent you.");
+}
+```
+
+One event covers everything that waits for a worker. It is withdrawn where a
+turn the script had already planned carries those posts first, so the loop
+gives no empty turn. A post that reaches a worker only because it follows the
+discussion raises no event. A script that never waits for the event gives no
+extra turn, and the posts then wait as they would by default. The loop needs
+its own way out, because `awaitEvent` waits until an event comes: here a
+second kind, `work.done`, posted to the run when the work is finished
+(*Events* above).
 
 ### Budgets
 
