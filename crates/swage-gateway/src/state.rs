@@ -651,9 +651,6 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
-/// How long shutdown waits for messages on their way out of Swage.
-const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
@@ -685,10 +682,13 @@ impl AppState {
     /// to a destination may take.
     pub(crate) async fn drain_sends(&self) {
         self.sends.close();
-        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
-            .await
-            .is_err()
-        {
+        let wait = crate::channel_gateway::WEBHOOK_REQUEST_TIMEOUT.max(
+            self.telegram
+                .as_ref()
+                .map(|client| client.request_timeout)
+                .unwrap_or_default(),
+        );
+        if tokio::time::timeout(wait, self.sends.wait()).await.is_err() {
             tracing::warn!("something was still being sent out of Swage at shutdown");
         }
     }

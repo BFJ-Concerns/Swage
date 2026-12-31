@@ -1085,6 +1085,8 @@ impl SecretStore for SqliteStorage {
             };
             let schedule_ids = serde_json::to_string(&request.schedule_ids)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let schedule_routing = serde_json::to_string(&request.schedule_routing)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             if let Some(waiting) = &asked_already
                 && request.puts_right(waiting)
             {
@@ -1097,11 +1099,14 @@ impl SecretStore for SqliteStorage {
                 request.username = request.username.or_else(|| waiting.username.clone());
             } else if let Some(waiting) = asked_already {
                 tx.execute(
-                    "UPDATE login_requests SET turn_id = ?2, schedule_ids_json = ?3 WHERE id = ?1",
+                    "UPDATE login_requests
+                     SET turn_id = ?2, schedule_ids_json = ?3, schedule_routing_json = ?4
+                     WHERE id = ?1",
                     params![
                         waiting.id.to_string(),
                         request.turn_id.map(|turn| turn.to_string()),
                         schedule_ids,
+                        schedule_routing,
                     ],
                 )?;
                 let taken_over =
@@ -1112,8 +1117,8 @@ impl SecretStore for SqliteStorage {
             tx.execute(
                 "INSERT INTO login_requests (
                     id, session_id, turn_id, agent_id, name, purpose, material_kind, username,
-                    site, schedule_ids_json, state, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'waiting', ?11)",
+                    site, schedule_ids_json, schedule_routing_json, state, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'waiting', ?12)",
                 params![
                     id.to_string(),
                     request.session_id.to_string(),
@@ -1125,6 +1130,7 @@ impl SecretStore for SqliteStorage {
                     request.username,
                     request.site,
                     schedule_ids,
+                    schedule_routing,
                     Utc::now().to_rfc3339(),
                 ],
             )?;
@@ -1153,6 +1159,31 @@ impl SecretStore for SqliteStorage {
                     Box::new(error),
                 )
             })
+        })
+        .await
+    }
+
+    async fn login_request_schedule_routing(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Vec<crate::model::ResumedScheduleRouting>>, StorageError> {
+        self.with_conn(move |conn| {
+            let stored: Option<String> = conn.query_row(
+                "SELECT schedule_routing_json FROM login_requests WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )?;
+            stored
+                .map(|json| {
+                    serde_json::from_str(&json).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .transpose()
         })
         .await
     }
@@ -1950,6 +1981,7 @@ mod tests {
             username: None,
             site: None,
             schedule_ids: Vec::new(),
+            schedule_routing: Vec::new(),
         };
         let (mail, new) = storage
             .create_login_request(ask("mail"), None)
