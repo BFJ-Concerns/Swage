@@ -74,4 +74,51 @@ mod tests {
             .unwrap();
         assert_eq!(run_snapshot, (None, None));
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_the_release_kept_whole_reads_the_same_and_can_still_grow() {
+        use crate::{ContextSnapshotStore, ReportEntry, ReportList, ReportUpdate, SqliteStorage};
+        use serde_json::{Value, json};
+
+        const TURN: &str = "7a0f1f0e-3a3b-4a0e-9b47-0c5d0d3c1f11";
+        let mut report = json!({
+            "assembly_name": "default",
+            "provider_attempts": [{"id": "a", "round": 1, "outcome": "succeeded"}],
+            "provider_visible": {"requests": [{"round": 1, "attempt_id": "a", "request": {}}]},
+        });
+        let (_dir, path) = made_by_release::store(
+            "0.5.0",
+            &format!(
+                "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+                 VALUES ('topic', 'General', 'general', 1, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+                 INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+                 VALUES ('session', 'topic', 'agent', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+                 INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                 VALUES ('thread', 'session', 'agent', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+                 INSERT INTO turns (id, thread_id, agent_id, created_at)
+                 VALUES ('{TURN}', 'thread', 'agent', '2026-12-30T00:00:00Z');
+                 INSERT INTO context_snapshots (turn_id, report_json, created_at)
+                 VALUES ('{TURN}', '{report}', '2026-12-30T00:00:00Z');"
+            ),
+        );
+        let store = SqliteStorage::open(&path).unwrap();
+        let turn = TURN.parse().unwrap();
+        let read = async || {
+            let stored = store.get_snapshot(turn).await.unwrap().unwrap();
+            serde_json::from_str::<Value>(&stored).unwrap()
+        };
+        assert_eq!(read().await, report);
+
+        let update = ReportUpdate {
+            entries: vec![ReportEntry {
+                list: ReportList::Attempts,
+                position: 1,
+                value: json!({"id": "b", "round": 2, "outcome": "running"}),
+            }],
+            ..Default::default()
+        };
+        update.clone().apply(&mut report);
+        store.update_snapshot(turn, update).await.unwrap();
+        assert_eq!(read().await, report);
+    }
 }

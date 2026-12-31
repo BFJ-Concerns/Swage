@@ -932,7 +932,7 @@ pub(crate) mod tests {
         state: &AppState,
         device_id: &str,
         calls: impl Future<Output = ()>,
-    ) -> Vec<String> {
+    ) -> Vec<(String, swage_protocol::device::SerializableToolContext)> {
         let (link, mut inbound) = open_link(&mut *state.devices.lock().await, device_id);
         let mut received = Vec::new();
         tokio::pin!(calls);
@@ -940,10 +940,10 @@ pub(crate) mod tests {
             tokio::select! {
                 () = &mut calls => break,
                 frame = inbound.recv() => {
-                    let Some(GatewayFrame::Operation { correlation_id, tool_name, .. }) = frame else {
+                    let Some(GatewayFrame::Operation { correlation_id, tool_name, context, .. }) = frame else {
                         panic!("expected a device operation");
                     };
-                    received.push(tool_name);
+                    received.push((tool_name, *context));
                     assert!(link.settle(correlation_id, OperationOutcome::Result(serde_json::json!({}))));
                 }
             }

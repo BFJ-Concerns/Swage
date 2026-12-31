@@ -78,6 +78,8 @@ pub struct AgentToolContext {
     pub allowed_paths: Vec<PathBuf>,
     /// Writable runtime storage for tool-output artefacts, separate from workspaces.
     pub tool_output_directory: Option<PathBuf>,
+    /// How many tool-result images the turn's model is sent, where known.
+    pub result_images_carried: Option<usize>,
     pub user_info: Option<UserInfo>,
     /// The LLM's call_id for the current tool invocation.
     pub call_id: Option<String>,
@@ -107,6 +109,7 @@ impl AgentToolContext {
             working_directory: working_directory.into(),
             allowed_paths: Vec::new(),
             tool_output_directory: None,
+            result_images_carried: None,
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -170,6 +173,10 @@ impl ToolContext for AgentToolContext {
 
     fn tool_output_directory(&self) -> Option<&std::path::Path> {
         self.tool_output_directory.as_deref()
+    }
+
+    fn result_images_carried(&self) -> Option<usize> {
+        self.result_images_carried
     }
 
     fn user_info(&self) -> Option<&UserInfo> {

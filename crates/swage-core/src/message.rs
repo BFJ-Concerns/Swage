@@ -359,21 +359,26 @@ impl ChatMessage {
         &mut self.0.content
     }
 
-    /// The images this message's tool results carry, oldest first, open to
-    /// change.
-    pub(crate) fn result_images_mut(
+    /// The text and images of each tool result this message carries, oldest
+    /// first, open to change.
+    pub(crate) fn tool_results_mut(
         &mut self,
-    ) -> impl DoubleEndedIterator<Item = &mut swage_protocol::provider::message::ToolResultImage>
-    {
+    ) -> impl DoubleEndedIterator<
+        Item = (
+            &mut String,
+            &mut Vec<swage_protocol::provider::message::ToolResultImage>,
+        ),
+    > {
         self.0
             .tool_replay
             .iter_mut()
             .flatten()
             .filter_map(|part| match part {
-                ToolReplayPart::ToolResult { images, .. } => Some(images),
+                ToolReplayPart::ToolResult {
+                    content, images, ..
+                } => Some((content, images)),
                 _ => None,
             })
-            .flatten()
     }
 
     /// The images of this message's `position`th tool result, where it

@@ -96,6 +96,9 @@ impl ActionReview {
 #[derive(Debug, Clone)]
 pub struct HostedToolResult {
     pub content: String,
+    /// The images among the result that the program's model is shown, each
+    /// with its bytes.
+    pub images: Vec<swage_core::ToolResultImage>,
     pub is_error: bool,
     /// Whether the call actually started execution (as opposed to being
     /// withdrawn while still queued for its order slot).
@@ -316,6 +319,7 @@ impl HostedTurn {
             () = self.closing() => return Err(AgentError::Cancelled),
             () = &mut withdrawn => return Ok(HostedToolResult {
                 content: NO_LONGER_WANTED.to_owned(),
+                images: Vec::new(),
                 is_error: true,
                 executed: false,
             }),
@@ -370,6 +374,7 @@ impl HostedTurn {
                 self.open_ids().release(&call.call_id);
                 return Ok(HostedToolResult {
                     content: NO_LONGER_WANTED.to_owned(),
+                    images: Vec::new(),
                     is_error: true,
                     executed: true,
                 });
@@ -389,8 +394,11 @@ impl HostedTurn {
             .await
             .failures
             .note(call, &settled, &self.agent.config)?;
+        let (mut content, mut images) = (settled.content, settled.images);
+        self.agent.load_carried_images(&mut content, &mut images);
         Ok(HostedToolResult {
-            content: settled.content,
+            content,
+            images,
             is_error: settled.is_error,
             executed: true,
         })

@@ -918,6 +918,11 @@ struct GatewayDelegationSnapshotRecorder {
     state: AppState,
     /// The child's conversation, as the views open on it see the child work.
     live: std::sync::Mutex<super::LiveTurn>,
+    /// The report of the child's turn, once it has been recorded.
+    report: tokio::sync::Mutex<Option<(Uuid, super::TurnReport)>>,
+    /// Why the child's turn has to fail once it has ended: part of its
+    /// record was lost, and so was the note that it was.
+    lost: std::sync::Mutex<Option<String>>,
 }
 
 #[cfg(test)]
@@ -941,50 +946,105 @@ pub(crate) fn delegation_snapshot_recorder_for_state(
     Arc::new(GatewayDelegationSnapshotRecorder {
         state,
         live: std::sync::Mutex::new(live),
+        report: Default::default(),
+        lost: Default::default(),
     })
 }
 
 impl GatewayDelegationSnapshotRecorder {
-    async fn persist(
+    /// The report of `turn_id`, held from its first event to its last, so
+    /// that recording an event does not read back all those before it.
+    async fn report(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<tokio::sync::MappedMutexGuard<'_, super::TurnReport>, AgentError> {
+        let mut held = self.report.lock().await;
+        if held.as_ref().is_none_or(|(held, _)| *held != turn_id) {
+            let Some(snapshot) = self.state.storage.get_snapshot(turn_id).await? else {
+                return Err(AgentError::InvalidConfig(format!(
+                    "delegated turn {turn_id} has no context snapshot for its event"
+                )));
+            };
+            let report = serde_json::from_str(&snapshot).map_err(|error| {
+                AgentError::InvalidConfig(format!(
+                    "delegated context snapshot is invalid JSON: {error}"
+                ))
+            })?;
+            *held = Some((turn_id, super::TurnReport::read_back(report)));
+        }
+        Ok(tokio::sync::MutexGuard::map(held, |held| {
+            &mut held.as_mut().expect("the report was just put here").1
+        }))
+    }
+
+    /// Write what has changed of `report`. `Err` says why the turn has to
+    /// fail once the child has ended.
+    async fn store(
         &self,
         session_id: Uuid,
         turn_id: Uuid,
-        report: &serde_json::Value,
-    ) -> Result<(), AgentError> {
+        report: &mut super::TurnReport,
+    ) -> Result<(), String> {
         let storage = self.state.storage.as_ref();
-        persist_delegated_snapshot(storage, session_id, turn_id, report).await
+        let stored = report.store(storage, turn_id).await;
+        let recorded = record_snapshot_gap(storage, session_id, turn_id, stored).await;
+        if let Err(reason) = &recorded {
+            self.lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| reason.clone());
+        }
+        recorded
     }
 }
 
+/// Reconstructive record (record_durability.rs): name the gap a failed write
+/// leaves. `Err` says why the turn has to fail where even that is lost.
+async fn record_snapshot_gap(
+    storage: &dyn swage_storage::Storage,
+    session_id: Uuid,
+    turn_id: Uuid,
+    stored: Result<(), swage_core::StorageError>,
+) -> Result<(), String> {
+    let Err(error) = stored else { return Ok(()) };
+    tracing::warn!(%turn_id, %error, "failed to persist delegated context snapshot");
+    crate::record_durability::record_reconstruction_gap(
+        storage,
+        Some(session_id),
+        turn_id,
+        "delegated_context_snapshot",
+        &error,
+    )
+    .await
+    .map_err(|audit_error| {
+        format!("delegated context snapshot lost and the loss could not be recorded: {audit_error}")
+    })
+}
+
+async fn fail_unrecorded_turn(storage: &dyn swage_storage::Storage, turn_id: Uuid, reason: &str) {
+    if let Err(error) = storage.force_turn_failure(turn_id, reason).await {
+        tracing::error!(%turn_id, %error, "failed to mark delegated turn failed after record loss");
+    }
+}
+
+/// Record the report of a child that has yet to begin.
 async fn persist_delegated_snapshot(
     storage: &dyn swage_storage::Storage,
     session_id: Uuid,
     turn_id: Uuid,
     report: &serde_json::Value,
-) -> Result<(), AgentError> {
-    if let Err(error) = storage.store_snapshot(turn_id, &report.to_string()).await {
-        // Reconstructive record (record_durability.rs): record the gap and
-        // escalate to a forced turn failure only if that record also fails.
-        tracing::warn!(%turn_id, %error, "failed to persist delegated context snapshot");
-        if let Err(audit_error) = crate::record_durability::record_reconstruction_gap(
-            storage,
-            Some(session_id),
-            turn_id,
-            "delegated_context_snapshot",
-            &error,
-        )
-        .await
-        {
-            let reason = format!(
-                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
-            );
-            if let Err(force_error) = storage.force_turn_failure(turn_id, &reason).await {
-                tracing::error!(%turn_id, %force_error, "failed to mark delegated turn failed after record loss");
-            }
-            return Err(AgentError::InvalidConfig(reason));
-        }
+) -> Result<super::TurnReport, AgentError> {
+    let mut held = super::TurnReport::new(report.clone());
+    let masked_of = storage.registered_secret_values().current();
+    let stored = storage.store_snapshot(turn_id, &report.to_string()).await;
+    if stored.is_ok() {
+        held.stored_whole(masked_of);
     }
-    Ok(())
+    if let Err(reason) = record_snapshot_gap(storage, session_id, turn_id, stored).await {
+        fail_unrecorded_turn(storage, turn_id, &reason).await;
+        return Err(AgentError::InvalidConfig(reason));
+    }
+    Ok(held)
 }
 
 #[async_trait::async_trait]
@@ -995,7 +1055,10 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
         turn_id: Uuid,
         report: &serde_json::Value,
     ) -> Result<(), AgentError> {
-        self.persist(session_id, turn_id, report).await
+        let storage = self.state.storage.as_ref();
+        let held = persist_delegated_snapshot(storage, session_id, turn_id, report).await?;
+        *self.report.lock().await = Some((turn_id, held));
+        Ok(())
     }
 
     fn show(&self, turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
@@ -1043,20 +1106,17 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             let prices = self.state.active_config().runtime.pricing;
             // Without prices of its own, the turn can still be costed by what
             // the providers of its recorded calls charged.
-            let snapshot = if prices.models.is_empty() {
+            let held = if prices.models.is_empty() {
                 None
             } else {
-                self.state.storage.get_snapshot(*turn_id).await?
+                self.report(*turn_id).await.ok()
             };
-            let report: serde_json::Value = snapshot
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
-                .unwrap_or_default();
+            let report = held
+                .as_ref()
+                .map_or(&serde_json::Value::Null, |held| held.value());
             if let Some(cost) = super::projection::compute_turn_cost(
                 *turn_id,
-                &report,
+                report,
                 &prices,
                 report["selection"]["model_id"].as_str(),
                 *input_tokens,
@@ -1094,16 +1154,10 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             | AgentEvent::CompactionApplied { turn_id, .. } => *turn_id,
             _ => return Ok(()),
         };
-        let Some(snapshot) = self.state.storage.get_snapshot(turn_id).await? else {
-            return Err(AgentError::InvalidConfig(format!(
-                "delegated turn {turn_id} has no context snapshot for its event"
-            )));
-        };
-        let mut report: serde_json::Value = serde_json::from_str(&snapshot).map_err(|error| {
-            AgentError::InvalidConfig(format!(
-                "delegated context snapshot is invalid JSON: {error}"
-            ))
-        })?;
+        // Reasoning comes in many small pieces. They wait for the next event
+        // that is written, or the child's end, rather than each cost a write.
+        let streamed = matches!(event, AgentEvent::ProviderReasoningCaptured { .. });
+        let mut report = self.report(turn_id).await?;
         match event {
             AgentEvent::CompactionApplied { record, .. } => {
                 super::projection::append_compaction_record(&self.state, &mut report, record).await;
@@ -1118,7 +1172,29 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 .await;
             }
         }
-        self.record(session_id, turn_id, &report).await
+        if streamed {
+            return Ok(());
+        }
+        self.store(session_id, turn_id, &mut report)
+            .await
+            .map_err(AgentError::InvalidConfig)
+    }
+
+    async fn child_settled(&self, session_id: Uuid, turn_id: Uuid) {
+        if let Some((held, report)) = &mut *self.report.lock().await
+            && *held == turn_id
+        {
+            // A failure is kept in `lost`.
+            let _ = self.store(session_id, turn_id, report).await;
+        }
+        let lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(reason) = lost {
+            fail_unrecorded_turn(self.state.storage.as_ref(), turn_id, &reason).await;
+        }
     }
 }
 
@@ -1131,7 +1207,9 @@ impl DelegationSnapshotRecorder for SnapshotOnlyDelegationRecorder {
         turn_id: Uuid,
         report: &serde_json::Value,
     ) -> Result<(), AgentError> {
-        persist_delegated_snapshot(self.storage.as_ref(), session_id, turn_id, report).await
+        persist_delegated_snapshot(self.storage.as_ref(), session_id, turn_id, report)
+            .await
+            .map(drop)
     }
 }
 

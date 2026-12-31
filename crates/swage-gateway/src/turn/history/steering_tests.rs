@@ -209,7 +209,7 @@ async fn a_steer_follows_the_whole_previous_round_and_precedes_the_round_that_to
         "provider":"generic","body":{"messages":[steer]}
     }}]}});
     c.store
-        .open_provider_round(c.turn, 2, json!({"outcome":"pending"}))
+        .open_provider_round(c.turn, 2, chrono::Utc::now(), json!({"outcome":"pending"}))
         .await
         .unwrap();
     c.store
@@ -223,7 +223,12 @@ async fn a_steer_follows_the_whole_previous_round_and_precedes_the_round_that_to
             .any(|message| message.id() == queued.id)
     );
     c.store
-        .settle_provider_round(c.turn, 2, json!({"outcome":"responded"}))
+        .settle_provider_round(
+            c.turn,
+            2,
+            chrono::Utc::now(),
+            json!({"outcome":"responded"}),
+        )
         .await
         .unwrap();
     c.call("third", 2, 2, None).await;

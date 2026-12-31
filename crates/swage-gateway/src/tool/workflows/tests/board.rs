@@ -231,8 +231,27 @@ async fn a_worker_grant_only_reaches_the_board_that_admitted_the_session() {
         json!({"view":"discussions","discussion_id":id,"after_post_seq":cursor}),
     )
     .await;
-    assert_eq!(page["posts"][0]["body"], body);
-    assert_eq!(page["posts"][0]["post_id"], sent["post_id"]);
+    let mut page = page;
+    let mut contents = String::new();
+    loop {
+        let fragment = page["output"].as_str().unwrap();
+        assert!(fragment.len() < body.len());
+        let frame = swage_core::DeliveredMaterialFrame::authored();
+        contents.push_str(
+            fragment
+                .strip_prefix(&format!("{}\n\n", frame.opening))
+                .unwrap()
+                .strip_suffix(&format!("\n\n{}", frame.closing))
+                .unwrap(),
+        );
+        let Some(next) = page["follow_up"].get("arguments") else {
+            break;
+        };
+        page = call(WORKFLOW_INSPECT, next.clone()).await;
+    }
+    let read: Value = serde_json::from_str(&contents).unwrap();
+    assert_eq!(read["body"], body);
+    assert_eq!(read["post_id"], sent["post_id"]);
     assert!(page["next_after_post_seq"].is_null());
 
     // Exact retries still work when masking changes what the board kept.

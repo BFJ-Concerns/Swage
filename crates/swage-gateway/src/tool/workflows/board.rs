@@ -129,6 +129,7 @@ impl<'a> Call<'a> {
                     matches!(key.as_str(), "run_id" | "for_person")
                         // A board read already targets one run. The topic
                         // hint neither selects a board nor grants access.
+                        || (name == WORKFLOW_INSPECT && key == "page")
                         || (name == WORKFLOW_INSPECT && key == "any_topic" && value.is_boolean())
                         || fields.contains(&key.as_str())
                 })

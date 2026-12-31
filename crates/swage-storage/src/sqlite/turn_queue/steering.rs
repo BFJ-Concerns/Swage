@@ -5,12 +5,12 @@
 mod evidence;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::Value;
 use swage_core::{ChatMessage, ContentPart, Role};
 use swage_protocol::client::turn::MessageAttachment;
 use uuid::Uuid;
 
 use crate::request_input::{InputOffer, InputOrigin, InputReceipt, answered_requests};
+use crate::sqlite::context_snapshot::Requests;
 use crate::sqlite::turn::LIVE_TURN_STATES;
 
 use super::{json_write_error, parse_dt, parse_uuid};
@@ -98,8 +98,7 @@ fn expected_message(conn: &Connection, queued_id: Uuid) -> rusqlite::Result<Opti
 pub(in crate::sqlite) fn record(
     tx: &Transaction<'_>,
     turn_id: Uuid,
-    report: Option<&str>,
-    answered: Option<i64>,
+    requests: Requests<'_>,
 ) -> rusqlite::Result<()> {
     let id = turn_id.to_string();
     let pending = tx
@@ -121,18 +120,9 @@ pub(in crate::sqlite) fn record(
     if pending.is_empty() {
         return Ok(());
     }
-    let stored;
-    let report = match report {
-        Some(report) => report,
-        None => {
-            let Some(snapshot) = crate::sqlite::context_snapshot::read_snapshot(tx, &id)? else {
-                return Ok(());
-            };
-            stored = snapshot;
-            &stored
-        }
+    let Some(snapshot) = requests.report(tx, &id)? else {
+        return Ok(());
     };
-    let snapshot: Value = serde_json::from_str(report).map_err(json_error)?;
     for (offer, mut count, responded) in pending {
         let queued = offer.origin.message_id().to_string();
         let Some(input) = expected_message(tx, offer.origin.message_id())? else {
@@ -158,7 +148,7 @@ pub(in crate::sqlite) fn record(
             count = Some(n);
         }
         let round = offer.round as i64;
-        let generic = (responded || answered == Some(round)).then_some(round);
+        let generic = (responded || requests.answered() == Some(round)).then_some(round);
         for answer in answered_requests(turn_id, &snapshot, generic) {
             // A capture can be missing its preview. In that case require
             // enough copies for every identical earlier message and peer.

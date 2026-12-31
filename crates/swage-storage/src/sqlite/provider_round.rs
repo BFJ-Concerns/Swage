@@ -8,7 +8,7 @@
 //! unanswerable; both are ends, and both are stamped.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::params;
 use uuid::Uuid;
 
@@ -16,6 +16,7 @@ use swage_core::StorageError;
 
 use crate::model::{ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText};
 use crate::sqlite::SqliteStorage;
+use crate::sqlite::context_snapshot::Requests;
 use crate::store::ProviderRoundStore;
 
 const ROUND_COLUMNS: &str = "id, turn_id, round, started_at, completed_at, outcome_json";
@@ -86,10 +87,10 @@ impl ProviderRoundStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        started_at: DateTime<Utc>,
         outcome: serde_json::Value,
     ) -> Result<ProviderRoundRecord, StorageError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
         let outcome = serde_json::to_string(&outcome)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
@@ -103,7 +104,7 @@ impl ProviderRoundStore for SqliteStorage {
                     id.to_string(),
                     turn_id.to_string(),
                     round,
-                    now.to_rfc3339(),
+                    started_at.to_rfc3339(),
                     outcome
                 ],
             )?;
@@ -122,9 +123,9 @@ impl ProviderRoundStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        completed_at: DateTime<Utc>,
         outcome: serde_json::Value,
     ) -> Result<(), StorageError> {
-        let now = Utc::now();
         let responded = outcome["outcome"] == "responded";
         let outcome = serde_json::to_string(&outcome)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
@@ -133,11 +134,17 @@ impl ProviderRoundStore for SqliteStorage {
             tx.execute(
                 "UPDATE provider_rounds SET completed_at=?3, outcome_json=?4
                  WHERE turn_id=?1 AND round=?2",
-                params![turn_id.to_string(), round, now.to_rfc3339(), outcome],
+                params![
+                    turn_id.to_string(),
+                    round,
+                    completed_at.to_rfc3339(),
+                    outcome
+                ],
             )?;
             if responded {
-                super::workflow::record_deliveries(&tx, turn_id, None, Some(round))?;
-                super::turn_queue::steering::record(&tx, turn_id, None, Some(round))?;
+                let requests = Requests::OfAnsweredRound(round);
+                super::workflow::record_deliveries(&tx, turn_id, requests)?;
+                super::turn_queue::steering::record(&tx, turn_id, requests)?;
             }
             tx.commit()
         })

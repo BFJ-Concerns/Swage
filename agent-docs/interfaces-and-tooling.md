@@ -593,9 +593,17 @@ Each assistant message with a `turn_id` has a **Turn context** button, and so
 has the last message of an ended turn that has no reply. It opens
 `TurnContextInspector.svelte`, which reads `GET /api/turns/{id}/context`.
 
-The endpoint reads a JSON snapshot from the `context_snapshots` table
-(`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
-`report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
+The endpoint reads the turn's report through
+`ContextSnapshotStore::get_snapshot`, which puts it together from two tables:
+`context_snapshots` holds the report as it was assembled, and
+`context_report_entries` holds one row for each entry its lists have gained or
+changed since (`provider_attempts`, `compaction_applied`, and
+`provider_visible`'s `requests`, `responses` and `reasoning`). A running turn
+writes only the entries that changed (`TurnReport` in the gateway,
+`ContextSnapshotStore::update_snapshot`), so recording a request costs what
+that request does however long the turn has been. Read a report through the
+store, never from `report_json` alone: a large text is held as shared parts in
+`record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or
 where a call's cost is unknown, `known_cost_microcents` is the least the turn
@@ -3928,7 +3936,7 @@ paths on paired devices. Device writes using `~/` are refused.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. A picture (PNG, JPEG, GIF, WebP) is the result's `images` entry. In a PDF, `page` (one-based) and `page_count` choose pages and `as_pictures` returns them drawn. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
 | `shell` | Run `command` under the turn’s execution policy. |
@@ -3981,6 +3989,28 @@ Where neither can read it, the field is absent.
 
 Python defaults to 300 seconds, web search and URL fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
 Pass `timeout_secs` (1–3,600) to override one of these calls.
+`file_read` tells a picture or a PDF by its first kilobyte
+(`read_opened` in `tool/file_read.rs`). A picture some provider would refuse
+(`can_be_sent` in `tool/picture.rs`: > 3.75 MiB, which is 5 MB as base64, or a
+side > 8000 pixels) is returned as a smaller copy (`smaller_copy`: ≤ 1568
+pixels and 1.7 megapixels, turned by its EXIF orientation, JPEG, or PNG where
+it is see-through), or described where none can be made (damaged, > 256 MiB, or
+past the decoder's memory limit). `tool/pdf.rs` reads the PDF
+(≤ 256 MiB, held in memory, on a thread of its own, so that a panic in the
+reader is a failed call): text by where glyphs stand, or pages drawn as PNG.
+Text keeps the order it is drawn in, so columns are read one after the other;
+a word or link drawn apart from its line is put back into it
+(`Stretch::take_in`), and a line written from right to left is turned into
+reading order (`as_read`). A page most of whose glyphs name no letter counts
+as one with no text.
+PDF text is headed page by page. Its `follow_up` counts `offset_bytes` from
+the start of the `page` it names, and the result has `total_pages` and
+`pages_without_text` in place of the byte counts. Pages asked for that hold
+no text at all come drawn. A drawn result has one page, or up to three where
+`page_count` asks for more, together ≤ 5 MiB past the first, the `page` of
+each in its `images` entry, and a `follow_up` for the next. It has no more than the turn's model is sent
+(`ToolContext::result_images_carried`, which goes with a call to a paired
+machine). Every other binary file is refused.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
@@ -4352,9 +4382,17 @@ the `images` of a process's `result` value
   `not_attached`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes the
   settled entries with `settled_result_images` (an entry still holding `data`
-  is marked `not saved`). The result is the stored record and the `ToolEnd`
+  is marked `not saved`). Where the turn carries no result images to its model
+  (`result_images_carried`), a result with images gains `images_not_shown`
+  (`note_images_not_shown`). The result is the stored record and the `ToolEnd`
   content; a record that cannot be settled drops the call's images with its
-  result. Each image becomes a `ToolResultImage` on the round's
+  result. An installed program's call is handed its images at once, with their
+  bytes (`HostedToolResult.images`, `load_carried_images`, the last
+  `result_images_carried` of them), which the tool link sends as MCP `image`
+  items (`installed_program/link.rs`); Codex's models read none, so it has
+  text and `images_not_shown`. An image left out is named in the text it is
+  handed (`carry_result_images`, below). Otherwise each image becomes a
+  `ToolResultImage` on the round's
   `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
   result's place in the round (`ChatMessage::with_images_at_result`), since
   calls can share an id.
@@ -4382,7 +4420,12 @@ the `images` of a process's `result` value
   only where the path, links resolved, lies under the turn's
   `<tool_output_directory or working_directory>/.swage/tool-output`, as a
   regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64 `data`
-  and clears `data` on the rest. The count is `turn_recent_result_images`:
+  and clears `data` on the rest. Each result's text gains a line for every
+  image of it that goes without its bytes, taken out again where a later
+  request carries it (`carry_result_images`); a result with
+  `images_not_shown` gains none while none of its images is carried. The
+  stored record has no such line. `ChatMessage::without_images` and
+  `transcript_for_model_context` add them too. The count is `turn_recent_result_images`:
   zero where the session model reads none, else `[tools]
   recent_result_images`, else the session's draw at
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
@@ -4558,9 +4601,8 @@ fetched body whole, whatever its size — `raw-body.html` for HTML,
 fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open
-text artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`; a browser action's screenshot is its result's
-`images` entry instead (see Images in tool results). `<record_id>` is the UUID
+text artefacts and screenshots directly. A browser action's screenshot is
+also its result's `images` entry (see Images in tool results). `<record_id>` is the UUID
 of the call's stored record, since calls of one turn can share a call id; work
 with no such record (a plugin reply action, a schedule's script) has no such
 level.

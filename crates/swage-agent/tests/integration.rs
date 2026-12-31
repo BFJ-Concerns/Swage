@@ -4581,17 +4581,102 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert_eq!(carried(&requests[1]), [(shot(0), true)]);
     assert_eq!(carried(&requests[2]), [(shot(0), false), (shot(1), true)]);
     // The text of each result still names where its image is saved.
-    let results: Vec<String> = requests[2]
+    let results = rendered(&requests[2]);
+    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+    assert!(!results.iter().any(|text| text.contains(NOT_SHOWN)));
+}
+
+/// Calls made at once can return more images between them than a request
+/// carries. The result whose image is left out has more to it than its tool
+/// returned, whatever that said of the image; the one whose image is there is
+/// as it was returned. No test judges the added words: how a model takes them
+/// is seen only by asking one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("workspace path");
+    let directory = root.join(swage_tool::context::TOOL_OUTPUT_ROOT);
+    std::fs::create_dir_all(&directory).expect("tool output");
+    let call = |id: &str| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: "screenshot".into(),
+        arguments: json!({}),
+    };
+    let done = |reason| StreamChunk::Done {
+        finish_reason: Some(reason),
+    };
+    let provider = Arc::new(StreamingProvider::new(vec![
+        vec![call("call-1"), call("call-2"), done(FinishReason::ToolUse)],
+        vec![
+            StreamChunk::Delta {
+                content: "Seen.".into(),
+            },
+            done(FinishReason::Stop),
+        ],
+    ]));
+    let mut config = AgentConfig::new("agent-a").with_workspace(&root, vec![]);
+    config.recent_result_images = 1;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(ScreenshotTool {
+            directory,
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn Tool>]))
+        .build()
+        .expect("agent");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Look twice", None),
+            event_tx,
+        )
+        .await
+        .expect("turn completes");
+
+    let request = &provider.requests()[1];
+    let sent: Vec<_> = carried(request).iter().map(|(_, sent)| *sent).collect();
+    assert_eq!(sent, [false, true]);
+    let returned: Vec<_> = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls")
+        .into_iter()
+        .map(|call| call.result.expect("result"))
+        .collect();
+    let given: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((returned.len(), given.len()), (2, 2));
+    let added = given[0].strip_prefix(returned[0].as_str());
+    assert!(added.is_some_and(|added| !added.is_empty()), "{}", given[0]);
+    assert_eq!(given[1], returned[1]);
+}
+
+const NOT_SHOWN: &str = swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD;
+
+/// Each message of `request` as its text.
+fn rendered(request: &CompletionRequest) -> Vec<String> {
+    request
         .messages
         .iter()
         .map(swage_core::render_message_for_model_context)
-        .collect();
-    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+        .collect()
 }
 
 /// A turn that carries no tool-result images sends each result as its
 /// text: one configured to carry none, and one on a model that reads none,
-/// whatever count it is configured to carry.
+/// whatever count it is configured to carry. Each result says its image was
+/// not shown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
     for (recent, reads_images) in [(0, true), (1, false)] {
@@ -4600,6 +4685,11 @@ async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
             assert!(carried(request).iter().all(|(_, carried)| !carried));
         }
         assert_eq!(carried(&requests[2]).len(), 2);
+        let told = rendered(&requests[2])
+            .iter()
+            .filter(|text| text.contains(NOT_SHOWN))
+            .count();
+        assert_eq!(told, 2);
     }
 }
 
@@ -6823,6 +6913,31 @@ mod conversation_compaction {
         assert!(!next.contains("Progress 1"));
     }
 
+    struct ConversationReader;
+
+    #[async_trait]
+    impl Tool for ConversationReader {
+        fn name(&self) -> &str {
+            "conversation"
+        }
+
+        fn description(&self) -> &str {
+            "Reads conversations."
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {} })
+        }
+
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            Ok(json!({}))
+        }
+    }
+
     struct Journal {
         requests: Mutex<Vec<String>>,
         fail_update: bool,
@@ -6874,13 +6989,18 @@ mod conversation_compaction {
                 let mut config = resolved_config("agent-a");
                 config.context_window = Some(4096);
                 config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
-                let agent = AgentBuilder::new()
+                let mut agent = AgentBuilder::new()
                     .config(config)
                     .provider(provider.clone())
                     .storage(storage.clone())
-                    .compaction_summariser(writer.clone())
-                    .build()
-                    .unwrap();
+                    .compaction_summariser(writer.clone());
+                if index == 4 {
+                    agent = agent
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(ConversationReader) as Arc<dyn Tool>
+                        ]));
+                }
+                let agent = agent.build().unwrap();
                 storage
                     .append_message(swage_storage::fixtures::append_message(
                         thread.id,
@@ -6931,6 +7051,10 @@ mod conversation_compaction {
             let last = swage_core::transcript_for_model_context(&sent[4].messages);
             assert!(last.contains("No glue. Chose oak.") && last.contains("Oil next."));
             assert!(!last.contains("bin 17") && !last.contains("workshop log"));
+            // Only an agent that can open the thread is told where the rest is.
+            assert!(last.contains(&thread.id.to_string()));
+            let without = swage_core::transcript_for_model_context(&sent[3].messages);
+            assert!(!without.contains(&thread.id.to_string()));
             let requests = writer.requests.lock().unwrap();
             assert_eq!(requests.len(), if fail_update { 6 } else { 5 });
             for (index, part) in [0, 1, 3].into_iter().enumerate() {

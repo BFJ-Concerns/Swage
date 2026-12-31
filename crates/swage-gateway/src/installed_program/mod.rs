@@ -1025,6 +1025,7 @@ impl Work<'_> {
         turn.send(AgentEvent::ProviderRequestPrepared {
             turn_id,
             round,
+            at: chrono::Utc::now(),
             request: body.clone(),
         });
         let mut attempt = Attempt::open(request, round, body);
@@ -1195,6 +1196,7 @@ impl Work<'_> {
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,
             round,
+            at: chrono::Utc::now(),
             outcome: match &outcome {
                 Ok(()) => ProviderRoundOutcome::Responded { tool_calls: calls },
                 Err(Ended::Program { failure, .. }) => ProviderRoundOutcome::Failed {
