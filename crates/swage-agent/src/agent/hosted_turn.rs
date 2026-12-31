@@ -1094,6 +1094,42 @@ mod tests {
         }
     }
 
+    /// Notes when each of its calls begins and ends. A call that is given a
+    /// `key` overlaps any but one of the same key; one given none runs alone.
+    #[derive(Default)]
+    struct Noted(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Tool for Noted {
+        fn name(&self) -> &str {
+            "noted"
+        }
+        fn description(&self) -> &str {
+            "test double"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn concurrency(&self, params: &Value) -> swage_tool::session_policy::CallConcurrency {
+            use swage_tool::session_policy::CallConcurrency;
+            match params["key"].as_str() {
+                Some(key) => CallConcurrency::Scoped(key.to_owned().into()),
+                None => CallConcurrency::Serial,
+            }
+        }
+        async fn execute(
+            &self,
+            params: Value,
+            _: &dyn ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            let call = params["call"].as_str().unwrap();
+            self.0.lock().unwrap().push(format!("{call} begins"));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.0.lock().unwrap().push(format!("{call} ends"));
+            Ok(json!({}))
+        }
+    }
+
     struct Hosted {
         turn: HostedTurn,
         storage: Arc<SqliteStorage>,
@@ -1105,13 +1141,14 @@ mod tests {
     /// A turn granted `leaky`, asked about where `asks`, whose every question
     /// is given `answer`.
     async fn hosted(asks: bool, answer: ApprovalDecisionValue) -> Hosted {
-        hosted_with_route(asks, answer, None).await
+        hosted_with(asks, answer, None, None).await
     }
 
-    async fn hosted_with_route(
+    async fn hosted_with(
         asks: bool,
         answer: ApprovalDecisionValue,
         route: Option<swage_tool::registry::CallRoute>,
+        tool: Option<Arc<dyn Tool>>,
     ) -> Hosted {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         storage
@@ -1146,13 +1183,16 @@ mod tests {
             .unwrap();
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry.register(Arc::new(Leaky)).unwrap();
+        if let Some(tool) = tool {
+            registry.register(tool).unwrap();
+        }
         if let Some(route) = route {
             registry.set_call_route(route).unwrap();
         }
         let dispatcher = ToolDispatcher::new(
             Arc::new(registry),
             PermissionConfig {
-                allow: vec!["leaky".into()],
+                allow: vec!["leaky".into(), "noted".into()],
                 require_approval: asks
                     .then(|| RequireApprovalEntry {
                         tool_name: "leaky".into(),
@@ -1261,7 +1301,7 @@ mod tests {
             },
         };
         let mut hosted =
-            hosted_with_route(true, ApprovalDecisionValue::Rejected, Some(route)).await;
+            hosted_with(true, ApprovalDecisionValue::Rejected, Some(route), None).await;
         let call = ToolCall {
             call_id: "program-id".into(),
             name: "indirect".into(),
@@ -1747,6 +1787,35 @@ mod tests {
             recorded.is_empty(),
             "no call should open after Stop is accepted: {recorded:?}"
         );
+    }
+
+    /// A call that runs alone waits for each one before it, among them one that
+    /// was itself waiting its turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_runs_alone_waits_for_every_earlier_one() {
+        let noted = Arc::new(Noted::default());
+        let tool = Some(noted.clone() as Arc<dyn Tool>);
+        let hosted = hosted_with(false, ApprovalDecisionValue::Approved, None, tool).await;
+        let call = |id: &str, key: Option<&str>| ToolCall {
+            call_id: id.into(),
+            name: "noted".into(),
+            arguments: json!({"call": id, "key": key}),
+        };
+        let calls = [
+            call("first", Some("scout")),
+            call("second", Some("scout")),
+            call("alone", None),
+            call("after", Some("scout")),
+        ];
+        let calls = calls
+            .iter()
+            .map(|call| hosted.turn.call_tool(call, 1, std::future::pending()));
+        futures::future::try_join_all(calls).await.unwrap();
+        let expected: Vec<_> = ["first", "second", "alone", "after"]
+            .iter()
+            .flat_map(|call| [format!("{call} begins"), format!("{call} ends")])
+            .collect();
+        assert_eq!(*noted.0.lock().unwrap(), expected);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

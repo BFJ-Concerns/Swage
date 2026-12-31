@@ -4016,6 +4016,10 @@ kept and given later.
 Each result says which helper it is from: the agent it runs as, with the name
 it was given or, where it has none, the id of its task.
 
+Each branch of a conversation has its own helpers. A result goes to the branch
+that sent the helper, and an agent on another branch neither waits for that
+helper nor stops it.
+
 A scheduled run or a workflow's worker gives one answer, so it waits for the
 helpers it sent before it ends.
 

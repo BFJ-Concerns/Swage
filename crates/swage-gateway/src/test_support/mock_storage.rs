@@ -7483,7 +7483,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
 
     async fn last_helper_result(
         &self,
-        parent_session_id: Uuid,
+        parent_thread_id: Uuid,
         helper: &str,
     ) -> Result<Option<AgentMessage>, StorageError> {
         let id = Uuid::parse_str(helper).ok();
@@ -7493,7 +7493,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             .values()
             .filter(|message| {
                 message.kind == swage_core::MessageKind::Result
-                    && message.payload["parent_session_id"] == parent_session_id.to_string()
+                    && message.payload["parent_thread_id"] == parent_thread_id.to_string()
                     && (message.payload["child_name"] == helper
                         || id.is_some_and(|id| {
                             message.correlation_id == Some(id)

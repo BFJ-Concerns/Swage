@@ -246,11 +246,21 @@ impl ActiveHelpers {
 
     /// List currently running helpers belonging to `parent_session_id`, oldest first.
     pub(crate) fn list_for_session(&self, parent_session_id: Uuid) -> Vec<ActiveHelperSnapshot> {
+        self.list(|helper| helper.parent_session_id == parent_session_id)
+    }
+
+    /// The helpers at work whose results are for `parent_thread_id`, oldest
+    /// first. A conversation's branches each have their own.
+    pub(crate) fn list_for_thread(&self, parent_thread_id: Uuid) -> Vec<ActiveHelperSnapshot> {
+        self.list(|helper| helper.parent_thread_id == parent_thread_id)
+    }
+
+    fn list(&self, which: impl Fn(&ActiveHelper) -> bool) -> Vec<ActiveHelperSnapshot> {
         let state = self.lock();
         let mut list: Vec<ActiveHelperSnapshot> = state
             .helpers
             .values()
-            .filter(|helper| helper.parent_session_id == parent_session_id)
+            .filter(|helper| which(helper))
             .map(ActiveHelperSnapshot::from)
             .collect();
         list.sort_by_key(|helper| (helper.started_at, helper.delegate_message_id));
@@ -360,11 +370,11 @@ impl ActiveHelpers {
         count
     }
 
-    /// Stop one helper owned by `parent_session_id`, matched by
-    /// `delegate_message_id` (UUID) or `child_name`.
+    /// Stop one helper whose result is for `parent_thread_id`, matched by its
+    /// delegation's id, its session's id or the name it was given.
     pub(crate) fn stop_helper(
         &self,
-        parent_session_id: Uuid,
+        parent_thread_id: Uuid,
         id_or_name: &str,
     ) -> Option<ActiveHelperSnapshot> {
         let parsed_uuid = Uuid::parse_str(id_or_name).ok();
@@ -374,7 +384,7 @@ impl ActiveHelpers {
                 .helpers
                 .values()
                 .find(|helper| {
-                    helper.parent_session_id == parent_session_id
+                    helper.parent_thread_id == parent_thread_id
                         && (parsed_uuid == Some(helper.delegate_message_id)
                             || parsed_uuid == Some(helper.child_session_id)
                             || helper.child_name.as_deref() == Some(id_or_name))
@@ -462,6 +472,13 @@ impl ActiveHelpers {
                 }
             }
         }
+    }
+
+    /// Whether something is waiting for a helper to end, having looked at what
+    /// there was already.
+    #[cfg(test)]
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.changes.receiver_count() > 0
     }
 
     /// Wait until every live helper launched by `parent_turn_id` has finished.

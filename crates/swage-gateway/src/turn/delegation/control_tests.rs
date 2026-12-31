@@ -6,6 +6,7 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
+use swage_config::model::RequireApprovalEntry;
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
@@ -15,15 +16,15 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, Turn, TurnState};
 use swage_storage::store::{
-    AgentMessageStore, MessageStore, SessionStore, ThreadStore, ToolCallStore, TopicStore,
-    TurnQueueStore, TurnStore,
+    AgentMessageStore, ApprovalStore, MessageStore, SessionStore, ThreadStore, ToolCallStore,
+    TopicStore, TurnQueueStore, TurnStore,
 };
 use swage_storage::{MessageOrigin, SqliteStorage};
 use tokio::sync::Semaphore;
 
 use super::*;
 use crate::subscription::SubscriptionState;
-use crate::test_support::{observe_until, register_test_agent, was_given};
+use crate::test_support::{HANG_BOUND, observe_until, register_test_agent, was_given};
 use crate::tool::Tool;
 use crate::turn::process_turn;
 
@@ -32,11 +33,16 @@ const HELPERS: [(&str, &str, &str); 2] = [
     ("gauge", "Weigh the parcel", "PARCEL-4-KILOS"),
 ];
 
-/// Runs an agent that makes the calls it is given, one reply after another,
-/// and its two helpers, each of which finishes when it is told to.
+type Reply = Vec<(&'static str, Value)>;
+
+/// Runs an agent that gives the replies it is told to, each a list of calls,
+/// and its two helpers, each of which finishes when it is told to. A reply
+/// that sends no helper off is held until the agent may go on.
 #[derive(Clone)]
 struct TwoHelpers {
-    calls: Arc<std::sync::Mutex<VecDeque<(&'static str, Value)>>>,
+    replies: Arc<std::sync::Mutex<VecDeque<Reply>>>,
+    asked: Arc<Semaphore>,
+    may_go_on: Arc<Semaphore>,
     may_finish: [Arc<Semaphore>; 2],
 }
 
@@ -84,29 +90,45 @@ impl LlmProvider for TwoHelpers {
                 );
             }
         }
-        let mut calls = self.calls.lock().unwrap();
-        let mut reply = Vec::new();
-        // Both helpers are sent off in the one reply.
-        while let Some((name, arguments)) = calls.pop_front() {
-            reply.push(StreamChunk::ToolUse {
-                call_id: format!("call-{}", calls.len()),
+        let mut replies = self.replies.lock().unwrap();
+        let Some(calls) = replies.pop_front() else {
+            return Box::pin(says("Noted."));
+        };
+        let sends_a_helper = calls.iter().any(|(name, _)| *name == "delegate");
+        let left = replies.len();
+        let reply: Vec<_> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(at, (name, arguments))| StreamChunk::ToolUse {
+                call_id: format!("call-{left}-{at}"),
                 name: name.into(),
                 arguments,
-            });
-            if calls.front().is_none_or(|(next, _)| *next != name) {
-                break;
-            }
+            })
+            .chain([done()])
+            .collect();
+        if sends_a_helper {
+            return Box::pin(stream::iter(reply));
         }
-        if reply.is_empty() {
-            return Box::pin(says("Noted."));
-        }
-        reply.push(done());
-        Box::pin(stream::iter(reply))
+        let (asked, may_go_on) = (self.asked.clone(), self.may_go_on.clone());
+        Box::pin(
+            stream::once(async move {
+                asked.add_permits(1);
+                may_go_on.acquire().await.unwrap().forget();
+                stream::iter(reply)
+            })
+            .flatten(),
+        )
     }
 }
 
-/// A conversation whose agent sends both helpers off, then makes one more
-/// call.
+/// The call that sends off the helper that is `which` of the two.
+fn sends(which: usize) -> (&'static str, Value) {
+    let (child, task, _) = HELPERS[which];
+    let arguments = json!({"target_agent": "agent-b", "task": task, "child": child});
+    ("delegate", arguments)
+}
+
+/// A conversation whose agent sends helpers off and makes other calls.
 struct Sent {
     storage: Arc<SqliteStorage>,
     state: AppState,
@@ -116,11 +138,22 @@ struct Sent {
 }
 
 impl Sent {
+    /// Both helpers are at work, and the agent, which was asked for its next
+    /// reply while they were, is about to make `call`.
     async fn then(call: &'static str, arguments: Value) -> Self {
         Self::under(None, call, arguments).await
     }
 
     async fn under(hook: Option<Arc<dyn Hook>>, call: &'static str, arguments: Value) -> Self {
+        let replies = vec![vec![sends(0), sends(1)], vec![(call, arguments)]];
+        let sent = Self::new(hook, false, replies).await;
+        sent.is_asked_again().await;
+        sent
+    }
+
+    /// An agent that gives `replies`, and is asked about each helper it sends
+    /// where the person is to say yes to that.
+    async fn new(hook: Option<Arc<dyn Hook>>, asks: bool, replies: Vec<Reply>) -> Self {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         register_test_agent(storage.as_ref(), "agent-b").await;
         let topic = storage.general_scope().await.unwrap();
@@ -137,11 +170,7 @@ impl Sent {
             .await
             .unwrap()
             .id;
-        let sends = HELPERS.map(|(child, task, _)| {
-            let arguments = json!({"target_agent": "agent-b", "task": task, "child": child});
-            ("delegate", arguments)
-        });
-        let (mut state, model) = gateway(&storage, sends.into_iter().chain([(call, arguments)]));
+        let (mut state, model) = gateway(&storage, asks, replies);
         state.hook_registry = hook.map(|hook| {
             let mut hooks = HookRegistry::new();
             hooks.register(HookRegistration::new(hook));
@@ -175,6 +204,46 @@ impl Sent {
         });
     }
 
+    /// The agent has been asked for a reply that it holds.
+    async fn is_asked_again(&self) {
+        tokio::time::timeout(HANG_BOUND, self.model.asked.acquire())
+            .await
+            .expect("the agent is asked again")
+            .unwrap()
+            .forget();
+    }
+
+    /// Lets the agent give the reply it holds, and returns once the call in it
+    /// has looked at what there is and waits for a helper.
+    async fn waits(&self) {
+        self.model.may_go_on.add_permits(1);
+        observe_until(async || self.state.active_helpers.is_waited_for().then_some(()))
+            .await
+            .expect("the agent waits");
+        assert!(self.call().await.status.is_none(), "it still waits");
+    }
+
+    /// The person says yes to `count` questions, each put once the one before
+    /// it is answered.
+    async fn says_yes(&self, count: usize) {
+        for _ in 0..count {
+            let question = observe_until(async || {
+                let asked = self.storage.list_pending_by_session(self.session).await;
+                asked.unwrap().pop()
+            })
+            .await
+            .expect("the person is asked");
+            let yes = swage_agent::ApprovalDecision {
+                alternative: None,
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: swage_agent::approval::AnswerScope::Once,
+                reason: None,
+            };
+            let taken = crate::approval_scope::decide_approval(&self.state, &question, yes).await;
+            assert!(taken.is_ok(), "the answer is taken");
+        }
+    }
+
     /// Lets the helper that is `which` of the two finish, once it is at work,
     /// and returns when its result is there.
     async fn finishes(&self, which: usize) {
@@ -186,27 +255,37 @@ impl Sent {
 
     async fn result_of(&self, which: usize) -> Option<swage_storage::AgentMessage> {
         self.storage
-            .last_helper_result(self.session, HELPERS[which].0)
+            .last_helper_result(self.thread, HELPERS[which].0)
             .await
             .unwrap()
     }
 
-    /// The agent's third call, once it has begun.
+    /// The agent's first call that sends no helper, once it has begun.
     async fn call(&self) -> swage_storage::ToolCallRecord {
+        self.nth_call(0).await
+    }
+
+    async fn nth_call(&self, which: usize) -> swage_storage::ToolCallRecord {
         observe_until(async || {
-            let turns = self.turns().await;
-            let calls = match turns.first() {
-                Some(turn) => self.storage.list_tool_calls_by_turn(turn.id).await.unwrap(),
-                None => Vec::new(),
-            };
-            calls.into_iter().find(|call| call.tool != "delegate")
+            let mut calls = Vec::new();
+            for turn in self.turns().await {
+                calls.extend(self.storage.list_tool_calls_by_turn(turn.id).await.unwrap());
+            }
+            calls
+                .into_iter()
+                .filter(|call| call.tool != "delegate")
+                .nth(which)
         })
         .await
         .expect("the agent makes the call")
     }
 
     async fn answer(&self) -> Value {
-        observe_until(async || self.call().await.result)
+        self.nth_answer(0).await
+    }
+
+    async fn nth_answer(&self, which: usize) -> Value {
+        observe_until(async || self.nth_call(which).await.result)
             .await
             .map(|answer| serde_json::from_str(&answer).expect("the call answers in JSON"))
             .expect("the call answers")
@@ -255,6 +334,16 @@ impl Sent {
             .count()
     }
 
+    /// The turn that ended has let the conversation go.
+    async fn is_let_go(&self) {
+        observe_until(async || {
+            let conversation = self.state.turn_ownership.session(self.session);
+            (!conversation.is_held().await).then_some(())
+        })
+        .await
+        .expect("the turn lets the conversation go");
+    }
+
     fn at_work(&self) -> Vec<String> {
         self.state
             .active_helpers
@@ -267,17 +356,23 @@ impl Sent {
 
 fn gateway(
     storage: &Arc<SqliteStorage>,
-    calls: impl Iterator<Item = (&'static str, Value)>,
+    asks: bool,
+    replies: Vec<Reply>,
 ) -> (AppState, TwoHelpers) {
     let model = TwoHelpers {
-        calls: Arc::new(std::sync::Mutex::new(calls.collect())),
+        replies: Arc::new(std::sync::Mutex::new(replies.into())),
+        asked: Arc::new(Semaphore::new(0)),
+        may_go_on: Arc::new(Semaphore::new(0)),
         may_finish: std::array::from_fn(|_| Arc::new(Semaphore::new(0))),
     };
+    let asked_about = asks.then(|| RequireApprovalEntry::Simple("delegate".into()));
+    let config =
+        crate::fixtures::unsandboxed_config_with_approvals(asked_about.into_iter().collect());
     let state = AppState::for_test(
         storage.clone(),
         storage.clone(),
         Arc::new(model.clone()),
-        swage_config::ResolvedConfig::default(),
+        config,
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
             Arc::new(crate::tool::delegate_control::DelegateWaitTool),
@@ -305,7 +400,7 @@ fn named(answer: &Value, list: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_for_every_helper_ends_with_the_last_of_them() {
     let sent = Sent::then("delegate_wait", json!({"timeout_ms": 60_000})).await;
-    sent.call().await;
+    sent.waits().await;
     sent.finishes(0).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(sent.call().await.status.is_none(), "one is still at work");
@@ -333,7 +428,7 @@ async fn a_wait_that_ends_early_gives_what_there_is_and_leaves_the_rest_at_work(
         (json!({"timeout_ms": 1_000}), true),
     ] {
         let sent = Sent::then("delegate_wait", arguments).await;
-        sent.call().await;
+        sent.waits().await;
         sent.finishes(0).await;
         let answer = sent.answer().await;
         assert_eq!(named(&answer, "results"), ["scout"]);
@@ -352,6 +447,7 @@ async fn a_wait_that_ends_early_gives_what_there_is_and_leaves_the_rest_at_work(
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_one_helper_leaves_the_other_at_work() {
     let sent = Sent::then("delegate_stop", json!({"id": "gauge"})).await;
+    sent.model.may_go_on.add_permits(1);
     assert_eq!(sent.answer().await["stopped"], true);
     sent.ended(1).await;
     observe_until(async || (sent.at_work() == ["scout"]).then_some(()))
@@ -376,22 +472,35 @@ async fn stopping_one_helper_leaves_the_other_at_work() {
     assert_eq!(told.len(), 1, "nothing comes of the stopped one: {told:?}");
 }
 
+/// The agent waits for both helpers, and has the first one's answer to come
+/// from before its wait began or from during it. The other is still at work.
+async fn waiting_with_one_answer_in(before_the_wait: bool) -> Sent {
+    let sent = Sent::then("delegate_wait", json!({"timeout_ms": 600_000})).await;
+    if before_the_wait {
+        sent.finishes(0).await;
+        sent.waits().await;
+    } else {
+        sent.waits().await;
+        sent.finishes(0).await;
+    }
+    assert_eq!(sent.at_work(), ["gauge"]);
+    assert!(sent.call().await.status.is_none(), "it waits for the other");
+    sent
+}
+
 /// What a helper found before Swage closed is given once Swage opens again,
 /// though the agent was waiting for another helper as well.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_that_came_during_a_wait_outlives_swage_closing() {
-    for in_good_order in [false, true] {
-        let sent = Sent::then("delegate_wait", json!({"timeout_ms": 600_000})).await;
-        sent.call().await;
-        sent.finishes(0).await;
-        // The wait has seen it.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(sent.call().await.status.is_none());
+async fn an_answer_a_wait_had_in_hand_outlives_swage_closing() {
+    for (before_the_wait, in_good_order) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let sent = waiting_with_one_answer_in(before_the_wait).await;
         if in_good_order {
             crate::shutdown::shutdown_active_turns(&sent.state).await;
         }
 
-        let (state, model) = gateway(&sent.storage, std::iter::empty());
+        let (state, model) = gateway(&sent.storage, false, Vec::new());
         crate::shutdown::recover_orphaned_turns_at_startup(&state)
             .await
             .unwrap();
@@ -417,27 +526,105 @@ async fn an_answer_that_came_during_a_wait_outlives_swage_closing() {
 /// The person's Stop ends the wait with everything else. What had come in by
 /// then is there when they write again.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_that_came_during_a_wait_outlives_a_stop() {
-    let sent = Sent::then("delegate_wait", json!({"timeout_ms": 600_000})).await;
-    sent.call().await;
-    sent.finishes(0).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    crate::turn::cancel_turn(&sent.state, sent.session)
-        .await
-        .unwrap();
-    let turns = sent.ended(1).await;
-    assert_eq!(turns[0].state, TurnState::Cancelled);
+async fn an_answer_a_wait_had_in_hand_outlives_a_stop() {
+    for before_the_wait in [true, false] {
+        let sent = waiting_with_one_answer_in(before_the_wait).await;
+        crate::turn::cancel_turn(&sent.state, sent.session)
+            .await
+            .unwrap();
+        let turns = sent.ended(1).await;
+        assert_eq!(turns[0].state, TurnState::Cancelled);
 
-    // What is sent while the stopped turn still lets go would wait in the queue.
-    observe_until(async || {
-        let conversation = sent.state.turn_ownership.session(sent.session);
-        (!conversation.is_held().await).then_some(())
-    })
-    .await
-    .expect("the stopped turn lets the conversation go");
-    sent.starts("What do you know so far?");
-    sent.ended(2).await;
-    assert_eq!(sent.given(0).await, 1);
+        // What is sent while the stopped turn still lets go would wait in the
+        // queue.
+        sent.is_let_go().await;
+        sent.starts("What do you know so far?");
+        sent.ended(2).await;
+        assert_eq!(sent.given(0).await, 1);
+    }
+}
+
+/// An agent may send helpers off and wait for them, or stop one, in a single
+/// reply. The later call finds them, though the person was asked about each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_finds_the_helpers_sent_off_before_it_in_the_same_reply() {
+    for asks in [true, false] {
+        let ids = json!(["scout", "gauge"]);
+        let wait = ("delegate_wait", json!({"ids": ids, "timeout_ms": 60_000}));
+        let sent = Sent::new(None, asks, vec![vec![sends(0), sends(1), wait]]).await;
+        if asks {
+            sent.says_yes(2).await;
+        }
+        sent.finishes(0).await;
+        sent.finishes(1).await;
+        let answer = sent.answer().await;
+        assert_eq!(named(&answer, "results"), ["gauge", "scout"], "{answer}");
+        sent.ended(1).await;
+
+        let stop = ("delegate_stop", json!({"id": "gauge"}));
+        let sent = Sent::new(None, asks, vec![vec![sends(0), sends(1), stop]]).await;
+        if asks {
+            sent.says_yes(2).await;
+        }
+        assert_eq!(sent.answer().await["stopped"], true);
+    }
+}
+
+/// A branch of a conversation has its own helpers. An agent there neither
+/// waits for one that another branch sent nor stops it, and that one's answer
+/// goes to the branch that sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_waits_for_its_own_helpers_and_leaves_the_others_alone() {
+    let first = Sent::new(None, false, vec![vec![sends(0)]]).await;
+    first.ended(1).await;
+    first.is_let_go().await;
+    let last = first
+        .storage
+        .list_messages_by_thread(first.thread)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let branch = first
+        .storage
+        .create_branch(first.thread, last.id, false)
+        .await
+        .unwrap()
+        .child_thread_id;
+    first.model.replies.lock().unwrap().extend([
+        vec![sends(1)],
+        vec![(
+            "delegate_wait",
+            json!({"ids": ["scout"], "timeout_ms": 600_000}),
+        )],
+        vec![("delegate_stop", json!({"id": "scout"}))],
+        vec![("delegate_wait", json!({"timeout_ms": 600_000}))],
+    ]);
+    let second = Sent {
+        storage: first.storage.clone(),
+        state: first.state.clone(),
+        model: first.model.clone(),
+        session: first.session,
+        thread: branch,
+    };
+    second.starts("And how heavy is the parcel?");
+    second.model.may_go_on.add_permits(3);
+
+    let answer = second.nth_answer(0).await;
+    assert_eq!(answer["not_found"], json!(["scout"]), "{answer}");
+    assert_eq!(answer["still_running"], json!([]));
+    second.finishes(1).await;
+    let answer = second.nth_answer(2).await;
+    assert_eq!(named(&answer, "results"), ["gauge"]);
+    assert_eq!(answer["still_running"], json!([]));
+    assert_eq!(answer["timed_out"], false);
+    assert_eq!(second.at_work(), ["scout"], "it was not stopped");
+    second.ended(2).await;
+    second.is_let_go().await;
+
+    first.finishes(0).await;
+    first.ended(2).await;
+    assert_eq!((first.given(0).await, second.given(0).await), (1, 0));
 }
 
 /// A result that a hook keeps from the agent is told of in the wait's answer,
@@ -468,7 +655,7 @@ async fn a_wait_says_that_a_result_was_kept_from_the_agent() {
         json!({"wait_for": "any", "timeout_ms": 60_000}),
     )
     .await;
-    sent.call().await;
+    sent.waits().await;
     sent.finishes(0).await;
     let answer = sent.answer().await;
     assert_eq!(named(&answer, "results"), ["scout"]);

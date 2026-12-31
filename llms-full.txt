@@ -7162,14 +7162,15 @@ alone does not establish failure.
 | Tool | Use |
 |---|---|
 | `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. `completion_mode` is `detach` unless the call says `wait`. |
-| `delegate_wait` | `tool/delegate_control.rs` — waits for any or all of the conversation's running helpers, up to a time limit, and answers with their results. Allowed wherever `delegate` is. |
-| `delegate_stop` | `tool/delegate_control.rs` — stops one running helper of the conversation. Allowed wherever `delegate` is. |
+| `delegate_wait` | `tool/delegate_control.rs` — waits for any or all of the running helpers its thread sent, up to a time limit, and answers with their results. Runs in reply order, so it finds those sent before it in the same reply. Allowed wherever `delegate` is. |
+| `delegate_stop` | `tool/delegate_control.rs` — stops one running helper its thread sent, also in reply order. Allowed wherever `delegate` is. |
 
 How a detached child's result travels (`turn/detached_delivery.rs`). It is an
 `agent_messages` row of kind `result` that names its parent's session and
 thread. Its heading tells helpers of one agent apart by `child` name, or by
 delegation id where there is none. `last_helper_result` finds a finished helper
-by name, session id or delegation id, which is how both tools answer for it.
+by name, session id or delegation id, which is how both tools answer for it:
+one whose result was for the thread, or was in the history it was branched with.
 A result has no deadline, and leaves the mailbox in the write that uses it:
 
 - **A turn is running on the thread.** `HelperResults` (`turn/steering.rs`)

@@ -229,7 +229,7 @@ async fn a_helper_is_known_by_its_last_result_in_its_own_conversation() {
     let gave = async |parent: Uuid, response: &str| {
         let payload = json!({
             "response": response,
-            "parent_session_id": parent,
+            "parent_thread_id": parent,
             "child_session_id": child,
             "child_name": "scout",
         });
@@ -250,6 +250,57 @@ async fn a_helper_is_known_by_its_last_result_in_its_own_conversation() {
     assert_eq!(known(here, &child.to_string()).await, Some(last));
     assert_eq!(known(elsewhere, "scout").await, Some(other));
     assert_eq!(known(here, "nobody").await, None);
+}
+
+/// A branch knows a helper by what its own history holds: a result delivered
+/// before the message it was branched at, and none that came to the other
+/// thread after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_knows_the_helpers_whose_results_it_was_branched_with() {
+    let (storage, _, first) = session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let delivered = async |parent: Uuid, name: &str| {
+        let payload = json!({"parent_thread_id": parent, "child_name": name});
+        let id = result(&storage, payload).await;
+        storage
+            .update_agent_message_status(id, MessageStatus::Delivered, None)
+            .await
+            .unwrap();
+        id
+    };
+    let branched = async |from: Uuid| {
+        let message = storage
+            .append_message(append_message(from, Role::User, "and then?"))
+            .await
+            .unwrap();
+        storage
+            .create_branch(from, message.id, false)
+            .await
+            .unwrap()
+            .child_thread_id
+    };
+    let known = async |thread: Uuid, helper: &str| {
+        storage
+            .last_helper_result(thread, helper)
+            .await
+            .unwrap()
+            .map(|result| result.id)
+    };
+
+    let early = delivered(first, "scout").await;
+    let second = branched(first).await;
+    let late = delivered(first, "scout").await;
+    let waiting = json!({"parent_thread_id": first, "child_name": "gauge"});
+    let waiting = result(&storage, waiting).await;
+    let third = branched(second).await;
+    let own = delivered(third, "scout").await;
+
+    assert_eq!(known(first, "scout").await, Some(late));
+    assert_eq!(known(second, "scout").await, Some(early));
+    assert_eq!(known(third, "scout").await, Some(own));
+    assert_eq!(known(first, "gauge").await, Some(waiting));
+    assert_eq!(known(second, "gauge").await, None);
+    let fourth = branched(second).await;
+    assert_eq!(known(fourth, "scout").await, Some(early));
 }
 
 async fn call(storage: &SqliteStorage, turn_id: Uuid, id: &str, parent: Option<&str>) -> Uuid {

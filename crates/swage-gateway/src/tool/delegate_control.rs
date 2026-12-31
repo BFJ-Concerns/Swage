@@ -117,17 +117,17 @@ fn helper_of_json(result: &AgentMessage) -> Value {
     entry
 }
 
-/// The helper of `session_id` that `id` names and has finished, by its last
-/// result.
+/// The helper that `id` names and has finished, by its last result that is for
+/// `thread_id` or in what it was branched from.
 async fn finished_helper(
     state: &AppState,
-    session_id: Uuid,
+    thread_id: Uuid,
     id: &str,
     tool_name: &str,
 ) -> Result<Option<AgentMessage>, ToolError> {
     state
         .storage
-        .last_helper_result(session_id, id)
+        .last_helper_result(thread_id, id)
         .await
         .map_err(|error| ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
@@ -173,8 +173,11 @@ impl Tool for DelegateWaitTool {
         CallEffect::Observe
     }
 
+    /// It can wait only for children that have started, and one sent off in
+    /// the same reply has not until its call ends, which may be after the
+    /// person's yes.
     fn fixed_concurrency(&self) -> CallConcurrency {
-        CallConcurrency::Concurrent
+        CallConcurrency::Serial
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -281,7 +284,7 @@ impl Tool for DelegateWaitTool {
         let (mut still_running, finished) = loop {
             // Read before the mailbox: a helper is listed until its result is
             // there, so one that ends between the two is found in either.
-            let mut active = state.active_helpers.list_for_session(session_id);
+            let mut active = state.active_helpers.list_for_thread(thread_id);
             let mut finished = results_waiting_for(&state, &agent_id, session_id, thread_id)
                 .await
                 .map_err(failed)?;
@@ -342,17 +345,9 @@ impl Tool for DelegateWaitTool {
                     .iter()
                     .any(|helper| helper_matches_id(helper, id));
             if !matched {
-                match finished_helper(&state, session_id, id, self.name()).await? {
-                    // One that waits still, for this conversation, is given by
-                    // another call beside this one. One for another thread
-                    // has reached nobody.
-                    Some(result)
-                        if result.status != MessageStatus::Pending
-                            || result.payload["parent_thread_id"] == thread_id.to_string() =>
-                    {
-                        already_delivered.push(finished_helper_json(&result));
-                    }
-                    _ => not_found.push(id.clone()),
+                match finished_helper(&state, thread_id, id, self.name()).await? {
+                    Some(result) => already_delivered.push(finished_helper_json(&result)),
+                    None => not_found.push(id.clone()),
                 }
             }
         }
@@ -402,10 +397,6 @@ impl Tool for DelegateStopTool {
         CallEffect::Act
     }
 
-    fn fixed_concurrency(&self) -> CallConcurrency {
-        CallConcurrency::Concurrent
-    }
-
     fn requires_device_execution(&self) -> bool {
         true
     }
@@ -424,7 +415,8 @@ impl Tool for DelegateStopTool {
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let (state, session_id, _turn_id) = resolve_caller(ctx, self.name())?;
+        let (state, session_id, turn_id) = resolve_caller(ctx, self.name())?;
+        let thread_id = resolve_thread_id(&state, session_id, turn_id, self.name()).await?;
         let id = params
             .get("id")
             .and_then(Value::as_str)
@@ -435,7 +427,7 @@ impl Tool for DelegateStopTool {
                 message: "'id' must be a non-empty string".into(),
             })?;
 
-        if let Some(snapshot) = state.active_helpers.stop_helper(session_id, id) {
+        if let Some(snapshot) = state.active_helpers.stop_helper(thread_id, id) {
             let _ = crate::turn::cancel_turn_for(
                 &state,
                 snapshot.child_session_id,
@@ -455,7 +447,7 @@ impl Tool for DelegateStopTool {
             return Ok(result);
         }
 
-        if let Some(result) = finished_helper(&state, session_id, id, self.name()).await? {
+        if let Some(result) = finished_helper(&state, thread_id, id, self.name()).await? {
             return Ok(json!({
                 "stopped": false,
                 "already_finished": true,

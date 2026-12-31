@@ -405,23 +405,33 @@ impl AgentMessageStore for SqliteStorage {
 
     async fn last_helper_result(
         &self,
-        parent_session_id: Uuid,
+        parent_thread_id: Uuid,
         helper: &str,
     ) -> Result<Option<AgentMessage>, StorageError> {
         let name = helper.to_owned();
         let id = Uuid::parse_str(helper).ok().map(|id| id.to_string());
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
-                 FROM agent_messages
-                 WHERE kind = 'result'
-                   AND json_extract(payload, '$.parent_session_id') = ?1
-                   AND (correlation_id = ?2
-                        OR json_extract(payload, '$.child_session_id') = ?2
-                        OR json_extract(payload, '$.child_name') = ?3)
-                 ORDER BY created_at DESC LIMIT 1",
-                params![parent_session_id.to_string(), id, name],
+                "WITH RECURSIVE history(thread_id, before) AS (
+                     SELECT ?1, NULL
+                     UNION ALL
+                     SELECT b.parent_thread_id, MIN(m.created_at, COALESCE(h.before, m.created_at))
+                     FROM history h
+                     JOIN thread_branches b ON b.child_thread_id = h.thread_id
+                     JOIN messages m ON m.id = b.branched_from_message_id
+                 )
+                 SELECT a.id, a.sender_agent_id, a.recipient_agent_id, a.kind, a.correlation_id,
+                        a.payload, a.status, a.failure_reason, a.created_at, a.delivered_at,
+                        a.topic_id, a.expires_at_ms
+                 FROM agent_messages a
+                 JOIN history h ON h.thread_id = json_extract(a.payload, '$.parent_thread_id')
+                 WHERE a.kind = 'result'
+                   AND (h.before IS NULL OR a.delivered_at < h.before)
+                   AND (a.correlation_id = ?2
+                        OR json_extract(a.payload, '$.child_session_id') = ?2
+                        OR json_extract(a.payload, '$.child_name') = ?3)
+                 ORDER BY a.created_at DESC LIMIT 1",
+                params![parent_thread_id.to_string(), id, name],
                 row_to_agent_message,
             )
             .optional()

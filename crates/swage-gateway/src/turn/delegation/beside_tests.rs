@@ -166,7 +166,7 @@ impl Beside {
     async fn outcome(&self, sent_as: Uuid) -> serde_json::Value {
         observe_until(async || {
             self.storage
-                .last_helper_result(self.session, &sent_as.to_string())
+                .last_helper_result(self.thread, &sent_as.to_string())
                 .await
                 .unwrap()
         })
@@ -272,7 +272,7 @@ async fn a_named_helper_cut_off_by_swage_closing_is_known_by_its_name() {
         assert!(told[told_before].contains("left"), "{told:?}");
         let known = conversation
             .storage
-            .last_helper_result(conversation.session, "left")
+            .last_helper_result(conversation.thread, "left")
             .await
             .unwrap()
             .expect("the helper is known by its name");
@@ -545,30 +545,28 @@ async fn a_schedules_run_ends_with_what_its_helper_found() {
     assert_eq!(turns.len(), 1, "{turns:?}");
 }
 
-/// Two helpers sent off in one reply are both known by their names after it.
+/// Helpers sent off together are each known by their own name after it, so a
+/// later task goes back to the one that is meant.
 #[tokio::test(flavor = "multi_thread")]
 async fn helpers_sent_off_together_keep_their_names() {
     let conversation = Beside::new().await;
     let names = ["left", "right", "centre", "spare"];
-    futures::future::try_join_all(names.map(|name| conversation.sends(Some(name))))
+    let sent = futures::future::try_join_all(names.map(|name| conversation.sends(Some(name))))
         .await
-        .map(|_| ())
         .unwrap();
-    let known = observe_until(async || {
-        let mut known = Vec::new();
-        for name in names {
-            // One still at work is refused another task, by its name.
-            let child =
-                resolve_named_child(&conversation.state, conversation.session, name, "agent-b")
-                    .await;
-            if !matches!(child, Ok(None)) {
-                known.push(name);
-            }
-        }
-        (known.len() == names.len()).then_some(known)
-    })
-    .await;
-    assert_eq!(known.as_deref(), Some(names.as_slice()));
+    let sessions: std::collections::HashSet<_> =
+        sent.iter().map(|helper| helper.child_session_id).collect();
+    assert_eq!(sessions.len(), names.len(), "each is a helper of its own");
+    conversation.work_ends().await;
+
+    for (name, helper) in names.into_iter().zip(&sent) {
+        let known = resolve_named_child(&conversation.state, conversation.session, name, "agent-b")
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is known"));
+        assert_eq!(known.session.id, helper.child_session_id, "{name}");
+        assert_eq!(known.thread_id, helper.child_thread_id, "{name}");
+    }
 }
 
 /// An agent that sent several helpers of one kind can tell whose answer it

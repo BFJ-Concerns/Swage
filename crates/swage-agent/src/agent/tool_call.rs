@@ -136,11 +136,11 @@ impl Agent {
         match concurrency {
             CallConcurrency::Concurrent => (Some(order.barrier.read().await), None, None),
             CallConcurrency::Scoped(key) => {
-                // Acquire the per-scope mutex before the shared barrier read
-                // guard so a waiting serial call is not blocked behind a
-                // second call waiting on the same scope.
-                let scope_lock = order.scope_lock(key.as_ref()).lock_owned().await;
+                // The barrier first, so that a serial call after this one also
+                // waits for it while it waits for its scope. Whoever holds the
+                // scope is past the barrier already.
                 let shared = order.barrier.read().await;
+                let scope_lock = order.scope_lock(key.as_ref()).lock_owned().await;
                 (Some(shared), Some(scope_lock), None)
             }
             CallConcurrency::Serial => (None, None, Some(order.barrier.write().await)),
