@@ -4422,8 +4422,10 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
 }
 
 /// Calls made at once can return more images between them than a request
-/// carries. The result whose image is left out names it once more, to say so,
-/// whatever its tool said of it; the one whose image is there does not.
+/// carries. The result whose image is left out has more to it than its tool
+/// returned, whatever that said of the image; the one whose image is there is
+/// as it was returned. No test judges the added words: how a model takes them
+/// is seen only by asking one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -4453,7 +4455,7 @@ async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
     let agent = AgentBuilder::new()
         .config(config)
         .provider(provider.clone())
-        .storage(storage)
+        .storage(storage.clone())
         .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(ScreenshotTool {
             directory,
             calls: AtomicUsize::new(0),
@@ -4461,7 +4463,7 @@ async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
         .build()
         .expect("agent");
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    agent
+    let outbound = agent
         .process_turn_streaming(
             test_request(topic.id, session.id, thread.id, "Look twice", None),
             event_tx,
@@ -4470,14 +4472,29 @@ async fn a_result_whose_image_is_left_out_of_its_round_says_so() {
         .expect("turn completes");
 
     let request = &provider.requests()[1];
-    let images = carried(request);
-    assert_eq!(
-        images.iter().map(|(_, sent)| *sent).collect::<Vec<_>>(),
-        [false, true]
-    );
-    let text = rendered(request).join("\n");
-    assert_eq!(text.matches(&images[0].0).count(), 2, "{text}");
-    assert_eq!(text.matches(&images[1].0).count(), 1, "{text}");
+    let sent: Vec<_> = carried(request).iter().map(|(_, sent)| *sent).collect();
+    assert_eq!(sent, [false, true]);
+    let returned: Vec<_> = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls")
+        .into_iter()
+        .map(|call| call.result.expect("result"))
+        .collect();
+    let given: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((returned.len(), given.len()), (2, 2));
+    let added = given[0].strip_prefix(returned[0].as_str());
+    assert!(added.is_some_and(|added| !added.is_empty()), "{}", given[0]);
+    assert_eq!(given[1], returned[1]);
 }
 
 const NOT_SHOWN: &str = swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD;

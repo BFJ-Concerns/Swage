@@ -852,6 +852,18 @@ async fn an_installed_program_can_fetch_two_pages_together_over_the_link() {
 async fn an_installed_program_is_handed_the_pictures_of_a_result() {
     struct Look(Vec<PathBuf>);
 
+    impl Look {
+        /// As the gateway leaves a result's images once it has saved them.
+        fn returns(&self) -> Value {
+            json!({
+                "output": "the page",
+                "images": self.0.iter().map(|path| json!({
+                    "path": path, "media_type": "image/png",
+                })).collect::<Vec<_>>(),
+            })
+        }
+    }
+
     #[async_trait::async_trait]
     impl Tool for Look {
         fn name(&self) -> &str {
@@ -868,17 +880,13 @@ async fn an_installed_program_is_handed_the_pictures_of_a_result() {
             _: Value,
             _: &dyn swage_tool::context::ToolContext,
         ) -> Result<Value, swage_core::ToolError> {
-            // As the gateway leaves an image once it has saved it.
-            Ok(json!({
-                "output": "the page",
-                "images": self.0.iter().map(|path| json!({
-                    "path": path, "media_type": "image/png",
-                })).collect::<Vec<_>>(),
-            }))
+            Ok(self.returns())
         }
     }
 
-    for reads_images in [true, false] {
+    // How many pictures one result has, beyond those that are sent.
+    let most = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
+    for (reads_images, beyond) in [(true, 1), (true, 0), (false, 0)] {
         let mut session = Session::new(Program::ClaudeCode).await;
         session.reads_images = reads_images;
         let saved = session
@@ -886,14 +894,14 @@ async fn an_installed_program_is_handed_the_pictures_of_a_result() {
             .join(swage_tool::context::TOOL_OUTPUT_ROOT)
             .join("call");
         std::fs::create_dir_all(&saved).unwrap();
-        let sent = swage_core::AUTHORED_RECENT_RESULT_IMAGES as usize;
-        let saved: Vec<_> = (0..=sent)
+        let saved: Vec<_> = (0..most + beyond)
             .map(|n| saved.join(format!("image-{n}.png")))
             .collect();
         for (width, path) in (1..).zip(&saved) {
             image::RgbImage::new(width, 2).save(path).unwrap();
         }
-        let pictures = saved.clone();
+        let look = Look(saved.clone());
+        let returned = look.returns();
         let ran = session
             .run_with_dispatcher(
                 vec![user("Look.")],
@@ -918,14 +926,10 @@ async fn an_installed_program_is_handed_the_pictures_of_a_result() {
                         told.contains(swage_tool::result_images::IMAGES_NOT_SHOWN_FIELD),
                         !reads_images
                     );
-                    let named: Vec<_> = pictures
-                        .iter()
-                        .map(|path| told.matches(path.to_str().unwrap()).count())
-                        .collect();
                     if reads_images {
                         use base64::Engine as _;
-                        assert_eq!(content.len(), 1 + sent);
-                        for (item, picture) in content[1..].iter().zip(&pictures[1..]) {
+                        assert_eq!(content.len(), 1 + most);
+                        for (item, picture) in content[1..].iter().zip(&saved[beyond..]) {
                             assert_eq!(item["type"], "image");
                             assert_eq!(item["mimeType"], "image/png");
                             assert_eq!(
@@ -935,16 +939,20 @@ async fn an_installed_program_is_handed_the_pictures_of_a_result() {
                                 std::fs::read(picture).unwrap()
                             );
                         }
-                        // The one left out is named again, to say so.
-                        assert_eq!(named, [2, 1, 1, 1], "{told}");
+                        // The text is what the tool returned, with more
+                        // after it where a picture was left out.
+                        let mut parts =
+                            serde_json::Deserializer::from_str(told).into_iter::<Value>();
+                        assert_eq!(parts.next().unwrap().unwrap(), returned);
+                        let added = told[parts.byte_offset()..].trim();
+                        assert_eq!(added.is_empty(), beyond == 0, "{told}");
                     } else {
                         assert_eq!(content.len(), 1);
-                        assert_eq!(named, [1; 4], "{told}");
                     }
                     claude_says(&mut stage, "m1", "Seen.").await;
                     stage.say(claude_done()).await;
                 })],
-                ToolDispatcher::allow_all([Arc::new(Look(saved)) as Arc<dyn Tool>]),
+                ToolDispatcher::allow_all([Arc::new(look) as Arc<dyn Tool>]),
             )
             .await;
         assert_eq!(ran.reply(), "Seen.");

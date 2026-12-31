@@ -416,6 +416,54 @@ mod tests {
         )
     }
 
+    /// The text of each tool result in `messages`.
+    fn result_texts(messages: &[ChatMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether each result's text has more than the tool `returned`, all of
+    /// which it still has.
+    fn added_to(messages: &[ChatMessage], returned: &[String]) -> Vec<bool> {
+        result_texts(messages)
+            .iter()
+            .zip(returned)
+            .map(|(text, returned)| !text.strip_prefix(returned.as_str()).unwrap().is_empty())
+            .collect()
+    }
+
+    /// What is added to a result tells which of its images is missing.
+    #[test]
+    fn a_result_tells_its_missing_images_apart() {
+        let returned = "Two pages.";
+        let without = |missing: &str| {
+            let mut images = ["/shots/0.png", "/shots/1.png"].map(|path| ToolResultImage {
+                path: path.into(),
+                media_type: "image/png".into(),
+                width: None,
+                height: None,
+                data: None,
+            });
+            let mut text = returned.to_owned();
+            let carried = carry_result_images(&mut text, &mut images, 2, &mut |image| {
+                image.data = (image.path != missing).then(|| "bG9hZGVk".into());
+                image.data.is_some()
+            });
+            (carried, text)
+        };
+        let (first, second) = (without("/shots/0.png"), without("/shots/1.png"));
+        assert_eq!((first.0, second.0), (1, 1));
+        assert_ne!(first.1, second.1);
+        assert_eq!(without("neither"), (2, returned.to_owned()));
+    }
+
     /// The most recent images are carried, loaded where they are not yet
     /// held; older ones lose their bytes and an image that cannot be loaded
     /// gives its place to the next.
@@ -427,6 +475,7 @@ mod tests {
             result_with_image("unloadable", None),
             result_with_image("newest", None),
         ];
+        let returned = result_texts(&messages);
         let mut asked = Vec::new();
         let carried = carry_recent_result_images(&mut messages, 2, &mut |image| {
             asked.push(image.path.clone());
@@ -450,27 +499,9 @@ mod tests {
             .map(|message| message.result_images().all(|image| image.data.is_some()))
             .collect();
         assert_eq!(carrying, [false, true, false, true]);
-        // A result says of its image that it is not there, and only then.
-        let says_so = |messages: &[ChatMessage]| -> Vec<usize> {
-            messages
-                .iter()
-                .map(|message| {
-                    let path = message.result_images().next().unwrap().path.clone();
-                    message
-                        .tool_replay()
-                        .unwrap()
-                        .iter()
-                        .map(|part| match part {
-                            ToolReplayPart::ToolResult { content, .. } => {
-                                content.matches(&image_not_included(&path)).count()
-                            }
-                            _ => 0,
-                        })
-                        .sum()
-                })
-                .collect()
-        };
-        assert_eq!(says_so(&messages), [1, 0, 1, 0]);
+        // The text is the tool's own where the image goes with it, and has
+        // something added where it does not.
+        assert_eq!(added_to(&messages, &returned), [true, false, true, false]);
         assert_eq!(messages[3].image_token_estimate(), 1000);
         assert_eq!(messages[0].image_token_estimate(), 0);
 
@@ -479,13 +510,17 @@ mod tests {
             panic!("nothing is loaded when no image is kept")
         });
         assert_eq!(carried, 0);
-        assert_eq!(says_so(&messages), [1, 1, 1, 1]);
-        // One that is there again no longer says otherwise.
+        assert_eq!(added_to(&messages, &returned), [true; 4]);
+        let without = result_texts(&messages);
+        // Asked again it adds nothing more, and an image that is there again
+        // leaves the text as the tool returned it.
+        carry_recent_result_images(&mut messages, 0, &mut |_| false);
+        assert_eq!(result_texts(&messages), without);
         carry_recent_result_images(&mut messages, 1, &mut |image| {
             image.data = Some("bG9hZGVk".into());
             true
         });
-        assert_eq!(says_so(&messages), [1, 1, 1, 0]);
+        assert_eq!(added_to(&messages, &returned), [true, true, true, false]);
         carry_recent_result_images(&mut messages, 0, &mut |_| false);
         assert!(
             messages
