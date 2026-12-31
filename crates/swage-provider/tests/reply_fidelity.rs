@@ -2408,7 +2408,7 @@ async fn chat_completions_reports_conflicting_id_or_name_after_early_delivery() 
 
 /// Usage after the cutoff reaches the caller before the stream ends. A
 /// change waiting for a read must already have lost its place by then.
-fn assert_closed_before_usage(chunks: &[StreamChunk], expected: FinishReason) {
+fn assert_closed_before_usage(chunks: &[StreamChunk], expected: impl Into<Option<FinishReason>>) {
     let usage = chunks
         .iter()
         .position(|chunk| matches!(chunk, StreamChunk::Usage(u) if u.output_tokens == Some(7)))
@@ -2417,20 +2417,34 @@ fn assert_closed_before_usage(chunks: &[StreamChunk], expected: FinishReason) {
         chunks[..usage].contains(&StreamChunk::ToolCallsClosed),
         "{chunks:?}"
     );
-    assert_eq!(
-        chunks.last(),
-        Some(&StreamChunk::Done {
-            finish_reason: Some(expected)
-        })
-    );
+    match expected.into() {
+        Some(reason) => assert_eq!(
+            chunks.last(),
+            Some(&StreamChunk::Done {
+                finish_reason: Some(reason)
+            }),
+            "{chunks:?}"
+        ),
+        None => assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_))
+            ),
+            "{chunks:?}"
+        ),
+    }
     assert_eq!(delivered_calls(chunks).len(), 2, "{chunks:?}");
 }
 
 #[tokio::test]
 async fn anthropic_closes_waiting_calls_on_the_stop_reason_before_message_stop() {
     for (reason, expected) in [
-        ("refusal", FinishReason::Refusal),
-        ("max_tokens", FinishReason::Length),
+        ("refusal", Some(FinishReason::Refusal)),
+        ("max_tokens", Some(FinishReason::Length)),
+        ("model_context_window_exceeded", Some(FinishReason::Length)),
+        ("schema_enforcement_failed", None),
+        ("server_timeout", None),
+        ("pause_turn", None),
     ] {
         let frames = events(
             &[
@@ -2457,7 +2471,7 @@ async fn anthropic_closes_waiting_calls_on_the_stop_reason_before_message_stop()
 
 #[tokio::test]
 async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut_off_call() {
-    async fn check(cutoff: Value, expected: FinishReason) {
+    async fn check(cutoff: Value, expected: impl Into<Option<FinishReason>>) {
         let frames = events(
             &[
                 json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"page":1}}},{"functionCall":{"name":"write","args":{"page":2}}}]}}]}),
@@ -2476,6 +2490,10 @@ async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut
     }
     for (reason, expected) in [
         ("MAX_TOKENS", FinishReason::Length),
+        ("CONTINUATION", FinishReason::Length),
+        ("ESCALATION", FinishReason::ContentFilter),
+        ("LANGUAGE", FinishReason::ContentFilter),
+        ("PUP_LIMITED_DISABLED", FinishReason::Refusal),
         ("SAFETY", FinishReason::ContentFilter),
         ("RECITATION", FinishReason::ContentFilter),
         ("BLOCKLIST", FinishReason::ContentFilter),
@@ -2486,6 +2504,17 @@ async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut
         ("IMAGE_RECITATION", FinishReason::ContentFilter),
     ] {
         check(json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"page":3}}}]},"finishReason":reason}]}),expected).await;
+    }
+    for reason in [
+        "MALFORMED_FUNCTION_CALL",
+        "MALFORMED_RESPONSE",
+        "TOO_MANY_TOOL_CALLS",
+        "UNEXPECTED_TOOL_CALL",
+        "MISSING_THOUGHT_SIGNATURE",
+        "IMAGE_OTHER",
+        "NO_IMAGE",
+    ] {
+        check(json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"page":3}}}]},"finishReason":reason}]}),None).await;
     }
     check(
         json!({"promptFeedback":{"blockReason":"SAFETY"}}),
@@ -2549,4 +2578,32 @@ async fn a_chat_frame_that_fails_validation_releases_none_of_its_calls() {
         "{chunks:?}"
     );
     assert!(delivered_calls(&chunks).is_empty(), "{chunks:?}");
+}
+
+#[tokio::test]
+async fn a_failed_generation_cannot_supply_a_whole_tool_call() {
+    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, body: Value) {
+        let (config, endpoint) = server("application/json", body.to_string());
+        let reply = build(config)
+            .complete_with_tools(swage_core::ToolCompletionRequest {
+                messages: request().messages,
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await;
+        endpoint.join().unwrap();
+        assert!(reply.is_err(), "{body} produced {reply:?}");
+    }
+    check(
+        AnthropicProvider::from_config,
+        json!({"stop_reason":"schema_enforcement_failed",
+        "content":[{"type":"tool_use","id":"a","name":"write","input":{"page":3}}]}),
+    )
+    .await;
+    check(GoogleProvider::from_config, json!({"candidates":[{"content":{"parts":[
+        {"functionCall":{"name":"write","args":{"page":3}}}]},"finishReason":"MALFORMED_RESPONSE"}]})).await;
 }

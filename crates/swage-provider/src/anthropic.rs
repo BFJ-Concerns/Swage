@@ -735,16 +735,13 @@ impl AnthropicStreamWitness {
 
     fn terminal_chunks(self) -> [StreamChunk; 2] {
         let (witness, empty) = self.finish();
-        let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
-        let terminal = if empty && !finish_reason.cuts_off_tool_calls() {
-            StreamChunk::ProviderAnomaly {
+        let terminal = match map_stop_reason(witness.stop_reason.as_deref()) {
+            Err(error) => crate::http::failure_chunk(error),
+            Ok(reason) if empty && !reason.cuts_off_tool_calls() => StreamChunk::ProviderAnomaly {
                 message: "Anthropic stream completed with an empty provider response (no visible text or tool output)"
                     .to_owned(),
-            }
-        } else {
-            StreamChunk::Done {
-                finish_reason: Some(finish_reason),
-            }
+            },
+            Ok(reason) => StreamChunk::Done { finish_reason: Some(reason) },
         };
         [StreamChunk::ProviderResponseWitness(witness), terminal]
     }
@@ -805,7 +802,9 @@ async fn forward_anthropic_stream(
         }
         // The stop reason arrives on message_delta, before message_stop.
         if !calls_closed
-            && map_stop_reason(witness.witness.stop_reason.as_deref()).cuts_off_tool_calls()
+            && event.event_type.as_deref() == Some("message_delta")
+            && map_stop_reason(witness.witness.stop_reason.as_deref())
+                .map_or(true, |reason| reason.cuts_off_tool_calls())
         {
             calls_closed = true;
             if tx.send(StreamChunk::ToolCallsClosed).is_err() {
@@ -1450,13 +1449,24 @@ impl AnthropicProvider {
 ///
 /// Anthropic returns `"end_turn"` for natural completion and `"tool_use"` when
 /// the model issued tool calls. Any unrecognised value maps to `Unknown`.
-fn map_stop_reason(stop_reason: Option<&str>) -> FinishReason {
+fn map_stop_reason(stop_reason: Option<&str>) -> Result<FinishReason, ProviderError> {
     match stop_reason {
-        Some("end_turn" | "stop_sequence") => FinishReason::Stop,
-        Some("tool_use") => FinishReason::ToolUse,
-        Some("max_tokens") => FinishReason::Length,
-        Some("refusal") => FinishReason::Refusal,
-        _ => FinishReason::Unknown,
+        Some("end_turn" | "stop_sequence") => Ok(FinishReason::Stop),
+        Some("tool_use") => Ok(FinishReason::ToolUse),
+        Some("max_tokens" | "model_context_window_exceeded") => Ok(FinishReason::Length),
+        Some("refusal") => Ok(FinishReason::Refusal),
+        Some("schema_enforcement_failed") => Err(ProviderError::InvalidResponse(
+            "Anthropic could not produce a reply matching the requested schema".into(),
+        )),
+        Some("server_timeout") => Err(ProviderError::InvalidResponse(
+            "Anthropic timed out before completing the reply".into(),
+        )),
+        // A server tool pause requires resuming the provider's loop. It
+        // does not request execution of any client tools in this reply.
+        Some("pause_turn") => Err(ProviderError::InvalidResponse(
+            "Anthropic paused its server tools before completing the reply".into(),
+        )),
+        _ => Ok(FinishReason::Unknown),
     }
 }
 
@@ -2031,7 +2041,7 @@ impl LlmProvider for AnthropicProvider {
         Ok(CompletionResponse {
             content,
             usage: response.usage.as_ref().map(ApiUsage::token_usage),
-            finish_reason: map_stop_reason(response.stop_reason.as_deref()),
+            finish_reason: map_stop_reason(response.stop_reason.as_deref())?,
             provider_stop_reason: None,
             cost: None,
             model: response.model,
@@ -2059,7 +2069,7 @@ impl LlmProvider for AnthropicProvider {
         let mut content = String::new();
         let mut tool_calls = Vec::new();
 
-        let finish_reason = map_stop_reason(response.stop_reason.as_deref());
+        let finish_reason = map_stop_reason(response.stop_reason.as_deref())?;
         // Responses may interleave text and tool_use blocks — collect both.
         for block in response.content {
             match block {
@@ -4116,29 +4126,38 @@ mod tests {
     #[test]
     fn map_stop_reason_end_turn_maps_to_stop() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("end_turn")), FinishReason::Stop);
+        assert_eq!(
+            map_stop_reason(Some("end_turn")).unwrap(),
+            FinishReason::Stop
+        );
     }
 
     #[test]
     fn map_stop_reason_tool_use_maps_to_tool_use() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("tool_use")), FinishReason::ToolUse);
+        assert_eq!(
+            map_stop_reason(Some("tool_use")).unwrap(),
+            FinishReason::ToolUse
+        );
     }
 
     #[test]
     fn map_stop_reason_max_tokens_maps_to_length() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("max_tokens")), FinishReason::Length);
+        assert_eq!(
+            map_stop_reason(Some("max_tokens")).unwrap(),
+            FinishReason::Length
+        );
     }
 
     #[test]
     fn map_stop_reason_unknown_and_none_map_to_unknown() {
         use swage_core::FinishReason;
         assert_eq!(
-            map_stop_reason(Some("content_filter")),
+            map_stop_reason(Some("content_filter")).unwrap(),
             FinishReason::Unknown
         );
-        assert_eq!(map_stop_reason(None), FinishReason::Unknown);
+        assert_eq!(map_stop_reason(None).unwrap(), FinishReason::Unknown);
     }
 
     // --- ContentBlock enum deserialisation ---

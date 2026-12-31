@@ -362,17 +362,17 @@ impl GenerateContentResponse {
         })
     }
 
-    fn finish_reason(&self) -> Option<FinishReason> {
+    fn finish_reason(&self) -> Option<Result<FinishReason, ProviderError>> {
         if self
             .prompt_feedback
             .as_ref()
             .is_some_and(|feedback| feedback.block_reason.is_some())
         {
-            return Some(FinishReason::ContentFilter);
+            return Some(Ok(FinishReason::ContentFilter));
         }
         let candidate = self.candidates.first()?;
         if candidate.safety_ratings.iter().any(|rating| rating.blocked) {
-            return Some(FinishReason::ContentFilter);
+            return Some(Ok(FinishReason::ContentFilter));
         }
         candidate
             .finish_reason
@@ -1035,12 +1035,15 @@ impl GoogleProvider {
     }
 
     /// Parse the Gemini finish reason string.
-    fn parse_finish_reason(reason: Option<&str>) -> FinishReason {
+    fn parse_finish_reason(reason: Option<&str>) -> Result<FinishReason, ProviderError> {
         match reason {
-            Some("STOP") => FinishReason::Stop,
-            Some("MAX_TOKENS") => FinishReason::Length,
+            Some("STOP") => Ok(FinishReason::Stop),
+            Some("MAX_TOKENS" | "CONTINUATION") => Ok(FinishReason::Length),
+            Some("PUP_LIMITED_DISABLED") => Ok(FinishReason::Refusal),
             Some(
                 "SAFETY"
+                | "ESCALATION"
+                | "LANGUAGE"
                 | "RECITATION"
                 | "BLOCKLIST"
                 | "PROHIBITED_CONTENT"
@@ -1048,8 +1051,19 @@ impl GoogleProvider {
                 | "IMAGE_SAFETY"
                 | "IMAGE_PROHIBITED_CONTENT"
                 | "IMAGE_RECITATION",
-            ) => FinishReason::ContentFilter,
-            _ => FinishReason::Unknown,
+            ) => Ok(FinishReason::ContentFilter),
+            Some(
+                failure @ ("MALFORMED_FUNCTION_CALL"
+                | "MALFORMED_RESPONSE"
+                | "TOO_MANY_TOOL_CALLS"
+                | "UNEXPECTED_TOOL_CALL"
+                | "MISSING_THOUGHT_SIGNATURE"
+                | "IMAGE_OTHER"
+                | "NO_IMAGE"),
+            ) => Err(ProviderError::InvalidResponse(format!(
+                "Gemini could not complete the reply ({failure})"
+            ))),
+            _ => Ok(FinishReason::Unknown),
         }
     }
 
@@ -1089,7 +1103,13 @@ impl GoogleProvider {
             }
         }
 
-        let finish_reason = response.finish_reason().unwrap_or(FinishReason::Unknown);
+        let finish_reason = response
+            .finish_reason()
+            .transpose()?
+            .unwrap_or(FinishReason::Unknown);
+        if finish_reason == FinishReason::Refusal {
+            tool_calls.clear();
+        }
 
         // Gemini uses STOP for a successful reply that includes tool calls.
         let finish_reason = if !tool_calls.is_empty() && finish_reason == FinishReason::Stop {
@@ -1113,7 +1133,7 @@ struct GeminiStream {
     /// whole, so each can be placed from the response's end.
     signed_text: Vec<(String, String, usize)>,
     call_ids: swage_core::tool::CallIds,
-    finish_reason: Option<FinishReason>,
+    finish_reason: Option<Result<FinishReason, ProviderError>>,
     stop_reason: Option<String>,
     model_version: Option<String>,
     usage: Option<UsageMetadata>,
@@ -1192,10 +1212,11 @@ impl GeminiStream {
 
         let mut chunks = Vec::new();
         // A candidate can carry both calls and the reason they cannot start.
-        let cut_off = self
-            .finish_reason
-            .as_ref()
-            .is_some_and(FinishReason::cuts_off_tool_calls);
+        let cut_off = self.finish_reason.as_ref().is_some_and(|finish| {
+            finish
+                .as_ref()
+                .map_or(true, FinishReason::cuts_off_tool_calls)
+        });
         if cut_off {
             chunks.push(StreamChunk::ToolCallsClosed);
         }
@@ -1270,11 +1291,11 @@ impl GeminiStream {
             .collect()
     }
 
-    fn take_finish_reason(&mut self) -> FinishReason {
+    fn take_finish_reason(&mut self) -> Result<FinishReason, ProviderError> {
         match self.finish_reason.take() {
-            Some(FinishReason::Stop) if !self.call_ids.is_empty() => FinishReason::ToolUse,
+            Some(Ok(FinishReason::Stop)) if !self.call_ids.is_empty() => Ok(FinishReason::ToolUse),
             Some(reason) => reason,
-            None => FinishReason::Unknown,
+            None => Ok(FinishReason::Unknown),
         }
     }
 }
@@ -1599,14 +1620,17 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(crate::http::failure_chunk(stopped));
                 return;
             }
-            let done = StreamChunk::Done {
-                finish_reason: Some(finish_reason),
+            let terminal = match finish_reason {
+                Ok(reason) => StreamChunk::Done {
+                    finish_reason: Some(reason),
+                },
+                Err(error) => crate::http::failure_chunk(error),
             };
             read_on
                 .end(
                     &tx,
                     events.as_mut(),
-                    done,
+                    terminal,
                     wrapped.as_ref(),
                     !stream.call_ids.is_empty(),
                 )
@@ -2480,7 +2504,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_stop() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("STOP")),
+            GoogleProvider::parse_finish_reason(Some("STOP")).unwrap(),
             FinishReason::Stop
         );
     }
@@ -2488,7 +2512,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_max_tokens() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("MAX_TOKENS")),
+            GoogleProvider::parse_finish_reason(Some("MAX_TOKENS")).unwrap(),
             FinishReason::Length
         );
     }
@@ -2496,7 +2520,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_safety() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("SAFETY")),
+            GoogleProvider::parse_finish_reason(Some("SAFETY")).unwrap(),
             FinishReason::ContentFilter
         );
     }
@@ -2504,7 +2528,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_recitation() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("RECITATION")),
+            GoogleProvider::parse_finish_reason(Some("RECITATION")).unwrap(),
             FinishReason::ContentFilter,
         );
     }
@@ -2512,11 +2536,11 @@ mod tests {
     #[test]
     fn parse_finish_reason_unknown_variant() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("OTHER")),
+            GoogleProvider::parse_finish_reason(Some("OTHER")).unwrap(),
             FinishReason::Unknown
         );
         assert_eq!(
-            GoogleProvider::parse_finish_reason(None),
+            GoogleProvider::parse_finish_reason(None).unwrap(),
             FinishReason::Unknown
         );
     }
