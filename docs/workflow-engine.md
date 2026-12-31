@@ -454,9 +454,16 @@ Requests are served beside the script, several at once, under the run's own
 budget and limit on agent calls. They wake a parked run. Work already answered
 is not repeated when the run resumes; work under way when Swage stopped may
 be done again, though it is answered once. When the script returns or
-the run is stopped, unfinished work ends and no more starts, so a script that
-wants the last answers waits for them. `awaitEvent` does not take
-`board.specialist_requested`, the event the board serves requests from.
+the run is stopped, unfinished work ends and no more starts. `awaitEvent` does
+not take `board.specialist_requested`, the event the board serves requests
+from.
+
+A script that wants the last answers calls `await specialistsFinished()`
+before it returns. It resolves once every request on the board has its reply,
+an answer or a failure, including one a worker made just as its turn ended. A
+worker given a turn after that is sent the replies to what it asked for. Call
+it from the script itself and not from a `run` function, which would wait for
+its own reply. On a board without specialists it resolves at once.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional

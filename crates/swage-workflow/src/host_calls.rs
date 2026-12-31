@@ -244,6 +244,10 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "BoardError"),
                 }
             }
+            "outstandingRequests" => match self.host.outstanding_requests(cancellation).await {
+                Ok(value) => ok(value),
+                Err(error) => host_failure(&error, "BoardError"),
+            },
             "settleRequest" => {
                 let reply = match parse_argument(&arguments, 0, "BoardError") {
                     Ok(reply) => reply,

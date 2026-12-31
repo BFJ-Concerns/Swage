@@ -3080,6 +3080,19 @@ pub trait WorkflowStore: Send + Sync {
         ))
     }
 
+    /// Settle the journal entry with the requests to specialists that are
+    /// still open, as `{requests: [{post_id, member_id}]}`.
+    async fn outstanding_board_requests(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        let _ = (run_id, entry_id);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
     /// Post a specialist's reply under a request together with what came of
     /// the work. A repeat of the same request id returns the first reply.
     async fn reply_as_specialist(

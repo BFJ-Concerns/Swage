@@ -780,6 +780,40 @@ pub(super) fn take_up(
     Ok(Ok(entry))
 }
 
+/// The requests to specialists still open, taken up or not. A request is on
+/// the board as soon as its post is, before the script has heard of it.
+pub(super) fn outstanding(
+    conn: &Connection,
+    run_id: Uuid,
+    entry: Uuid,
+) -> rusqlite::Result<WorkflowJournalRecord> {
+    let tx = conn.unchecked_transaction()?;
+    let run = run_id.to_string();
+    let requests = tx
+        .prepare(
+            "SELECT d.post_id, d.member_id FROM workflow_board_deliveries d
+             JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
+             WHERE d.run_id=?1 AND d.reason='specialist' AND d.state='waiting'
+               AND d.answer_post_id IS NULL
+             ORDER BY p.seq, d.member_id",
+        )?
+        .query_map([&run], |row| {
+            Ok(serde_json::json!({
+                "post_id": row.get::<_, String>(0)?,
+                "member_id": row.get::<_, String>(1)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let entry = settle(
+        &tx,
+        &run,
+        entry,
+        serde_json::json!({ "requests": requests }),
+    )?;
+    tx.commit()?;
+    Ok(entry)
+}
+
 /// What a specialist found, by the post that gives its short answer. Kept
 /// out of a snapshot, which every change on the board reads again.
 pub(super) fn findings(
@@ -1810,6 +1844,18 @@ mod tests {
             BoardDeliveryState::Waiting
         ));
 
+        // Open from the moment it is posted until it has its answer.
+        let open = async |seq| {
+            let entry = take_entry(&storage, run, seq).await;
+            let entry = storage
+                .outstanding_board_requests(run, entry)
+                .await
+                .unwrap();
+            entry.result.unwrap()["requests"].clone()
+        };
+        let still_open = serde_json::json!([{"post_id": asked, "member_id": research}]);
+        assert_eq!(open(20).await, still_open);
+
         let entry = take_entry(&storage, run, 10).await;
         let taken = storage
             .take_up_board_request(run, entry, asked, research)
@@ -1824,6 +1870,7 @@ mod tests {
             state().await.delivery,
             BoardDeliveryState::TakenUp { .. }
         ));
+        assert_eq!(open(21).await, still_open);
 
         let mut reply = discussion_post(run, research, discussion, "Two are worth a look.");
         reply.request.reply_to = Some(asked);
@@ -1842,6 +1889,7 @@ mod tests {
         assert_eq!(answer.post.post.answers, Some(asked));
         assert_eq!(answer.post.findings_chars, Some(23));
         assert_eq!(state().await.answer_post_id, Some(answer.post.id));
+        assert_eq!(open(22).await, serde_json::json!([]));
         assert_eq!(
             storage
                 .board_findings(run, answer.post.id)

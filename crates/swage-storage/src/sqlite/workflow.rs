@@ -678,6 +678,15 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
+    async fn outstanding_board_requests(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        self.with_conn(move |conn| board::outstanding(conn, run_id, entry_id))
+            .await
+    }
+
     async fn reply_as_specialist(
         &self,
         post: NewBoardPost,

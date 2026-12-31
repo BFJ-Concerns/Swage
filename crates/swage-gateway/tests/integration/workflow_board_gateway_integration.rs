@@ -1372,6 +1372,73 @@ async fn a_specialist_brings_findings_back_once_while_the_team_works() {
     .await;
 }
 
+/// A worker asks for work with the last thing it does in its turn. The script
+/// can still wait for that work, and give the worker a turn that carries what
+/// came of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_waits_for_work_asked_for_as_a_turn_ends() {
+    journey(async {
+        const FOUND: &str = "Only the second parser handles comments.";
+        const SOURCE: &str = r##"
+            const writer = await session({
+                agent: "editor", label: "writer", tools: ["workflow_board_read", "workflow_board_post"]
+            });
+            await openBoard({
+                workers: [
+                    {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"}
+                ],
+                specialists: [{
+                    address: "research",
+                    responsibility: "Looks into how others do it",
+                    run: async ({task}) => ({summary: await agent(task, {agent: "editor", maxAttempts: 1})}),
+                }],
+            });
+            await send(writer, "Begin the page", {maxAttempts: 1});
+            await specialistsFinished();
+            await send(writer, "Finish the page", {maxAttempts: 1});
+            await close(writer);
+            return "done";
+        "##;
+        let root = scratch_tempdir();
+        let db = root.path().join("board-specialist-last.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![
+                call(
+                    "ask",
+                    "workflow_control",
+                    json!({
+                        "action": "discussion_open", "title": "Parser", "send_id": "parser",
+                        "body": "Which one handles comments?",
+                        "request_work": [{"to": "research", "task": "Compare the parsers"}]
+                    }),
+                ),
+                text_round("Asked"),
+                text_round(FOUND),
+                text_round("Finished"),
+            ],
+        )
+        .await;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": SOURCE, "args": {}, "budget": null})),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "completed").await;
+        let inputs = gateway.take_inputs(4);
+        assert!(inputs[2].contains("Compare the parsers"));
+        assert!(inputs[3].contains("Finish the page") && inputs[3].contains(FOUND));
+        gateway.server.abort();
+    })
+    .await;
+}
+
 /// Stopping a run ends the work its specialists were asked for. Whoever asked
 /// is told, and neither a late cue nor another request starts anything.
 #[tokio::test(flavor = "multi_thread")]

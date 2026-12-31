@@ -498,6 +498,15 @@ pub trait WorkflowHost: Send + Sync {
         Err("BoardError: this host does not support workflow discussions".into())
     }
 
+    /// The requests to specialists that have neither an answer nor a failure
+    /// yet, taken up or not, as `{requests: [{post_id, member_id}]}`.
+    async fn outstanding_requests(
+        &self,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
     /// Post a specialist's reply under the request it was asked for.
     async fn settle_request(
         &self,

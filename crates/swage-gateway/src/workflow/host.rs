@@ -27,6 +27,7 @@ pub(super) enum BoardAction {
     Open { setup: BoardSetup },
     OpenDiscussion(DiscussionOpen),
     TakeRequest(SpecialistRequest),
+    OutstandingRequests,
     SettleRequest(SpecialistReply),
 }
 
@@ -461,6 +462,11 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         self.board(BoardAction::TakeRequest(request), cancellation)
+            .await
+    }
+
+    async fn outstanding_requests(&self, cancellation: CancellationToken) -> Result<Value, String> {
+        self.board(BoardAction::OutstandingRequests, cancellation)
             .await
     }
 
