@@ -2029,7 +2029,8 @@ CREATE INDEX idx_steering_receipts_turn ON steering_receipts(turn_id, round, pos
 
 -- Candidate detached helper results offered to a running turn before dispatch.
 -- Settled atomically with claiming the agent_messages row when provider
--- evidence proves the result reached the model.
+-- evidence proves the result reached the model. `refused` is why a hook kept
+-- the result from the agent, whose content here is then that notice.
 CREATE TABLE delegation_offers (
     agent_message_id TEXT NOT NULL REFERENCES agent_messages(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -2040,6 +2041,7 @@ CREATE TABLE delegation_offers (
     -- The program may have this message, but has yet to report a receipt.
     sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
     preview_count INTEGER,
+    refused TEXT,
     PRIMARY KEY (agent_message_id, turn_id, round)
 );
 CREATE INDEX idx_delegation_offers_turn ON delegation_offers(turn_id, round, position);

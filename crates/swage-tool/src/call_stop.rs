@@ -142,6 +142,7 @@ struct Shared {
     execution: Mutex<Option<ToolExecution>>,
     cut_off: Mutex<Option<CutOff>>,
     answered: AtomicBool,
+    took_in_delivered: AtomicBool,
 }
 
 impl Default for CallStop {
@@ -153,6 +154,7 @@ impl Default for CallStop {
                 execution: Mutex::default(),
                 cut_off: Mutex::default(),
                 answered: AtomicBool::new(false),
+                took_in_delivered: AtomicBool::new(false),
             }),
         }
     }
@@ -170,6 +172,18 @@ impl std::fmt::Debug for CallStop {
 }
 
 impl CallStop {
+    /// Report that a call this one made gave it delivered material, such as a
+    /// helper's answer. What this call answers may repeat any of that, so the
+    /// model is given the answer as delivered material too.
+    pub fn report_delivered_material(&self) {
+        self.shared.took_in_delivered.store(true, Ordering::Release);
+    }
+
+    /// Whether a call this one made gave it delivered material.
+    pub fn took_in_delivered_material(&self) -> bool {
+        self.shared.took_in_delivered.load(Ordering::Acquire)
+    }
+
     /// Attend the stop for as long as the returned value lives: say that
     /// whoever holds it answers a stop of this call, which is what a stopped
     /// turn waits for.

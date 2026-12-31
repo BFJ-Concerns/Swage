@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use swage_agent::STOPPED_DELEGATE;
 use swage_core::{MessageStatus, ToolError};
 use swage_storage::AgentMessage;
 use swage_tool::call_stop::CutOff;
@@ -23,6 +24,11 @@ use crate::turn::{
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
 const MIN_WAIT_TIMEOUT_MS: u64 = 1_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
+
+/// How long a stop waits for the child's own account of how it ended. A child
+/// that takes longer is said to be stopped, and anything it had found after
+/// all still reaches the conversation.
+const STOPPED_ENDING_WAIT: Duration = Duration::from_secs(5);
 
 /// Wait for one or more detached helpers launched by this conversation to
 /// finish and return their results.
@@ -145,6 +151,14 @@ fn finished_helper_json(result: &AgentMessage) -> Value {
         "already_delivered"
     });
     entry
+}
+
+fn already_finished_json(result: &AgentMessage) -> Value {
+    json!({
+        "stopped": false,
+        "already_finished": true,
+        "helper": finished_helper_json(result),
+    })
 }
 
 #[async_trait]
@@ -444,13 +458,26 @@ impl Tool for DelegateStopTool {
             })?;
 
         if let Some(snapshot) = state.active_helpers.stop_helper(thread_id, id) {
-            let _ = crate::turn::cancel_turn_for(
-                &state,
-                snapshot.child_session_id,
-                std::borrow::Cow::Borrowed(swage_agent::STOPPED_DELEGATE),
-            )
-            .await;
+            crate::turn::stop_helper_turn(&state, &snapshot, STOPPED_DELEGATE.into()).await;
             announce_active_helpers(&state, session_id);
+            // The child may have ended by itself just before. Its result says
+            // which came first, and is there once it is no longer at work.
+            let ended = state
+                .active_helpers
+                .wait_until(
+                    &CancellationToken::new(),
+                    Some(STOPPED_ENDING_WAIT),
+                    |helpers| !helpers.contains_key(&snapshot.delegate_message_id),
+                )
+                .await
+                .unwrap_or(false);
+            let sent = snapshot.delegate_message_id.to_string();
+            if ended
+                && let Some(result) = finished_helper(&state, thread_id, &sent, self.name()).await?
+                && result.payload["stopped"] != true
+            {
+                return Ok(already_finished_json(&result));
+            }
             let mut result = json!({
                 "stopped": true,
                 "delegate_message_id": snapshot.delegate_message_id,
@@ -464,11 +491,7 @@ impl Tool for DelegateStopTool {
         }
 
         if let Some(result) = finished_helper(&state, thread_id, id, self.name()).await? {
-            return Ok(json!({
-                "stopped": false,
-                "already_finished": true,
-                "helper": finished_helper_json(&result),
-            }));
+            return Ok(already_finished_json(&result));
         }
 
         Err(ToolError::ExecutionFailed {

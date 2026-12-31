@@ -62,8 +62,8 @@ pub(super) fn offer_delegation(
     tx.execute(
         &format!(
             "INSERT INTO delegation_offers
-                (agent_message_id, turn_id, round, position, rendered_content, framed_content)
-             SELECT a.id, t.id, ?3, ?4, ?5, ?6
+                (agent_message_id, turn_id, round, position, rendered_content, framed_content, refused)
+             SELECT a.id, t.id, ?3, ?4, ?5, ?6, swage_mask(?7)
              FROM agent_messages a
              JOIN turns t ON t.id = ?2
              WHERE a.id = ?1 AND a.kind = 'result' AND a.status = 'pending'
@@ -79,19 +79,28 @@ pub(super) fn offer_delegation(
             offer.offer.position as i64,
             &offer.rendered_content,
             &offer.framed_content,
+            &offer.refused,
         ],
     )?;
     Ok(())
 }
 
 /// Take a helper's result out of the mailbox, and out of any running turn's
-/// offers. False where it was taken already.
-pub(super) fn take_helper_result(tx: &Transaction<'_>, result_id: Uuid) -> rusqlite::Result<bool> {
+/// offers. False where it was taken already. `refused` is why a hook kept it
+/// from the agent, which is told that by the same write.
+pub(super) fn take_helper_result(
+    tx: &Transaction<'_>,
+    result_id: Uuid,
+    refused: Option<&str>,
+) -> rusqlite::Result<bool> {
     let id = result_id.to_string();
     let taken = tx.execute(
-        "UPDATE agent_messages SET status = 'delivered', delivered_at = ?2
+        "UPDATE agent_messages
+         SET status = CASE WHEN ?3 IS NULL THEN 'delivered' ELSE 'failed' END,
+             failure_reason = ?3,
+             delivered_at = CASE WHEN ?3 IS NULL THEN ?2 END
          WHERE id = ?1 AND kind = 'result' AND status = 'pending'",
-        params![id, Utc::now().to_rfc3339()],
+        params![id, Utc::now().to_rfc3339(), refused],
     )?;
     tx.execute(
         "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
@@ -343,9 +352,10 @@ pub(super) fn settle_delegation(
     let offer = &receipt.offer;
     let msg_id = offer.origin.message_id().to_string();
     let turn = offer.turn_id.to_string();
-    let Some((thread_id, agent_id, rendered_content, created_at)) = tx
+    let Some((thread_id, agent_id, rendered_content, created_at, refused)) = tx
         .query_row(
-            "SELECT t.thread_id, t.agent_id, swage_mask(o.rendered_content), a.created_at
+            "SELECT t.thread_id, t.agent_id, swage_mask(o.rendered_content), a.created_at,
+                    o.refused
              FROM delegation_offers o
              JOIN turns t ON t.id = o.turn_id
              JOIN agent_messages a ON a.id = o.agent_message_id
@@ -357,6 +367,7 @@ pub(super) fn settle_delegation(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -364,7 +375,7 @@ pub(super) fn settle_delegation(
     else {
         return Ok(());
     };
-    if !take_helper_result(tx, offer.origin.message_id())? {
+    if !take_helper_result(tx, offer.origin.message_id(), refused.as_deref())? {
         return Ok(());
     }
     let request = serde_json::to_string(&receipt.request).map_err(json_write_error)?;

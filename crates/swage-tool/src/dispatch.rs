@@ -1604,7 +1604,10 @@ impl ToolDispatcher {
         };
 
         // Step 7: Assemble ToolOutput.
-        let delivered = tool.returns_delivered_material(&result);
+        let delivered = tool.returns_delivered_material(&result)
+            || ctx
+                .call_stop()
+                .is_some_and(crate::call_stop::CallStop::took_in_delivered_material);
         let output = ToolOutput {
             execution,
             result,

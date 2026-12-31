@@ -10,7 +10,7 @@ use swage_storage::store::ThreadStore;
 
 use super::{AppState, GatewayError, Uuid};
 use crate::heap_future;
-use crate::service::{PlatformMessage, append_helper_result, append_platform_message};
+use crate::service::{PlatformMessage, append_helper_result};
 
 /// When a delivery is made. Wherever it is made, a child's notice is
 /// attached to the first of the thread's turns that ended after the child
@@ -347,26 +347,15 @@ async fn deliver_waiting(
     }
 
     for result in candidates {
-        // A helper explicitly stopped by its parent agent via `delegate_stop`
-        // already returned its stop outcome to the agent; claim its mailbox
-        // Result quietly so it never wakes a redundant turn.
-        if result
-            .correlation_id
-            .is_some_and(|delegate_id| state.active_helpers.is_stopped_by_parent_agent(delegate_id))
-        {
+        // The agent was told of this ending as it stopped the helper.
+        if is_told_of(state, result) {
             swage_agent::mailbox::claim_result(&state.storage, result.id)
                 .await
                 .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
             continue;
         }
 
-        let (mut content, blocked) = match router.check_delivery(result).await {
-            Ok(()) => (render_delegation_result(result), false),
-            Err(AgentError::HookBlocked { reason, .. }) => {
-                (blocked_result_notice(result, &reason), true)
-            }
-            Err(error) => return Err(GatewayError::WebSocketError(error.to_string())),
-        };
+        let (mut content, refused) = as_given(&router, result).await;
 
         if let DeliveryPoint::Arrival { holding_turn, .. } = point
             && start_again
@@ -382,7 +371,15 @@ async fn deliver_waiting(
                     "\n\nThe last {} helpers failed one after another, so the agent was not started again. Send a message to go on.",
                     failed_in_a_row.helpers
                 ));
-            } else if start_with(state, session_id, result, &content, blocked, holding_turn).await?
+            } else if start_with(
+                state,
+                session_id,
+                result,
+                &content,
+                refused.clone(),
+                holding_turn,
+            )
+            .await?
             {
                 // What else waits is given to the turn this starts.
                 return Ok(());
@@ -409,12 +406,7 @@ async fn deliver_waiting(
             origin: MessageOrigin::Delegation,
             content,
         };
-        // The router has already taken a blocked one out of the mailbox.
-        if blocked {
-            append_platform_message(state, message).await?;
-        } else {
-            append_helper_result(state, result.id, message).await?;
-        }
+        append_helper_result(state, result.id, refused, message).await?;
     }
     Ok(())
 }
@@ -431,7 +423,7 @@ async fn start_with(
     session_id: Uuid,
     result: &swage_storage::model::AgentMessage,
     content: &str,
-    blocked: bool,
+    refused: Option<String>,
     holding_turn: Option<Uuid>,
 ) -> Result<bool, GatewayError> {
     let Some(sent_by) = sent_by(state, result).await?.filter(leads_on) else {
@@ -445,17 +437,9 @@ async fn start_with(
     };
     let (state, result_id) = (state.clone(), result.id);
     let queued = tokio::spawn(async move {
-        let persist = async {
-            if blocked {
-                state
-                    .storage
-                    .enqueue_reserved_turn_input(result_id, input)
-                    .await
-                    .map(|queued| vec![queued])
-            } else {
-                state.storage.enqueue_helper_result(result_id, input).await
-            }
-        };
+        let persist = state
+            .storage
+            .enqueue_helper_result(result_id, refused, input);
         crate::turn_queue::queue_arrival(&state, session_id, holding_turn, persist).await
     })
     .await
@@ -525,10 +509,30 @@ pub(crate) async fn deliver_waiting_at_startup(state: &AppState) -> Result<(), G
     Ok(())
 }
 
-pub(super) fn blocked_result_notice(
+/// Whether the agent stopped the helper `result` is from, and so was told how
+/// it ended by the call that stopped it. One that had ended before the stop
+/// reached it was not stopped, and what it found is still to be given.
+fn is_told_of(state: &AppState, result: &swage_storage::model::AgentMessage) -> bool {
+    result.payload["stopped"] == true
+        && result
+            .correlation_id
+            .is_some_and(|delegate_id| state.active_helpers.is_stopped_by_parent_agent(delegate_id))
+}
+
+/// What the agent is given of `result`, and why a hook kept the result itself
+/// from it, where one did. The result stays in the mailbox: whatever records
+/// this takes it out in the same write.
+pub(super) async fn as_given(
+    router: &swage_agent::MessageRouter,
     result: &swage_storage::model::AgentMessage,
-    reason: &str,
-) -> String {
+) -> (String, Option<String>) {
+    match router.delivery_refusal(result).await {
+        Some((_, reason)) => (blocked_result_notice(result, &reason), Some(reason)),
+        None => (render_delegation_result(result), None),
+    }
+}
+
+fn blocked_result_notice(result: &swage_storage::model::AgentMessage, reason: &str) -> String {
     format!(
         "The result of delegated agent {} was blocked before delivery ({reason}).",
         which_helper(result)
@@ -599,9 +603,7 @@ pub(crate) async fn results_waiting_for(
     waiting.retain(|result| {
         result.payload["parent_session_id"] == session.as_str()
             && result.payload["parent_thread_id"] == thread.as_str()
-            && !result.correlation_id.is_some_and(|delegate_id| {
-                state.active_helpers.is_stopped_by_parent_agent(delegate_id)
-            })
+            && !is_told_of(state, result)
     });
     Ok(waiting)
 }
@@ -629,14 +631,7 @@ pub(crate) async fn give_in_answer(
         let router = state.message_router();
         let mut offered = Vec::with_capacity(results.len());
         for result in results {
-            let refused = router
-                .delivery_refusal(&result)
-                .await
-                .map(|(_, reason)| reason);
-            let text = match &refused {
-                Some(reason) => blocked_result_notice(&result, reason),
-                None => render_delegation_result(&result),
-            };
+            let (text, refused) = as_given(&router, &result).await;
             offered.push((result, text, refused));
         }
         take_for_answer(state, call_id, &offered)

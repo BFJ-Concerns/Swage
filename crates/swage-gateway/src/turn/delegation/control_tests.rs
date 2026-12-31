@@ -47,6 +47,8 @@ struct TwoHelpers {
     asked: Arc<Semaphore>,
     may_go_on: Arc<Semaphore>,
     may_finish: [Arc<Semaphore>; 2],
+    /// The agent's last reply runs into its length limit.
+    cut_short: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -100,7 +102,15 @@ impl LlmProvider for TwoHelpers {
         self.given.lock().unwrap().extend(said);
         let mut replies = self.replies.lock().unwrap();
         let Some(calls) = replies.pop_front() else {
-            return Box::pin(says("Noted."));
+            let cut_short = self.cut_short.load(std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(stream::iter([
+                StreamChunk::Delta {
+                    content: "Noted.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: cut_short.then_some(swage_core::FinishReason::Length),
+                },
+            ]));
         };
         let sends_a_helper = calls.iter().any(|(name, _)| *name == "delegate");
         let left = replies.len();
@@ -170,6 +180,17 @@ impl Sent {
     /// An agent that gives `replies`, and is asked about each helper it sends
     /// where the person is to say yes to that.
     async fn new(hook: Option<Arc<dyn Hook>>, asks: bool, replies: Vec<Reply>) -> Self {
+        let asked_about = asks.then(|| RequireApprovalEntry::Simple("delegate".into()));
+        let sent = Self::before_it_starts(hook, asked_about, replies).await;
+        sent.starts("How much room is there?");
+        sent
+    }
+
+    async fn before_it_starts(
+        hook: Option<Arc<dyn Hook>>,
+        asked_about: Option<RequireApprovalEntry>,
+        replies: Vec<Reply>,
+    ) -> Self {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         register_test_agent(storage.as_ref(), "agent-b").await;
         let topic = storage.general_scope().await.unwrap();
@@ -186,21 +207,69 @@ impl Sent {
             .await
             .unwrap()
             .id;
-        let (mut state, model) = gateway(&storage, asks, replies);
+        let (mut state, model) = gateway(&storage, asked_about, replies);
         state.hook_registry = hook.map(|hook| {
             let mut hooks = HookRegistry::new();
             hooks.register(HookRegistration::new(hook));
             Arc::new(hooks)
         });
-        let sent = Self {
+        Self {
             storage,
             state,
             model,
             session,
             thread,
-        };
-        sent.starts("How much room is there?");
-        sent
+        }
+    }
+
+    /// A schedule asks the conversation's agent for its next reply.
+    async fn is_asked_by_a_schedule(&self) {
+        let schedule = crate::schedule::create_schedule(
+            &self.state,
+            swage_protocol::client::schedule::CreateScheduleRequest {
+                message: "How much room is there?".into(),
+                spec: swage_protocol::client::schedule::ScheduleSpec::Interval {
+                    every: "every 5 minutes".into(),
+                },
+                session: swage_storage::SessionPolicy::Continuation {
+                    session_id: self.session,
+                },
+                routing: None,
+                gate: None,
+                script: None,
+            },
+            swage_storage::ScheduleCreator::User,
+        )
+        .await
+        .unwrap()
+        .id;
+        let state = self.state.clone();
+        tokio::spawn(async move { crate::schedule::trigger_schedule(&state, schedule).await });
+    }
+
+    /// What the conversation says became of its helpers, once there is
+    /// something of it.
+    async fn is_told(&self) -> Vec<String> {
+        observe_until(async || {
+            let told: Vec<_> = self
+                .storage
+                .list_messages_by_thread(self.thread)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|message| message.origin == MessageOrigin::Delegation)
+                .map(|message| message.content)
+                .collect();
+            (!told.is_empty()).then_some(told)
+        })
+        .await
+        .expect("the conversation says what became of the helper")
+    }
+
+    /// The agent is not started again.
+    async fn rests_after(&self, count: usize) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(self.ended(count).await.len(), count);
     }
 
     fn starts(&self, message: &'static str) {
@@ -286,7 +355,7 @@ impl Sent {
         if in_good_order {
             crate::shutdown::shutdown_active_turns(&self.state).await;
         }
-        let (state, model) = gateway(&self.storage, false, Vec::new());
+        let (state, model) = gateway(&self.storage, None, Vec::new());
         crate::shutdown::recover_orphaned_turns_at_startup(&state)
             .await
             .unwrap();
@@ -418,7 +487,7 @@ impl Sent {
 
 fn gateway(
     storage: &Arc<SqliteStorage>,
-    asks: bool,
+    asked_about: Option<RequireApprovalEntry>,
     replies: Vec<Reply>,
 ) -> (AppState, TwoHelpers) {
     let model = TwoHelpers {
@@ -427,8 +496,8 @@ fn gateway(
         asked: Arc::new(Semaphore::new(0)),
         may_go_on: Arc::new(Semaphore::new(0)),
         may_finish: std::array::from_fn(|_| Arc::new(Semaphore::new(0))),
+        cut_short: Arc::default(),
     };
-    let asked_about = asks.then(|| RequireApprovalEntry::Simple("delegate".into()));
     let config =
         crate::fixtures::unsandboxed_config_with_approvals(asked_about.into_iter().collect());
     let state = AppState::for_test(
@@ -563,7 +632,7 @@ async fn an_answer_a_wait_had_in_hand_outlives_swage_closing() {
             crate::shutdown::shutdown_active_turns(&sent.state).await;
         }
 
-        let (state, model) = gateway(&sent.storage, false, Vec::new());
+        let (state, model) = gateway(&sent.storage, None, Vec::new());
         crate::shutdown::recover_orphaned_turns_at_startup(&state)
             .await
             .unwrap();
@@ -1046,4 +1115,214 @@ async fn helpers_go_by_the_name_an_agent_can_call_them_by() {
     assert_eq!(named(&sent.nth_answer(0).await, "results"), ["gauge"]);
     let stopped = sent.nth_answer(1).await;
     assert_eq!(stopped["stopped"], true, "{stopped}");
+}
+
+/// A helper that is given its next task as it lets go of the last one is
+/// reached by a Stop as any other is: once it is at work, in its own
+/// conversation, and while it has yet to begin, with the agent that sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_a_named_helper_given_another_task_at_once() {
+    for begins in [true, false] {
+        let replies = vec![
+            vec![waits_for(0)],
+            vec![("delegate_wait", json!({"timeout_ms": 1_000}))],
+            vec![sends(0)],
+        ];
+        let sent = Sent::new(None, false, replies).await;
+        sent.finishes(0).await;
+        sent.is_asked_again().await;
+        let first = sent.result_of(0).await.unwrap();
+        let helper: Uuid =
+            serde_json::from_value(first.payload["child_session_id"].clone()).unwrap();
+        observe_until(async || (!sent.state.session_is_occupied(helper).await).then_some(()))
+            .await
+            .expect("the first task is over");
+        // As though the last task's turn were still being closed.
+        sent.state
+            .occupy_session(helper, CancellationToken::new())
+            .await;
+        sent.model.may_go_on.add_permits(1);
+        let sender = sent.turns().await[0].id;
+        let second = observe_until(async || {
+            let tasks = sent.storage.list_child_turns(sender).await.unwrap();
+            (tasks.len() == 2).then(|| tasks[1].id)
+        })
+        .await
+        .expect("it is given the second task");
+
+        if begins {
+            sent.state.vacate_session(helper).await;
+            sent.ended(1).await;
+            assert_eq!(sent.at_work(), ["scout"]);
+            crate::turn::cancel_turn(&sent.state, helper)
+                .await
+                .expect("there is something to stop in its conversation");
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            crate::turn::cancel_turn(&sent.state, sent.session)
+                .await
+                .unwrap();
+        }
+        observe_until(async || {
+            let task = sent.storage.get_turn(second).await.unwrap().unwrap();
+            (task.state == TurnState::Cancelled).then_some(())
+        })
+        .await
+        .expect("the second task is stopped");
+        if !begins {
+            sent.state.vacate_session(helper).await;
+        }
+        sent.model.may_finish[0].add_permits(1);
+        sent.rests_after(1).await;
+        assert_eq!(sent.given(0).await, 0, "it did none of the second task");
+    }
+}
+
+/// A reply given up because nobody answered its question is not taken up
+/// again by a helper it had sent. The conversation says what became of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_does_not_start_a_reply_given_up_on_an_unanswered_question() {
+    let asked_about = RequireApprovalEntry::WithOptions(
+        swage_protocol::client::settings::RequireApprovalOptions {
+            tool: "delegate".into(),
+            timeout: Some(3),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+        },
+    );
+    let replies = vec![vec![sends(0)], vec![sends(1)]];
+    let sent = Sent::before_it_starts(None, Some(asked_about), replies).await;
+    sent.starts("How much room is there?");
+    sent.says_yes(1).await;
+    observe_until(async || (sent.at_work() == ["scout"]).then_some(()))
+        .await
+        .expect("the first is at work");
+    let turns = sent.ended(1).await;
+    assert_eq!(turns[0].state, TurnState::Interrupted);
+    assert_eq!(sent.is_told().await.len(), 1);
+    sent.rests_after(1).await;
+}
+
+/// A schedule's reply in a person's conversation takes its helpers with it
+/// where it runs out of room, so nothing of it goes on or starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_reply_that_is_cut_short_leaves_no_helper_at_work() {
+    let sent = Sent::before_it_starts(None, None, vec![vec![sends(0)]]).await;
+    sent.model
+        .cut_short
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sent.is_asked_by_a_schedule().await;
+    sent.ended(1).await;
+    observe_until(async || sent.at_work().is_empty().then_some(()))
+        .await
+        .expect("no helper is left at work");
+    assert_eq!(sent.is_told().await.len(), 1);
+    sent.rests_after(1).await;
+}
+
+/// A branch the person has closed keeps what its helper found. It is no
+/// answer to anything the rest of the conversation asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_branchs_helper_starts_nothing_in_the_rest_of_the_conversation() {
+    let main = Sent::new(None, false, Vec::new()).await;
+    main.ended(1).await;
+    main.is_let_go().await;
+    let last = main
+        .storage
+        .list_messages_by_thread(main.thread)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let thread = main
+        .storage
+        .create_branch(main.thread, last.id, false)
+        .await
+        .unwrap()
+        .child_thread_id;
+    main.model.replies.lock().unwrap().push_back(vec![sends(0)]);
+    let branch = Sent {
+        storage: main.storage.clone(),
+        state: main.state.clone(),
+        model: main.model.clone(),
+        session: main.session,
+        thread,
+    };
+    branch.starts("And how wide is the shelf?");
+    // It has the turn it was made at, and its own.
+    branch.ended(2).await;
+    branch.is_let_go().await;
+    ThreadStore::update_state(
+        branch.storage.as_ref(),
+        thread,
+        swage_storage::model::ThreadState::Abandoned,
+    )
+    .await
+    .unwrap();
+
+    branch.finishes(0).await;
+    assert_eq!(branch.is_told().await.len(), 1);
+    main.rests_after(1).await;
+    branch.rests_after(2).await;
+    assert_eq!((main.given(0).await, branch.given(0).await), (0, 1));
+}
+
+/// A reply that waits for its helpers is over once the agent has answered
+/// what they brought: it is not asked again for one it stopped itself, nor
+/// for a result it has just gone by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_is_over_when_its_helpers_have_nothing_new_for_the_agent() {
+    let stop = ("delegate_stop", json!({"id": "gauge"}));
+    let replies = vec![vec![sends(0), sends(1)], vec![stop]];
+    let sent = Sent::before_it_starts(None, None, replies).await;
+    sent.is_asked_by_a_schedule().await;
+    sent.is_asked_again().await;
+    sent.finishes(0).await;
+    sent.model.may_go_on.add_permits(1);
+    let turns = sent.ended(1).await;
+    assert_eq!(turns[0].assistant_response.as_deref(), Some("Noted."));
+    assert_eq!(sent.given(0).await, 1);
+    sent.rests_after(1).await;
+}
+
+/// A helper that had its answer before the agent stopped it is said to have
+/// finished, and the agent is given the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_helper_that_has_just_finished_keeps_its_answer() {
+    #[derive(Default)]
+    struct SlowPost {
+        ready: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Hook for SlowPost {
+        fn name(&self) -> &str {
+            "slow-post"
+        }
+
+        async fn execute(&self, event: &HookEvent) -> HookOutcome {
+            if matches!(event, HookEvent::MessageSend { kind, .. } if kind == "result") {
+                self.ready.notify_one();
+                self.resume.notified().await;
+            }
+            HookOutcome::Continue
+        }
+    }
+
+    let post = Arc::new(SlowPost::default());
+    let sent = Sent::under(Some(post.clone()), "delegate_stop", json!({"id": "scout"})).await;
+    sent.model.may_finish[0].add_permits(1);
+    tokio::time::timeout(HANG_BOUND, post.ready.notified())
+        .await
+        .expect("the helper has its answer");
+    sent.model.may_go_on.add_permits(1);
+    sent.call().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    post.resume.notify_one();
+    let answer = sent.answer().await;
+    assert_eq!(answer["stopped"], false, "{answer}");
+    assert_eq!(answer["already_finished"], true, "{answer}");
+    observe_until(async || (sent.given(0).await == 1).then_some(()))
+        .await
+        .expect("the agent is given the answer");
 }

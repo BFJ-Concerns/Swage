@@ -235,10 +235,19 @@ pub(crate) struct HelperResults {
     /// A result counts as given once it is sent there, or it would be given
     /// again for as long as the conversation goes on.
     unconfirmed_by: Option<String>,
-    /// Cached `(rendered, framed, Arrival)` per pending `agent_messages.id` so
-    /// delivery hooks run once and retries reuse the exact parts.
-    visited: Mutex<HashMap<Uuid, (String, String, Arrival)>>,
-    offered: AtomicBool,
+    /// What the turn is given of each waiting result, by its id, so delivery
+    /// hooks run once and retries reuse the exact parts.
+    visited: Mutex<HashMap<Uuid, GivenResult>>,
+    /// The results that were in a request the turn made.
+    offered: Mutex<HashSet<Uuid>>,
+}
+
+struct GivenResult {
+    rendered: String,
+    framed: String,
+    /// Why a hook kept the result itself from the agent, where one did.
+    refused: Option<String>,
+    arrival: Arrival,
 }
 
 impl HelperResults {
@@ -275,7 +284,7 @@ impl HelperResults {
             frame,
             events,
             visited: Mutex::default(),
-            offered: AtomicBool::new(false),
+            offered: Mutex::default(),
         })
     }
 
@@ -295,39 +304,13 @@ impl HelperResults {
     }
 
     /// `result` as the turn is given it, the same each time it is asked for.
-    async fn arrival(
-        &self,
-        execution: &TurnExecutionContext,
-        result: &swage_storage::AgentMessage,
-    ) -> Result<Arrival, AgentError> {
+    async fn arrival(&self, result: &swage_storage::AgentMessage) -> Arrival {
         let mut visited = self.visited.lock().await;
-        if let Some((_, _, arrival)) = visited.get(&result.id) {
-            return Ok(arrival.clone());
+        if let Some(given) = visited.get(&result.id) {
+            return given.arrival.clone();
         }
-        let rendered = match self.state.message_router().check_delivery(result).await {
-            Ok(()) => super::detached_delivery::render_delegation_result(result),
-            Err(AgentError::HookBlocked { reason, .. }) => {
-                // It has left the mailbox, so nothing else will record it.
-                let notice = super::detached_delivery::blocked_result_notice(result, &reason);
-                if let Err(error) = crate::service::append_platform_message(
-                    &self.state,
-                    crate::service::PlatformMessage {
-                        session_id: execution.session_id,
-                        thread_id: execution.thread_id,
-                        turn_id: Some(execution.turn_id),
-                        agent_id: self.agent_id.clone(),
-                        origin: MessageOrigin::Delegation,
-                        content: notice.clone(),
-                    },
-                )
-                .await
-                {
-                    tracing::warn!(%error, result_id = %result.id, "could not record that a helper's result was blocked");
-                }
-                notice
-            }
-            Err(error) => return Err(error),
-        };
+        let (rendered, refused) =
+            super::detached_delivery::as_given(&self.state.message_router(), result).await;
         let framed = self.frame.wrap(&rendered);
         let arrival = Arrival::new(
             InputOrigin::Delegation {
@@ -338,8 +321,14 @@ impl HelperResults {
                 text: framed.clone(),
             }],
         );
-        visited.insert(result.id, (rendered, framed, arrival.clone()));
-        Ok(arrival)
+        let given = GivenResult {
+            rendered,
+            framed,
+            refused,
+            arrival: arrival.clone(),
+        };
+        visited.insert(result.id, given);
+        arrival
     }
 
     async fn announce(
@@ -348,7 +337,7 @@ impl HelperResults {
         turn_id: Uuid,
         announced: &mut HashSet<Uuid>,
     ) -> Result<(), GatewayError> {
-        if !self.offered.load(Ordering::Acquire) {
+        if self.offered.lock().await.is_empty() {
             return Ok(());
         }
         let Some(events) = &self.events else {
@@ -420,7 +409,7 @@ impl RequestInputs for HelperResults {
             if held && !known {
                 continue;
             }
-            let arrival = self.arrival(execution, &result).await?;
+            let arrival = self.arrival(&result).await;
             if !known || messages.contains(arrival.message()) {
                 arrivals.push(arrival);
             }
@@ -436,11 +425,12 @@ impl RequestInputs for HelperResults {
                 let InputOrigin::Delegation { message_id } = offer.origin else {
                     return None;
                 };
-                let (rendered, framed, _) = visited.get(&message_id)?;
+                let given = visited.get(&message_id)?;
                 Some(DelegationOffer {
                     offer,
-                    rendered_content: rendered.clone(),
-                    framed_content: framed.clone(),
+                    rendered_content: given.rendered.clone(),
+                    framed_content: given.framed.clone(),
+                    refused: given.refused.clone(),
                 })
             })
             .collect();
@@ -448,11 +438,15 @@ impl RequestInputs for HelperResults {
         if delegation_offers.is_empty() {
             return Ok(());
         }
+        let offered: Vec<Uuid> = delegation_offers
+            .iter()
+            .map(|offer| offer.offer.origin.message_id())
+            .collect();
         self.state
             .storage
             .offer_delegation_results(delegation_offers)
             .await?;
-        self.offered.store(true, Ordering::Release);
+        self.offered.lock().await.extend(offered);
         Ok(())
     }
 
@@ -463,11 +457,11 @@ impl RequestInputs for HelperResults {
 
 /// Holds a non-interactive turn (schedule run, workflow worker, or delegated
 /// helper) open when its model stops calling tools while detached helpers it
-/// launched are still running or have unclaimed results waiting.
+/// launched are still running or have brought back something it has not seen.
 pub(crate) struct PendingTurnHelpers {
     results: Arc<HelperResults>,
-    /// Unclaimed result IDs that already triggered a follow-up round, so a
-    /// provider or step that refuses to deliver them cannot cause an infinite loop.
+    /// Results that already led to a follow-up round, so a provider or step
+    /// that keeps them out of its request cannot cause an infinite loop.
     waited_results: Mutex<HashSet<Uuid>>,
 }
 
@@ -487,24 +481,31 @@ impl PendingHelpers for PendingTurnHelpers {
         execution: &TurnExecutionContext,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
-        let waited_active = self
-            .results
+        self.results
             .state
             .active_helpers
             .wait_for_turn_helpers(execution.turn_id, cancel)
             .await?;
+        // That a helper ended is nothing new by itself: the agent may have
+        // stopped it, or have been given its result by the request it has just
+        // answered, whose receipt can be written after the answer.
+        let given = self.results.offered.lock().await.clone();
         let mut waited_results = self.waited_results.lock().await;
-        let mut has_new_unclaimed = false;
+        let mut something_new = false;
         for result in self.results.addressed_to(execution).await? {
-            has_new_unclaimed |= waited_results.insert(result.id);
+            something_new |= !given.contains(&result.id) && waited_results.insert(result.id);
         }
-        Ok(waited_active || has_new_unclaimed)
+        // The Stop that ended the helpers ends this turn too.
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        Ok(something_new)
     }
 
     async fn waiting(&self, execution: &TurnExecutionContext) -> Result<Vec<Arrival>, AgentError> {
         let mut arrivals = Vec::new();
         for result in self.results.addressed_to(execution).await? {
-            arrivals.push(self.results.arrival(execution, &result).await?);
+            arrivals.push(self.results.arrival(&result).await);
         }
         Ok(arrivals)
     }

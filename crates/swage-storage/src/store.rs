@@ -733,9 +733,12 @@ pub trait TurnQueueStore: Send + Sync {
     /// conversation going again, both in one write. The input takes the
     /// result's ID. Empty where the result was taken already, or where the
     /// work it belongs to has been stopped, which leaves it waiting.
+    /// `refused` is why a hook kept the result from the agent, which the input
+    /// then says.
     async fn enqueue_helper_result(
         &self,
         _result_id: Uuid,
+        _refused: Option<String>,
         _input: NewQueuedTurnInput,
     ) -> Result<Vec<QueuedTurnInput>, StorageError> {
         Err(StorageError::QueryFailed(
@@ -745,9 +748,11 @@ pub trait TurnQueueStore: Send + Sync {
 
     /// Take a helper's result out of the mailbox as a message of its thread,
     /// both in one write. `None` where the result was taken already.
+    /// `refused` is as for [`Self::enqueue_helper_result`].
     async fn append_helper_result(
         &self,
         _result_id: Uuid,
+        _refused: Option<String>,
         _message: crate::model::AppendMessage,
     ) -> Result<Option<crate::model::Message>, StorageError> {
         Err(StorageError::QueryFailed(

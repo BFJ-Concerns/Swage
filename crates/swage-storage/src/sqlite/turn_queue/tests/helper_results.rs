@@ -80,6 +80,7 @@ async fn a_result_handed_to_a_program_is_recorded_once_in_the_turn_it_reached() 
             offer: offer.clone(),
             rendered_content: "The helper found it".into(),
             framed_content: "framed".into(),
+            refused: None,
         }])
         .await
         .unwrap();
@@ -123,18 +124,22 @@ async fn a_result_sets_its_conversation_going_once_and_never_for_stopped_work() 
     let sent_by = turn(&storage, thread, TurnState::Completed, None).await;
     let first = result(&storage, json!({"response": "one"})).await;
     let taken = storage
-        .enqueue_helper_result(first, going_on_from(sent_by))
+        .enqueue_helper_result(first, None, going_on_from(sent_by))
         .await
         .unwrap();
     assert_eq!(taken.len(), 1);
     assert_eq!(status(&storage, first).await, MessageStatus::Delivered);
     let again = storage
-        .enqueue_helper_result(first, going_on_from(sent_by))
+        .enqueue_helper_result(first, None, going_on_from(sent_by))
         .await
         .unwrap();
     assert!(again.is_empty());
     let recorded = storage
-        .append_helper_result(first, append_message(thread, Role::User, "the result"))
+        .append_helper_result(
+            first,
+            None,
+            append_message(thread, Role::User, "the result"),
+        )
         .await
         .unwrap();
     assert!(recorded.is_none());
@@ -142,7 +147,7 @@ async fn a_result_sets_its_conversation_going_once_and_never_for_stopped_work() 
     let stopped = turn(&storage, thread, TurnState::Cancelled, None).await;
     let late = result(&storage, json!({"response": "two"})).await;
     let started = storage
-        .enqueue_helper_result(late, going_on_from(stopped))
+        .enqueue_helper_result(late, None, going_on_from(stopped))
         .await
         .unwrap();
     assert!(started.is_empty());
@@ -457,6 +462,7 @@ async fn a_wait_can_take_a_result_until_the_program_starts_sending_it() {
                 offer: offer.clone(),
                 rendered_content: "found it".into(),
                 framed_content: "framed".into(),
+                refused: None,
             }])
             .await
             .unwrap();
@@ -516,4 +522,200 @@ async fn a_waiting_delegate_gives_its_childs_error_only_when_it_answers() {
         settle(&storage, delegate, ending).await;
         assert_eq!(status(&storage, id).await, expected);
     }
+}
+
+/// The input that sets `session` going again with a helper's result.
+fn going_on(session: Uuid, thread: Uuid, sent_by: Uuid) -> NewQueuedTurnInput {
+    NewQueuedTurnInput {
+        origin: MessageOrigin::Delegation,
+        turn_options: Some(QueuedTurnOptions {
+            resume_turns: vec![sent_by],
+            delivered: true,
+            ..Default::default()
+        }),
+        ..queued(session, thread, "the result")
+    }
+}
+
+/// A conversation stopped while only its helpers were at work starts nothing
+/// with what they bring back, before or after a restart: the turn that sent
+/// them had finished, and is not itself what was stopped. What the person
+/// asks for afterwards goes on as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_conversation_is_not_set_going_by_a_helper_it_had_sent() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("store.db");
+    let (storage, session, thread) =
+        session_and_thread_in(SqliteStorage::open(&file).unwrap()).await;
+    let sent_by = turn(&storage, thread, TurnState::Completed, None).await;
+    let queued_already = result(&storage, json!({"response": "one"})).await;
+    let taken = storage
+        .enqueue_helper_result(queued_already, None, going_on(session, thread, sent_by))
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    storage
+        .enqueue_turn_input(queued(session, thread, "And in inches?"))
+        .await
+        .unwrap();
+    storage
+        .record_conversation_stopped(session, "stopped by the person")
+        .await
+        .unwrap();
+    drop(storage);
+
+    let storage = SqliteStorage::open(&file).unwrap();
+    assert_eq!(
+        storage.sessions_with_queue_to_run().await.unwrap(),
+        Vec::<Uuid>::new(),
+        "a restart leaves the work stopped"
+    );
+    let late = result(&storage, json!({"response": "two"})).await;
+    let started = storage
+        .enqueue_helper_result(late, None, going_on(session, thread, sent_by))
+        .await
+        .unwrap();
+    assert!(started.is_empty());
+    assert_eq!(status(&storage, late).await, MessageStatus::Pending);
+
+    // What had been queued is not lost with the start it would have made.
+    let stopped = storage.take_stopped_continuations().await.unwrap();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].queued_id, queued_already);
+    let rows = storage.list_messages_by_thread(thread).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, "the result");
+    assert!(rows[0].delivered);
+
+    // The person's own message waited, and runs with their next.
+    let next = queued(session, thread, "Go on, then");
+    storage.enqueue_turn_input(next).await.unwrap();
+    assert_eq!(
+        storage.sessions_with_queue_to_run().await.unwrap(),
+        [session]
+    );
+    let run = storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .expect("the messages run");
+    assert_eq!(
+        run.turn.user_input.as_deref(),
+        Some("And in inches?\n\nGo on, then")
+    );
+    storage
+        .update_turn_state(run.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let asked_for_since = result(&storage, json!({"response": "three"})).await;
+    let started = storage
+        .enqueue_helper_result(
+            asked_for_since,
+            None,
+            going_on(session, thread, run.turn.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.len(), 1);
+}
+
+/// A Stop that comes as a turn takes up a helper's result, before the turn has
+/// begun, leaves the result with that turn. Put back in the queue it would
+/// start the same work again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_whose_turn_is_stopped_as_it_starts_does_not_start_another() {
+    let (storage, session, thread) =
+        session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let sent_by = turn(&storage, thread, TurnState::Completed, None).await;
+    let id = result(&storage, json!({"response": "one"})).await;
+    storage
+        .enqueue_helper_result(id, None, going_on(session, thread, sent_by))
+        .await
+        .unwrap();
+    let run = storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .expect("the result starts a turn");
+    let restored = storage.restore_unadmitted_queue(run.turn.id).await.unwrap();
+    assert!(restored.is_none());
+    storage
+        .update_turn_state(run.turn.id, TurnState::Cancelled)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .list_queued_turn_inputs(session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rows = storage.list_messages_by_thread(thread).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, "the result");
+    assert_eq!(rows[0].history, crate::model::MessageHistory::Replay);
+}
+
+/// A result that a hook kept from the agent leaves the mailbox in the write
+/// that tells the agent so, whichever way it is told, and says why there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_kept_from_the_agent_is_taken_out_with_the_notice_that_says_so() {
+    let (storage, session, thread) =
+        session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let why = || Some("quarantined".to_owned());
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+
+    let offered = result(&storage, json!({"response": "secret plans"})).await;
+    let offer = InputOffer {
+        turn_id: running,
+        round: 1,
+        position: 0,
+        origin: InputOrigin::Delegation {
+            message_id: offered,
+        },
+    };
+    storage
+        .offer_delegation_results(vec![DelegationOffer {
+            offer: offer.clone(),
+            rendered_content: "It was blocked (quarantined).".into(),
+            framed_content: "framed".into(),
+            refused: why(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(status(&storage, offered).await, MessageStatus::Pending);
+    storage
+        .confirm_program_steering(InputReceipt {
+            offer,
+            request: ReceivedBy::SentToProgram {
+                program: "Codex".into(),
+                after_call_position: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let recorded = result(&storage, json!({"response": "secret plans"})).await;
+    let notice = append_message(thread, Role::User, "It was blocked (quarantined).");
+    storage
+        .append_helper_result(recorded, why(), notice)
+        .await
+        .unwrap()
+        .expect("the notice is recorded");
+
+    let starts = result(&storage, json!({"response": "secret plans"})).await;
+    let started = storage
+        .enqueue_helper_result(starts, why(), going_on(session, thread, running))
+        .await
+        .unwrap();
+    assert_eq!(started.len(), 1);
+
+    for id in [offered, recorded, starts] {
+        let result = storage.get_agent_message(id).await.unwrap().unwrap();
+        assert_eq!(result.status, MessageStatus::Failed);
+        assert_eq!(result.failure_reason.as_deref(), Some("quarantined"));
+        assert!(result.delivered_at.is_none());
+    }
+    let told = storage.list_messages_by_thread(thread).await.unwrap();
+    assert_eq!(told.len(), 2, "{told:?}");
 }

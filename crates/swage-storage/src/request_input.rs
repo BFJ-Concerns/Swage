@@ -61,6 +61,8 @@ pub struct DelegationOffer {
     pub offer: InputOffer,
     pub rendered_content: String,
     pub framed_content: String,
+    /// Why a hook kept the result from the agent, which is given that instead.
+    pub refused: Option<String>,
 }
 
 /// A candidate for receipt. No message body or attachment is copied here.

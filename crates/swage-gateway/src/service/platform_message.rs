@@ -52,16 +52,18 @@ pub(crate) async fn append_platform_message(
 }
 
 /// Take a helper's result out of the mailbox as `message`, in one write.
-/// `None` where something else took it first.
+/// `None` where something else took it first. `refused` is why a hook kept it
+/// from the agent, which `message` then says.
 pub(crate) async fn append_helper_result(
     state: &AppState,
     result_id: Uuid,
+    refused: Option<String>,
     message: PlatformMessage,
 ) -> Result<Option<MessageView>, GatewayError> {
     let session_id = message.session_id;
     match state
         .storage
-        .append_helper_result(result_id, platform_row(message)?)
+        .append_helper_result(result_id, refused, platform_row(message)?)
         .await?
     {
         Some(recorded) => announce_recorded(state, session_id, recorded)

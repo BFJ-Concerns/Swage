@@ -6388,13 +6388,17 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_helper_result(
         &self,
         result_id: Uuid,
+        refused: Option<String>,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
         if !swage_storage::store::AgentMessageStore::update_agent_message_status(
             self,
             result_id,
-            swage_core::MessageStatus::Delivered,
-            None,
+            match refused {
+                Some(_) => swage_core::MessageStatus::Failed,
+                None => swage_core::MessageStatus::Delivered,
+            },
+            refused.as_deref(),
         )
         .await?
         {
@@ -6408,6 +6412,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn append_helper_result(
         &self,
         result_id: Uuid,
+        refused: Option<String>,
         message: AppendMessage,
     ) -> Result<Option<Message>, StorageError> {
         let waiting = self
@@ -6424,8 +6429,11 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         swage_storage::store::AgentMessageStore::update_agent_message_status(
             self,
             result_id,
-            swage_core::MessageStatus::Delivered,
-            None,
+            match refused {
+                Some(_) => swage_core::MessageStatus::Failed,
+                None => swage_core::MessageStatus::Delivered,
+            },
+            refused.as_deref(),
         )
         .await?;
         Ok(Some(row))
@@ -7632,7 +7640,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             .filter(|message| {
                 message.kind == swage_core::MessageKind::Delegate
                     && message.payload["completion_mode"] == "detach"
-                    && message.payload["_thread_id"].is_string()
+                    && message.payload["_turn_id"].is_string()
                     && !db.agent_messages.values().any(|answer| {
                         answer.kind == swage_core::MessageKind::Result
                             && answer.correlation_id == Some(message.id)

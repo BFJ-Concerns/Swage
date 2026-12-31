@@ -713,20 +713,13 @@ async fn answer_for_helpers(
     lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<(), StorageError> {
     for delegate in storage.list_unanswered_helpers().await? {
-        let Some(child_thread) = delegate.payload["_thread_id"]
+        let Some(child_turn) = delegate.payload["_turn_id"]
             .as_str()
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
         else {
             continue;
         };
-        // A named child's thread holds a turn for each task it was given.
-        let Some(child) = storage
-            .list_turns_by_thread(child_thread)
-            .await?
-            .into_iter()
-            .filter(|turn| turn.parent_turn_id.is_some())
-            .find(|turn| turn.created_at >= delegate.created_at)
-        else {
+        let Some(child) = storage.get_turn(child_turn).await? else {
             continue;
         };
         let Some(parent) = async {

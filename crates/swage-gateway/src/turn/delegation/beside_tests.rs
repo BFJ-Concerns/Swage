@@ -282,6 +282,54 @@ async fn a_named_helper_cut_off_by_swage_closing_is_known_by_its_name() {
     }
 }
 
+/// A task that a named helper never got to begin is not answered for with
+/// what became of the next one it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_never_begun_is_not_answered_with_what_became_of_the_next() {
+    let conversation = Beside::new().await;
+    let first = conversation.sends(Some("left")).await.unwrap();
+    conversation.work_ends().await;
+    observe_until(async || (conversation.told().await.len() == 2).then_some(()))
+        .await
+        .expect("the agent is told of what is done");
+
+    // As a task stands that Swage closed on before the helper began it.
+    let mut task = conversation
+        .storage
+        .get_agent_message(first.delegate_message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    task.payload.as_object_mut().unwrap().remove("_turn_id");
+    let never_begun = conversation
+        .storage
+        .create_agent_message(swage_storage::NewAgentMessage {
+            topic_id: task.topic_id,
+            lifetime_secs: 86_400,
+            sender_agent_id: task.sender_agent_id,
+            recipient_agent_id: task.recipient_agent_id,
+            kind: task.kind,
+            correlation_id: None,
+            payload: task.payload,
+        })
+        .await
+        .unwrap()
+        .id;
+    let cut_off = conversation.sends(Some("left")).await.unwrap();
+
+    let conversation = conversation.restarted().await;
+    conversation.outcome(cut_off.delegate_message_id).await;
+    assert!(
+        conversation
+            .storage
+            .last_helper_result(conversation.thread, &never_begun.to_string())
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is known of the task that never began"
+    );
+}
+
 /// A result that comes as Swage closes is kept, and given once by the next
 /// start however often it looks.
 #[tokio::test(flavor = "multi_thread")]
@@ -355,6 +403,80 @@ async fn a_stopped_helper_starts_nothing_after_the_persons_next_message() {
         turns[2].assistant_response.as_deref(),
         Some(SendsAHelper::ANSWER)
     );
+}
+
+/// What a person stopped stays stopped when Swage is opened again: an answer
+/// a helper had just brought and a message they had left waiting both wait
+/// until they write, and the agent has that answer then.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_stopped_stays_stopped_when_swage_opens_again() {
+    let conversation = Beside::new().await;
+    conversation.sends(Some("left")).await.unwrap();
+    let holds = CancellationToken::new();
+    conversation
+        .state
+        .occupy_session(conversation.session, holds)
+        .await;
+    crate::turn_queue::queue_input(
+        &conversation.state,
+        conversation.session,
+        conversation.thread,
+        "And in inches?".to_string().into(),
+        None,
+    )
+    .await
+    .unwrap();
+    conversation
+        .state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    conversation.model.helper_may_finish.notify_one();
+    conversation.keeps_a_result().await;
+    assert_eq!(conversation.at_work().len(), 1);
+    crate::turn::cancel_turn(&conversation.state, conversation.session)
+        .await
+        .unwrap();
+    observe_until(async || conversation.at_work().is_empty().then_some(()))
+        .await
+        .expect("the Stop ends the helper at work");
+
+    let conversation = conversation.restarted().await;
+    crate::turn_queue::drain_queues_at_startup(&conversation.state)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(conversation.turns().await.len(), 1, "nothing goes on");
+
+    crate::turn_queue::queue_input(
+        &conversation.state,
+        conversation.session,
+        conversation.thread,
+        "Go on then.".to_string().into(),
+        None,
+    )
+    .await
+    .unwrap();
+    observe_until(async || {
+        let turns = conversation.turns().await;
+        let asked: String = turns
+            .iter()
+            .filter_map(|turn| turn.user_input.clone())
+            .collect();
+        (asked.contains("And in inches?") && asked.contains("Go on then.")).then_some(())
+    })
+    .await
+    .expect("the message that waited is answered once they write");
+    let told = observe_until(async || {
+        let told = conversation.told().await;
+        (told.len() >= 2).then_some(told)
+    })
+    .await
+    .expect("the agent is given what became of each helper");
+    let found = told
+        .iter()
+        .filter(|told| told.contains(SendsAHelper::FOUND))
+        .count();
+    assert_eq!((told.len(), found), (2, 1), "{told:?}");
 }
 
 /// Interrupting a reply to send something else first stops the helpers that

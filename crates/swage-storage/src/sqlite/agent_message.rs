@@ -539,7 +539,7 @@ impl AgentMessageStore for SqliteStorage {
                  FROM agent_messages d
                  WHERE kind = 'delegate'
                    AND json_extract(payload, '$.completion_mode') = 'detach'
-                   AND json_extract(payload, '$._thread_id') IS NOT NULL
+                   AND json_extract(payload, '$._turn_id') IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM agent_messages r
                                    WHERE r.correlation_id = d.id AND r.kind = 'result')
                  ORDER BY created_at ASC",

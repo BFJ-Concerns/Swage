@@ -428,8 +428,21 @@ impl Helper {
 /// A turn of `program` that sent a helper off, and is one of those that give
 /// a single answer where `waits`.
 pub(super) async fn with_helper(program: Program, waits: bool) -> (Session<SqliteStorage>, Helper) {
+    with_helper_under(program, waits, None).await
+}
+
+async fn with_helper_under(
+    program: Program,
+    waits: bool,
+    hook: Option<Arc<dyn swage_hook::Hook>>,
+) -> (Session<SqliteStorage>, Helper) {
     use crate::turn::steering::{HelperResults, PendingTurnHelpers};
     let (mut session, _inbox) = conversation(program).await;
+    session.state.hook_registry = hook.map(|hook| {
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(hook));
+        Arc::new(hooks)
+    });
     let results = HelperResults::for_turn(
         &session.state,
         &swage_config::ResolvedConfig::default(),
@@ -618,4 +631,91 @@ async fn a_turn_with_one_answer_hands_the_program_its_helpers_result_after_the_r
         .await;
     assert!(ran.reply().ends_with("It fits."), "{}", ran.reply());
     assert_eq!(arrived(&session, ran.turn_id).await.len(), 1);
+}
+
+/// A program is told that a result was kept from it, and why, where a hook
+/// keeps what a helper found to itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_that_a_helpers_result_was_kept_from_it() {
+    use swage_hook::{Hook, HookEvent, HookOutcome};
+
+    struct KeepsResults;
+
+    #[async_trait::async_trait]
+    impl Hook for KeepsResults {
+        fn name(&self) -> &str {
+            "keeps-results"
+        }
+
+        async fn execute(&self, event: &HookEvent) -> HookOutcome {
+            match event {
+                HookEvent::MessageReceive { kind, .. } if kind == "result" => {
+                    HookOutcome::Block("quarantined".into())
+                }
+                _ => HookOutcome::Continue,
+            }
+        }
+    }
+
+    let (session, helper) =
+        with_helper_under(Program::ClaudeCode, false, Some(Arc::new(KeepsResults))).await;
+    let ran = session
+        .run(
+            opening(),
+            "Look",
+            [part(move |mut stage| async move {
+                let first = start_claude(&mut stage).await;
+                stage.say(requesting(&[&first])).await;
+                helper.ends("32 wide").await;
+                let told = stage.hear().await.unwrap();
+                let content = &told["message"]["content"];
+                assert_framed(content, "quarantined");
+                assert!(!content.to_string().contains("32 wide"), "{content}");
+                stage.say(requesting(&[&first, &told["uuid"]])).await;
+                claude_says(&mut stage, "read-it", "It was kept back").await;
+                stage.say(claude_done()).await;
+                assert!(stage.hear().await.is_none());
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "It was kept back");
+    let arrived = arrived(&session, ran.turn_id).await;
+    assert_eq!(arrived.len(), 1);
+    assert!(arrived[0].0.contains("quarantined"), "{arrived:?}");
+}
+
+/// Each reply of a turn that goes on with its helpers' results is seen by the
+/// steps after it, before the program is asked for the next. One a required
+/// step fails on ends the turn there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_after_a_reply_see_each_reply_of_a_turn_with_helpers() {
+    for fails in [false, true] {
+        let (mut session, helper) = with_helper(Program::ClaudeCode, true).await;
+        session.steps = Some(Arc::new(Steps {
+            fails,
+            ..Steps::default()
+        }));
+        let mut parts = vec![part(move |mut stage| async move {
+            claude_version(&mut stage, "2.1.247").await;
+            claude_says(&mut stage, "one", "A helper is measuring it.").await;
+            helper.ends("32 wide").await;
+            stage.say(claude_done()).await;
+        })];
+        if !fails {
+            parts.push(part(move |mut stage| async move {
+                assert_framed(&stage.claude_prompt().await.into(), "32 wide");
+                stage.say(claude_opens("one")).await;
+                claude_says(&mut stage, "two", "It fits.").await;
+                stage.say(claude_done()).await;
+            }));
+        }
+        let ran = session.run(opening(), "Look", parts).await;
+        if fails {
+            assert!(matches!(ran.result, Err(AgentError::RequiredStepFailed(_))));
+            assert_eq!(ran.shown(), "");
+        } else {
+            assert_eq!(ran.reply(), "Rewritten.\n\nRewritten.");
+            assert_eq!(ran.shown(), "Rewritten.\n\nRewritten.");
+        }
+    }
 }

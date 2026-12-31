@@ -519,9 +519,11 @@ impl TurnQueueStore for SqliteStorage {
     async fn enqueue_helper_result(
         &self,
         result_id: Uuid,
+        mut refused: Option<String>,
         mut input: NewQueuedTurnInput,
     ) -> Result<Vec<QueuedTurnInput>, StorageError> {
         self.mask(&mut input.content);
+        self.mask_option(&mut refused);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             if let Some(options) = &input.turn_options
@@ -529,7 +531,7 @@ impl TurnQueueStore for SqliteStorage {
             {
                 return Ok(Vec::new());
             }
-            if !steering::take_helper_result(&tx, result_id)? {
+            if !steering::take_helper_result(&tx, result_id, refused.as_deref())? {
                 return Ok(Vec::new());
             }
             let queued = enqueue_inputs(&tx, vec![input], Some(result_id))?;
@@ -542,12 +544,14 @@ impl TurnQueueStore for SqliteStorage {
     async fn append_helper_result(
         &self,
         result_id: Uuid,
+        mut refused: Option<String>,
         mut message: crate::model::AppendMessage,
     ) -> Result<Option<crate::model::Message>, StorageError> {
         self.mask(&mut message.content);
+        self.mask_option(&mut refused);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            if !steering::take_helper_result(&tx, result_id)? {
+            if !steering::take_helper_result(&tx, result_id, refused.as_deref())? {
                 return Ok(None);
             }
             let row = crate::sqlite::message::append_message_row(

@@ -324,7 +324,10 @@ struct ReplySoFar<'a> {
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
     refused: String,
-    /// The current attempt's text as the program sent it.
+    /// The current attempt's replies before this one, each followed by what
+    /// the turn's helpers brought back, as the steps after it left it.
+    earlier: String,
+    /// The current reply's text as the program sent it.
     current: String,
     /// The program's message `current` ends in.
     message: String,
@@ -343,6 +346,8 @@ impl ReplySoFar<'_> {
             self.message = message;
             if !self.current.is_empty() {
                 self.add("\n\n");
+            } else if !self.awaits_steps {
+                self.show_break();
             }
         }
         self.add(text);
@@ -355,16 +360,43 @@ impl ReplySoFar<'_> {
         }
     }
 
-    /// Take `text` for the current attempt's, as the steps after it left it.
+    /// Show where a reply after an earlier one of the attempt begins.
+    fn show_break(&self) {
+        if !self.earlier.is_empty() {
+            self.turn.show("\n\n");
+        }
+    }
+
+    /// Take `text` for the current reply's, as the steps after it left it.
     fn settle(&mut self, text: String) {
         self.current = text;
         self.awaits_steps = false;
+        if !self.current.is_empty() {
+            self.show_break();
+        }
         self.turn.show(&self.current);
+    }
+
+    /// Keep the current reply, which the program goes on from with another.
+    fn answer_again(&mut self) {
+        self.earlier = self.attempt();
+        self.current.clear();
+        self.message.clear();
+    }
+
+    /// The current attempt's whole text.
+    fn attempt(&self) -> String {
+        match (self.earlier.as_str(), self.current.as_str()) {
+            (earlier, "") => earlier.to_owned(),
+            ("", current) => current.to_owned(),
+            (earlier, current) => format!("{earlier}\n\n{current}"),
+        }
     }
 
     /// Give up on the current attempt, keeping its text.
     fn refuse_attempt(&mut self, safe: &str) {
         self.refused.push_str(safe);
+        self.earlier.clear();
         self.current.clear();
         self.message.clear();
     }
@@ -375,9 +407,12 @@ impl ReplySoFar<'_> {
             return None;
         }
         let mut kept = self.refused.clone();
-        if !self.awaits_steps {
-            kept.push_str(&self.turn.safe_reply(&self.current));
-        }
+        let shown = if self.awaits_steps {
+            self.earlier.clone()
+        } else {
+            self.attempt()
+        };
+        kept.push_str(&self.turn.safe_reply(&shown));
         Some(kept)
     }
 }
@@ -394,6 +429,7 @@ pub(crate) async fn run_turn(
         turn,
         round: 0,
         refused: String::new(),
+        earlier: String::new(),
         current: String::new(),
         message: String::new(),
         awaits_steps: request.serves_after(),
@@ -654,6 +690,29 @@ async fn run_model<'a>(
                 .await?;
             turn.send(AgentEvent::RequestInputsSettled);
         }
+        if let Some(steps) = request
+            .model_call_steps
+            .as_ref()
+            .filter(|steps| steps.serves_after())
+        {
+            // The round's calls ran inside it, so the reply reaches the steps
+            // closed; the program's own conversation keeps the model's words.
+            let whole = ModelReply {
+                text: std::mem::take(&mut reply.current),
+                tool_calls: Vec::new(),
+                finish_reason: FinishReason::Stop,
+            };
+            tokio::select! {
+                biased;
+                () = turn.stopped() => return Err(AgentError::Cancelled),
+                settled = steps.after(round, whole, ReplyCalls::Closed) => {
+                    // A reply that a required step did not get to is not the
+                    // person's to see.
+                    request.required_step_error()?;
+                    reply.settle(settled.text);
+                }
+            }
+        }
         // A turn that gives one answer to whoever asked for it takes in what
         // its helpers bring back, in the program's own conversation.
         let results = tokio::select! {
@@ -684,37 +743,15 @@ async fn run_model<'a>(
             if !helped.is_empty() {
                 handed.images.clear();
                 handed.prompt = prompt.join("\n\n");
+                reply.answer_again();
                 continue;
-            }
-        }
-        if let Some(steps) = request
-            .model_call_steps
-            .as_ref()
-            .filter(|steps| steps.serves_after())
-        {
-            // The round's calls ran inside it, so the reply reaches the steps
-            // closed; the program's own conversation keeps the model's words.
-            let whole = ModelReply {
-                text: std::mem::take(&mut reply.current),
-                tool_calls: Vec::new(),
-                finish_reason: FinishReason::Stop,
-            };
-            tokio::select! {
-                biased;
-                () = turn.stopped() => return Err(AgentError::Cancelled),
-                settled = steps.after(round, whole, ReplyCalls::Closed) => {
-                    // A reply that a required step did not get to is not the
-                    // person's to see.
-                    request.required_step_error()?;
-                    reply.settle(settled.text);
-                }
             }
         }
 
         let (Some(validator), Some(requirements)) = (&validator, &requirements) else {
             break None;
         };
-        let found = extract_json_values(&reply.current);
+        let found = extract_json_values(&reply.attempt());
         if let Some(value) = found.iter().rfind(|value| validator.is_valid(value)) {
             break Some(value.clone());
         }
@@ -732,7 +769,7 @@ async fn run_model<'a>(
                 message: "the reply holds no JSON value".into(),
             }],
         };
-        let refused = turn.safe_reply(&reply.current);
+        let refused = turn.safe_reply(&reply.attempt());
         reply.refuse_attempt(&refused);
         attempt += 1;
         if attempt > config.max_output_retries {
@@ -771,7 +808,7 @@ async fn run_model<'a>(
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();
-    let response = turn.safe_reply(&reply.current);
+    let response = turn.safe_reply(&reply.attempt());
     storage.update_response(turn_id, &response).await?;
     storage
         .append_message(AppendMessage {

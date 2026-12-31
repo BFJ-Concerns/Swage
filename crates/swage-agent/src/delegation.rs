@@ -244,10 +244,10 @@ pub type AcquireDelegationSlot = Arc<
 /// that turn launched (schedules, workflow workers, delegated helpers).
 #[async_trait::async_trait]
 pub trait PendingHelpers: Send + Sync {
-    /// If this turn still has active detached helpers or unclaimed helper
-    /// results waiting for it, wait until they finish (respecting `cancel`)
-    /// and return `Ok(true)` so the agent loop runs another round to
-    /// incorporate them. Return `Ok(false)` when no helpers remain.
+    /// Wait until this turn's detached helpers have finished (respecting
+    /// `cancel`), and return `Ok(true)` where they brought back something its
+    /// model has not been given, so the agent loop runs another round to take
+    /// it in. Return `Ok(false)` where there is nothing new.
     async fn wait_for_pending(
         &self,
         execution: &TurnExecutionContext,
@@ -534,9 +534,9 @@ impl DelegationExecutor {
         // Annotate the delegate message with the child thread_id so the
         // fallback cancel path (when the active registry has no entry) can
         // scope interruption to the correct thread.
+        let mut annotated = delegate_msg.payload.clone();
         {
-            let mut payload = delegate_msg.payload.clone();
-            if let Some(obj) = payload.as_object_mut() {
+            if let Some(obj) = annotated.as_object_mut() {
                 obj.insert(
                     "_thread_id".to_string(),
                     serde_json::Value::String(thread.id.to_string()),
@@ -548,7 +548,7 @@ impl DelegationExecutor {
             // turns for the target agent instead of scoping to this thread.
             if let Err(e) = self
                 .storage
-                .update_agent_message_payload(delegate_msg.id, payload)
+                .update_agent_message_payload(delegate_msg.id, annotated.clone())
                 .await
             {
                 tracing::warn!(
@@ -605,6 +605,19 @@ impl DelegationExecutor {
             )
             .await?;
         let turn_id = turn.id;
+        // And with the turn that does the task: a named child's thread holds
+        // one for each it was sent, and what came of this one is told after a
+        // restart from this turn alone.
+        if let Some(payload) = annotated.as_object_mut() {
+            payload.insert("_turn_id".to_owned(), turn_id.to_string().into());
+            if let Err(error) = self
+                .storage
+                .update_agent_message_payload(delegate_msg.id, annotated)
+                .await
+            {
+                tracing::warn!(delegate_id = %delegate_msg.id, %turn_id, %error, "could not keep which turn does a delegated task; a restart could not tell its sender how it ended");
+            }
+        }
         if let Some(isolation) = &self.execution_isolation {
             self.storage
                 .record_turn_isolation(turn_id, isolation)

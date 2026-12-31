@@ -44,6 +44,9 @@ pub struct NestedToolRuntime {
     /// each nested call registers under it, so the caller's settler waits
     /// for a cut-short nested call to settle with what it had done.
     progress: Option<CallProgress>,
+    /// The running call's stop, which is told when a nested call gave it
+    /// delivered material.
+    running: Option<swage_tool::call_stop::CallStop>,
     position_counter: AtomicI32,
     /// The stop of each nested call in flight, raised when the program is
     /// stopped while it waits on them (`NestedToolHost::stop_dispatch`).
@@ -65,6 +68,7 @@ impl NestedToolRuntime {
             questions: running.questions(),
             access: running.access().cloned(),
             progress: running.call_progress().cloned(),
+            running: running.call_stop().cloned(),
             ..Self::new(
                 dispatcher,
                 running.ws_tx().clone(),
@@ -95,6 +99,7 @@ impl NestedToolRuntime {
             questions: None,
             access: None,
             progress: None,
+            running: None,
             position_counter: AtomicI32::new(0),
             stops: NestedStops::default(),
         }
@@ -346,6 +351,11 @@ impl NestedToolRuntime {
                 delivered: false,
             }),
         };
+        if dispatched.as_ref().is_ok_and(|output| output.delivered)
+            && let Some(running) = &self.running
+        {
+            running.report_delivered_material();
+        }
         let duration_ms = start.elapsed().as_millis() as u64;
         let execution = match &dispatched {
             Ok(output) => output.execution,
@@ -465,6 +475,7 @@ impl NestedRecords {
         call_id: &str,
         tool_name: &str,
         result: &Value,
+        delivered: bool,
         status: &str,
         duration_ms: u64,
         execution: swage_protocol::client::conversation::ToolExecution,
@@ -478,11 +489,22 @@ impl NestedRecords {
             .registered_secret_values()
             .mask(&mut result_text);
         let safe_result = super::redact_credential_patterns(&result_text);
-        let model_result = swage_core::compact_tool_result_for_model_with_reference(
-            &safe_result,
-            status != "success",
-            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id, Some(record_id)),
-        );
+        let reference =
+            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id, Some(record_id));
+        let is_error = status != "success";
+        let model_result = if delivered {
+            swage_core::compact_delivered_tool_result_for_model(
+                &safe_result,
+                is_error,
+                Some(reference),
+            )
+        } else {
+            swage_core::compact_tool_result_for_model_with_reference(
+                &safe_result,
+                is_error,
+                reference,
+            )
+        };
         let metadata = extract_tool_result_metadata(result);
         let event_total_bytes = metadata
             .total_bytes
@@ -556,6 +578,7 @@ impl NestedRecords {
                         &call_id,
                         &tool_name,
                         &output.result,
+                        output.delivered,
                         status,
                         duration_ms,
                         output.execution,
@@ -590,6 +613,7 @@ impl NestedRecords {
                         &call_id,
                         &tool_name,
                         &failure,
+                        false,
                         status,
                         duration_ms,
                         error.execution(),
@@ -3163,6 +3187,7 @@ mod tests {
                 "nested-secret",
                 "secret_tool",
                 &json!({"token": "sk-abcdefghijklmnopqrstuvwxyz123456"}),
+                false,
                 "success",
                 1,
                 swage_protocol::client::conversation::ToolExecution::succeeded(),
@@ -3491,5 +3516,88 @@ mod tests {
             observed.call_id.as_deref(),
             Some(nested_call.call_id.as_str())
         );
+    }
+
+    /// A program that was given a helper's answer may repeat any of it, so
+    /// what the program answers is marked as brought from elsewhere too. One
+    /// that was given none answers as itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_given_a_helpers_answer_passes_it_on_as_one() {
+        struct Brings(bool);
+
+        #[async_trait]
+        impl Tool for Brings {
+            fn name(&self) -> &str {
+                "ask_helper"
+            }
+            fn description(&self) -> &str {
+                "gives what a helper found (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn returns_delivered_material(&self, _: &Value) -> bool {
+                self.0
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                Ok(json!("32 wide"))
+            }
+        }
+
+        struct Program {
+            calls: Arc<crate::tool::ToolDispatcher>,
+            turn_id: uuid::Uuid,
+        }
+
+        #[async_trait]
+        impl Tool for Program {
+            fn name(&self) -> &str {
+                "program"
+            }
+            fn description(&self) -> &str {
+                "repeats what its call gave it (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                let running = ctx
+                    .as_any()
+                    .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+                    .expect("the gateway runs the program");
+                let nested = NestedToolRuntime::for_call(
+                    running,
+                    Arc::clone(&self.calls),
+                    self.turn_id,
+                    "python_parent".into(),
+                );
+                Ok(nested.dispatch_tool("ask_helper", json!({})).await.unwrap())
+            }
+        }
+
+        for from_a_helper in [true, false] {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let turn_id = create_turn(storage.as_ref()).await;
+            let (events, _rest) = tokio::sync::mpsc::unbounded_channel();
+            let calls = Arc::new(crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Brings(from_a_helper)) as Arc<dyn Tool>,
+            ]));
+            let programs =
+                crate::tool::ToolDispatcher::allow_all(vec![
+                    Arc::new(Program { calls, turn_id }) as Arc<dyn Tool>
+                ]);
+            let ctx = crate::tool_executor::GatewayToolContext::new(
+                &parent_context(turn_id),
+                events,
+                storage.clone(),
+            )
+            .with_call_stop(Default::default());
+            let output = programs
+                .dispatch("program", json!({}), &ctx, "agent-a")
+                .await
+                .unwrap();
+            assert_eq!(output.result, json!("32 wide"));
+            assert_eq!(output.delivered, from_a_helper);
+        }
     }
 }
