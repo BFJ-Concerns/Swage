@@ -6706,7 +6706,9 @@ mod conversation_compaction {
         );
     }
 
-    struct InvoiceReader;
+    struct InvoiceReader {
+        terms_before_receipt: usize,
+    }
 
     #[async_trait]
     impl Tool for InvoiceReader {
@@ -6729,6 +6731,13 @@ mod conversation_compaction {
             _: &dyn swage_tool::context::ToolContext,
         ) -> Result<serde_json::Value, ToolError> {
             let number = params["number"].as_u64().expect("an invoice number");
+            let before = self.terms_before_receipt;
+            if before > 0 {
+                return Ok(json!({
+                    "receipt": format!("{} invoice-{number:02}-paid", " clause".repeat(before)),
+                    "terms": " clause".repeat(500 - before)
+                }));
+            }
             // Keep the receipt in the preview stored for the next turn.
             Ok(json!({
                 "receipt": format!("invoice-{number:02}-paid"),
@@ -6863,14 +6872,20 @@ mod conversation_compaction {
         const FIRST: &str = "Use the signed copies.";
         const LAST: &str = "Check all eighteen invoices. Preserve the exact terms of clause seven.";
         const ALSO: &str = "Include the June invoices as well.";
-        for (window, items, corrected, wording) in [
-            (Some(4096), 1200, false, &SUMMARY_AND_ACCOUNT),
-            (Some(4096), 600, true, &SUMMARY_AND_ACCOUNT),
-            (Some(4096), 2100, true, &SUMMARY_AND_ACCOUNT),
-            (None, 1200, true, &SUMMARY_AND_ACCOUNT),
-            (Some(32768), 1200, false, &SUMMARY_AND_ACCOUNT),
-            (Some(4096), 2100, true, &SINGLE_SUMMARY),
-            (None, 2100, false, &SINGLE_SUMMARY),
+        for (window, items, corrected, wording, terms_before_receipt) in [
+            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 189),
+            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 188),
+            (None, 1185, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(32768), 1185, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), 1185, false, &SINGLE_SUMMARY, 190),
+            (Some(4096), 1200, false, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 600, true, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 2100, true, &SUMMARY_AND_ACCOUNT, 0),
+            (None, 1200, true, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(32768), 1200, false, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 2100, true, &SINGLE_SUMMARY, 0),
+            (None, 2100, false, &SINGLE_SUMMARY, 0),
         ] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let provider = Arc::new(Receipts {
@@ -6890,9 +6905,10 @@ mod conversation_compaction {
                 .provider(provider.clone())
                 .storage(storage)
                 .compaction_summariser(provider.clone())
-                .tool_dispatcher(ToolDispatcher::allow_all([
-                    Arc::new(InvoiceReader) as Arc<dyn Tool>
-                ]));
+                .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                    terms_before_receipt,
+                })
+                    as Arc<dyn Tool>]));
             let builder = if corrected {
                 builder.request_inputs(Arc::new(Correction {
                     text: Some(ALSO),
@@ -6912,6 +6928,7 @@ mod conversation_compaction {
                 .unwrap();
             let codec = TiktokenTokeniser::new(provider.model_id());
             let mut parts = 0;
+            let mut results = String::new();
             for request in provider.writing.lock().unwrap().iter() {
                 let size = codec.count_messages(&request.messages);
                 if window == Some(4096) {
@@ -6920,6 +6937,8 @@ mod conversation_compaction {
                 let body = request.messages.last().unwrap().text_content();
                 if size <= 4096 && body.contains(" clause clause") {
                     parts += 1;
+                    results.push_str(&body);
+                    results.push('\n');
                     if items <= 1200 {
                         assert!(body.contains(&task));
                     }
@@ -6937,10 +6956,13 @@ mod conversation_compaction {
             let text = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
             assert_eq!(text.matches(&task).count(), 1);
             for number in 1..=18 {
+                let receipt = format!("invoice-{number:02}-paid");
                 assert_eq!(
-                    text.matches(&format!("invoice-{number:02}-paid")).count(),
-                    1
+                    results.matches(&receipt).count(),
+                    1,
+                    "writer lost {receipt} after {terms_before_receipt} clauses at {items} items, {window:?}"
                 );
+                assert_eq!(text.matches(&receipt).count(), 1);
             }
         }
     }
@@ -7046,9 +7068,10 @@ mod conversation_compaction {
                 .config(config)
                 .provider(provider.clone())
                 .storage(storage.clone())
-                .tool_dispatcher(ToolDispatcher::allow_all([
-                    Arc::new(InvoiceReader) as Arc<dyn Tool>
-                ]));
+                .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                    terms_before_receipt: 0,
+                })
+                    as Arc<dyn Tool>]));
             let correction = Arc::new(Correction {
                 text: Some(JUNE),
                 ..Default::default()
@@ -8242,9 +8265,9 @@ mod conversation_compaction {
                 text: Some(amendment),
                 ..Default::default()
             }))
-            .tool_dispatcher(ToolDispatcher::allow_all([
-                Arc::new(InvoiceReader) as Arc<dyn Tool>
-            ]));
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                terms_before_receipt: 0,
+            }) as Arc<dyn Tool>]));
         let agent = if let Some(speaker) = notes {
             builder.model_call_steps(Arc::new(SuppliesNote {
                 speaker,

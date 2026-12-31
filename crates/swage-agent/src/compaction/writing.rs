@@ -525,7 +525,9 @@ fn length_refusal(error: &AgentError) -> bool {
 }
 
 /// The start of `text` that `budget` holds, and the rest. Prefer the end of
-/// a paragraph. Bound the text tokenised at each probe.
+/// a paragraph, then a break between words or fields. A receipt, path
+/// or other identifier split across portions can disappear from both.
+/// Bound the text tokenised at each probe.
 fn split<'a>(
     text: &'a str,
     budget: usize,
@@ -544,11 +546,19 @@ fn split<'a>(
             "A message cannot fit in the summary request.".into(),
         ));
     }
-    if end < text.len()
-        && let Some(split) = text[..end].rfind("\n\n")
-        && split > end / 2
-    {
-        end = split + 2;
+    if end < text.len() {
+        let head = &text[..end];
+        let boundary = |c: char| c.is_whitespace() || r#""'`,;=[]{}()<>"#.contains(c);
+        if let Some(split) = head.rfind("\n\n").filter(|&at| at > end / 2) {
+            end = split + 2;
+        } else if !text[end..].starts_with(boundary)
+            && let Some((at, separator)) = head.rmatch_indices(boundary).next()
+            && at >= end / 2
+        {
+            // With no nearby break (e.g. a very long value) still make
+            // progress rather than sending just the continuation label.
+            end = at + separator.len();
+        }
     }
     Ok(text.split_at(end))
 }
