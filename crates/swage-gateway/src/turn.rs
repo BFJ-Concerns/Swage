@@ -2508,7 +2508,8 @@ async fn coordinate_turn(
     // their caller; hold the turn open until any helpers they launched finish.
     let settles_own_helpers = !is_direct_conversation
         || origin == swage_storage::MessageOrigin::Schedule
-        || workflow_run_id.is_some();
+        || workflow_run_id.is_some()
+        || crate::resumption::goes_on_for_a_schedule(state, prepared_turn_id).await?;
     let pending_helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>> =
         settles_own_helpers
             .then(|| steering::PendingTurnHelpers::new(Arc::clone(&helper_results)) as _);

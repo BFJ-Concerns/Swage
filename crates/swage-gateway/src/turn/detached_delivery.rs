@@ -426,9 +426,12 @@ async fn start_with(
     refused: Option<String>,
     holding_turn: Option<Uuid>,
 ) -> Result<bool, GatewayError> {
-    let Some(sent_by) = sent_by(state, result).await?.filter(leads_on) else {
+    let Some(sent_by) = sent_by(state, result).await? else {
         return Ok(false);
     };
+    if !leads_on(state, &sent_by).await? {
+        return Ok(false);
+    }
     let Some(input) =
         crate::resumption::with_helper_result(state, session_id, sent_by.id, content.to_owned())
             .await?
@@ -475,16 +478,18 @@ async fn sent_by(
 /// the turn that sent it. A schedule's turn gave the one answer its run has.
 /// One that ended because nobody answered its question was given up, where one
 /// that Swage closed on goes on.
-fn leads_on(sender: &swage_storage::Turn) -> bool {
+async fn leads_on(state: &AppState, sender: &swage_storage::Turn) -> Result<bool, GatewayError> {
     use crate::shutdown::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON};
-    let closed_on = || {
-        matches!(
+    if sender.attribution.automation_owned {
+        return Ok(false);
+    }
+    if sender.state == swage_storage::TurnState::Interrupted {
+        return Ok(matches!(
             sender.failure_message.as_deref(),
             Some(TURN_SHUTDOWN_REASON | TURN_RECOVERY_REASON)
-        )
-    };
-    !sender.attribution.automation_owned
-        && (sender.state != swage_storage::TurnState::Interrupted || closed_on())
+        ));
+    }
+    Ok(!crate::resumption::goes_on_for_a_schedule(state, sender.id).await?)
 }
 
 /// Deliver the results that waited while Swage was closed, those of the

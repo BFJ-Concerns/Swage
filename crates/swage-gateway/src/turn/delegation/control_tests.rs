@@ -1252,6 +1252,59 @@ async fn a_schedules_reply_that_is_cut_short_leaves_no_helper_at_work() {
     sent.rests_after(1).await;
 }
 
+/// A schedule's work in a person's conversation goes on in a turn of its own
+/// once a question it left is answered. That turn gives the schedule's one
+/// answer too: it waits for the helper it sent, or takes it along where it is
+/// cut short, and nothing starts after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_work_that_goes_on_after_a_question_answers_with_what_its_helper_found() {
+    for cut_short in [false, true] {
+        let sent = Sent::before_it_starts(None, None, Vec::new()).await;
+        sent.is_asked_by_a_schedule().await;
+        let asked_in = sent.ended(1).await[0].id;
+        sent.is_let_go().await;
+
+        sent.model.replies.lock().unwrap().push_back(vec![sends(0)]);
+        sent.model
+            .cut_short
+            .store(cut_short, std::sync::atomic::Ordering::SeqCst);
+        crate::resumption::take_up(
+            &sent.state,
+            sent.session,
+            crate::resumption::Answered {
+                kind: "login",
+                id: Uuid::new_v4(),
+                asked_in: Some(asked_in),
+                schedules: &[],
+                schedule_routing: None,
+                asked_at: Vec::new(),
+                word: "You are signed in now.",
+            },
+        )
+        .await
+        .unwrap();
+        if cut_short {
+            sent.ended(2).await;
+            observe_until(async || sent.at_work().is_empty().then_some(()))
+                .await
+                .expect("no helper is left at work");
+        } else {
+            observe_until(async || (sent.at_work() == ["scout"]).then_some(()))
+                .await
+                .expect("the helper is at work");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!sent.turns().await[1].state.is_terminal());
+            sent.finishes(0).await;
+            sent.ended(2).await;
+            observe_until(async || (sent.given(0).await == 1).then_some(()))
+                .await
+                .expect("the agent is given the answer");
+        }
+        sent.rests_after(2).await;
+        assert_eq!(sent.given(0).await, usize::from(!cut_short));
+    }
+}
+
 /// A branch the person has closed keeps what its helper found. It is no
 /// answer to anything the rest of the conversation asked.
 #[tokio::test(flavor = "multi_thread")]

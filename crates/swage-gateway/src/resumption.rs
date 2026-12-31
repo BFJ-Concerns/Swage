@@ -172,6 +172,17 @@ async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>,
     Ok(schedules)
 }
 
+/// Whether `turn_id` goes on with a schedule's work, as after a question it
+/// left was answered. Its reply is then the schedule's one answer.
+pub(crate) async fn goes_on_for_a_schedule(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<bool, GatewayError> {
+    let sources = state.storage.admitted_queued_sources(turn_id).await?;
+    let carried = QueuedTurnOptions::carried_on(&sources.unwrap_or_default());
+    Ok(!carried.resume_schedules.is_empty())
+}
+
 async fn schedule_routing_of_turn(
     state: &AppState,
     turn_id: Uuid,

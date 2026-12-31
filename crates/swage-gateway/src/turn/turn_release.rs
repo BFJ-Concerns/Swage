@@ -153,9 +153,16 @@ async fn finish_handoff(
             .await;
     // Turns that give one answer (schedules, workflow workers, delegated
     // children) and stopped turns leave no helpers at work behind them.
-    let answers_a_schedule = recorded
-        .as_ref()
-        .is_some_and(|turn| turn.attribution.automation_owned);
+    let answers_a_schedule = match &recorded {
+        Some(turn) if turn.attribution.automation_owned => true,
+        Some(turn) => crate::resumption::goes_on_for_a_schedule(state, turn.id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, turn_id = %turn.id, "could not tell whether the turn answered a schedule");
+                false
+            }),
+        None => false,
+    };
     let session_is_direct = state
         .storage
         .get_session(session_id)
