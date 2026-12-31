@@ -763,11 +763,15 @@ pub fn pdf_page(page: usize, has_text: bool) -> String {
 /// (`swage_core::carry_result_images`). A model told that the image saved at
 /// some path is not shown finds which page that is by the order of `images`
 /// alone, so the text names that order.
+///
+/// Pages asked for as pictures are not read for text first, so it says how
+/// any text they hold is read and promises none: a scan asked for again
+/// without `as_pictures` comes back as a picture.
 pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> String {
     let (pages, text) = if first == last {
         (
             format!("Page {first} of {of} is returned as a picture."),
-            "Its text is read with `as_pictures` left out.",
+            "Any text it holds is read with `as_pictures` left out.",
         )
     } else {
         (
@@ -775,7 +779,7 @@ pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> S
                 "Pages {first} to {last} of {of} are returned as pictures, listed in `images` \
                  in page order."
             ),
-            "Their text is read with `as_pictures` left out.",
+            "Any text they hold is read with `as_pictures` left out.",
         )
     };
     if no_text {
