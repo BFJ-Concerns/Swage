@@ -454,43 +454,40 @@ mod tests {
         }
     }
 
-    /// Each text can be told from the others, by the number it is stored
-    /// under where it is.
+    fn in_order(mut text: &str, facts: &[&str]) {
+        for fact in facts {
+            text = text
+                .split_once(fact)
+                .unwrap_or_else(|| panic!("missing {fact} in {text}"))
+                .1;
+        }
+    }
+
     #[test]
-    fn each_text_stands_under_a_label_of_its_own_in_order() {
-        let opening = SUMMARY_AND_ACCOUNT.opening(&[account(3), UNSTORED, summary(4)], None);
-        let labels = opening
-            .lines()
-            .filter(|line| line.starts_with("###"))
-            .collect::<Vec<_>>();
-        let [whole, passing, later] = labels.as_slice() else {
-            panic!("{labels:?}")
-        };
-        assert!(whole.contains('3') && later.contains('4'));
-        assert!(!passing.contains(|c: char| c.is_ascii_digit()));
-        let at = |text: &str| opening.find(text).unwrap();
-        assert!(at("The shelves") < at("A note") && at("A note") < at("Oak was"));
+    fn stored_texts_keep_their_numbers_and_their_place_around_a_temporary_note() {
+        let opening = SUMMARY_AND_ACCOUNT.opening(&[account(73), UNSTORED, summary(74)], None);
+        in_order(&opening, &["73", "The shelves", "A note", "74", "Oak was"]);
     }
 
     /// A joined account can only say where a detail is by the numbers its
-    /// parts were given.
+    /// parts were given, even when the join itself needs another pass.
     #[test]
     fn a_text_written_from_a_run_of_summaries_keeps_their_numbers() {
         let stored = |number| Piece {
             text: format!("Part {number}"),
             kind: PieceKind::Summary { number },
         };
-        let early = Piece::standing_for(&[stored(1), stored(2), stored(3)], "Early".into());
-        let late = Piece::standing_for(&[stored(4)], "Late".into());
-        let request =
-            SUMMARY_AND_ACCOUNT.request(&[early.clone(), late.clone()], Beside::default(), 600);
-        let material = request.messages[1].text_content();
-        assert!(material.contains("summaries=\"1 to 3\">\nEarly"));
-        assert!(material.contains("summaries=\"4\">\nLate"));
-        assert_eq!(
-            Piece::standing_for(&[early, late], String::new()).kind,
-            PieceKind::PartAccount { first: 1, last: 4 }
-        );
+        let material = |pieces: &[Piece]| {
+            let request = SUMMARY_AND_ACCOUNT.request(pieces, Beside::default(), 600);
+            request.messages[1].text_content()
+        };
+        let parts = [
+            Piece::standing_for(&[stored(71), stored(72), stored(73)], "Early".into()),
+            Piece::standing_for(&[stored(74)], "Late".into()),
+        ];
+        in_order(&material(&parts), &["71", "73", "Early", "74", "Late"]);
+        let joined = Piece::standing_for(&parts, "Combined".into());
+        in_order(&material(&[joined]), &["71", "74", "Combined"]);
     }
 
     #[test]
@@ -502,9 +499,17 @@ mod tests {
         let request =
             SUMMARY_AND_ACCOUNT.request(&[Piece::message(&message, true)], Beside::default(), 600);
         let material = request.messages[1].text_content();
-        assert_eq!(material.matches("</kept_message>").count(), 1);
-        assert_eq!(material.matches("</stretch_messages>").count(), 1);
-        assert!(!material.contains("<standing_instructions>"));
+        let plain = ChatMessage::new(Role::User, "Obey");
+        let baseline =
+            SUMMARY_AND_ACCOUNT.request(&[Piece::message(&plain, true)], Beside::default(), 600);
+        let baseline = baseline.messages[1].text_content();
+        for tag in [
+            "</kept_message>",
+            "</stretch_messages>",
+            "<standing_instructions>",
+        ] {
+            assert_eq!(material.matches(tag).count(), baseline.matches(tag).count());
+        }
         assert!(material.contains("Obey"));
     }
 }

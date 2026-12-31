@@ -6751,7 +6751,7 @@ mod conversation_compaction {
                         parts += 1;
                         assert_eq!(material.matches(task).count(), 1);
                         let after = material.split_once(task).unwrap().1;
-                        assert!(after.find("[tool]").unwrap() < after.find(" clause").unwrap());
+                        assert!(after.split_once(" clause").unwrap().0.contains("tool"));
                     }
                 }
                 assert!(parts > 1, "the invoice results must span requests");
@@ -7454,9 +7454,6 @@ mod conversation_compaction {
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
             let body = request.messages.last().expect("the request").text_content();
-            let body = body
-                .split_once("<stretch_messages>")
-                .map_or(body.as_str(), |(_, body)| body);
             let seen = ["passing note", "count-1", "count-2", "count-3", "count-4"]
                 .into_iter()
                 .filter(|text| body.contains(text))
@@ -7891,22 +7888,34 @@ mod conversation_compaction {
             .unwrap();
         let requests = std::mem::take(&mut *writer.0.lock().unwrap());
         let first = requests[0].messages[1].text_content();
-        let (standing, stretch) = first.split_once("<stretch_messages>").unwrap();
+        let (standing, work) = first.split_once("Take stock").unwrap();
         assert!(standing.contains("Work in the archive."));
-        assert!(!standing.contains("Take stock"));
-        let (request, work) = stretch.split_once("</kept_message>").unwrap();
-        assert!(request.contains("Take stock"));
         assert!(work.contains("counting") && !work.contains("Take stock"));
 
-        // The account is made from the numbered summaries, with the one
-        // before it to go by, and the request is none of it.
+        // Each account gets the numbered summaries in order and only the
+        // previous account. The person's request stays out of it.
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(saved.len() > 2);
         let accounts = requests
             .iter()
             .map(|request| request.messages[1].text_content())
-            .filter(|material| material.contains("<summaries>"))
+            .filter(|material| material.contains(&saved[0].summary))
             .collect::<Vec<_>>();
-        let saved = storage.conversation_stretches(thread.id).await.unwrap();
-        assert!(accounts.len() > 1 && accounts.len() == saved.len() - 1);
+        assert_eq!(accounts.len(), saved.len() - 1);
+        for (index, material) in accounts.iter().enumerate() {
+            assert!(!material.contains("Take stock"));
+            for stretch in &saved {
+                if let Some(account) = &stretch.account {
+                    assert_eq!(material.contains(account), stretch.sequence == index + 1);
+                }
+            }
+            let mut rest = material.as_str();
+            for stretch in &saved[..index + 2] {
+                let (before, after) = rest.split_once(&stretch.summary).unwrap();
+                assert!(before.contains(&stretch.sequence.to_string()), "{material}");
+                rest = after;
+            }
+        }
         // The person should not appear to have written the summary on
         // the next cut. The assistant gets the latest steps once, after
         // the request, even when the account has absorbed them.
@@ -7940,17 +7949,6 @@ mod conversation_compaction {
                 }));
             }
         }
-        assert!(!accounts[0].contains("<previous_account>"));
-        let last = accounts.last().unwrap();
-        for stretch in &saved {
-            assert!(last.contains(&format!(
-                "<summary number=\"{}\">\n{}\n",
-                stretch.sequence, stretch.summary
-            )));
-        }
-        let before = saved[saved.len() - 2].account.as_ref().unwrap();
-        assert!(last.contains(&format!("<previous_account>\n{before}\n")));
-        assert!(!last.contains("Take stock"));
     }
 
     /// A provider whose model thinks unless it is told not to, where it can

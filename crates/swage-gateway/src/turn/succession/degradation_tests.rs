@@ -643,10 +643,8 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
     );
 }
 
-/// Each writer passes on what it was sent in place of notes, so what reaches
-/// the successor is what the product sent: a reader reports its part
-/// whole, the notes are every report, and a summary from the messages is
-/// those messages. The synthesis names the failure and nothing else.
+/// Pass the fixture's facts on only where they reached this writer.
+/// The diagnosis reports the failure alone.
 #[derive(Default)]
 struct TranscriptSummarisingProvider(SummarisingCapturingProvider);
 
@@ -659,25 +657,20 @@ impl LlmProvider for TranscriptSummarisingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let material = request
-            .messages
-            .iter()
-            .map(ChatMessage::text_content)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let between = |open: &str, close: &str| {
-            material
-                .split_once(open)
-                .and_then(|(_, rest)| rest.rsplit_once(close))
-                .map(|(inner, _)| inner.to_owned())
-        };
-        let summary = if material.contains("<recorded_failures>") {
+        let material = swage_core::transcript_for_model_context(&request.messages);
+        let summary = if material.contains(super::SYNTHESIS_INSTRUCTIONS) {
             "The missing-file reads failed repeatedly.".to_owned()
         } else {
-            between("<conversation_part>\n", "\n</conversation_part>")
-                .or_else(|| between("<part_report>\n", "\n</part_report>"))
-                .or_else(|| between("<stretch_messages>\n", "\n</stretch_messages>"))
-                .expect("a reader's, the notes' or a summary's request")
+            let mut facts = vec!["Details:"];
+            for fact in [
+                "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard.",
+                "FIXTURE_WRITTEN_AND_VALIDATED",
+            ] {
+                if material.contains(fact) {
+                    facts.push(fact);
+                }
+            }
+            facts.join(" ")
         };
         Ok(CompletionResponse {
             content: summary,

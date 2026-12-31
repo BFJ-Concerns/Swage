@@ -81,6 +81,7 @@ pub(super) async fn run_continue_turn(state: &AppState, session_id: Uuid) {
 /// them, and records each streamed turn request.
 #[derive(Default)]
 pub(super) struct SummarisingCapturingProvider {
+    pub(super) first_reply: Option<&'static str>,
     pub(super) reply: Option<&'static str>,
     pub(super) completions: AtomicUsize,
     pub(super) hold_counts: bool,
@@ -123,11 +124,16 @@ impl LlmProvider for SummarisingCapturingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.completions.fetch_add(1, Ordering::SeqCst);
+        let first = self.completions.fetch_add(1, Ordering::SeqCst) == 0;
+        let reply = if first {
+            self.first_reply.or(self.reply)
+        } else {
+            self.reply
+        };
         self.asked.lock().expect("asked requests").push(request);
         self.hold_request().await;
         Ok(CompletionResponse {
-            content: self.reply.unwrap_or(SUCCESSOR_SUMMARY).into(),
+            content: reply.unwrap_or(SUCCESSOR_SUMMARY).into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,

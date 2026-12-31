@@ -424,8 +424,13 @@ async fn a_compaction_records_the_words_it_was_made_with() {
 /// its own, and the review's notes are written with what was saved in view.
 #[tokio::test]
 async fn a_review_of_failures_stands_apart_from_the_conversations_summary() {
+    use swage_context::succession::wording::{EARLIER_HEADING, REVIEW_HEADING};
+    const SAVED: &str = "Details: The greenhouse is on the south side.";
     let storage = Arc::new(MockStorage::new());
-    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let provider = Arc::new(SummarisingCapturingProvider {
+        first_reply: Some(SAVED),
+        ..Default::default()
+    });
     let (state, session_id) =
         make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
     let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
@@ -439,30 +444,35 @@ async fn a_review_of_failures_stands_apart_from_the_conversations_summary() {
     let with_the_summary = asked[compacted_with..]
         .iter()
         .filter(|request| {
-            let material = request.messages[1].text_content();
-            material
-                .split("<part_report>")
-                .next()
-                .is_some_and(|standing| standing.contains(SUCCESSOR_SUMMARY))
+            request
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains(SAVED))
         })
         .count();
     assert_eq!(with_the_summary, 1, "the notes' writer alone is given it");
 
     let streamed = provider.streamed.lock().unwrap();
-    let sent = swage_core::transcript_for_model_context(&streamed.last().unwrap().messages);
+    let messages = &streamed.last().unwrap().messages;
+    let section = |heading: &str| {
+        assert!(!heading.trim().is_empty());
+        messages
+            .iter()
+            .filter(|m| m.role() == swage_core::Role::System)
+            .map(|m| m.text_content())
+            .find(|text| text.contains(heading))
+            .unwrap_or_else(|| panic!("missing {heading} in {messages:?}"))
+    };
+    let history = section(EARLIER_HEADING);
+    let review = section(REVIEW_HEADING);
+    assert_ne!(history, review);
+    assert_eq!(history.matches(SAVED).count(), 1);
+    assert!(!review.contains(SAVED));
     assert_eq!(
-        sent.matches(SUCCESSOR_SUMMARY).count(),
-        3,
-        "the summary, the notes and what went wrong: {sent}"
+        review.matches(SUCCESSOR_SUMMARY).count(),
+        2,
+        "the notes and what went wrong"
     );
-    let headings = sent
-        .lines()
-        .filter(|line| line.contains("## "))
-        .collect::<Vec<_>>();
-    let mut distinct = headings.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-    assert_eq!(distinct.len(), headings.len(), "{headings:?}");
 }
 
 async fn summary_instruction_draws(
