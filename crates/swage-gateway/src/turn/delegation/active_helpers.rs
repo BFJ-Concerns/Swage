@@ -480,9 +480,12 @@ impl ActiveHelpers {
         Ok(true)
     }
 
-    /// Short one-line preview of a helper's task for UI display.
-    pub(crate) fn preview_task(task: &str) -> String {
-        let line = task
+    /// Short one-line preview of a helper's task for UI display. A secret is
+    /// masked in the whole task: one that is cut is no longer known for one.
+    pub(crate) fn preview_task(task: &str, secrets: &[String]) -> String {
+        let mut masked = task.to_owned();
+        swage_core::secret_masking::mask_record_text(&mut masked, secrets);
+        let line = masked
             .lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or("");

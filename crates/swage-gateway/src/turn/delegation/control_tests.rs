@@ -787,6 +787,39 @@ async fn a_call_finds_the_helpers_sent_off_before_it_in_the_same_reply() {
     }
 }
 
+/// The list of helpers at work shows the start of each task, and no part of a
+/// stored secret where the start ends within one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_helpers_shows_no_part_of_a_secret_in_a_task() {
+    let (call, mut arguments) = sends(0);
+    let task = HELPERS[0].1;
+    for (secret, told) in [
+        ("hidden\nphrase", format!("{task} hidden\nphrase")),
+        (
+            "private-ending",
+            format!("{task} {} private-ending", "x".repeat(115 - task.len())),
+        ),
+    ] {
+        arguments["task"] = told.into();
+        let replies = vec![vec![(call, arguments.clone())]];
+        let sent = Sent::before_it_starts(None, None, replies).await;
+        swage_storage::store::SecretStore::registered_secret_values(sent.storage.as_ref())
+            .keep_given(secret);
+        sent.starts("How much room is there?");
+        let shown = observe_until(async || {
+            let mut helpers = sent.state.active_helpers.views_for_session(sent.session);
+            helpers.pop().map(|helper| helper.task_preview)
+        })
+        .await
+        .expect("the helper is at work");
+        assert!(shown.starts_with(task), "{shown}");
+        assert!(
+            !shown.contains("hidden") && !shown.contains("priv"),
+            "{shown}"
+        );
+    }
+}
+
 /// A branch of a conversation has its own helpers. An agent there neither
 /// waits for one that another branch sent nor stops it, and that one's answer
 /// goes to the branch that sent it.
@@ -1280,8 +1313,12 @@ async fn a_reply_is_over_when_its_helpers_have_nothing_new_for_the_agent() {
     sent.model.may_go_on.add_permits(1);
     let turns = sent.ended(1).await;
     assert_eq!(turns[0].assistant_response.as_deref(), Some("Noted."));
-    assert_eq!(sent.given(0).await, 1);
+    // The turn can be seen to have ended before its receipts are written.
+    observe_until(async || (sent.given(0).await == 1).then_some(()))
+        .await
+        .expect("the agent is given the answer");
     sent.rests_after(1).await;
+    assert_eq!(sent.given(0).await, 1);
 }
 
 /// A helper that had its answer before the agent stopped it is said to have

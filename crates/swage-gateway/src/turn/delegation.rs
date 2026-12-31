@@ -2750,7 +2750,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let retain_worktree = child.is_some();
                 let register_cancel = child_cancel_token.clone();
                 let register_stopped = stopped.clone();
-                let task_preview = ActiveHelpers::preview_task(task);
+                let task_preview = ActiveHelpers::preview_task(
+                    task,
+                    &self.state.storage.registered_secret_values().current(),
+                );
                 let target_display_name = crate::workflow::session_agent_display_name(
                     self.state.storage.as_ref(),
                     target_agent_id,
