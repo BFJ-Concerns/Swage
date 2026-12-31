@@ -1053,57 +1053,82 @@ impl Conversation {
     }
 }
 
-/// Locate the breaks in an ordered list by the words the writer copied
-/// from the originals. A shared word cannot identify a run. Every run
-/// must be represented, in order, and the words either side of a break
-/// must belong unambiguously to the two runs it separates.
+/// A bullet is a point in its own right. Keep the whole line together,
+/// including the writer's description of the result. An inline list has
+/// no such boundaries, so it still needs adjacent, identifiable words.
+fn list_items(text: &str, by_point: bool) -> impl Iterator<Item = (usize, &str, bool)> {
+    let mut offset = 0;
+    text.split_inclusive('\n').flat_map(move |line| {
+        let mut at = offset;
+        offset += line.len();
+        let point = line
+            .trim_start()
+            .strip_prefix(['-', '*', '+', '•'])
+            .filter(|body| {
+                by_point && body.starts_with(char::is_whitespace) && !body.trim().is_empty()
+            });
+        point
+            .unwrap_or(line)
+            .split_inclusive(move |c: char| point.is_none() && c.is_whitespace())
+            .filter_map(move |item| {
+                let start = at;
+                at += item.len();
+                let item = item.trim().trim_end_matches([',', ';']);
+                (!item.is_empty()).then_some((start, item, point.is_some()))
+            })
+    })
+}
+
+/// Locate the breaks in an ordered list by details copied from the
+/// originals. Every run must be represented in order and both sides of
+/// each break must be unambiguous. Slice the untouched reply for display.
 fn divide_list<'a, 'b>(
     runs: impl Iterator<Item = impl Iterator<Item = &'a str>>,
     text: &'b str,
 ) -> Option<Vec<&'b str>> {
-    // Compare the words in both versions without list formatting.
-    // Keep each bullet with its point when slicing the original reply.
-    fn items(text: &str) -> impl Iterator<Item = (usize, &str)> {
-        let mut offset = 0;
-        text.split_inclusive('\n').flat_map(move |line| {
-            let start = offset;
-            offset += line.len();
-            let mut body = line.trim_start();
-            if let Some(point) = body.strip_prefix(['-', '*', '+', '•'])
-                && point.starts_with(char::is_whitespace)
-                && !point.trim().is_empty()
-            {
-                body = point.trim_start();
-            }
-            let mut at = offset - body.len();
-            body.split_inclusive(char::is_whitespace)
-                .enumerate()
-                .filter_map(move |(index, token)| {
-                    let from = if index == 0 { start } else { at };
-                    at += token.len();
-                    let word = token.trim_end().trim_end_matches([',', ';']);
-                    (!word.is_empty()).then_some((from, word))
-                })
-        })
+    fn words(item: &str) -> impl Iterator<Item = &str> {
+        item.split_whitespace()
+            .map(|word| word.trim_end_matches([',', ';', '.', '!', '?']))
+            .filter(|word| !word.is_empty())
     }
 
     let mut owners = HashMap::new();
     let mut count = 0;
     for run in runs {
-        for (_, word) in run.flat_map(items) {
-            let found = owners.entry(word).or_insert(Some(count));
-            if *found != Some(count) {
-                *found = None;
-            }
+        for word in run
+            .flat_map(|summary| list_items(summary, true))
+            .flat_map(|(_, item, _)| words(item))
+        {
+            // A word repeated even within one run can be ordinary
+            // connecting prose. Only a unique occurrence locates a result.
+            owners
+                .entry(word)
+                .and_modify(|owner| *owner = None)
+                .or_insert(Some(count));
         }
         count += 1;
     }
+    // A description can finish with an inline list, even when the
+    // description itself is a bullet. Only use point boundaries when
+    // the results really are spread over several lines.
+    let owner_of = |word: &str| owners.get(word).copied().flatten();
+    let by_point = text
+        .lines()
+        .filter(|line| words(line).any(|word| owner_of(word).is_some()))
+        .nth(1)
+        .is_some();
     let mut parts = Vec::new();
     let mut seen = None;
     let mut previous = None;
     let mut start = 0;
-    for (at, word) in items(text) {
-        let owner = owners.get(word).copied().flatten();
+    for (at, item, bullet) in list_items(text, by_point) {
+        // Shared or new words say nothing about where this point belongs.
+        // All its distinctive details must agree on one run.
+        let mut matches = words(item).filter_map(owner_of);
+        let owner = matches.next();
+        if (bullet && owner.is_none()) || matches.any(|other| Some(other) != owner) {
+            return None;
+        }
         if owner.is_some() && owner != seen {
             if owner != Some(seen.map_or(0, |n| n + 1)) || previous != seen {
                 return None;
@@ -1296,11 +1321,24 @@ mod tests {
             divide("Paid:\r\n- ref-42;\r\n  *\tref.42,\r\n\r\n• -42\n+ +42"),
             Some(vec!["Paid:\r\n- ref-42;", "*\tref.42,", "• -42", "+ +42"])
         );
+        // A shared label cannot place a point by itself. A distinct
+        // reference on that same line places the whole point.
+        assert_eq!(
+            divide("- ref-42.\n- Paid: ref.42.\n- Paid: -42.\n- Paid: +42."),
+            Some(vec![
+                "- ref-42.",
+                "- Paid: ref.42.",
+                "- Paid: -42.",
+                "- Paid: +42."
+            ])
+        );
         for reply in [
             "- ref.42\n- ref-42\n- -42\n- +42",
             "- ref-42\n- ref.42\n- 42\n- +42",
             "- ref-42 - ref.42\n- -42\n- +42",
-            "- ref-42\n- Paid: ref.42\n- -42\n- +42",
+            "- ref-42\n- Paid:\n- ref.42\n- -42\n- +42",
+            "- ref-42\n- ref.42\n- -42\n- +42\n- Paid:",
+            "- ref-42\n- Paid: ref.42 and -42.\n- +42",
         ] {
             assert!(divide(reply).is_none(), "{reply}");
         }
@@ -1323,6 +1361,26 @@ mod tests {
         assert_eq!(
             divide("Paid: hôtel, lunch, taxi, fuel"),
             Some(vec!["Paid: hôtel, lunch,", "taxi,", "fuel"])
+        );
+        assert_eq!(
+            divide("Paid: hôtel, lunch ; taxi ; fuel."),
+            Some(vec!["Paid: hôtel, lunch ;", "taxi ;", "fuel."])
+        );
+        assert_eq!(
+            divide("Paid:\n- Confirmed hôtel and lunch.\n- Confirmed taxi.\n- Fuel cost: fuel."),
+            Some(vec![
+                "Paid:\n- Confirmed hôtel and lunch.",
+                "- Confirmed taxi.",
+                "- Fuel cost: fuel."
+            ])
+        );
+        assert_eq!(
+            divide("Paid:\n- Confirmed the payments. hôtel lunch taxi fuel"),
+            Some(vec![
+                "Paid:\n- Confirmed the payments. hôtel lunch",
+                "taxi",
+                "fuel"
+            ])
         );
         for reply in [
             "Paid: hôtel lunch fuel",

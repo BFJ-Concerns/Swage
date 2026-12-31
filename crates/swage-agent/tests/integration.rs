@@ -6758,7 +6758,7 @@ mod conversation_compaction {
     #[derive(Clone, Copy)]
     enum ReceiptList {
         Inline(&'static str),
-        Bulleted,
+        Bulleted(fn(&str) -> String),
         Varied,
     }
 
@@ -6815,7 +6815,7 @@ mod conversation_compaction {
             }
             let description = match self.list {
                 ReceiptList::Inline(description) => description,
-                ReceiptList::Bulleted => PAYMENTS,
+                ReceiptList::Bulleted(_) => PAYMENTS,
                 ReceiptList::Varied if receipts.len() > 1 => {
                     "Done: Here are the payments confirmed in the register."
                 }
@@ -6848,8 +6848,11 @@ mod conversation_compaction {
                     "the delivery records. The assistant had already checked the previous deliveries before the invoice review.".into(),
                 );
             }
-            let content = if matches!(self.list, ReceiptList::Bulleted) && receipts.len() > 1 {
-                format!("Done:\n- {}", receipts.join("\n- "))
+            let content = if let ReceiptList::Bulleted(point) = self.list
+                && receipts.len() > 1
+            {
+                let points = receipts.iter().map(|r| point(r)).collect::<Vec<_>>();
+                format!("Done:\n- {}", points.join("\n- "))
             } else {
                 notes.extend(receipts);
                 notes.join(" ")
@@ -8247,7 +8250,28 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bulleted_receipts_stay_on_the_right_side_of_each_note() {
-        check_invoice_list(ReceiptList::Bulleted, 1).await;
+        check_invoice_list(ReceiptList::Bulleted(str::to_owned), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulleted_receipts_with_full_stops_stay_in_order() {
+        check_invoice_list(ReceiptList::Bulleted(|r| format!("{r}.")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulleted_receipts_with_a_repeated_verb_stay_in_order() {
+        check_invoice_list(ReceiptList::Bulleted(|r| format!("Confirmed {r}")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_receipt_and_its_confirmation_stay_together() {
+        run_invoices(
+            swage_agent::CompactionThreshold::MessageCount(5),
+            Some(NOTE_SPEAKERS[2]),
+            1,
+            ReceiptList::Bulleted(|r| format!("{r} confirmed.")),
+        )
+        .await;
     }
 
     async fn check_invoice_list(list: ReceiptList, interval: usize) {
