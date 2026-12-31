@@ -1368,6 +1368,78 @@ async fn what_was_delivered_after_the_person_spoke_goes_with_what_they_asked() {
         .await;
 }
 
+/// A helper can end after the reply, and its result then starts the next turn.
+/// The program is given it once and in its frame, whether or not it still
+/// holds the conversation, and is not asked an earlier request again that was
+/// never replied to.
+#[tokio::test]
+async fn a_turn_begun_by_a_helpers_result_gives_the_program_that_result_once() {
+    let result = "Delegated agent scout completed:\n32 wide";
+    let framed = swage_core::DeliveredMaterialFrame::default().wrap(result);
+    let delivered = || {
+        let message = user(&framed).with_delivered(true);
+        swage_context::turn_time::stamped(message, chrono::Utc::now())
+    };
+    let given_once = {
+        let framed = framed.clone();
+        move |prompt: &str| {
+            assert!(prompt.starts_with(&framed), "{prompt}");
+            assert_eq!(prompt.matches("32 wide").count(), 1, "{prompt}");
+        }
+    };
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("How wide?")];
+    session
+        .run(
+            first.clone(),
+            "How wide?",
+            [claude_replies("kept", "A helper is measuring.", |_, _| {})],
+        )
+        .await;
+    let mut second = first;
+    second.extend([assistant("A helper is measuring."), delivered()]);
+    let once = given_once.clone();
+    session
+        .run(
+            second.clone(),
+            result,
+            [claude_replies("kept", "32.", move |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                once(prompt);
+            })],
+        )
+        .await;
+
+    let once = given_once.clone();
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            second,
+            result,
+            [claude_replies("new", "32.", move |stage, prompt| {
+                once(prompt);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] How wide?"));
+                assert!(!instructions.contains("32 wide"), "{instructions}");
+            })],
+        )
+        .await;
+
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            vec![system("Be brief."), user("How wide?"), delivered()],
+            result,
+            [claude_replies("new", "32.", move |stage, prompt| {
+                given_once(prompt);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] How wide?"));
+            })],
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
     // Whether the program had put the prompt to its model by the time it gave

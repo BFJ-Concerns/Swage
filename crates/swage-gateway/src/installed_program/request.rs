@@ -180,7 +180,8 @@ impl Conversation {
 /// Where in `context` the request `user_message` begins, with whatever was
 /// delivered to the thread after it; none where the context leaves it out.
 fn request_in(context: &[ChatMessage], user_message: &str) -> Option<usize> {
-    if let Some(from) = in_the_person_s_words(context, user_message) {
+    let as_said = in_the_person_s_words(context, user_message);
+    if let Some(from) = as_said.or_else(|| in_a_delivery(context, user_message)) {
         return Some(from);
     }
     // In other words than the person's, it is still what came last. What has
@@ -211,4 +212,22 @@ fn in_the_person_s_words(context: &[ChatMessage], user_message: &str) -> Option<
         rest = before.strip_suffix("\n\n")?;
     }
     None
+}
+
+/// Where the last message in `context` stands that delivered `user_message` to
+/// the thread. What Swage starts a turn with, such as what a helper brought
+/// back, is in the context as a paragraph of the frame that marks it as
+/// nobody's instruction.
+fn in_a_delivery(context: &[ChatMessage], user_message: &str) -> Option<usize> {
+    if user_message.trim().is_empty() {
+        return None;
+    }
+    let framed = format!("\n\n{user_message}\n\n");
+    context.iter().rposition(|message| {
+        message.is_delivered()
+            && message
+                .content()
+                .iter()
+                .any(|part| matches!(part, ContentPart::Text { text } if text.contains(&framed)))
+    })
 }
