@@ -952,6 +952,27 @@ async fn project_sent_events(
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
 ) {
+    // A listener still owns a sender after the runtime has returned.
+    project_events(
+        state,
+        session_id,
+        turn_id,
+        None,
+        event_rx,
+        tokio::spawn(async { 42 }),
+    )
+    .await;
+    assert!(event_tx.is_closed());
+}
+
+async fn project_events(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    workflow_run_id: Option<Uuid>,
+    event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    runtime: tokio::task::JoinHandle<i32>,
+) {
     let report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],
@@ -969,13 +990,12 @@ async fn project_sent_events(
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
-    // A listener still owns a sender after the runtime has returned.
     let projection = crate::turn::projection::project_agent_events(
         state,
         crate::turn::projection::TurnProjection {
             corrections: None,
             session_id,
-            workflow_run_id: None,
+            workflow_run_id,
             prepared_turn_id: turn_id,
             report: TurnReport::new(report_json),
             assembly_report: &assembly_report,
@@ -988,13 +1008,98 @@ async fn project_sent_events(
             workflow_observer: None,
         },
         event_rx,
-        tokio::spawn(async { 42 }),
+        runtime,
     );
     let (_, joined) = tokio::time::timeout(std::time::Duration::from_secs(5), projection)
         .await
-        .expect("the runtime ended with a sender still held");
+        .expect("the runtime and projection should both finish");
     assert_eq!(joined.unwrap(), 42);
-    assert!(event_tx.is_closed());
+}
+
+/// There need not be another provider request or journal entry for the
+/// entire wait. Keep the worker paused until the board's socket gets the
+/// signal to read the new receipt, including on the way out of a wait.
+#[tokio::test]
+async fn a_worker_wait_updates_the_live_board_before_any_more_work() {
+    use crate::websocket::{ServerEvent, work_surface::work_surface_signal};
+    use swage_core::ApprovalTimeoutPolicy;
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let run = Uuid::new_v4();
+    let broadcast = state.broadcast.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(async move {
+        let change = async |event| {
+            let mut channel = broadcast.subscribe();
+            tx.send(event).unwrap();
+            loop {
+                let event = channel.recv().await.unwrap();
+                if let Some(ServerEvent::WorkflowRunUpdated { run_id }) =
+                    work_surface_signal(&event)
+                {
+                    assert_eq!(run_id, run);
+                    break;
+                }
+            }
+        };
+        let ask = |approval_id| AgentEvent::ApprovalRequired {
+            approval_id,
+            turn_id,
+            agent_id: "editor".into(),
+            subject: crate::turn::test_support::tool_question("echo"),
+            alternatives: vec![],
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
+            tool_name: Some("echo".into()),
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow echo?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: ApprovalTimeoutPolicy::Reject,
+        };
+        let approval_id = Uuid::new_v4();
+        change(ask(approval_id)).await;
+        change(AgentEvent::ApprovalConfirmed {
+            approval_id,
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            reason: None,
+        })
+        .await;
+        let approval_id = Uuid::new_v4();
+        change(ask(approval_id)).await;
+        change(AgentEvent::ApprovalExpired {
+            approval_id,
+            timeout_policy: ApprovalTimeoutPolicy::Reject,
+        })
+        .await;
+        let delegate = || AgentEvent::DelegationStarted {
+            target_agent_id: "checker".into(),
+            task: "Check proofs".into(),
+        };
+        for success in [true, false] {
+            change(delegate()).await;
+            change(AgentEvent::DelegationCompleted {
+                target_agent_id: "checker".into(),
+                success,
+                incomplete_reason: None,
+            })
+            .await;
+        }
+        // A detached helper returns the call without completing the work.
+        change(delegate()).await;
+        change(AgentEvent::ToolEnd {
+            call_id: "delegate".into(),
+            tool_name: "delegate".into(),
+            status: "success".into(),
+            result: serde_json::json!({}),
+            admitted_as: None,
+            execution: None,
+            duration_ms: None,
+        })
+        .await;
+        42
+    });
+    project_events(&state, session_id, turn_id, Some(run), rx, worker).await;
 }
 
 #[tokio::test]

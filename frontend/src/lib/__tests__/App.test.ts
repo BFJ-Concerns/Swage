@@ -19,6 +19,8 @@ import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { listRecentSessions } from "../api/sessions";
 import { DISPLAY_PREFERENCES_KEY } from "../display-preferences";
+import type { WorkflowBoard } from "../protocol/WorkflowBoard";
+import type { TurnState } from "../protocol/TurnState";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
 import { deleteTopic, listTopics } from "../api/topics";
@@ -3240,6 +3242,69 @@ describe("ambient channel control path", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("follows worker waits on the open board when the rest of the run is quiet", async () => {
+    const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    onTestFinished(() => {
+      if (scroll) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", scroll);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    });
+    let turn_state: TurnState = "pending";
+    let available = true;
+    const run_id = "proofs";
+    const board = (): WorkflowBoard => ({
+      ended: false,
+      directory: { run_id, addressed_turns: "next_turn", members: [
+        { id: "me", address: "operator", responsibility: "Ask", role: { kind: "operator" }, available: true },
+        ...["writer", "checker"].map(id => ({
+          id, address: id, responsibility: id, available, role: { kind: "worker" as const, worker_id: id },
+        })),
+      ] },
+      followers: [],
+      posts: [{
+        run_id, id: "proof", seq: 1, author_id: "me", source: { surface: "operator" },
+        posted_at: "2026-12-30T00:00:00Z",
+        post: { request_id: "ask", destination: { kind: "open", title: "Proof" }, body: "Ready for print?",
+          addressed: [{ kind: "question", member_id: "writer" }, { kind: "question", member_id: "checker" }] },
+      }],
+      deliveries: [
+        { run_id, member_id: "writer", post_id: "proof", reason: "question",
+          delivery: { kind: "sent", turn_id: "write", turn_state, joined: true, notice_only: false } },
+        { run_id, member_id: "checker", post_id: "proof", reason: "question",
+          delivery: { kind: "unconfirmed", turn_id: "check", turn_state, via: "adapter" } },
+      ],
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async url => String(url).endsWith("/board")
+      ? Response.json(board())
+      : Response.json({ ...await runResponse(run_id).json(), has_board: true }));
+    openRunView("proofs#board/asked");
+    const receipts = async (text: string) => {
+      await vi.advanceTimersByTimeAsync(0);
+      const rows = [...document.querySelectorAll("#board p.meta")];
+      for (const address of ["writer", "checker"]) {
+        const row = rows.find(row => row.textContent?.includes(address))!;
+        expect(row.textContent).toContain(text);
+        expect(row.textContent).toContain(address === "writer" ? "Full post sent" : "wasn’t confirmed");
+        expect(row.textContent?.includes("No answer yet")).toBe(available);
+        expect(row.classList.contains("missed")).toBe(address === "checker");
+      }
+    };
+    await receipts("Waiting to start");
+    const update = () => latestWs().simulateMessage({ type: "workflow_run_updated", run_id });
+    for (const [state, text] of [
+      ["processing", "Still working"], ["awaiting_approval", "Waiting for approval"],
+      ["processing", "Still working"],
+      ["delegating", "Waiting for a helper"], ["completed", "Turn finished"],
+    ] as const) {
+      turn_state = state;
+      update();
+      await receipts(text);
+    }
+    available = false;
+    update();
+    await receipts("Worker closed without answering");
   });
 
   it("recovers a failed terminal refresh without another signal", async () => {

@@ -430,29 +430,6 @@ it("tells a worker at work from one that waits for another turn, and says which 
   await vi.waitFor(() => expect(status()).toContain("Notice sent in a turn"));
 });
 
-it.each(["sent", "unconfirmed"] as const)("keeps the unanswered question’s turn progress current (%s)", async kind => {
-  const question = team.deliveries.find(record => record.member_id === "copy")!;
-  const receipt = () => all("p.meta").find(item => item.textContent?.includes("writer"))!;
-  const shown = { ...team, deliveries: [{ ...question }] };
-  await visit("asked", shown);
-  for (const [turn_state, progress] of [
-    ["pending", "Waiting to start"],
-    ["processing", "Still working"],
-    ["awaiting_approval", "Waiting for approval"],
-    ["delegating", "Waiting for a helper"],
-    ["completed", "Turn finished"],
-  ] as const) {
-    shown.deliveries[0].delivery = kind === "sent"
-      ? { kind, turn_id: "t", turn_state, notice_only: false, joined: true }
-      : { kind, turn_id: "t", turn_state, via: "adapter" };
-    signal();
-    await vi.waitFor(() => expect(receipt().textContent).toContain(progress));
-    expect(receipt().textContent).toContain("No answer yet");
-    expect(receipt().textContent).toContain(kind === "sent" ? "Full post sent" : "wasn’t confirmed");
-    expect(receipt().classList.contains("missed")).toBe(kind === "unconfirmed");
-  }
-});
-
 it.each([
   [{kind: "sent", turn_id: "t", turn_state: "refused", notice_only: false}, "refused"],
   [{kind: "sent", turn_id: "t", turn_state: "incomplete", notice_only: true}, "cut short"],
