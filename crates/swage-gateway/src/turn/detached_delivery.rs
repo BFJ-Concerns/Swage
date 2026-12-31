@@ -8,6 +8,7 @@ use std::sync::Arc;
 use swage_storage::store::ThreadStore;
 
 use super::{AppState, GatewayError, Uuid};
+use crate::heap_future;
 use crate::service::{PlatformMessage, append_helper_result, append_platform_message};
 
 /// When a delivery is made. Wherever it is made, a child's notice is
@@ -106,7 +107,7 @@ pub(super) async fn deliver_detached_results(
     let gate = state.thread_deliveries.gate(thread_id);
     let delivered = {
         let _one_at_a_time = gate.lock().await;
-        deliver_waiting(state, session_id, agent_id, thread_id, point).await
+        heap_future::build(|| deliver_waiting(state, session_id, agent_id, thread_id, point)).await
     };
     state.thread_deliveries.release(thread_id, gate);
     delivered
