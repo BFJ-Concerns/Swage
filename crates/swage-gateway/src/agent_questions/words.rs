@@ -228,15 +228,20 @@ it does not.";
 /// answer by then: that one stays until they send or drop it, and sending it
 /// starts the agent again. The reply is therefore the one place sure to show
 /// the person what still needs them, which is why the text asks for that.
+/// It says what the limit is for, because the orientation tells an agent to
+/// wait where going on would waste the work, and one told only that this
+/// question cannot wait again asks the same thing as a new one and waits the
+/// limit out a second time.
 const TIME_RAN_OUT: &str = "\
-The person has set a time limit on how long an agent waits for them, and it \
-passed with no answer. That is no answer, and no agreement to anything the \
-question proposed. Work round it: go on by your own judgement, leave undone \
-what only they can decide, and say in your reply what you went by and what \
-still needs them. A question past the time limit cannot be made to wait \
-again. It stays in front of the person while this turn runs, and after it \
-only if they have begun an answer by then. An answer they send reaches you \
-as a message, in this turn or as the start of your next.";
+The person has set a time limit on how long an agent waits for them, so that \
+work goes on without them, and it passed with no answer. That is no answer, \
+and no agreement to anything the question proposed. Work round it without \
+asking the same thing again: go on by your own judgement, leave undone what \
+only they can decide, and say in your reply what you went by and what still \
+needs them. A question past the time limit cannot be made to wait again. It \
+stays in front of the person while this turn runs, and after it only if they \
+have begun an answer by then. An answer they send reaches you as a message, \
+in this turn or as the start of your next.";
 
 /// What a call is told when the person wrote a message in place of an
 /// answer. Most such messages join the running turn and follow this result.
@@ -263,13 +268,15 @@ message settles.";
 /// that asked is still at work as well as after it. The text is not told
 /// whether a limit is set, and holds with one and without: it promises no
 /// wait of any length, and says only what ends the wait and how the agent
-/// hears of each.
+/// hears of each. Of the limit it promises word that it ran out and no more:
+/// where the turn is still at work then, the person can answer before that
+/// word is read.
 const WAITS_WITH_CONVERSATION: &str = "\
 A question that waits with the conversation waits whether or not your turn \
 is running, until the person answers it or a time limit they may have set on \
 an agent's wait runs out. Their answer reaches you as a message, which \
 starts you again where it cannot join a running turn. If the time limit runs \
-out first, you are started again without an answer and told so.";
+out first, you are started again and told that it has.";
 
 const UNATTENDED: &str = "\
 Nobody is attending this work, so no call is held for an answer.";
@@ -479,7 +486,7 @@ pub(crate) fn refusal(why: &Refusal<'_>) -> String {
         ),
         Refusal::CannotWaitAgain(id) => (
             format!(
-                "{id} has already run past the person's time limit once, so it cannot be made to wait again. It is still open without waiting: it can be reworded or withdrawn, and an answer the person sends reaches you as a message."
+                "{id} has already run past the person's time limit once, so it cannot be made to wait again. The limit is there so that work goes on without them, so go on without the answer and do not ask the same thing as a new question. It is still open without waiting: it can be reworded or withdrawn, and an answer the person sends reaches you as a message."
             ),
             RESEND_WITHOUT,
         ),
@@ -573,23 +580,26 @@ pub(crate) fn answer_message(
 /// start of a later turn. Where the turn that asked had ended, the question
 /// went with the limit. Where that turn was still at work, the question
 /// stayed in front of the person until it ended, and stays on if they began
-/// an answer in that time, which may arrive beside this message or after it.
-/// The writer cannot know which of these the reader will find, so the text
-/// holds for all of them. It says why the limit is there, because an agent
-/// that is not told asks the same thing again and waits the limit out a
-/// second time.
+/// an answer in that time. An answer they gave then joined that turn where
+/// they attend it, and so was read before this message, and otherwise was
+/// queued after it. The writer cannot know which of these the reader
+/// will find, so the text says nothing of where the question now stands. It
+/// says that no answer is to be counted on and that one which came late all
+/// the same is the thing to go by, on whichever side of this message it
+/// lies. It says why the limit is there, because an agent that is not told
+/// asks the same thing again and waits the limit out a second time.
 pub(crate) fn time_limit_message(id: &str, wording: &QuestionWording) -> String {
     format!(
         "This is from Swage, not the person. A question you left waiting for them has had no \
          answer within the time they allow an agent to wait:\n\n\
          <question_unanswered>\n{}\n</question_unanswered>\n\n\
          That is no answer, and no agreement to anything the question proposed. The question \
-         waits no longer. Unless the person had already begun to write an answer, it has been \
-         taken down and none will come; if one does come, it reaches you as a message of its \
-         own. Either way, do not hold the work for it or ask it again: the person set the time \
-         limit so that work goes on without them. Take up the work that waited and work round \
-         the gap: go on by your own judgement, leave undone what only they can decide, and say \
-         in your reply what you went by and what still needs them.",
+         waits no longer, and no answer to it is to be counted on. If the person answered late \
+         all the same, their answer is a message of its own, before this one or after it: go \
+         by it. If there is none, do not hold the work for one or ask the question again: the \
+         person set the time limit so that work goes on without them. Take up the work that \
+         waited and work round the gap: go on by your own judgement, leave undone what only \
+         they can decide, and say in your reply what you went by and what still needs them.",
         shown(id, wording)
     )
 }
@@ -634,10 +644,10 @@ pub(crate) fn open_questions(listed: &[Listed<'_>]) -> String {
          list of `{TOOL}`, and reword it there if what you have learned since changes what to \
          ask. It then waits on after you stop, until the person answers or a time limit they \
          may have set on an agent's wait runs out, and either starts you again: with their \
-         answer, or with word that none came. A question you leave as it is, is removed when \
-         you stop, and one you withdraw is removed at once. One the person has begun to answer \
-         stays until they send the answer or drop it, and an answer they send starts you \
-         again.\n\n\
+         answer, or with word that the time ran out. A question you leave as it is, is removed \
+         when you stop, and one you withdraw is removed at once. One the person has begun to \
+         answer stays until they send the answer or drop it, and an answer they send starts \
+         you again.\n\n\
          Your reply stands as they read it. Nothing you write now is shown to them unless you \
          take the work up again with your other tools, so write nothing: call `{TOOL}`, or \
          stop."
