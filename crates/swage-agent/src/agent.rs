@@ -3525,6 +3525,17 @@ impl Agent {
                                     && !stopped_by_plugin && !error.is_key_failure()
                                     && swage_provider::is_context_length_refusal(&message)
                                 {
+                                    // The person has seen this thinking, and the
+                                    // shorter request begins a round of its own.
+                                    self.persist_terminal_reasoning_best_effort(
+                                        execution.turn_id,
+                                        round,
+                                        &text,
+                                        reply_events,
+                                        &mut passages,
+                                        event_tx,
+                                    )
+                                    .await;
                                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                         turn_id: execution.turn_id, round,
                                         outcome: ProviderRoundOutcome::Failed { message },

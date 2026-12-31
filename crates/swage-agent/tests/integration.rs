@@ -6288,7 +6288,7 @@ mod conversation_compaction {
     use super::*;
     use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
     use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
-    use swage_storage::ContextSnapshotStore;
+    use swage_storage::{ContextSnapshotStore, ProviderRoundStore};
 
     #[derive(Default)]
     struct Notes(Mutex<Vec<String>>);
@@ -6963,5 +6963,47 @@ mod conversation_compaction {
             .unwrap();
         assert_eq!(reply.response, "");
         assert_eq!(provider.call_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn thinking_shown_before_a_length_refusal_is_kept() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                StreamChunk::Reasoning {
+                    content: "The walls were white.".into(),
+                    details: None,
+                },
+                StreamChunk::Error {
+                    message: "maximum context length exceeded".into(),
+                },
+            ],
+            done(),
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(100)),
+        );
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let kept = storage
+            .list_provider_round_text(reply.turn_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|round| round.reasoning.unwrap_or_default())
+            .map(|passage| passage.text)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["The walls were white."]);
     }
 }
