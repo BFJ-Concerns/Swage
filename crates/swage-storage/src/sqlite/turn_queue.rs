@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::message::encode_attachments;
+use crate::sqlite::turn::WAITS_FOR_HELPER;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
@@ -611,14 +612,14 @@ impl TurnQueueStore for SqliteStorage {
             // The continuation answers the admitted inputs. A neighbour
             // refused at admission still needs its own answer.
             let interrupted = tx.execute(
-                "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
+                &format!("UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
                  failure_message = COALESCE(failure_message, ?5), resume_delegation = 0,
                  reply_pending = CASE WHEN reply_pending IS NOT NULL AND EXISTS (
                      SELECT 1 FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'refused'
                  ) THEN 'refused' END
-                 WHERE id = ?1 AND (state = 'delegating' OR resume_delegation) AND parent_turn_id IS NULL
+                 WHERE id = ?1 AND ({WAITS_FOR_HELPER} OR resume_delegation) AND parent_turn_id IS NULL
                    AND thread_id = ?3
-                   AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)",
+                   AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)"),
                 params![parent_turn_id.to_string(), Utc::now().to_rfc3339(),
                     input.thread_id.to_string(), input.session_id.to_string(), reason],
             )?;
@@ -915,6 +916,7 @@ impl TurnQueueStore for SqliteStorage {
                     branch_source_turn_id: None,
                     attribution,
                     resume_delegation: false,
+                    waited_helpers: 0,
                 },
                 messages,
                 inputs: queued,

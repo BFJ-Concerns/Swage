@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use swage_config::model::RequireApprovalEntry;
+use swage_core::message_rendering::render_message_for_model_context;
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
@@ -41,6 +42,8 @@ type Reply = Vec<(&'static str, Value)>;
 #[derive(Clone)]
 struct TwoHelpers {
     replies: Arc<std::sync::Mutex<VecDeque<Reply>>>,
+    /// All that the agent has been given to go by.
+    given: Arc<std::sync::Mutex<String>>,
     asked: Arc<Semaphore>,
     may_go_on: Arc<Semaphore>,
     may_finish: [Arc<Semaphore>; 2],
@@ -90,6 +93,11 @@ impl LlmProvider for TwoHelpers {
                 );
             }
         }
+        let said = request
+            .messages
+            .iter()
+            .map(render_message_for_model_context);
+        self.given.lock().unwrap().extend(said);
         let mut replies = self.replies.lock().unwrap();
         let Some(calls) = replies.pop_front() else {
             return Box::pin(says("Noted."));
@@ -126,6 +134,14 @@ fn sends(which: usize) -> (&'static str, Value) {
     let (child, task, _) = HELPERS[which];
     let arguments = json!({"target_agent": "agent-b", "task": task, "child": child});
     ("delegate", arguments)
+}
+
+/// The call that sends off the helper that is `which` of the two, and waits
+/// for its answer.
+fn waits_for(which: usize) -> (&'static str, Value) {
+    let (call, mut arguments) = sends(which);
+    arguments["completion_mode"] = "wait".into();
+    (call, arguments)
 }
 
 /// A conversation whose agent sends helpers off and makes other calls.
@@ -227,12 +243,7 @@ impl Sent {
     /// it is answered.
     async fn says_yes(&self, count: usize) {
         for _ in 0..count {
-            let question = observe_until(async || {
-                let asked = self.storage.list_pending_by_session(self.session).await;
-                asked.unwrap().pop()
-            })
-            .await
-            .expect("the person is asked");
+            let question = self.is_asked().await;
             let yes = swage_agent::ApprovalDecision {
                 alternative: None,
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
@@ -241,6 +252,57 @@ impl Sent {
             };
             let taken = crate::approval_scope::decide_approval(&self.state, &question, yes).await;
             assert!(taken.is_ok(), "the answer is taken");
+        }
+    }
+
+    /// The question the person has been asked.
+    async fn is_asked(&self) -> swage_storage::ApprovalRequest {
+        observe_until(async || {
+            let asked = self.storage.list_pending_by_session(self.session).await;
+            asked.unwrap().pop()
+        })
+        .await
+        .expect("the person is asked")
+    }
+
+    /// Returns once `count` helpers that the agent waits for are at work, with
+    /// which of the two the first is.
+    async fn waits_for_helpers(&self, count: usize) -> usize {
+        observe_until(async || {
+            let mut at_work = Vec::new();
+            for turn in self.turns().await {
+                at_work.extend(self.storage.list_child_turns(turn.id).await.unwrap());
+            }
+            at_work.retain(|child| child.state == TurnState::Processing);
+            let task = at_work.first()?.user_input.clone()?;
+            (at_work.len() == count).then(|| usize::from(task.contains(HELPERS[1].1)))
+        })
+        .await
+        .expect("the helpers are at work")
+    }
+
+    /// Swage closes, in good order or not, and opens again.
+    async fn reopened(self, in_good_order: bool) -> Self {
+        if in_good_order {
+            crate::shutdown::shutdown_active_turns(&self.state).await;
+        }
+        let (state, model) = gateway(&self.storage, false, Vec::new());
+        crate::shutdown::recover_orphaned_turns_at_startup(&state)
+            .await
+            .unwrap();
+        crate::shutdown::recover_expired_approvals(self.storage.as_ref())
+            .await
+            .unwrap();
+        crate::turn::deliver_waiting_at_startup(&state)
+            .await
+            .unwrap();
+        crate::turn_queue::drain_queues_at_startup(&state)
+            .await
+            .unwrap();
+        Self {
+            state,
+            model,
+            ..self
         }
     }
 
@@ -361,6 +423,7 @@ fn gateway(
 ) -> (AppState, TwoHelpers) {
     let model = TwoHelpers {
         replies: Arc::new(std::sync::Mutex::new(replies.into())),
+        given: Arc::default(),
         asked: Arc::new(Semaphore::new(0)),
         may_go_on: Arc::new(Semaphore::new(0)),
         may_finish: std::array::from_fn(|_| Arc::new(Semaphore::new(0))),
@@ -666,4 +729,230 @@ async fn a_wait_says_that_a_result_was_kept_from_the_agent() {
     let result = sent.result_of(0).await.unwrap();
     assert_eq!(result.status, swage_core::MessageStatus::Failed);
     assert_eq!(result.failure_reason.as_deref(), Some("quarantined"));
+}
+
+/// An agent may wait for two helpers in one reply, each of which the person is
+/// asked about. The question about the second is still good once the first
+/// has finished, and the yes to it starts that helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_that_finishes_leaves_the_question_about_the_next_one_open() {
+    let sent = Sent::new(None, true, vec![vec![waits_for(0), waits_for(1)]]).await;
+    sent.says_yes(1).await;
+    let first = sent.waits_for_helpers(1).await;
+    let question = sent.is_asked().await;
+    sent.finishes(first).await;
+    // The call that waited for it ends just after its result is there.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(sent.is_asked().await.id, question.id);
+
+    sent.says_yes(1).await;
+    sent.finishes(1 - first).await;
+    let turns = sent.ended(1).await;
+    assert_eq!(turns[0].state, TurnState::Completed);
+    let calls = sent
+        .storage
+        .list_tool_calls_by_turn(turns[0].id)
+        .await
+        .unwrap();
+    for (_, _, found) in HELPERS {
+        assert!(
+            calls.iter().any(|call| call
+                .result
+                .as_ref()
+                .is_some_and(|answer| answer.contains(found))),
+            "{calls:?}"
+        );
+    }
+}
+
+/// An agent that waited for a helper when Swage closed is told what became of
+/// it when Swage opens again, whatever its reply was doing beside that: it had
+/// the other helper's answer, or the person was being asked about the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_beside_other_work_outlives_swage_closing() {
+    for (asks, in_good_order) in [(false, false), (false, true), (true, false), (true, true)] {
+        let sent = Sent::new(None, asks, vec![vec![waits_for(0), waits_for(1)]]).await;
+        let cut_off = if asks {
+            sent.says_yes(1).await;
+            sent.is_asked().await;
+            sent.waits_for_helpers(1).await
+        } else {
+            sent.waits_for_helpers(2).await;
+            sent.finishes(0).await;
+            sent.waits_for_helpers(1).await
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let sent = sent.reopened(in_good_order).await;
+        let turns = sent.ended(2).await;
+        assert_eq!(turns[1].state, TurnState::Completed);
+        let result = sent.result_of(cut_off).await.expect("it is answered for");
+        let why = result.payload["error"].as_str().expect("it did not finish");
+        let given = sent.model.given.lock().unwrap().clone();
+        assert!(given.contains(why), "{given}");
+        if !asks {
+            assert!(given.contains(HELPERS[1 - cut_off].2), "{given}");
+        }
+    }
+}
+
+/// A program that runs the loop itself may take back one of the calls that
+/// wait for a helper. The turn goes on waiting for the other, and is at work
+/// again once that one has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_is_taken_back_leaves_the_other_waiting() {
+    struct Answers(Arc<Semaphore>);
+
+    #[async_trait]
+    impl DelegationHandler for Answers {
+        async fn handle_delegation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<Value>,
+            _: Option<String>,
+            _: Option<swage_protocol::client::workflow::WorkerIsolation>,
+            _: Option<Vec<String>>,
+            _: Option<&str>,
+            _: swage_core::DispatchContextComposition,
+            _: &str,
+            _: &str,
+            _: Uuid,
+            _: Uuid,
+            cancel_token: CancellationToken,
+            _: swage_core::DelegateCompletionMode,
+            _: bool,
+        ) -> Result<swage_agent::DelegationOutcome, AgentError> {
+            tokio::select! {
+                () = cancel_token.cancelled() => Err(AgentError::Cancelled),
+                _ = self.0.acquire() => Ok(swage_agent::DelegationOutcome::Completed(
+                    json!({"response": "done"}),
+                )),
+            }
+        }
+    }
+
+    let sent = Sent::new(None, false, Vec::new()).await;
+    sent.ended(1).await;
+    let topic_id = sent.storage.general_scope().await.unwrap().id;
+    let turn = sent
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: sent.thread,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("How much room is there?".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let may_answer = Arc::new(Semaphore::new(0));
+    let folder = tempfile::tempdir().unwrap();
+    let agent = swage_agent::AgentBuilder::new()
+        .config(swage_agent::AgentConfig::new("gateway").with_tool_root(
+            folder.path(),
+            Vec::new(),
+            crate::turn::ToolRootSource::ManagedScratch,
+        ))
+        .provider(Arc::new(sent.model.clone()))
+        .storage(sent.storage.clone())
+        .tool_dispatcher(crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            swage_tool::delegate::DelegateTool,
+        )
+            as Arc<dyn Tool>]))
+        .delegation_handler(Arc::new(Answers(may_answer.clone())))
+        .build()
+        .unwrap();
+    let hosted = swage_agent::HostedTurn::new(
+        agent,
+        swage_agent::context::TurnExecutionContext {
+            session_id: sent.session,
+            thread_id: sent.thread,
+            turn_id: turn.id,
+            topic_id: Some(topic_id),
+        },
+        Vec::new(),
+        mpsc::unbounded_channel().0,
+        CancellationToken::new(),
+    );
+    let call = |which: usize| {
+        let (name, arguments) = waits_for(which);
+        swage_core::ToolCall {
+            call_id: format!("call-{which}"),
+            name: name.into(),
+            arguments,
+        }
+    };
+    let (taken_back, kept) = (call(0), call(1));
+    let (take_back, is_taken_back) = tokio::sync::oneshot::channel::<()>();
+    let state = async || {
+        let turn = sent.storage.get_turn(turn.id).await.unwrap().unwrap();
+        (turn.state, turn.waited_helpers)
+    };
+    let goes = async {
+        observe_until(async || (state().await.1 == 2).then_some(()))
+            .await
+            .expect("both calls wait");
+        take_back.send(()).unwrap();
+    };
+    let other = async {
+        let withdrawn = async {
+            let _ = is_taken_back.await;
+        };
+        let answer = hosted.call_tool(&taken_back, 0, withdrawn).await.unwrap();
+        assert!(answer.is_error, "{}", answer.content);
+        assert_eq!(state().await, (TurnState::Delegating, 1));
+        may_answer.add_permits(1);
+    };
+    let (answer, (), ()) = tokio::join!(
+        hosted.call_tool(&kept, 0, std::future::pending()),
+        goes,
+        other
+    );
+    assert!(!answer.unwrap().is_error);
+    assert_eq!(state().await, (TurnState::Processing, 0));
+}
+
+/// A blank name is none: helpers sent off under one are told apart as any
+/// unnamed ones are. Spaces around a name are no part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_go_by_the_name_an_agent_can_call_them_by() {
+    let called = |which: usize, name: &str| {
+        let (call, mut arguments) = sends(which);
+        arguments["child"] = name.into();
+        (call, arguments)
+    };
+    let wait = ("delegate_wait", json!({"timeout_ms": 60_000}));
+    let sent = Sent::new(
+        None,
+        false,
+        vec![vec![called(0, ""), called(1, "  "), wait]],
+    )
+    .await;
+    sent.model.may_finish[0].add_permits(1);
+    sent.model.may_finish[1].add_permits(1);
+    let answer = sent.answer().await;
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{answer}");
+    assert!(results.iter().all(|one| one.get("child_name").is_none()));
+    let id = |at: usize| results[at]["delegate_message_id"].as_str().unwrap();
+    assert_ne!(id(0), id(1));
+
+    let ids = json!({"ids": ["gauge"], "timeout_ms": 60_000});
+    let replies = vec![
+        vec![
+            called(0, " scout "),
+            called(1, "gauge\n"),
+            ("delegate_wait", ids),
+        ],
+        vec![("delegate_stop", json!({"id": " scout"}))],
+    ];
+    let sent = Sent::new(None, false, replies).await;
+    sent.finishes(1).await;
+    sent.is_asked_again().await;
+    sent.model.may_go_on.add_permits(1);
+    assert_eq!(named(&sent.nth_answer(0).await, "results"), ["gauge"]);
+    let stopped = sent.nth_answer(1).await;
+    assert_eq!(stopped["stopped"], true, "{stopped}");
 }

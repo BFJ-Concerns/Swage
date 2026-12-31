@@ -986,6 +986,7 @@ impl InMemoryDb {
             failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
             attribution: Default::default(),
             resume_delegation: false,
+            waited_helpers: 0,
             created_at: parent.created_at,
             completed_at: parent.completed_at.filter(|_| keeps_turn_outcome),
             step_failure_notices: kept_notices
@@ -3647,11 +3648,39 @@ impl MockStorage {
             branch_source_turn_id: None,
             attribution,
             resume_delegation: false,
+            waited_helpers: 0,
         };
         let mut db = self.db.lock().await;
         db.turns.insert(t.id, t.clone());
         db.turns_written.push(t.id);
         Ok(t)
+    }
+}
+
+impl MockStorage {
+    async fn record_helper_wait(
+        &self,
+        turn_id: Uuid,
+        waits: impl Fn(u32) -> u32 + Send,
+    ) -> Result<(), StorageError> {
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn state write failure".into(),
+            ));
+        }
+        if let Some(turn) = self.db.lock().await.turns.get_mut(&turn_id)
+            && !turn.state.is_terminal()
+        {
+            turn.waited_helpers = waits(turn.waited_helpers);
+            if turn.state != TurnState::AwaitingApproval {
+                turn.state = match turn.waited_helpers {
+                    0 => TurnState::Processing,
+                    _ => TurnState::Delegating,
+                };
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3783,9 +3812,21 @@ impl TurnStore for MockStorage {
                     structured_output: turn.structured_output.clone(),
                 });
             }
-            turn.state = state;
+            turn.state = match state {
+                TurnState::Processing if turn.waited_helpers > 0 => TurnState::Delegating,
+                state => state,
+            };
         }
         Ok(())
+    }
+
+    async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(turn_id, |waits| waits + 1).await
+    }
+
+    async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(turn_id, |waits| waits.saturating_sub(1))
+            .await
     }
 
     async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
@@ -6384,7 +6425,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let thread_id = input.thread_id;
         let mut db = self.db.lock().await;
         let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
-            (parent.state == TurnState::Delegating || parent.resume_delegation)
+            (parent.waits_for_helper() || parent.resume_delegation)
                 && parent.parent_turn_id.is_none()
                 && parent.thread_id == input.thread_id
         }) && db

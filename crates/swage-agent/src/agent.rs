@@ -5783,10 +5783,7 @@ impl Agent {
         // The mark is what selects a waiting turn for restart resumption, so a
         // waited delegation whose wait cannot be recorded is not started.
         if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait)
-            && let Err(error) = self
-                .storage
-                .update_turn_state(execution.turn_id, TurnState::Delegating)
-                .await
+            && let Err(error) = self.storage.begin_helper_wait(execution.turn_id).await
         {
             return Ok(ToolDispatchResult {
                 outputs: None,
@@ -5829,12 +5826,16 @@ impl Agent {
             )
             .await;
 
-        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait)
-            && !cancel_token.is_cancelled()
-        {
-            self.storage
-                .update_turn_state(execution.turn_id, TurnState::Processing)
-                .await?;
+        // A wait that Swage's closing cuts short stays on record, and the turn
+        // is taken up again for it. Any other is over, one that a program
+        // withdrew included: its turn goes on.
+        let cut_by_closing = cancel_token.is_cancelled()
+            && self
+                .interruption
+                .as_ref()
+                .is_some_and(|reason| reason.get().is_some());
+        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait) && !cut_by_closing {
+            self.storage.end_helper_wait(execution.turn_id).await?;
         }
 
         match delegation_result {

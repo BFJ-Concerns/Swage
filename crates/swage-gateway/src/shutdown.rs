@@ -377,7 +377,7 @@ async fn recover_orphaned_turns_with_lifetime(
                     // to: that parent is told it was cut off, and resuming it
                     // on its own would run beside the parent's return to it.
                     let delegating = turn.parent_turn_id.is_none()
-                        && (turn.state == TurnState::Delegating || turn.resume_delegation);
+                        && (turn.waits_for_helper() || turn.resume_delegation);
                     if delegating {
                         delegating_parents.push((session.clone(), turn.clone()));
                     }

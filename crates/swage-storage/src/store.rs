@@ -1331,7 +1331,19 @@ pub trait TurnStore: Send + Sync {
     /// `parent_turn_id` — in creation order.
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
+    /// Calls of a turn overlap: one that goes back to `Processing`, as when
+    /// its question closes, leaves the turn `Delegating` while another waits
+    /// for a helper.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Record that a call of the turn waits for a helper's answer from now.
+    /// The turn is `Delegating`, unless a question of it is open: it goes on
+    /// awaiting that. A turn that has ended is left as it is.
+    async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError>;
+    /// Record that a wait [`begin_helper_wait`](Self::begin_helper_wait)
+    /// recorded is over. The turn goes on awaiting a question that is open,
+    /// and is otherwise `Delegating` while another call waits, and
+    /// `Processing` once none does.
+    async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError>;
     /// End a turn cut short of its reply, in one write: its partial
     /// `reply`, when there is one, joins the transcript and becomes the
     /// turn's response; an open turn takes `ending`, with its reason as the
@@ -5183,6 +5195,12 @@ mod tests {
             unimplemented!()
         }
         async fn update_turn_state(&self, _: Uuid, _: TurnState) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn begin_helper_wait(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn end_helper_wait(&self, _: Uuid) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn fail_turn(&self, _: Uuid, _: &str) -> Result<(), StorageError> {

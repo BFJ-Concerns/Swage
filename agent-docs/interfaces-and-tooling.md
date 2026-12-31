@@ -3515,8 +3515,8 @@ passes through. On the wire they are snake_case, as `awaiting_approval`:
 | `Failed` | An error ended the turn |
 | `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy. The turn that asked for the restart (`restart_gateway`) ends `completed` instead, and the gateway adds "Swage restarted and is running." to its conversation once it is back |
 | `Cancelled` | Stopped by the user, by an agent in another conversation, or by a change to the conversation's permissions; `failure_message` says which |
-| `AwaitingApproval` | Paused for a human approval decision |
-| `Delegating` | Dispatching a child turn |
+| `AwaitingApproval` | A question to the person is open. This is shown also while the turn waits for a child |
+| `Delegating` | Waiting for the answer of one or more children (`completion_mode: "wait"`). A detached child leaves its parent as it is |
 
 An incomplete turn is surfaced through two paths. The `turn_complete`
 WebSocket event carries an `incomplete_reason` string naming the cause

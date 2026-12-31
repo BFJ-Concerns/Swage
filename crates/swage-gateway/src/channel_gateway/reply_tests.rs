@@ -527,6 +527,7 @@ async fn a_turn_whose_work_goes_on_after_a_restart_is_not_said_to_have_failed() 
         state: TurnState::Interrupted,
         failure_message: Some(crate::shutdown::TURN_SHUTDOWN_REASON.into()),
         resume_delegation: true,
+        waited_helpers: 1,
         ..recorded_turn(&state).await
     };
     assert_eq!(reply::Reply::of(&state, &turn).await, None);

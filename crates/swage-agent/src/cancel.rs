@@ -446,6 +446,14 @@ mod tests {
             }
         }
 
+        async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+            self.inner.begin_helper_wait(turn_id).await
+        }
+
+        async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+            self.inner.end_helper_wait(turn_id).await
+        }
+
         async fn find_in_progress_by_agent(
             &self,
             agent_id: &str,

@@ -2005,10 +2005,22 @@ pub struct Turn {
     pub provider_failure: Option<swage_protocol::client::conversation::ProviderFailure>,
     /// How the turn was started and who continues it after a restart.
     pub attribution: TurnAttribution,
-    /// A graceful shutdown interrupted this turn while it was delegating.
+    /// A graceful shutdown interrupted this turn while it was waiting for a
+    /// helper.
     pub resume_delegation: bool,
+    /// How many of the turn's calls wait for a helper's answer now.
+    pub waited_helpers: u32,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl Turn {
+    /// Whether the turn is open and waits for a helper's answer. A question
+    /// open meanwhile is what its state tells of.
+    pub fn waits_for_helper(&self) -> bool {
+        self.state == TurnState::Delegating
+            || (self.state == TurnState::AwaitingApproval && self.waited_helpers > 0)
+    }
 }
 
 /// A surface: an agent-run tab on a topic, assembled from module instances.
@@ -5375,6 +5387,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
@@ -5438,6 +5451,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
         assert_eq!(turn_with_cost.cost_microcents, Some(42));
 
@@ -5476,6 +5490,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
         assert!(
@@ -5516,6 +5531,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
@@ -5554,6 +5570,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");

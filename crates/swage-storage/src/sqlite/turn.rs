@@ -56,7 +56,7 @@ struct RecordedStepNotice {
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
 /// isolation_detail, failure_message, attendance, delivery, automation,
 /// resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json,
-/// known_cost_microcents, limits_handed_on_json
+/// known_cost_microcents, limits_handed_on_json, waited_helpers
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -178,6 +178,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
             limits_handed_on: crate::sqlite::optional_json(row, 28)?,
         },
         resume_delegation: row.get(22)?,
+        waited_helpers: row.get(29)?,
         created_at: parse_dt(&created)?,
         completed_at: completed.as_deref().map(parse_dt).transpose()?,
     })
@@ -254,12 +255,36 @@ pub(super) fn thread_turns(
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json, waited_helpers
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
     let rows = stmt.query_map(params![thread_id.to_string()], row_to_turn)?;
     rows.collect()
+}
+
+/// True of an open turn that waits for a helper's answer, as
+/// [`Turn::waits_for_helper`] tells it.
+pub(super) const WAITS_FOR_HELPER: &str =
+    "(state = 'delegating' OR (state = 'awaiting_approval' AND waited_helpers > 0))";
+
+impl SqliteStorage {
+    /// Apply `update` to an open turn. The count of its waits and the state
+    /// that follows from it are one write, since its calls overlap.
+    async fn record_helper_wait(
+        &self,
+        turn_id: Uuid,
+        update: &'static str,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                &format!("{update} WHERE id = ?1 AND state IN {LIVE_TURN_STATES}"),
+                [turn_id.to_string()],
+            )
+        })
+        .await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -343,6 +368,7 @@ impl TurnStore for SqliteStorage {
                 branch_source_turn_id: None,
                 attribution,
                 resume_delegation: false,
+                waited_helpers: 0,
             }))
         })
         .await?
@@ -359,7 +385,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json, waited_helpers
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -378,10 +404,10 @@ impl TurnStore for SqliteStorage {
         self.mask(&mut reason);
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE turns SET state = 'interrupted', completed_at = ?2,
+                &format!("UPDATE turns SET state = 'interrupted', completed_at = ?2,
                         failure_message = COALESCE(failure_message, ?3),
-                        resume_delegation = state = 'delegating' AND parent_turn_id IS NULL AND NOT automation_owned
-                 WHERE id = ?1 AND state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
+                        resume_delegation = {WAITS_FOR_HELPER} AND parent_turn_id IS NULL AND NOT automation_owned
+                 WHERE id = ?1 AND state IN ('pending', 'processing', 'awaiting_approval', 'delegating')"),
                 params![id.to_string(), Utc::now().to_rfc3339(), reason],
             )
         })
@@ -425,7 +451,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json, waited_helpers
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -462,13 +488,35 @@ impl TurnStore for SqliteStorage {
                 )?;
             } else {
                 conn.execute(
-                    "UPDATE turns SET state = ?1
+                    "UPDATE turns SET state = CASE
+                         WHEN ?1 = 'processing' AND waited_helpers > 0 THEN 'delegating'
+                         ELSE ?1 END
                      WHERE id = ?2 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
                     params![&state_str, id.to_string()],
                 )?;
             }
             Ok(())
         })
+        .await
+    }
+
+    async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(
+            turn_id,
+            "UPDATE turns SET waited_helpers = waited_helpers + 1,
+                    state = CASE WHEN state = 'awaiting_approval' THEN state ELSE 'delegating' END",
+        )
+        .await
+    }
+
+    async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(
+            turn_id,
+            "UPDATE turns SET waited_helpers = MAX(waited_helpers - 1, 0),
+                    state = CASE WHEN state = 'awaiting_approval' THEN state
+                                 WHEN waited_helpers > 1 THEN 'delegating'
+                                 ELSE 'processing' END",
+        )
         .await
     }
 
@@ -535,14 +583,14 @@ impl TurnStore for SqliteStorage {
                 // The resume mark reads the state before this write, as
                 // `interrupt_turn_for_shutdown`'s does.
                 tx.execute(
-                    "UPDATE turns SET state = ?2, completed_at = ?3,
+                    &format!("UPDATE turns SET state = ?2, completed_at = ?3,
                                       provider_failure_json = CASE WHEN failure_message IS NULL THEN ?6 ELSE provider_failure_json END,
                                       failure_message = COALESCE(failure_message, ?4),
                                       resume_delegation = CASE WHEN ?5
-                                          THEN state = 'delegating' AND parent_turn_id IS NULL
+                                          THEN {WAITS_FOR_HELPER} AND parent_turn_id IS NULL
                                                AND NOT automation_owned
                                           ELSE resume_delegation END
-                     WHERE id = ?1",
+                     WHERE id = ?1"),
                     params![
                         &turn,
                         ending.to_string(),
@@ -643,7 +691,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json, waited_helpers
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;
@@ -1234,6 +1282,86 @@ mod tests {
             let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
             assert_eq!(turn.state, TurnState::Interrupted);
             assert_eq!(turn.resume_delegation, resumes, "{ending:?}");
+        }
+    }
+
+    /// The calls of a turn overlap. While any waits for a helper the turn is
+    /// waiting for one, and while a question of it is open it awaits that,
+    /// whichever came first and whichever is over first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_waits_and_questions_leave_each_other_be() {
+        use TurnState::{AwaitingApproval, Delegating, Processing};
+        #[derive(Clone, Copy)]
+        enum Does {
+            Waits,
+            HasItsAnswer,
+            Asks,
+            IsAnswered,
+        }
+        use Does::*;
+        let ways: [&[(Does, TurnState)]; 5] = [
+            &[
+                (Waits, Delegating),
+                (Waits, Delegating),
+                (HasItsAnswer, Delegating),
+                (HasItsAnswer, Processing),
+            ],
+            &[
+                (Waits, Delegating),
+                (Asks, AwaitingApproval),
+                (HasItsAnswer, AwaitingApproval),
+                (IsAnswered, Processing),
+            ],
+            &[
+                (Asks, AwaitingApproval),
+                (Waits, AwaitingApproval),
+                (IsAnswered, Delegating),
+                (HasItsAnswer, Processing),
+            ],
+            &[
+                (Waits, Delegating),
+                (Waits, Delegating),
+                (Asks, AwaitingApproval),
+                (HasItsAnswer, AwaitingApproval),
+                (IsAnswered, Delegating),
+                (HasItsAnswer, Processing),
+            ],
+            &[(Asks, AwaitingApproval), (IsAnswered, Processing)],
+        ];
+        for steps in ways {
+            for closes_after in 0..=steps.len() {
+                let (storage, thread_id) = make_thread().await;
+                let id = processing_turn_with_a_started_call(&storage, thread_id).await;
+                let mut waits = 0;
+                for (does, state) in &steps[..closes_after] {
+                    match does {
+                        Waits => {
+                            waits += 1;
+                            storage.begin_helper_wait(id).await
+                        }
+                        HasItsAnswer => {
+                            waits -= 1;
+                            storage.end_helper_wait(id).await
+                        }
+                        Asks => storage.update_turn_state(id, AwaitingApproval).await,
+                        IsAnswered => storage.update_turn_state(id, Processing).await,
+                    }
+                    .unwrap();
+                    let turn = storage.get_turn(id).await.unwrap().unwrap();
+                    assert_eq!(turn.state, *state);
+                    assert_eq!(turn.waits_for_helper(), waits > 0);
+                }
+
+                storage
+                    .interrupt_turn_for_shutdown(id, "the gateway shut down")
+                    .await
+                    .unwrap();
+                storage.begin_helper_wait(id).await.unwrap();
+                storage.end_helper_wait(id).await.unwrap();
+                let turn = storage.get_turn(id).await.unwrap().unwrap();
+                assert_eq!(turn.state, TurnState::Interrupted);
+                assert_eq!(turn.resume_delegation, waits > 0);
+            }
         }
     }
 

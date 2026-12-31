@@ -134,11 +134,7 @@ impl Tool for DelegateTool {
         // Two calls to the same named child must run in order because a named
         // child takes one turn at a time; distinct named children and unnamed
         // helpers stand on their own and run alongside neighbouring calls.
-        match params
-            .get("child")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-        {
+        match child_name(params) {
             Some(name) => CallConcurrency::Scoped(Cow::Owned(format!("delegate:child:{name}"))),
             None => CallConcurrency::Concurrent,
         }
@@ -194,10 +190,7 @@ impl Tool for DelegateTool {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let child = params
-            .get("child")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let child = child_name(&params).map(str::to_string);
         let cwd = params
             .get("cwd")
             .and_then(Value::as_str)
@@ -248,6 +241,16 @@ impl Tool for DelegateTool {
             }),
         })
     }
+}
+
+/// The name a call gives its child, without the spaces around it, as
+/// `delegate_wait` and `delegate_stop` read one. A blank name is none.
+fn child_name(params: &Value) -> Option<&str> {
+    params
+        .get("child")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }
 
 fn parse_completion_mode(value: Option<&Value>) -> Result<DelegateCompletionMode, ToolError> {

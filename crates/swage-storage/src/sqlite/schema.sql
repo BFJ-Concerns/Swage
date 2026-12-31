@@ -280,6 +280,9 @@ CREATE TABLE turns (
     reply_pending      TEXT CHECK (reply_pending IN ('all', 'refused')),
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    -- How many calls of the turn wait for a helper's answer now. The turn is
+    -- 'delegating' while any does, except while a question of it is open.
+    waited_helpers     INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
     -- The turn's whole cost, and what is known of it: the total is absent
     -- where any call of the turn has no known price.
