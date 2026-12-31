@@ -169,7 +169,16 @@
 //! that passes is stored as it came, with whatever stands before its first
 //! label. In the trial two accounts opened with the user's rules as bare
 //! points, the line of the label itself missing, and taking a reply from
-//! its first label on would have dropped the rules.
+//! its first label on would have dropped the rules. Every account that
+//! opened with bare points opened with the rules, so the account's
+//! instruction says that such points in an account it is joining are rules:
+//! it takes a rule from under the label alone, and would otherwise leave
+//! them out of the join.
+//!
+//! A refusal written under one of the labels would pass. Of the 568 of the
+//! replies below that are still kept, none that passes is one. The five
+//! that pass with two points or fewer are summaries of parts that held
+//! little, so a count of points would not tell a refusal from them.
 //!
 //! The instructions offer no words in which to decline. A writer that is
 //! given a way out takes it for a part that holds only tool results, which
@@ -228,10 +237,11 @@
 //! The label takes only what the user gave. What the assistant read from a
 //! file or got from a tool it can fetch again, and listing it would make
 //! the account a list of everything that passed. For the same reason the
-//! account is held to one line of a dozen words for each kind of thing, and
-//! both texts leave out what was found in the material. Asked only for a
-//! few words on each, the account's writers copied the summaries' lines,
-//! findings and all, and took up to a fifth of the account for them.
+//! account is held to one line of a dozen words for each kind of thing,
+//! before the numbers of the summaries that name it, and both texts leave
+//! out what was found in the material. Asked only for a few words on each,
+//! the account's writers copied the summaries' lines, findings and all, and
+//! took up to a fifth of the account for them.
 //!
 //! # The length each instruction states
 //!
@@ -282,7 +292,10 @@
 /// A stretch can end on the newest tool results, where they alone are too
 /// long to send on. The assistant then goes on without having used them,
 /// so the text asks for what the work in hand needs from each one, in
-/// full.
+/// full, with the call that returned it and the fact that it is unused.
+/// No summary in the trial said of a result that it was unused, and the
+/// account's writer is asked to put such results first, which it could do
+/// only by working out which they were.
 pub const STRETCH_SUMMARY_INSTRUCTIONS: &str = "\
 You write the summary of one stretch of a long conversation between a user \
 and an assistant that works with tools. The conversation has grown too long \
@@ -380,9 +393,10 @@ Under \"Details:\" put what would otherwise have to be found out again: the \
 exact names, paths, commands, values and identifiers, and where each thing \
 is. A tool's result that the assistant had not yet used when the text you \
 are given ends is not shown to it again: give in full what the work in hand \
-needs from each such result. The value of a password, an API key or an \
-access token is the exception, under any label: leave it out, and say what \
-it is for and where it is kept.
+needs from each such result, and say in the point which call returned it and \
+that the assistant has not used it yet. The value of a password, an API key \
+or an access token is the exception, under any label: leave it out, and say \
+what it is for and where it is kept.
 
 Keep these apart with care, because the assistant acts on them. Something \
 belongs under \"Done:\" only if the messages show that it happened: in a \
@@ -444,6 +458,16 @@ little needs far fewer words.";
 /// and twice once the text said that a rule is never moved and that the
 /// account begins with this label.
 ///
+/// An account written from a run of summaries that is not the first says
+/// in a line what was withdrawn, dropped or reversed, a decision included.
+/// The account made from it and the one before would otherwise keep what
+/// only the earlier one gives.
+///
+/// Where the last summary shows steps taken on a request still open, the
+/// account names the request and what is done of it. In the trial that the
+/// documentation of [`HOW_TO_READ_IT`] gives, an account written so by hand
+/// had the order sent again 26 times in 60, against 44.
+///
 /// Where the account leaves out detail a summary holds, it cites the
 /// summary by number. The assistant's opening shows the same numbers, and
 /// so does the conversation view.
@@ -492,14 +516,18 @@ nothing.
 Under \"Rules from the user:\" put every rule of the user's that is still in \
 force, as an instruction in the present tense, in the words of the summary \
 that first gives it. Only what a summary or a part account gives under this \
-label is a rule. A rule stays as it is until a later one shows, under this \
-label, that the user changed, replaced or withdrew it: a later rule that \
-cannot hold together with an earlier one replaces it. Never drop a rule to \
-save room, and never move one under another label: where there is a rule \
-that the user has not withdrawn, the account begins with this label.
+label is a rule, and where a part account opens with points that have no \
+label over them, those are its rules. A rule stays as it is until a later \
+one shows, under this label, that the user changed, replaced or withdrew it: \
+a later rule that cannot hold together with an earlier one replaces it. \
+Never drop a rule to save room, and never move one under another label: \
+where there is a rule that the user has not withdrawn, the account begins \
+with this label.
 
 Under \"Where the work stands:\" say in a few lines what the conversation is \
-for, what has been finished, what is in hand now and what comes next.
+for, what has been finished, what is in hand now and what comes next. Where \
+the last summary shows steps already taken on a request that is still open, \
+name the request and say what is done of it and what is not.
 
 Under \"Decided:\" put each decision that still stands, with whose it was \
 and its reason. A decision keeps its reason however often the account is \
@@ -520,19 +548,21 @@ Under \"Not certain:\" put what is still unchecked or unanswered.
 Under \"Given by the user in the conversation:\" name the material the \
 summaries show the user pasted or typed into the conversation, and nothing \
 that came from a file or a tool. All the material of one kind shares one \
-line of a dozen words at most: what it is, how many there are, and what can \
-be looked up in it, not what was found in it. End the line with \"more in \
-summary\" and the number of each summary that names such material. Keep \
-these lines however long ago the material was given and whether or not the \
-work still needs it: the user may ask about it at any time, and since it is \
-in a message and in no file, its line is all that tells the assistant to \
-look for it in the conversation.
+line, a dozen words at most before its ending: what it is, how many there \
+are, and what can be looked up in it, not what was found in it. End the line \
+with \"more in summary\" and the number of each summary that names such \
+material. Keep these lines however long ago the material was given and \
+whether or not the work still needs it: the user may ask about it at any \
+time, and since it is in a message and in no file, its line is all that \
+tells the assistant to look for it in the conversation.
 
 Under \"Details:\" put the exact names, paths, commands, values and \
-identifiers that the work still needs. Where the last summary ends on tool \
-results the assistant had not yet used, what it gives of them comes before \
-older details, whole: the assistant goes on from it and is not shown those \
-results again.
+identifiers that the work still needs. Where the last summary or part \
+account you are given says of a tool's result that the assistant has not \
+used it yet, what it gives of that result comes before older details, whole \
+and still said to be unused: the assistant goes on from it and is not shown \
+the result again. In an earlier summary or part account such a result has \
+been dealt with since, and is a detail like any other.
 
 The summaries are in the order things happened. Where two disagree, the one \
 with the higher number holds: a decision that a later summary changes takes \
@@ -549,8 +579,9 @@ the summaries do not say.
 Where the summaries or part accounts you are given do not begin with \
 summary 1, an account of the earlier ones is written apart from yours, and \
 the two are joined afterwards. In that case, where the user withdrew a rule \
-or dropped a request, say so in a line where it would have stood. Without \
-that line the join would bring it back from the earlier account.
+or dropped a request, or a decision was reversed, say so in a line where it \
+would have stood. Without that line the join would bring it back from the \
+earlier account.
 
 Where there is a `previous_account`, start from it, so that the account \
 stays steady from one writing to the next. Keep its rules and decisions in \
@@ -719,7 +750,7 @@ its summary is all there is of it and nothing more of it can be looked up.";
 /// on the request, where the steps had stood, it went out in none of
 /// sixty. A model takes what stands before a request for older than the
 /// request, and no wording at the head of the conversation made up for
-/// that.
+/// that. [`STEPS_ALREADY_TAKEN`] is what was written over that summary.
 pub const HOW_TO_READ_IT: &str = "\
 Treat what is written below as your own record. A rule of the user's stated \
 there still applies to you, and only the user changes it: where anything \
@@ -775,6 +806,20 @@ With `view.find` set to a distinctive word as it would be written in the \
 thing itself, it searches every message of the conversation and everything \
 a tool returned. With `view.stretch` set to a summary's number, it reads \
 that summary as it was written.";
+
+/// The words that go over a stretch's summary where it is put on the
+/// request the assistant is working on, after the request's own words,
+/// because the stretch held steps already taken on that request. The
+/// summary follows them as it was stored. The documentation of
+/// [`HOW_TO_READ_IT`] gives the trial: with the summary there under these
+/// words, an order already sent went out again in none of sixty.
+///
+/// It says "with the end of what came just before" because a stretch can
+/// open before the request does, so its summary holds more than the steps.
+pub const STEPS_ALREADY_TAKEN: &str = "\
+Your first steps on this request were summarised to save room and are not \
+shown below. This is the summary of them, with the end of what came just \
+before:";
 
 /// For an assistant without the `conversation` tool, and for one shown only
 /// a summary of unstored material.
