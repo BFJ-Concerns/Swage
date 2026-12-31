@@ -140,6 +140,7 @@ pub struct Admission {
     /// of it runs until it is handed over again.
     withdrawn: Arc<AtomicBool>,
     recorded: Option<Arc<RecordedCall>>,
+    may_start: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Admission {
@@ -153,11 +154,22 @@ impl std::fmt::Debug for Admission {
             .field("change", &self.change)
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
+            .field("guarded", &self.may_start.is_some())
             .finish()
     }
 }
 
 impl Admission {
+    /// Check the caller's permission to start again at each handover.
+    pub fn while_open(mut self, may_start: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.may_start = Some(Arc::new(may_start));
+        self
+    }
+
+    pub(crate) fn may_start(&self) -> bool {
+        self.may_start.as_ref().is_none_or(|open| open())
+    }
+
     /// Bind a resource-specific review to this call across its approval
     /// wait. A call reviewed more than once, by a hook and then by its
     /// tool's own requirement, is bound to the latest: each review reads the
@@ -315,6 +327,7 @@ impl Admission {
             told: Arc::default(),
             change: Arc::default(),
             withdrawn: Arc::default(),
+            may_start: None,
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {
                     tool: raised_tool.to_owned(),

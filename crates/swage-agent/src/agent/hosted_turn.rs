@@ -356,7 +356,7 @@ impl HostedTurn {
             }
         };
         let settled = match ran {
-            Err(AgentError::Cancelled) if !self.is_stopped() => {
+            Err(AgentError::Cancelled) if !self.is_closing() => {
                 self.settle_withdrawn(
                     &mut scope,
                     ending.settlements,
@@ -375,6 +375,12 @@ impl HostedTurn {
             }
             Err(error) => {
                 let mut progress = self.progress.lock().await;
+                if !matches!(error, AgentError::Cancelled) {
+                    let _ = progress
+                        .approval_scope
+                        .call_interruption
+                        .set(error.to_string());
+                }
                 progress.approval_scope.close();
                 progress.ending_calls.extend(ending.settlements);
                 progress.deferred_ends.extend(ending.events);
@@ -1014,8 +1020,10 @@ impl HostedTurn {
             .agent
             .end_turn_with_reply(thread_id, turn_id, kept, calls, ending, &mut views)
             .await;
-        for event in deferred_ends {
-            self.send(event);
+        if ended.is_some() {
+            for event in deferred_ends {
+                self.send(event);
+            }
         }
         ended
     }
@@ -1709,6 +1717,66 @@ mod tests {
         assert!(
             !hosted.caller.is_cancelled(),
             "ending the turn stops nothing else of the caller's"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_call_is_not_announced_as_ended_when_its_ending_write_fails() {
+        struct Wait(tokio::sync::Notify);
+        #[async_trait]
+        impl Tool for Wait {
+            fn name(&self) -> &str {
+                "wait"
+            }
+            fn description(&self) -> &str {
+                "Wait."
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> Result<Value, swage_core::ToolError> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let waits = Arc::new(Wait(tokio::sync::Notify::new()));
+        hosted.turn.agent.tool_dispatcher =
+            Some(ToolDispatcher::allow_all([waits.clone() as Arc<dyn Tool>]));
+        hosted
+            .storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuses BEFORE UPDATE ON tool_calls
+             WHEN NEW.status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let call = ToolCall {
+            call_id: "waiting".into(),
+            name: "wait".into(),
+            arguments: json!({}),
+        };
+        let (result, ()) = tokio::join!(
+            hosted.turn.call_tool(&call, 1, std::future::pending()),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), waits.0.notified())
+                    .await
+                    .unwrap();
+                hosted.turn.stop();
+            }
+        );
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let ended = hosted.turn.end_short(None, TurnEnding::Cancelled).await;
+        assert_eq!(ended, None);
+        assert!(
+            !std::iter::from_fn(|| hosted.events.try_recv().ok())
+                .any(|e| matches!(e, AgentEvent::ToolEnd { .. }))
         );
     }
 

@@ -214,12 +214,22 @@ impl Agent {
         // that far: written onto the call's row at the handover,
         // and read against the raised call when the row is
         // settled (swage_tool::admission).
+        let closed = approval_scope.closed.clone();
+        let round_closed = approval_scope.round_closed.clone();
+        let stop = cancel_token.clone();
         let admission = crate::context::recorded_admission(
             Arc::clone(&self.storage),
             record.id,
             &call.name,
             &call.arguments,
-        );
+        )
+        .while_open(move || {
+            !stop.is_cancelled()
+                && !closed.is_cancelled()
+                && !round_closed
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        });
 
         let start = std::time::Instant::now();
         approval_scope
@@ -371,6 +381,33 @@ impl Agent {
         }
         .await;
         let (dispatch_result, interruption) = match dispatch_result {
+            // Closing the provider's queue withdraws a pending question.
+            // This call never ran and does not cancel any of its siblings.
+            Err(AgentError::Cancelled)
+                if approval_scope.reply_closed.is_cancelled() && !cancel_token.is_cancelled() =>
+            {
+                let mut result: ToolDispatchResult = (
+                    "Tool call withdrawn before execution".to_owned(),
+                    true,
+                    swage_storage::store::INTERRUPTED_TOOL_STATUS.to_owned(),
+                )
+                    .into();
+                result.execution =
+                    swage_protocol::client::conversation::ToolExecution::cancelled(false);
+                (result, None)
+            }
+            // A call waiting its turn to ask can see withdrawal while
+            // Stop is still being recorded. It cannot stop its siblings
+            // or settle an open question on the turn owner's behalf.
+            Err(AgentError::Cancelled)
+                if approval_scope
+                    .round_closed
+                    .as_ref()
+                    .is_some_and(|closed| closed.is_cancelled()) =>
+            {
+                cancel_token.cancelled().await;
+                return Err(AgentError::Cancelled);
+            }
             Err(error @ AgentError::ApprovalTimedOut) => (
                 (
                     "Tool call rejected: approval timed out before execution".to_owned(),
@@ -401,11 +438,14 @@ impl Agent {
             == swage_protocol::client::conversation::ToolOutcome::Cancelled
             && dispatch_result.status == "error"
         {
-            dispatch_result.status = self
-                .stopped_call_settlement(execution.turn_id)
-                .await
-                .1
-                .to_owned();
+            dispatch_result.status = if approval_scope.call_interruption.get().is_some()
+                || approval_scope.reply_closed.is_cancelled()
+            {
+                swage_storage::store::INTERRUPTED_TOOL_STATUS
+            } else {
+                self.stopped_call_settlement(execution.turn_id).await.1
+            }
+            .to_owned();
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;

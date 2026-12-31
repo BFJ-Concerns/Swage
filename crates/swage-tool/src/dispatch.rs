@@ -1574,6 +1574,20 @@ impl ToolDispatcher {
         // the gates checked: a strategy resolves secrets in its own copy.
         if let Some(admission) = ctx.call_admission() {
             admission.hand_over(tool_name, &params).await;
+            // The hook, approval or handover write may have outlived the
+            // caller's leave to begin. No work has run at this point.
+            if !admission.may_start() {
+                admission.withdraw().await;
+                return Ok(ToolOutput {
+                    execution: swage_protocol::client::conversation::ToolExecution::cancelled(
+                        false,
+                    ),
+                    result: Value::String("Tool call withdrawn before execution".into()),
+                    cost: None,
+                    duration: std::time::Duration::ZERO,
+                    raw: None,
+                });
+            }
         }
 
         // Step 5: Execute with wall-clock timing.

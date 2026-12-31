@@ -801,19 +801,28 @@ async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
     let (config, server) = server("text/event-stream", body);
     let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
     server.join().unwrap();
+    // The filter closes admission before late usage arrives. The
+    // preview stays a preview, and accounting still reaches the caller.
+    assert!(chunks.contains(&StreamChunk::ToolPreparing {
+        index: 0,
+        name: Some("write_file".into()),
+        arguments: r#"{"path":"#.into(),
+    }));
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } | StreamChunk::Error { .. }
+    )));
+    let usage = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Usage(_)))
+        .expect("usage after the filter");
+    assert!(chunks[..usage].contains(&StreamChunk::ToolCallsClosed));
+    assert_eq!(chunks[usage], StreamChunk::Usage(TokenUsage::new(75, 30)));
     assert_eq!(
-        chunks,
-        [
-            StreamChunk::ToolPreparing {
-                index: 0,
-                name: Some("write_file".into()),
-                arguments: r#"{"path":"#.into(),
-            },
-            StreamChunk::Usage(TokenUsage::new(75, 30)),
-            StreamChunk::Done {
-                finish_reason: Some(FinishReason::ContentFilter),
-            },
-        ]
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::ContentFilter),
+        })
     );
 }
 

@@ -275,6 +275,9 @@ fn reply_chunks(exchange: Exchange) -> Vec<StreamChunk> {
                 arguments,
             }) => {
                 count("tool_call", arguments.to_string().len());
+                if reply.finish_reason == swage_core::FinishReason::Refusal {
+                    continue;
+                }
                 StreamChunk::ToolUse {
                     call_id,
                     name,
@@ -424,7 +427,11 @@ impl LlmProvider for TranslatedProvider {
             .output
             .into_iter()
             .filter_map(|piece| match piece {
-                ProviderOutput::ToolCall(call) => Some(call),
+                ProviderOutput::ToolCall(call)
+                    if reply.finish_reason != swage_core::FinishReason::Refusal =>
+                {
+                    Some(call)
+                }
                 _ => None,
             })
             .collect();

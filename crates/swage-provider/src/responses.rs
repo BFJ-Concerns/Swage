@@ -2001,6 +2001,16 @@ impl ResponsesProvider {
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
+            "response.refusal.done"
+            | "response.content_part.added"
+            | "response.content_part.done" => match serde_json::from_str::<Value>(&event.data) {
+                Ok(payload) => {
+                    seen.refused |=
+                        kind == "response.refusal.done" || payload["part"]["type"] == "refusal";
+                    Vec::new()
+                }
+                Err(error) => vec![Self::parse_error(error)],
+            },
             "response.reasoning_summary_part.added"
             | "response.reasoning_summary_part.done"
             | "response.reasoning_summary_text.delta"
@@ -2014,7 +2024,10 @@ impl ResponsesProvider {
             | "response.function_call_arguments.delta"
             | "response.function_call_arguments.done" => {
                 match serde_json::from_str::<Value>(&event.data) {
-                    Ok(payload) => seen.tool_progress(kind, &payload),
+                    Ok(payload) => {
+                        seen.refused |= Self::item_refused(&payload["item"]);
+                        seen.tool_progress(kind, &payload)
+                    }
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
@@ -2746,12 +2759,16 @@ async fn forward_responses_stream(
             }
         }
 
+        let was_refused = seen.refused;
+        let chunks =
+            ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen);
+        if !was_refused && (seen.refused || chunks.iter().any(StreamChunk::cuts_off_tool_calls)) {
+            let _ = tx.send(StreamChunk::ToolCallsClosed);
+        }
         if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
             let _ = tx.send(chunk);
         }
-        for chunk in
-            ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen)
-        {
+        for chunk in chunks {
             let settles = matches!(
                 chunk,
                 StreamChunk::Done { .. }

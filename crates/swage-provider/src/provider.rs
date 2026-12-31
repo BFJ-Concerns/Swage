@@ -145,7 +145,8 @@ impl ToolBlocks {
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::Reasoning { .. }
+        StreamChunk::ToolCallsClosed
+        | StreamChunk::Reasoning { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. } => true,
         // Held back and never shown: an attempt that fails holding it is
@@ -235,7 +236,8 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         // of whitespace alone waits with the attempt: one that fails is tried
         // again, and its whitespace must not lead the next attempt's reply.
         StreamChunk::Delta { content } => !content.trim().is_empty(),
-        StreamChunk::Reasoning { .. }
+        StreamChunk::ToolCallsClosed
+        | StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }

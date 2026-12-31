@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::ProviderRoundOutcome;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use swage_core::StreamChunk;
 use swage_storage::model::ToolCallSettlement;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +46,7 @@ enum Slot {
 
 enum CallCommand {
     Receive {
+        received: oneshot::Sender<()>,
         provider_index: Option<u64>,
         earlier: Vec<(u64, String)>,
         call: ToolCall,
@@ -53,15 +56,11 @@ enum CallCommand {
         index: u64,
         name: String,
     },
-    CloseQueue,
     TakeForSteps {
         reply: oneshot::Sender<Vec<ToolCall>>,
     },
     StartDirect {
         calls: Vec<ToolCall>,
-    },
-    WaitStarted {
-        reply: oneshot::Sender<Result<usize, CallFailure>>,
     },
     FinishRound {
         reply: oneshot::Sender<RoundFinish>,
@@ -73,7 +72,6 @@ enum CallCommand {
 }
 
 enum PendingWait {
-    Started(oneshot::Sender<Result<usize, CallFailure>>),
     FinishRound(oneshot::Sender<RoundFinish>),
     Interrupt {
         initial: CallFailure,
@@ -85,25 +83,32 @@ enum PendingWait {
 /// round settlement with [`RoundCallsRunner`].
 pub(super) struct RoundCallsHandle {
     cmd_tx: mpsc::UnboundedSender<CallCommand>,
+    call_interruption: Arc<std::sync::OnceLock<String>>,
     queue_closed: CancellationToken,
+    reply_closed: CancellationToken,
     stop: CancellationToken,
     error_notify: Arc<Notify>,
 }
 
 impl RoundCallsHandle {
-    pub fn receive(
+    pub async fn receive(
         &self,
         provider_index: Option<u64>,
         earlier: Vec<(u64, String)>,
         call: ToolCall,
         held: bool,
     ) {
+        // Let the runner take the call before reading another buffered
+        // frame. Wait for admission to be considered, never for execution.
+        let (received, ready) = oneshot::channel();
         let _ = self.cmd_tx.send(CallCommand::Receive {
+            received,
             provider_index,
             earlier,
             call,
             held,
         });
+        let _ = ready.await;
     }
 
     pub fn named(&self, index: u64, name: &str) {
@@ -113,38 +118,48 @@ impl RoundCallsHandle {
         });
     }
 
-    /// Synchronously prevent any further queued calls or questions from
-    /// starting (e.g. as soon as Stop is accepted).
-    pub fn close_queue(&self) {
-        self.queue_closed.cancel();
-        let _ = self.cmd_tx.send(CallCommand::CloseQueue);
-    }
-
-    /// Close the queue in FIFO order after any earlier received calls have
-    /// been admitted (e.g. on an output limit or content filter cut-off).
-    pub fn close_queue_after_pending(&self) {
-        let _ = self.cmd_tx.send(CallCommand::CloseQueue);
+    /// Close admission as soon as the provider rules out further work,
+    /// without cancelling calls that already crossed the execution boundary.
+    /// The provider's account counts requests, including calls that never ran.
+    pub fn provider_outcome(
+        &self,
+        chunk: Option<&StreamChunk>,
+        tool_calls: u32,
+    ) -> Option<ProviderRoundOutcome> {
+        let outcome = match chunk {
+            Some(
+                StreamChunk::Error { message }
+                | StreamChunk::ProviderClientUnavailable { message }
+                | StreamChunk::ProviderRedirected { message }
+                | StreamChunk::ProviderCallStopped { message, .. },
+            ) => Some(ProviderRoundOutcome::Failed {
+                message: message.clone(),
+            }),
+            Some(StreamChunk::ProviderFailure(error)) => Some(ProviderRoundOutcome::Failed {
+                message: error.to_string(),
+            }),
+            Some(StreamChunk::ProviderAnomaly { message }) => Some(ProviderRoundOutcome::Failed {
+                message: format!("provider response anomaly: {message}"),
+            }),
+            Some(StreamChunk::ToolCallsClosed) => None,
+            Some(StreamChunk::Done { .. }) | None => {
+                Some(ProviderRoundOutcome::Responded { tool_calls })
+            }
+            _ => return None,
+        };
+        if chunk.is_none_or(StreamChunk::cuts_off_tool_calls)
+            || matches!(outcome, Some(ProviderRoundOutcome::Failed { .. }))
+        {
+            self.queue_closed.cancel();
+            self.reply_closed.cancel();
+        }
+        outcome
     }
 
     /// Resolves when any running call produces an interrupting error while
     /// the stream loop is still active.
     pub async fn error_occurred(&self) {
         self.error_notify.notified().await;
-    }
-
-    /// Close the queue after all previously sent calls are processed and
-    /// wait for already-started calls to finish. Returns how many calls
-    /// actually executed, or an interrupting failure from one of them.
-    pub async fn wait_started(&self) -> Result<usize, CallFailure> {
-        let (reply, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(CallCommand::WaitStarted { reply })
-            .is_err()
-        {
-            return Ok(0);
-        }
-        rx.await.unwrap_or(Ok(0))
     }
 
     /// Drain held calls in provider order for `steps_after`.
@@ -190,6 +205,9 @@ impl RoundCallsHandle {
         partial: &str,
         views: &mut ReplyEvents<'_>,
     ) -> AgentError {
+        if !matches!(initial.0, AgentError::Cancelled) {
+            let _ = self.call_interruption.set(initial.0.to_string());
+        }
         self.queue_closed.cancel();
         self.stop.cancel();
         let (reply, rx) = oneshot::channel();
@@ -237,10 +255,12 @@ async fn settle_interrupted(
                 views,
             )
             .await;
-        for event in deferred_ends {
-            let _ = views.sender.send(event);
+        if result.is_some() {
+            for event in deferred_ends {
+                let _ = views.sender.send(event);
+            }
         }
-        return result;
+        return AgentError::Cancelled;
     }
     let reply = agent.terminal_reply(execution, partial).await;
     let mut event = None;
@@ -262,7 +282,7 @@ async fn settle_interrupted(
         event = Some(failure);
         reason
     };
-    agent
+    if agent
         .end_turn_with_reply(
             execution.thread_id,
             execution.turn_id,
@@ -271,9 +291,12 @@ async fn settle_interrupted(
             reason,
             views,
         )
-        .await;
-    for end_event in deferred_ends {
-        let _ = views.sender.send(end_event);
+        .await
+        .is_some()
+    {
+        for end_event in deferred_ends {
+            let _ = views.sender.send(end_event);
+        }
     }
     if let Some(event) = event {
         let _ = views.sender.send(event);
@@ -291,6 +314,7 @@ pub(super) struct RoundCallsRunner<'a> {
     base_position: i32,
     max_position: i32,
     queue_closed: CancellationToken,
+    reply_closed: CancellationToken,
     stop: CancellationToken,
     ids: swage_core::tool::CallIds,
     slots: BTreeMap<u64, Slot>,
@@ -318,12 +342,18 @@ pub(super) fn open<'a>(
 ) -> (RoundCallsHandle, RoundCallsRunner<'a>) {
     let queue_closed = withdrawal.child_token();
     let stop = cancel.child_token();
+    let reply_closed = CancellationToken::new();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let error_notify = Arc::new(Notify::new());
     let base_position = turn.as_ref().map_or(0, |t| t.position);
     let handle = RoundCallsHandle {
         cmd_tx,
+        call_interruption: turn
+            .as_ref()
+            .map(|turn| turn.approval.call_interruption.clone())
+            .unwrap_or_default(),
         queue_closed: queue_closed.clone(),
+        reply_closed: reply_closed.clone(),
         stop: stop.clone(),
         error_notify: Arc::clone(&error_notify),
     };
@@ -337,6 +367,7 @@ pub(super) fn open<'a>(
         base_position,
         max_position: base_position,
         queue_closed,
+        reply_closed,
         stop,
         ids: Default::default(),
         slots: BTreeMap::new(),
@@ -383,15 +414,16 @@ impl RoundCallsRunner<'_> {
     fn handle_command(&mut self, cmd: CallCommand) {
         match cmd {
             CallCommand::Receive {
+                received,
                 provider_index,
                 earlier,
                 call,
                 held,
-            } => self.receive(provider_index, earlier, call, held),
-            CallCommand::Named { index, name } => self.named(index, &name),
-            CallCommand::CloseQueue => {
-                self.queue_closed.cancel();
+            } => {
+                self.receive(provider_index, earlier, call, held);
+                let _ = received.send(());
             }
+            CallCommand::Named { index, name } => self.named(index, &name),
             CallCommand::TakeForSteps { reply } => {
                 let calls = std::mem::take(&mut self.slots)
                     .into_values()
@@ -409,11 +441,6 @@ impl RoundCallsRunner<'_> {
                     self.slots.insert(index as u64, Slot::Complete { call });
                 }
                 self.start_ready();
-            }
-            CallCommand::WaitStarted { reply } => {
-                self.queue_closed.cancel();
-                self.pending_wait = Some(PendingWait::Started(reply));
-                self.try_resolve_wait();
             }
             CallCommand::FinishRound { reply } => {
                 self.pending_wait = Some(PendingWait::FinishRound(reply));
@@ -561,6 +588,7 @@ impl RoundCallsRunner<'_> {
             .saturating_add(i32::try_from(key).unwrap_or(i32::MAX));
         self.max_position = self.max_position.max(position.saturating_add(1));
         let mut scope = turn.approval.for_call_under(&self.queue_closed);
+        scope.reply_closed = self.reply_closed.clone();
         let stop = self.stop.clone();
         let (agent, execution, messages, events, round) = (
             self.agent,
@@ -617,6 +645,11 @@ impl RoundCallsRunner<'_> {
                 self.start_ready();
             }
             Err(error) => {
+                if !matches!(error, AgentError::Cancelled)
+                    && let Some(turn) = &self.turn
+                {
+                    let _ = turn.approval.call_interruption.set(error.to_string());
+                }
                 self.queue_closed.cancel();
                 self.stop.cancel();
                 if let Some((prev_err, prev_ending, prev_ends)) = &mut self.first_error {
@@ -639,19 +672,6 @@ impl RoundCallsRunner<'_> {
     fn try_resolve_wait(&mut self) {
         match self.pending_wait.take() {
             None => {}
-            Some(PendingWait::Started(reply)) => {
-                if !self.running.is_empty() {
-                    self.pending_wait = Some(PendingWait::Started(reply));
-                    return;
-                }
-                if let Some(failure) = self.first_error.take() {
-                    if let Err(Err(failure)) = reply.send(Err(failure)) {
-                        self.first_error = Some(failure);
-                    }
-                } else {
-                    let _ = reply.send(Ok(self.results.len()));
-                }
-            }
             Some(PendingWait::FinishRound(reply)) => {
                 if let Some(failure) = self.first_error.take() {
                     if let Err(Err(failure)) = reply.send(Err(failure)) {

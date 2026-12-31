@@ -266,6 +266,9 @@ pub enum StreamChunk {
     Upstream(String),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
+    /// The reply has been refused or cut short. Stop admitting calls now,
+    /// while continuing to read the provider's words, usage and outcome.
+    ToolCallsClosed,
     /// Stream complete — no more chunks will follow.
     Done {
         /// Reason the model stopped, if the provider reported one.
@@ -377,6 +380,22 @@ pub enum StreamChunk {
     },
 }
 
+impl StreamChunk {
+    /// A reply cut short does not authorise any more of its calls to start.
+    /// Adapters that hold back Done for accounting can signal this early.
+    pub fn cuts_off_tool_calls(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCallsClosed
+                | Self::Done {
+                    finish_reason: Some(
+                        FinishReason::Length | FinishReason::ContentFilter | FinishReason::Refusal
+                    )
+                }
+        )
+    }
+}
+
 /// The reply text a stream last said it holds, as one reader of the stream
 /// follows it: what that reader would lose by stopping where it is.
 ///
@@ -422,6 +441,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ToolCallsClosed
             | StreamChunk::ToolPreparing { .. }
             | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. } => {}

@@ -1802,7 +1802,12 @@ impl OpenAiProvider {
                     chunks.push(progress);
                 }
             }
-            if !*refused {
+            if !*refused
+                && !matches!(
+                    Self::parse_finish_reason(choice.finish_reason.as_deref()),
+                    FinishReason::Length | FinishReason::ContentFilter | FinishReason::Refusal
+                )
+            {
                 tool_acc.send_ready(&mut chunks);
             }
             if let Some(ref reason) = choice.finish_reason {
@@ -2350,13 +2355,22 @@ impl LlmProvider for OpenAiProvider {
                                     &mut inline_thinking,
                                 )
                             } else {
-                                OpenAiProvider::reply_chunks(
+                                let was_refused = refused;
+                                let pieces = OpenAiProvider::reply_chunks(
                                     chunk,
                                     &mut tool_acc,
                                     &mut refused,
                                     &mut reasoning,
                                     &mut inline_thinking,
-                                )
+                                );
+                                // Done waits for late accounting. Admission cannot.
+                                if !was_refused
+                                    && (refused
+                                        || pieces.iter().any(StreamChunk::cuts_off_tool_calls))
+                                {
+                                    let _ = tx.send(StreamChunk::ToolCallsClosed);
+                                }
+                                pieces
                             }
                         }
                         Err(chunks) => chunks,

@@ -1726,6 +1726,7 @@ impl LlmProvider for HeldOpenProvider {
 
 /// Streams one delta, then, once released, a failure, and stays open.
 struct ReleasedFailureProvider {
+    withdraw_on_read: Option<CancellationToken>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
@@ -1753,6 +1754,7 @@ impl LlmProvider for ReleasedFailureProvider {
         &self,
         _request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let withdrawal = self.withdraw_on_read.clone();
         let release = self
             .release
             .lock()
@@ -1765,6 +1767,9 @@ impl LlmProvider for ReleasedFailureProvider {
             }])
             .chain(stream::once(async move {
                 let _ = release.await;
+                if let Some(token) = withdrawal {
+                    token.cancel();
+                }
                 StreamChunk::Error {
                     message: "whoever asked for the call stopped it before it was sent".into(),
                 }
@@ -1779,20 +1784,30 @@ impl LlmProvider for ReleasedFailureProvider {
 /// which waits for the turn's own cancellation and ends as stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_withdrawn_round_waits_for_the_turns_cancellation() {
+    withdrawn_stream(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_inside_the_stream_read_wins_over_the_resulting_error() {
+    withdrawn_stream(true).await;
+}
+
+async fn withdrawn_stream(during_read: bool) {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let (release, released) = tokio::sync::oneshot::channel();
+    let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let withdrawal = cancel.child_token();
+    request.provider_withdrawal = Some(withdrawal.clone());
     let agent = AgentBuilder::new()
         .config(resolved_config("agent-a"))
         .provider(Arc::new(ReleasedFailureProvider {
+            withdraw_on_read: during_read.then(|| withdrawal.clone()),
             release: Mutex::new(Some(released)),
         }))
         .storage(storage.clone())
         .build()
         .expect("agent");
-    let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
-    let cancel = request.cancellation_token.clone();
-    let withdrawal = cancel.child_token();
-    request.provider_withdrawal = Some(withdrawal.clone());
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut running =
         tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
@@ -1805,8 +1820,10 @@ async fn a_withdrawn_round_waits_for_the_turns_cancellation() {
     .await
     .expect("the reply begins");
 
-    withdrawal.cancel();
-    release.send(()).unwrap();
+    if !during_read {
+        withdrawal.cancel();
+    }
+    release.send(()).expect("the stream is waiting to fail");
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(300), &mut running)
             .await
@@ -1817,7 +1834,7 @@ async fn a_withdrawn_round_waits_for_the_turns_cancellation() {
     let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
         .await
         .expect("the stopped turn settles")
-        .unwrap()
+        .expect("the stopped turn task returns")
         .expect_err("Stop ends the turn");
     assert!(matches!(error, AgentError::Cancelled), "{error:?}");
 }
@@ -2313,6 +2330,10 @@ impl Tool for HangingTool {
 
     fn parameters(&self) -> serde_json::Value {
         json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
     }
 
     async fn execute(
@@ -4612,11 +4633,18 @@ async fn unanswered_approval_turn(
         }),
     );
     let request = test_request(topic.id, session.id, thread.id, "Use the tool", None);
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let outcome = agent
         .process_turn_streaming(request, event_tx)
         .await
         .map(|_| ());
+    let announced = drain_events(event_rx)
+        .iter()
+        .any(|event| matches!(event, AgentEvent::ToolEnd { .. }));
+    assert_eq!(
+        announced, !refuse_reply,
+        "only a committed ending settles the question's call"
+    );
     let turn_id = storage
         .list_turns_by_thread(thread.id)
         .await
@@ -5841,6 +5869,299 @@ mod concurrent_calls {
         assert_eq!(outcome.response, "Done");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_admission_does_not_turn_the_providers_answer_into_a_stop() {
+        for (terminal, expected) in [
+            (None, TurnState::Cancelled),
+            (
+                Some(StreamChunk::Error {
+                    message: "lost connection".into(),
+                }),
+                TurnState::Failed,
+            ),
+            (
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal),
+                }),
+                TurnState::Refused,
+            ),
+            (
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length),
+                }),
+                TurnState::Incomplete,
+            ),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (input, stream) = mpsc::unbounded_channel();
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let mut tools = swage_tool::registry::ToolRegistry::new();
+            tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+            let (register, mut questions) = mpsc::unbounded_channel();
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(ChannelProvider(Mutex::new(vec![stream]))))
+                .storage(storage.clone())
+                .tool_dispatcher(dispatcher_requiring_approval(tools, "fetch"))
+                .approval_registrar(Arc::new(move |_, sender| {
+                    register.send(sender).unwrap();
+                    Default::default()
+                }))
+                .build()
+                .unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let mut request =
+                test_request(topic.id, session.id, thread.id, "Read both pages", None);
+            let stop = request.cancellation_token.clone();
+            let withdrawal = stop.child_token();
+            request.provider_withdrawal = Some(withdrawal.clone());
+            let mut turn =
+                tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            input.send(fetch(1)).unwrap();
+            let _pending = questions.recv().await.unwrap();
+            input.send(fetch(2)).unwrap();
+            let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while storage.list_tool_calls_by_turn(id).await.unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the second call waits on the first question");
+            let Some(terminal) = terminal else {
+                withdrawal.cancel();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut turn)
+                        .await
+                        .is_err(),
+                    "a queued question stopped the turn before Stop was recorded"
+                );
+                stop.cancel();
+                assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+                continue;
+            };
+            input.send(terminal).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .expect("a closed reply still waits for approval")
+                .unwrap();
+            let state = storage.get_turn(id).await.unwrap().unwrap().state;
+            assert_eq!(state, expected, "{result:?}");
+            assert!(pages.try_recv().is_err());
+            assert!(questions.try_recv().is_err());
+            let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| c.status.as_deref() == Some("interrupted")),
+                "{calls:?}"
+            );
+            let rounds = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|e| match e {
+                    AgentEvent::ProviderRoundSettled { outcome, .. } => Some(outcome),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            use swage_agent::ProviderRoundOutcome;
+            if expected == TurnState::Failed {
+                assert!(matches!(
+                    rounds.as_slice(),
+                    [ProviderRoundOutcome::Failed { .. }]
+                ));
+            } else {
+                assert!(matches!(
+                    rounds.as_slice(),
+                    [ProviderRoundOutcome::Responded { tool_calls: 2 }]
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_a_dispatch_hook_prevents_the_change_even_before_cancellation() {
+        struct StopAtHook(CancellationToken);
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for StopAtHook {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                params: serde_json::Value,
+                _: &dyn swage_tool::context::ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                self.0.cancel();
+                swage_tool::dispatch::CallHookDecision::Continue(params)
+            }
+        }
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let changes = Arc::new(CountingTool::new());
+        let mut request = test_request(topic.id, session.id, thread.id, "Change it", None);
+        let cancel = request.cancellation_token.clone();
+        let withdrawal = cancel.child_token();
+        request.provider_withdrawal = Some(withdrawal.clone());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider {
+                chunks: vec![change()],
+            }))
+            .storage(storage.clone())
+            .tool_dispatcher(
+                ToolDispatcher::allow_all([changes.clone() as Arc<dyn Tool>])
+                    .with_call_hook(Arc::new(StopAtHook(withdrawal.clone()))),
+            )
+            .build()
+            .unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let mut turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        tokio::time::timeout(Duration::from_secs(5), withdrawal.cancelled())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut turn)
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        assert_eq!(changes.call_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_round_write_settles_the_calls_already_running() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_round BEFORE INSERT ON provider_round_text
+                BEGIN SELECT RAISE(FAIL, 'round write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (input, stream) = mpsc::unbounded_channel();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(ChannelProvider(Mutex::new(vec![stream]))))
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Read it", None);
+        let (tx, _events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        input.send(fetch(1)).unwrap();
+        let _page = next_page(&mut pages).await;
+        input
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            })
+            .unwrap();
+        let error = turn.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("round write failure"), "{error}");
+        let record = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(record.state, TurnState::Failed);
+        let calls = storage.list_tool_calls_by_turn(record.id).await.unwrap();
+        assert!(calls[0].status.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refusal_withdraws_a_pending_change_before_the_reply_finishes() {
+        use swage_provider::{
+            ProviderConfig, openai::OpenAiProvider, responses::ResponsesProvider,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for responses in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = ProviderConfig::keyless(
+                "test",
+                format!("http://{}", listener.local_addr().unwrap()),
+            );
+            let provider: Arc<dyn LlmProvider> = if responses {
+                Arc::new(ResponsesProvider::from_config(config))
+            } else {
+                Arc::new(OpenAiProvider::from_config(config))
+            };
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(provider)
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone(),
+                ]))
+                .build()
+                .unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let request = test_request(topic.id, session.id, thread.id, "Read then change", None);
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_u8().await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            let call = |index: usize, name: &str, args: &str| {
+                if responses {
+                    json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","id":name,"call_id":name,"name":name,"arguments":args}})
+                } else {
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":name,"function":{"name":name,"arguments":args}}]}}]})
+                }
+            };
+            let (refusal, done) = if responses {
+                (
+                    json!({"type":"response.refusal.delta","delta":"No."}),
+                    json!({"type":"response.completed","response":{"status":"completed"}}),
+                )
+            } else {
+                (
+                    json!({"choices":[{"delta":{"refusal":"No."}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                )
+            };
+            let read = call(0, "fetch", r#"{"page":1}"#);
+            socket
+                .write_all(format!("data: {read}\n\n").as_bytes())
+                .await
+                .unwrap();
+            let page = next_page(&mut pages).await;
+            let change = call(1, "counting", "{}");
+            socket
+                .write_all(format!("data: {change}\n\ndata: {refusal}\n\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(events.recv().await.unwrap(), AgentEvent::Token {content} if content.contains("No.")) {}
+            }).await.unwrap();
+            page.release.send(()).unwrap();
+            assert_eq!(ended(&mut events).await, "fetch");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), ended(&mut events))
+                    .await
+                    .is_err(),
+                "a change ran after refusal (Responses = {responses})"
+            );
+            socket
+                .write_all(format!("data: {done}\n\n").as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            let outcome = turn.await.unwrap();
+            assert!(
+                matches!(outcome, Err(AgentError::ProviderRefused)),
+                "{outcome:?}"
+            );
+            assert_eq!(changes.call_count(), 0);
+        }
+    }
+
     /// Item 2 repro: on a provider error, refusal or anomaly, already-started
     /// calls finish and stay kept, while queued changes neither start nor ask.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6178,6 +6499,12 @@ mod concurrent_calls {
         let (opened, _pages) = mpsc::unbounded_channel();
         let mut tools = swage_tool::registry::ToolRegistry::new();
         tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let began = Arc::new(tokio::sync::Notify::new());
+        tools
+            .register(Arc::new(HangingTool {
+                started: began.clone(),
+            }))
+            .unwrap();
         let dispatcher = ToolDispatcher::new(
             Arc::new(tools),
             PermissionConfig {
@@ -6201,6 +6528,11 @@ mod concurrent_calls {
         let agent = AgentBuilder::new()
             .config(resolved_config("agent-a"))
             .provider(Arc::new(StreamingProvider::new(vec![vec![
+                StreamChunk::ToolUse {
+                    call_id: "other".into(),
+                    name: "hanging".into(),
+                    arguments: json!({}),
+                },
                 fetch(1),
                 fetch(2),
                 StreamChunk::Done {
@@ -6216,9 +6548,13 @@ mod concurrent_calls {
             }))
             .build()
             .unwrap();
-        let (tx, _events) = mpsc::unbounded_channel();
+        let (tx, events) = mpsc::unbounded_channel();
         let request = test_request(topic.id, session.id, thread.id, "Two gated fetches", None);
-        let outcome = agent.process_turn_streaming(request, tx).await;
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        tokio::time::timeout(Duration::from_secs(5), began.notified())
+            .await
+            .unwrap();
+        let outcome = turn.await.unwrap();
         assert!(
             matches!(outcome, Err(AgentError::ApprovalTimedOut)),
             "{outcome:?}"
@@ -6228,6 +6564,16 @@ mod concurrent_calls {
             1,
             "second call opened a question after the first timed out"
         );
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        let sibling = calls.iter().find(|call| call.call_id == "other").unwrap();
+        assert_eq!(
+            sibling.status.as_deref(),
+            Some("interrupted"),
+            "{sibling:?}"
+        );
+        assert!(drain_events(events).iter().any(|event| matches!(event,
+            AgentEvent::ToolEnd {call_id, status, ..} if call_id == "other" && status == "interrupted")));
     }
 
     /// Item 3b repro (tool question timeout): when a tool's own question times
@@ -6354,12 +6700,23 @@ mod concurrent_calls {
             ]))
             .build()
             .unwrap();
-        let (tx, _events) = mpsc::unbounded_channel();
+        let (tx, mut events) = mpsc::unbounded_channel();
         let request = test_request(topic.id, session.id, thread.id, "Check", None);
         let stop = request.cancellation_token.clone();
         let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
         let _page = next_page(&mut pages).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                AgentEvent::ProviderRoundSettled {
+                    outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 1 },
+                    ..
+                }
+            ) {}
+        })
+        .await
+        .expect("the provider finished while the page was still being fetched");
+
         stop.cancel();
         assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
         use swage_storage::ProviderRoundStore;

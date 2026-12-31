@@ -1948,6 +1948,11 @@ pub(crate) struct TurnApprovalScope {
     /// Optional per-round gate (e.g. provider withdrawal / failed reply)
     /// that also closes questions for this call without mutating the turn scope.
     round_closed: Option<tokio_util::sync::CancellationToken>,
+    /// Only the provider closes pending approvals before cancellation.
+    /// Stop leaves them for the turn owner to settle with its own reason.
+    reply_closed: tokio_util::sync::CancellationToken,
+    /// A sibling's failure, published before it wakes other calls.
+    call_interruption: Arc<std::sync::OnceLock<String>>,
     /// The answers given for one time that the call being judged has taken
     /// so far.
     taken: TakenAnswers,
@@ -2004,6 +2009,8 @@ impl TurnApprovalScope {
             allowed: Arc::clone(&self.allowed),
             question: Arc::clone(&self.question),
             closed: self.closed.clone(),
+            reply_closed: self.reply_closed.clone(),
+            call_interruption: self.call_interruption.clone(),
             round_closed: self.round_closed.clone(),
             ..Self::default()
         }
@@ -3138,7 +3145,19 @@ impl Agent {
                 .as_ref()
                 .and_then(|d| d.registry().call_route());
             let mut awaiting_target = std::collections::HashSet::new();
-            let mut saw_tool_calls = false;
+            let mut requested_calls = 0u32;
+            let mut settled = false;
+            let mut settle = |outcome| {
+                if !settled {
+                    settled = true;
+                    let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
+                        turn_id: execution.turn_id,
+                        round,
+                        at: chrono::Utc::now(),
+                        outcome,
+                    });
+                }
+            };
             let mut native_reasoning = Vec::new();
             let mut incomplete_reason = None;
             // The provider's own account of why it stopped, as its response witness reports it.
@@ -3223,7 +3242,6 @@ impl Agent {
                         let settled_attempt = active_attempt.take()
                             .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                         drop(stream);
-                        calls.close_queue();
                         flush_reasoning(&mut pending_reasoning);
                         record_witness(&mut latest_witness);
                         if tokens_dirty {
@@ -3258,12 +3276,7 @@ impl Agent {
                             &format!("{accumulated_prefix}{text}{held_text}"),
                             reply_events,
                         ).await;
-                        let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                            turn_id: execution.turn_id,
-                            round,
-                            at: chrono::Utc::now(),
-                            outcome: ProviderRoundOutcome::Interrupted,
-                        });
+                        settle(ProviderRoundOutcome::Interrupted);
                         return Err(stopped);
                     }
                     () = calls.error_occurred() => {
@@ -3271,28 +3284,25 @@ impl Agent {
                     }
                     () = withdrawal.cancelled(), if !withdrawn => {
                         withdrawn = true;
-                        calls.close_queue();
                     }
                     chunk = stream.next(), if !withdrawn => {
-                        // A failed, refused or anomalous reply starts nothing
-                        // more; already-started calls finish and stay kept.
-                        let started_before_failure = if matches!(&chunk, Some(
-                            StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
-                            | StreamChunk::ProviderClientUnavailable { .. }
-                            | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
-                            | StreamChunk::ProviderAnomaly { .. }
-                            | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
-                        )) {
-                            match calls.wait_started().await {
-                                Ok(count) => count,
-                                Err(error) => {
-                                    interruption = Some(error);
-                                    continue;
-                                }
+                        // Withdrawal can happen *inside* this poll, after select
+                        // checked the token. The resulting error belongs to Stop.
+                        if withdrawal.is_cancelled() || cancel_token.is_cancelled() {
+                            withdrawn = true;
+                            continue;
+                        }
+                        if let Some(outcome) = calls.provider_outcome(chunk.as_ref(), requested_calls) {
+                            let drain = matches!(outcome, ProviderRoundOutcome::Failed { .. })
+                                || matches!(chunk, Some(StreamChunk::Done {
+                                    finish_reason: Some(swage_core::FinishReason::Refusal)
+                                }));
+                            settle(outcome);
+                            if drain && let Err(error) = calls.finish_round().await {
+                                interruption = Some(error);
+                                continue;
                             }
-                        } else {
-                            0
-                        };
+                        }
                         if let Some(chunk) = &chunk {
                             held_by_stream.follow(chunk);
                         }
@@ -3326,19 +3336,11 @@ impl Agent {
                                     .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
                                     .await?;
                                 self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
-                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                    turn_id: execution.turn_id,
-                                    round,
-                                    at: chrono::Utc::now(),
-                                    outcome: ProviderRoundOutcome::Responded { tool_calls: started_before_failure as u32 },
-                                });
                                 let _ = event_tx.send(AgentEvent::ProviderRefused { turn_id: execution.turn_id });
                                 return Err(AgentError::ProviderRefused);
                             }
-                            None => {
-                                calls.close_queue_after_pending();
-                                break;
-                            }
+                            Some(StreamChunk::ToolCallsClosed) => {}
+                            None => break,
                             Some(StreamChunk::Done { finish_reason: reported }) => {
                                 incomplete_reason = match reported {
                                     Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
@@ -3347,9 +3349,6 @@ impl Agent {
                                     }
                                     _ => None,
                                 };
-                                if incomplete_reason.is_some() {
-                                    calls.close_queue_after_pending();
-                                }
                                 finish_reason = reported.unwrap_or(finish_reason);
                                 break;
                             }
@@ -3522,15 +3521,11 @@ impl Agent {
                                         )
                                         .await;
                                 }
-                                if started_before_failure == 0 && !saw_tool_calls && text.is_empty()
+                                if requested_calls == 0 && text.is_empty()
                                     && held.as_ref().is_none_or(String::is_empty)
                                     && !stopped_by_plugin && !error.is_key_failure()
                                     && swage_provider::is_context_length_refusal(&message)
                                 {
-                                    let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                        turn_id: execution.turn_id, round, at: chrono::Utc::now(),
-                                        outcome: ProviderRoundOutcome::Failed { message },
-                                    });
                                     return Err(AgentError::ContextTooLong);
                                 }
                                 let persisted_reasoning = self
@@ -3549,14 +3544,6 @@ impl Agent {
                                 let failure = AgentError::ProviderFailed(error);
                                 let failed = failed_request(serving_route, &failure, &message, stopped_by_plugin);
                                 self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
-                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                    turn_id: execution.turn_id,
-                                    round,
-                                    at: chrono::Utc::now(),
-                                    outcome: ProviderRoundOutcome::Failed {
-                                        message: message.clone(),
-                                    },
-                                });
                                 let _ = event_tx.send(failed);
                                 if let Err(error) = persisted_reasoning {
                                     let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
@@ -3598,14 +3585,6 @@ impl Agent {
                                 );
                                 let failed = failed_request(serving_route, &failure, &message, false);
                                 self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
-                                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                                    turn_id: execution.turn_id,
-                                    round,
-                                    at: chrono::Utc::now(),
-                                    outcome: ProviderRoundOutcome::Failed {
-                                        message: format!("provider response anomaly: {message}"),
-                                    },
-                                });
                                 let _ = event_tx.send(failed);
                                 return Err(failure);
                             }
@@ -3627,16 +3606,12 @@ impl Agent {
                                 }
                             }
                             Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
-                                if collect_tool_calls {
-                                    saw_tool_calls = true;
-                                }
-                                calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
+                                requested_calls = requested_calls.saturating_add(1);
+                                calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some()).await;
                             }
                             Some(StreamChunk::ToolUseAt { index, earlier, call }) => {
-                                if collect_tool_calls {
-                                    saw_tool_calls = true;
-                                }
-                                calls.receive(Some(index), earlier, call, steps_after.is_some());
+                                requested_calls = requested_calls.saturating_add(1);
+                                calls.receive(Some(index), earlier, call, steps_after.is_some()).await;
                             }
                         }
                     }
@@ -3668,16 +3643,8 @@ impl Agent {
             // The round is settled as the provider answered it. The steps after
             // the model call now settle the reply the turn goes on with, and the
             // person is shown the text they return.
-            if let (Some(steps), Some(held)) = (steps_after, held) {
+            let direct = if let (Some(steps), Some(held)) = (steps_after, held) {
                 let mut held_calls = calls.take_for_steps().await;
-                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                    turn_id: execution.turn_id,
-                    round,
-                    at: chrono::Utc::now(),
-                    outcome: ProviderRoundOutcome::Responded {
-                        tool_calls: held_calls.len() as u32,
-                    },
-                });
                 let permitted = if collect_tool_calls && incomplete_reason.is_none() {
                     ReplyCalls::Open
                 } else {
@@ -3726,28 +3693,19 @@ impl Agent {
                 self.check_required_step(execution, accumulated_prefix, reply_events)
                     .await?;
                 text = reply.text;
-                let settled_calls = reply.tool_calls;
                 reply_events.show(&text);
-                // Keep the round's text and reasoning before calls can be interrupted.
-                if !passages.is_empty() || !native_reasoning.is_empty() || !settled_calls.is_empty()
-                {
-                    self.record_round_reply(
-                        execution.turn_id,
-                        round,
-                        &text,
-                        reply_events,
-                        std::mem::take(&mut passages),
-                        native_reasoning.clone(),
-                    )
-                    .await?;
-                }
-                calls.start_direct(settled_calls);
+                Some(reply.tool_calls)
             } else {
-                // Keep the completed round's text and reasoning before waiting
-                // for calls to settle, so an interruption preserves the round on
-                // reload and in the next model request.
-                if !passages.is_empty() || !native_reasoning.is_empty() || saw_tool_calls {
-                    self.record_round_reply(
+                None
+            };
+            // Keep the completed reply before waiting for calls to settle.
+            // On a failed write we still own the calls and their records.
+            let has_calls = direct
+                .as_ref()
+                .map_or(requested_calls != 0, |calls| !calls.is_empty());
+            if (!passages.is_empty() || !native_reasoning.is_empty() || has_calls)
+                && let Err(error) = self
+                    .record_round_reply(
                         execution.turn_id,
                         round,
                         &text,
@@ -3755,8 +3713,20 @@ impl Agent {
                         std::mem::take(&mut passages),
                         native_reasoning.clone(),
                     )
-                    .await?;
-                }
+                    .await
+            {
+                return Err(calls
+                    .interrupt(
+                        self,
+                        execution,
+                        (error.into(), Vec::new(), Vec::new()),
+                        &format!("{accumulated_prefix}{text}"),
+                        reply_events,
+                    )
+                    .await);
+            }
+            if let Some(direct) = direct {
+                calls.start_direct(direct);
             }
             // `runner.stop` is a child of `cancel_token`, so a Stop cancels every
             // running call directly and `finish_round` returns its failure with
@@ -3782,28 +3752,21 @@ impl Agent {
                             reply_events,
                         )
                         .await;
-                    if steps_after.is_none() {
-                        let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                            turn_id: execution.turn_id,
-                            round,
-                            at: chrono::Utc::now(),
-                            outcome: ProviderRoundOutcome::Interrupted,
-                        });
-                    }
                     return Err(err);
                 }
             };
-            if steps_after.is_none() {
-                let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
-                    turn_id: execution.turn_id,
-                    round,
-                    at: chrono::Utc::now(),
-                    outcome: ProviderRoundOutcome::Responded {
-                        tool_calls: tool_calls.len() as u32,
-                    },
-                });
-            }
 
+            if withdrawal.is_cancelled() || cancel_token.is_cancelled() {
+                cancel_token.cancelled().await;
+                return Err(self
+                    .settle_stopped_turn(
+                        execution.thread_id,
+                        execution.turn_id,
+                        &format!("{accumulated_prefix}{text}"),
+                        reply_events,
+                    )
+                    .await);
+            }
             let provider_explanation = provider_stop_reason
                 .filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
             Ok(StreamRoundOutcome {
@@ -4502,7 +4465,13 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
-        let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let (settlement, status) = match approval_scope.call_interruption.get() {
+            Some(cause) => (
+                cause.as_str(),
+                swage_storage::store::INTERRUPTED_TOOL_STATUS,
+            ),
+            None => self.stopped_call_settlement(execution.turn_id).await,
+        };
         // A hook or a final file write can be interrupted after the work
         // finished. The generic interruption says its outcome is unknown.
         use swage_protocol::client::conversation::ToolCompletion;
@@ -6295,6 +6264,7 @@ impl Agent {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => break GateResult::Cancelled,
+                () = approval_scope.reply_closed.cancelled() => break GateResult::Gone("the provider ended the reply before the call ran"),
                 result = &mut rx => break match result {
                     Ok(d) => GateResult::Decision(d),
                     Err(_) => GateResult::LetGo,
@@ -6502,6 +6472,9 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
+                if approval_scope.reply_closed.is_cancelled() {
+                    return Ok(ApprovalGateOutcome::Interrupted);
+                }
                 Ok(ApprovalGateOutcome::Expired {
                     feedback: format!("Tool call rejected: {why}"),
                     gone: true,
@@ -6546,6 +6519,7 @@ impl Agent {
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — close the question slot before
                         // `asking` drops so no sibling call can open another.
+                        let _ = approval_scope.call_interruption.set(reason.to_owned());
                         approval_scope.close();
                         self.interrupt_approval_gate(approval.id, reason, false)
                             .await
@@ -6920,7 +6894,8 @@ impl Agent {
         reply_events: &mut ReplyEvents<'_>,
     ) -> AgentError {
         self.settle_stopped_turn_with_calls(thread_id, turn_id, partial, Vec::new(), reply_events)
-            .await
+            .await;
+        AgentError::Cancelled
     }
 
     async fn settle_stopped_turn_with_calls(
@@ -6930,7 +6905,7 @@ impl Agent {
         partial: &str,
         calls: Vec<swage_storage::model::ToolCallSettlement>,
         reply_events: &mut ReplyEvents<'_>,
-    ) -> AgentError {
+    ) -> Option<TurnState> {
         let reply = (!partial.is_empty())
             .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
         let ending = if self
@@ -6947,8 +6922,7 @@ impl Agent {
             }
         };
         self.end_turn_with_reply(thread_id, turn_id, reply, calls, ending, reply_events)
-            .await;
-        AgentError::Cancelled
+            .await
     }
 
     /// The reply `text` as the record keeps it.

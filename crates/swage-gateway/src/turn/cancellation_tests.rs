@@ -1085,12 +1085,11 @@ async fn cancelled_dispatch_with_failed_record_remains_cancelled_and_keeps_cause
         "expected Cancelled event, got: {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            ServerEvent::ToolEnd { tool, call_id, status, .. }
-            if tool == "block" && call_id == "call_block" && status == "cancelled"
+        !events.iter().any(|event| matches!(
+            event,
+            ServerEvent::ToolEnd { call_id, .. } if call_id == "call_block"
         )),
-        "expected cancelled ToolEnd event, got: {events:?}"
+        "the client must not see a settlement the record refused: {events:?}"
     );
 
     let threads = state.storage.list_by_session(session_id).await.unwrap();

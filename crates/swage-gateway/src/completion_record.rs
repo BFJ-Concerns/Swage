@@ -528,7 +528,9 @@ impl CompletionAccount {
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
             // Followed above, and counted only if the stream is cut short.
-            StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => {}
+            StreamChunk::ToolCallsClosed
+            | StreamChunk::HeldReplyText { .. }
+            | StreamChunk::ToolPreparing { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
@@ -1020,6 +1022,7 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
     matches!(
         chunk,
         StreamChunk::Delta { .. }
+            | StreamChunk::ToolCallsClosed
             | StreamChunk::HeldReplyText { .. }
             | StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
