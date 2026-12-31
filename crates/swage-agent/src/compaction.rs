@@ -571,11 +571,14 @@ impl Conversation {
             .messages
             .iter()
             .position(|m| Some(m.id()) == self.current);
-        let mut unshortened: Option<&Run> = None;
+        // An exchange too short to summarise must not prevent a later
+        // batch from fitting. Leave originals where they are until a
+        // following stored stretch actually makes room.
+        let mut waiting = Vec::new();
         for run in &parts {
             let part = &run.indices;
             let saved = run.stored();
-            let last = *part.last().expect("each run covers at least one message");
+            let last = run.last();
             // What stays before the agent is shown where work on it follows.
             let mut source = part
                 .iter()
@@ -588,8 +591,39 @@ impl Conversation {
                 .into_iter()
                 .map(|(at, kept)| Piece::message(&request.messages[at], kept))
                 .collect();
-            match work.writer.summary(source, &carried).await {
-                Ok(text) if saved => {
+            let summary = match work.writer.summary(source, &carried).await {
+                Ok(Some(text)) => Some(text),
+                Ok(None) => {
+                    failure = Some(writing::NO_SHORTER.into());
+                    None
+                }
+                Err(AgentError::CompactionFailed(reason)) => {
+                    failure = Some(reason);
+                    if saved {
+                        break;
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if summary.is_none() && !run.is_text(&request.messages) {
+                break;
+            }
+            let defer = summary.is_none() || (!saved && !waiting.is_empty());
+            waiting.push((run, summary));
+            if defer {
+                continue;
+            }
+            for (run, summary) in waiting.drain(..) {
+                let text = summary.unwrap_or_else(|| {
+                    let messages = run
+                        .indices
+                        .iter()
+                        .map(|&at| request.messages[at].clone())
+                        .collect::<Vec<_>>();
+                    agent.scan_output(&succession::transcript(&messages))
+                });
+                if run.stored() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
                         sequence: self.stretches.len() + 1,
@@ -601,48 +635,18 @@ impl Conversation {
                         reason: work.reason.into(),
                     };
                     agent.storage.save_stretch(stretch.clone()).await?;
-                    if current.is_some_and(|at| at < last) {
+                    if current.is_some_and(|at| at < run.last()) {
                         self.steps = Some(stretch.sequence);
                     }
-                    // Only move a note that could not be shortened when a
-                    // following stretch would otherwise pass it. The writer
-                    // of the saved stretch never sees this temporary text.
-                    if let Some(note) = unshortened.take() {
-                        let messages = note
-                            .indices
-                            .iter()
-                            .map(|&at| request.messages[at].clone())
-                            .collect::<Vec<_>>();
-                        self.passing.push(Passing {
-                            text: agent.scan_output(&succession::transcript(&messages)),
-                            after: self.stretches.len(),
-                        });
-                        self.passing_account = None;
-                        gone.extend_from_slice(&note.indices);
-                    }
                     self.stretches.push(stretch);
-                    gone.extend_from_slice(part);
-                }
-                Ok(text) => {
+                } else {
                     self.passing.push(Passing {
                         text,
                         after: self.stretches.len(),
                     });
                     self.passing_account = None;
-                    gone.extend_from_slice(part);
                 }
-                Err(AgentError::CompactionFailed(reason)) => {
-                    failure = Some(reason);
-                    // A text note can stand in full beside the work on
-                    // either side. Keep other messages intact if a transcript
-                    // would lose images or separate a call from its result.
-                    if !saved && run.is_text(&request.messages) {
-                        unshortened = Some(run);
-                        continue;
-                    }
-                    break;
-                }
-                Err(error) => return Err(error),
+                gone.extend_from_slice(&run.indices);
             }
             work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
             work.record.messages_removed = gone.len();
@@ -827,10 +831,17 @@ struct Run {
 }
 
 impl Run {
+    fn last(&self) -> usize {
+        *self
+            .indices
+            .last()
+            .expect("each run covers at least one message")
+    }
+
     fn is_text(&self, messages: &[ChatMessage]) -> bool {
         self.indices.iter().all(|&at| {
             let message = &messages[at];
-            message.tool_replay().is_none()
+            message.result_images().next().is_none()
                 && message
                     .content()
                     .iter()

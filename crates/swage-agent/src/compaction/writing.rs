@@ -12,6 +12,8 @@ use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, resolv
 use swage_protocol::client::context::SuccessionStage;
 use swage_storage::model::ConversationStretch;
 
+pub(super) const NO_SHORTER: &str = "The summary did not shorten the conversation.";
+
 pub(super) fn text_allowance(window: u64) -> u64 {
     (window / 12).clamp(1, 4096)
 }
@@ -77,12 +79,13 @@ impl<'a> Writer<'a> {
         std::mem::take(&mut self.calls)
     }
 
-    /// The summary of a stretch, from its messages.
+    /// None means a complete reply was no shorter than the stretch.
+    /// The caller may keep the original text alongside a later summary.
     pub async fn summary(
         &mut self,
         source: Vec<Piece>,
         carried: &[ChatMessage],
-    ) -> Result<String, AgentError> {
+    ) -> Result<Option<String>, AgentError> {
         self.write(source, carried, None).await
     }
 
@@ -96,7 +99,9 @@ impl<'a> Writer<'a> {
             text: text.to_owned(),
             kind: PieceKind::PartSummary,
         });
-        self.write(source.collect(), &[], None).await
+        self.write(source.collect(), &[], None)
+            .await?
+            .ok_or_else(|| AgentError::CompactionFailed(NO_SHORTER.into()))
     }
 
     /// The account of the whole conversation, from every stored summary.
@@ -112,7 +117,9 @@ impl<'a> Writer<'a> {
                 number: stretch.sequence,
             },
         });
-        self.write(source.collect(), carried, previous).await
+        self.write(source.collect(), carried, previous)
+            .await?
+            .ok_or_else(|| AgentError::CompactionFailed(NO_SHORTER.into()))
     }
 
     fn request(&self, pieces: &[Piece], beside: Beside<'_>) -> CompletionRequest {
@@ -187,7 +194,7 @@ impl<'a> Writer<'a> {
         source: Vec<Piece>,
         carried: &[ChatMessage],
         mut previous: Option<&str>,
-    ) -> Result<String, AgentError> {
+    ) -> Result<Option<String>, AgentError> {
         let Some(kind) = source
             .iter()
             .find(|piece| !piece.is_kept() && !piece.text.trim().is_empty())
@@ -278,14 +285,12 @@ impl<'a> Writer<'a> {
             previous = None;
             // The last text only has to be shorter than all it stands for.
             // Each step before it has to get nearer to one.
-            let limit = if parts.len() == 1 { whole } else { before };
-            if self.size(&parts) >= limit {
-                return Err(AgentError::CompactionFailed(
-                    "The summary did not shorten the conversation.".into(),
-                ));
-            }
+            let size = self.size(&parts);
             if parts.len() == 1 {
-                return Ok(parts.remove(0).text);
+                return Ok((size < whole).then(|| parts.remove(0).text));
+            }
+            if size >= before {
+                return Ok(None);
             }
             pieces = parts;
         }

@@ -6697,7 +6697,9 @@ mod conversation_compaction {
                 notes.push("An unnecessarily elaborate replacement for the note.".into());
             }
             if source.contains("previous deliveries") {
-                notes.push("previous deliveries".into());
+                notes.push(
+                    "the delivery records. The assistant had already checked the previous deliveries before the invoice review.".into(),
+                );
             }
             for number in 1..=18 {
                 let receipt = format!("invoice-{number:02}-paid");
@@ -6741,25 +6743,37 @@ mod conversation_compaction {
             Temporary(usize),
             EarlierCut,
         }
+        enum Note {
+            Absent,
+            Short,
+            Long,
+        }
         use History::{EarlierCut, Empty, Stored, Temporary};
-        for (window, limit, history, through_step, note) in [
-            (Some(8192), 8192, EarlierCut, false, false),
-            (None, 8192, EarlierCut, true, false),
-            (Some(8192), 8192, Empty, false, false),
-            (Some(8192), 8192, Temporary(100), true, false),
-            (None, 8192, Empty, false, false),
-            (None, 8192, Temporary(100), true, false),
-            (None, 8192, Temporary(1), false, false),
-            (None, 8192, Stored(100), true, false),
-            (None, 8192, Stored(1), false, false),
-            (Some(32768), 8192, Stored(100), true, false),
-            (None, 4096, Empty, true, false),
-            (Some(32768), 4096, Stored(100), false, false),
-            (Some(8192), 8192, Empty, false, true),
-            (None, 8192, Empty, true, true),
-            (Some(32768), 4096, Stored(100), false, true),
+        use Note::{Absent, Long, Short};
+        for (window, limit, history, through_step, supplied) in [
+            (Some(8192), 8192, Stored(1), false, Short),
+            (Some(8192), 8192, Stored(1), true, Long),
+            (None, 8192, Stored(1), true, Short),
+            (Some(32768), 4096, Stored(1), false, Short),
+            (Some(8192), 8192, EarlierCut, false, Absent),
+            (None, 8192, EarlierCut, true, Absent),
+            (Some(8192), 8192, Empty, false, Absent),
+            (Some(8192), 8192, Temporary(100), true, Absent),
+            (None, 8192, Empty, false, Absent),
+            (None, 8192, Temporary(100), true, Absent),
+            (None, 8192, Temporary(1), false, Absent),
+            (None, 8192, Stored(100), true, Absent),
+            (None, 8192, Stored(1), false, Absent),
+            (Some(32768), 8192, Stored(100), true, Absent),
+            (None, 4096, Empty, true, Absent),
+            (Some(32768), 4096, Stored(100), false, Absent),
+            (Some(8192), 8192, Empty, false, Short),
+            (None, 8192, Empty, true, Short),
+            (Some(32768), 4096, Stored(100), false, Short),
         ] {
             let stored = matches!(history, Stored(_) | EarlierCut);
+            let note = !matches!(supplied, Absent);
+            let long_note = matches!(supplied, Long);
             let earlier = match history {
                 EarlierCut => 100,
                 Empty => 0,
@@ -6779,7 +6793,7 @@ mod conversation_compaction {
             let provider = Arc::new(Receipts {
                 conversation: StreamingProvider {
                     input_limit: Some(limit),
-                    ..StreamingProvider::new(vec![batch, done()])
+                    ..StreamingProvider::new(vec![batch, done(), done()])
                 },
                 writing: Mutex::default(),
             });
@@ -6801,7 +6815,7 @@ mod conversation_compaction {
                 builder.model_call_steps(Arc::new(SuppliesNote {
                     before_request: None,
                     after_results: &[1],
-                    short: true,
+                    short: !long_note,
                 }))
             } else {
                 builder
@@ -6816,7 +6830,12 @@ mod conversation_compaction {
             let task = "Check all eighteen invoices.";
             let mut request = test_request(topic.id, session.id, thread.id, task, None);
             if earlier > 0 {
-                let text = "I checked the previous deliveries. ".repeat(earlier);
+                let mut text = "I checked the previous deliveries. ".repeat(earlier);
+                if long_note {
+                    swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+                        .replace(vec!["hidden-value".into()]);
+                    text.push_str("Key hidden-value.");
+                }
                 let mut message = ChatMessage::new(Role::Assistant, text.clone());
                 if stored {
                     let row = storage
@@ -6876,11 +6895,16 @@ mod conversation_compaction {
             assert!(
                 current.text_content()[task.len()..].contains(&history.last().unwrap().summary)
             );
-            assert_eq!(
-                transcript.matches("A passing note.").count(),
-                usize::from(note)
-            );
-            assert!(!transcript.contains("elaborate replacement"));
+            assert!(!transcript.contains("hidden-value"));
+            let marker = if long_note {
+                "elaborate replacement"
+            } else {
+                "A passing note."
+            };
+            assert_eq!(transcript.matches(marker).count(), usize::from(note));
+            if !long_note {
+                assert!(!transcript.contains("elaborate replacement"));
+            }
 
             {
                 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
@@ -6927,15 +6951,46 @@ mod conversation_compaction {
             }
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
             if earlier > 0 {
-                assert!(transcript.contains("previous deliveries"));
+                assert_eq!(transcript.matches("previous deliveries").count(), 1);
+                if note {
+                    let (before, after) = transcript.split_once(marker).unwrap();
+                    assert!(before.contains("previous deliveries"));
+                    assert!(after.contains("invoice-01-paid"));
+                    if earlier == 1 {
+                        assert!(before.contains("I checked the previous deliveries."));
+                    }
+                }
             }
-            for number in 1..=18 {
-                assert_eq!(
-                    transcript
-                        .matches(&format!("invoice-{number:02}-paid"))
-                        .count(),
-                    1
+            let check_receipts = |text: &str| {
+                for number in 1..=18 {
+                    let receipt = format!("invoice-{number:02}-paid");
+                    assert_eq!(text.matches(&receipt).count(), 1, "{receipt}");
+                }
+            };
+            check_receipts(&transcript);
+            if earlier_cut || (stored && note) {
+                // On the next turn the complete record stands alone.
+                let next = AgentBuilder::new()
+                    .config(resolved_config("agent-a"))
+                    .provider(provider.clone())
+                    .storage(storage.clone())
+                    .build()
+                    .unwrap();
+                next.process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, "Which were paid?", None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+                let sent = provider.conversation.requests();
+                let resumed =
+                    swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+                assert_eq!(resumed.matches("previous deliveries").count(), 1);
+                assert!(
+                    !resumed.contains("passing note") && !resumed.contains("elaborate replacement")
                 );
+                assert!(!resumed.contains("hidden-value"));
+                check_receipts(&resumed);
             }
         }
     }
