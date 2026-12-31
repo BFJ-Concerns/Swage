@@ -1933,6 +1933,53 @@ mod tests {
         assert!(refused.to_string().contains("cannot be read"), "{refused}");
     }
 
+    /// The turn's provider opens the stream beneath it only once it is read,
+    /// and what the caller takes for an answer holds there too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_with_nothing_in_it_is_asked_for_once_where_silence_is_an_answer() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        concat!(
+                            r#"data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#,
+                            "\n\ndata: [DONE]\n\n",
+                        ),
+                    )
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _home) = gateway();
+        let key = file_secret(
+            &state.secret_manager,
+            &dir.path().join("key"),
+            Some("sk-one"),
+        )
+        .await;
+        save_providers(&state, &base_url, &key.reference, None).await;
+        let turn = crate::startup::selected_model_provider(&state, &state.active_config()).await;
+
+        let chunks: Vec<_> = swage_provider::silence::taken_where(true, || turn.stream(request()))
+            .collect()
+            .await;
+        server.abort();
+
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            "{chunks:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
     /// A key change that lands while a turn's provider is being built is
     /// followed by the turn's first call, not taken as already in it.
     #[tokio::test(flavor = "multi_thread")]

@@ -7,15 +7,28 @@
 //! follows the call onto the tasks its layers run on.
 
 use std::future::Future;
+use std::pin::Pin;
+
+use futures::Stream;
+use swage_core::StreamChunk;
 
 tokio::task_local! {
     static TAKEN: bool;
 }
 
-/// Make the provider calls `make` starts, for a caller that takes an empty
-/// reply for an answer where `taken` says so.
-pub fn taken_where<R>(taken: bool, make: impl FnOnce() -> R) -> R {
-    TAKEN.sync_scope(taken, make)
+/// The stream `make` opens, for a caller that takes an empty reply for an
+/// answer where `taken` says so.
+///
+/// Said again at every poll, because a wrapper may open the stream beneath
+/// it only once it is read.
+pub fn taken_where(
+    taken: bool,
+    make: impl FnOnce() -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
+) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+    let mut stream = TAKEN.sync_scope(taken, make);
+    Box::pin(futures::stream::poll_fn(move |cx| {
+        TAKEN.sync_scope(taken, || stream.as_mut().poll_next(cx))
+    }))
 }
 
 /// Whether the call running on this task may be answered with silence.
