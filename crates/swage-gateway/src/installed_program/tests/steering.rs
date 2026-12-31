@@ -199,6 +199,100 @@ async fn claude_replay_without_a_request_does_not_consume_a_message_on_stop() {
     assert_eq!(queued[0].content, "Keep this");
 }
 
+/// A message the program is handed while the turn's ending stands is work
+/// again, and whatever followed that ending learns so while the program is
+/// still at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_after_a_finished_reply_tells_its_follow_up_that_the_work_goes_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use swage_agent::context::TurnExecutionContext;
+    use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn};
+
+    #[derive(Default)]
+    struct FollowUp {
+        goes_on: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ContinueTurn for FollowUp {
+        async fn after_reply(
+            &self,
+            reply: CompletedReply<'_>,
+        ) -> Result<Option<Continuation>, AgentError> {
+            if reply.round > 1 {
+                return Ok(None);
+            }
+            self.goes_on.store(false, Ordering::SeqCst);
+            Ok(Some(Continuation {
+                prompt: "follow-up".into(),
+                text: ReplyText::OnlyWithWork { besides: "note" },
+            }))
+        }
+
+        async fn work_goes_on(&self, _: &TurnExecutionContext) -> Result<(), AgentError> {
+            self.goes_on.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn learns(follow_up: &FollowUp) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !follow_up.goes_on.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the follow-up learns that the work goes on");
+    }
+
+    for program in [Program::ClaudeCode, Program::Antigravity] {
+        let (mut session, mut inbox) = conversation(program).await;
+        let follow_up = Arc::new(FollowUp::default());
+        session.continuation = Some(follow_up.clone());
+        let finishes = part(move |mut stage: Stage| async move {
+            if program == Program::ClaudeCode {
+                let first = start_claude(&mut stage).await;
+                stage.say(requesting(&[&first])).await;
+                claude_says(&mut stage, "one", "Finished.").await;
+                stage.say(claude_done()).await;
+            } else {
+                let (first, _) = antigravity_opens(&mut stage).await;
+                antigravity_ends(&mut stage, &first, "Finished.").await;
+            }
+        });
+        let answers = part(move |mut stage: Stage| async move {
+            if program == Program::ClaudeCode {
+                let asked = stage.hear().await.unwrap();
+                assert!(!follow_up.goes_on.load(Ordering::SeqCst));
+                let mut init = claude_opens("one");
+                init["claude_code_version"] = json!("2.1.358");
+                stage.say(init).await;
+                stage.say(requesting(&[&asked["uuid"]])).await;
+                inbox.send(&["One more thing"]).await;
+                let sent = stage.hear().await.unwrap();
+                learns(&follow_up).await;
+                stage
+                    .say(requesting(&[&asked["uuid"], &sent["uuid"]]))
+                    .await;
+                claude_says(&mut stage, "two", "Of course.").await;
+                stage.say(claude_done()).await;
+            } else {
+                let (asked, _) = antigravity_opens(&mut stage).await;
+                assert!(!follow_up.goes_on.load(Ordering::SeqCst));
+                inbox.send(&["One more thing"]).await;
+                let sent = prompt(&mut stage, "One more thing").await;
+                // It turns to the message once the prompt before has ended.
+                antigravity_ends(&mut stage, &asked, "Of ").await;
+                learns(&follow_up).await;
+                antigravity_ends(&mut stage, &sent, "course.").await;
+            }
+            assert!(stage.hear().await.is_none());
+        });
+        let ran = session.run(opening(), "Look", [finishes, answers]).await;
+        assert_eq!(ran.reply(), "Finished.\n\nOf course.");
+    }
+}
+
 async fn prompt(stage: &mut Stage, text: &str) -> Value {
     let message = stage.hear().await.unwrap();
     assert_eq!(message["method"], "session/prompt");

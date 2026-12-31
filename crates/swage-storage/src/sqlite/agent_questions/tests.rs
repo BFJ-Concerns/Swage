@@ -473,6 +473,58 @@ async fn a_later_turn_can_reword_or_take_back_what_an_earlier_one_left_waiting()
     assert!(db.agent_questions(Scope::Open).await.unwrap().is_empty());
 }
 
+/// What an earlier turn left waiting, whether its call stayed for the answer
+/// or not, waits as the turn that changes it can: in the call, or with the
+/// conversation where nobody attends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_waiting_waits_as_the_turn_that_changes_it_can() {
+    for (stayed, can_stay, wait) in [
+        (false, true, None),
+        (false, true, Some(true)),
+        (true, true, None),
+        (true, false, None),
+        (true, false, Some(true)),
+        (false, false, None),
+    ] {
+        let db = SqliteStorage::in_memory().unwrap();
+        let earlier = run(&db).await;
+        let kept = ask(&db, earlier, true).await;
+        let edit = |turn, hold, number, wait| Change::Edit {
+            turn,
+            hold,
+            edits: vec![Edit::Revise {
+                number,
+                question: None,
+                suggestions: None,
+                multiple: None,
+                wait,
+            }],
+            minutes: Some(5),
+        };
+        db.change_agent_questions(edit(earlier, stayed, kept.number, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        db.update_turn_state(earlier, TurnState::Interrupted)
+            .await
+            .unwrap();
+        let later = turn_in(&db, kept.view.thread_id).await;
+        let left = db
+            .change_agent_questions(edit(later, can_stay, kept.number, wait))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(left[0].view.waiting);
+        assert_eq!(
+            left[0].holds_call(),
+            can_stay,
+            "{stayed} {can_stay} {wait:?}"
+        );
+        // Its time runs on as it was.
+        assert_eq!(left[0].view.deadline, kept.view.deadline);
+    }
+}
+
 /// An answer handed to a waiting call as Swage stops: the agent has it only
 /// where the call's result was recorded, and it is owed again otherwise.
 #[tokio::test(flavor = "multi_thread")]

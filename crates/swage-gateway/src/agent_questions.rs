@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use swage_agent::{
     AgentError,
+    context::TurnExecutionContext,
     continuation::{CompletedReply, Continuation, ContinueTurn, ReplyText},
 };
 use swage_core::{GatewayError, StorageError};
@@ -172,10 +173,11 @@ pub(crate) async fn ask(
 
 /// Whether the turn has given its reply and is settling what becomes of the
 /// questions it was then shown. Nothing it asks from there on holds the turn
-/// open, until it takes the work up again with another tool.
+/// open, until it takes the work up again. A later request says so
+/// ([`Review::work_goes_on`]), and another tool called in this one shows it.
 async fn finishing(storage: &dyn Storage, turn: Uuid) -> Result<bool, StorageError> {
     let questions = storage.agent_questions(Scope::Turn(turn)).await?;
-    let Some(shown_at) = questions.iter().filter_map(|row| row.reviewed_at).max() else {
+    let Some(shown_at) = questions.iter().filter_map(Record::settling_since).max() else {
         return Ok(false);
     };
     let calls = storage.list_tool_calls_by_turn(turn).await?;
@@ -423,6 +425,14 @@ impl ContinueTurn for Review {
                 besides: words::TOOL,
             },
         }))
+    }
+
+    async fn work_goes_on(&self, execution: &TurnExecutionContext) -> Result<(), AgentError> {
+        let change = Change::WorkGoesOn {
+            turn: execution.turn_id,
+        };
+        let _recorded = self.storage.change_agent_questions(change).await?;
+        Ok(())
     }
 }
 

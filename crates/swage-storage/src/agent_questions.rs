@@ -27,6 +27,8 @@ pub struct Record {
     held: bool,
     /// When the agent was shown it as it finished.
     pub reviewed_at: Option<DateTime<Utc>>,
+    /// Whether the agent took the work up again after it was shown it.
+    worked_on: bool,
     withdrawn: bool,
     /// Unsent notifications. Their ids are also the idempotency keys when
     /// queueing work. A timeout and a later answer are separate arrivals.
@@ -91,6 +93,10 @@ pub enum Change {
     },
     /// Reserve the optional questions to be returned at the end of work.
     Review {
+        turn: Uuid,
+    },
+    /// The turn's reply no longer ends it: the work goes on.
+    WorkGoesOn {
         turn: Uuid,
     },
     /// The person has sent a message of their own, for a call that stays
@@ -201,6 +207,12 @@ impl Record {
         self.view.waiting && self.held
     }
 
+    /// When the agent was shown it, while the reply it had given then still
+    /// ends its turn.
+    pub fn settling_since(&self) -> Option<DateTime<Utc>> {
+        self.reviewed_at.filter(|_| !self.worked_on)
+    }
+
     pub fn wording_at(&self, revision: u32) -> Option<&QuestionWording> {
         if revision == self.view.revision {
             Some(&self.view.wording)
@@ -222,15 +234,17 @@ impl Record {
     }
 
     fn wait(&mut self, wait: bool, hold: bool, minutes: Option<u32>, now: DateTime<Utc>) {
-        if self.view.waiting == wait {
-            return;
-        }
         if !wait {
             self.leave_wait();
             return;
         }
-        self.view.waiting = true;
+        // One that waited already, as an earlier turn can leave it, waits as
+        // this call can, with its time running on.
         self.held = hold;
+        if self.view.waiting {
+            return;
+        }
+        self.view.waiting = true;
         if let Some(minutes) = minutes {
             let duration = Duration::minutes(i64::from(minutes));
             if self.view.drafting {
@@ -401,6 +415,15 @@ impl AskingTurn {
                 row.refresh(&self.state, now);
                 changed.push(row);
             }
+            Change::WorkGoesOn { .. } => {
+                let shown = rows
+                    .iter()
+                    .filter(|q| q.view.turn_id == self.turn_id && q.settling_since().is_some());
+                changed.extend(shown.cloned().map(|mut row| {
+                    row.worked_on = true;
+                    row
+                }));
+            }
             Change::Review { .. } | Change::Release { .. } => {
                 if self.state.is_terminal() {
                     return Err(Refused::Closed);
@@ -499,6 +522,7 @@ impl AskingTurn {
                     paused_ms: None,
                     held: false,
                     reviewed_at: None,
+                    worked_on: false,
                     withdrawn: false,
                     arrivals: Vec::new(),
                 };
@@ -529,15 +553,14 @@ impl AskingTurn {
                     row.view.turn_id = self.turn_id;
                     row.view.agent_id.clone_from(&self.agent_id);
                     row.reviewed_at = None;
+                    row.worked_on = false;
                 }
                 if row.view.wording != wording {
                     row.earlier
                         .push(std::mem::replace(&mut row.view.wording, wording));
                     row.view.revision += 1;
                 }
-                if let Some(wait) = wait {
-                    row.wait(wait, hold, minutes, now);
-                }
+                row.wait(wait.unwrap_or(row.view.waiting), hold, minutes, now);
                 Ok(row)
             }
             Edit::Withdraw { number } => {
@@ -553,9 +576,10 @@ impl AskingTurn {
 impl Change {
     pub fn made_in(&self) -> ChangedIn {
         match self {
-            Self::Edit { turn, .. } | Self::Review { turn } | Self::Release { turn } => {
-                ChangedIn::Turn(*turn)
-            }
+            Self::Edit { turn, .. }
+            | Self::Review { turn }
+            | Self::WorkGoesOn { turn }
+            | Self::Release { turn } => ChangedIn::Turn(*turn),
             Self::Respond { id, .. }
             | Self::Chat { id, .. }
             | Self::Queued { id, .. }

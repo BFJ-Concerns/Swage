@@ -6,7 +6,6 @@ use crate::{
     question::fixture::{Fixture, started},
 };
 use axum::extract::State;
-use swage_agent::context::TurnExecutionContext;
 use swage_protocol::client::agent_question::{
     PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion,
 };
@@ -260,17 +259,6 @@ async fn unattended_work_leaves_a_wait_for_the_conversation() {
     )
     .await
     .unwrap();
-    let agent = gateway.agent("change_settings");
-    assert!(
-        apply_settings_change(
-            &gateway.state,
-            agent.config_change(),
-            ChangeMadeBy::Agent,
-            timer(2)
-        )
-        .await
-        .is_err()
-    );
     let rows = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         ask(&gateway, &run, vec![question(true)]),

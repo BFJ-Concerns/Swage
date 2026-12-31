@@ -728,6 +728,24 @@ async fn an_agent_changes_what_a_programs_turns_are_billed_to_on_the_persons_yes
     assert!(tool.changes_limits(&change(json!({"program_setup": null}))));
 }
 
+/// How long a question waits is the person's to say, and an agent changes it
+/// where they allow the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changes_how_long_a_question_waits_on_the_persons_yes() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    for minutes in [Some(10), Some(2), None] {
+        let call = json!({"operation": "change_settings", "body": {"change": {
+            "hitl": {"question_minutes": minutes},
+        }}});
+        assert!(tool.changes_limits(&call));
+        tool.execute(call, &context(&state, session_id))
+            .await
+            .expect("the call the person allowed");
+        assert_eq!(state.active_config().runtime.hitl.question_minutes, minutes);
+    }
+}
+
 /// A provider's program, and the folder it keeps its sign-in in, are the
 /// person's to clear as they are to set.
 #[tokio::test(flavor = "multi_thread")]

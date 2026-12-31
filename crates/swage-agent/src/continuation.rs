@@ -71,6 +71,13 @@ pub trait ContinueTurn: Send + Sync {
         &self,
         reply: CompletedReply<'_>,
     ) -> Result<Option<Continuation>, AgentError>;
+
+    /// Called before every request whose reply the person will read, so that
+    /// a source learns when an ending it followed no longer stands
+    /// ([`ReplyText::OnlyWithWork`]).
+    async fn work_goes_on(&self, _execution: &TurnExecutionContext) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 /// One per running turn, even when the agent serves several. The source is
@@ -88,6 +95,13 @@ impl<'a> Continuations<'a> {
             source: agent.continuation.as_deref(),
             account_request: None,
             account_requested: false,
+        }
+    }
+
+    pub async fn work_goes_on(&self, execution: &TurnExecutionContext) -> Result<(), AgentError> {
+        match self.source {
+            Some(source) => source.work_goes_on(execution).await,
+            None => Ok(()),
         }
     }
 

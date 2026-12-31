@@ -1742,7 +1742,8 @@ An agent waits for as long as you take. To let it work round a question you have
 not answered, set **Wait for your answer** under **Settings → Tools**, in
 minutes, or `question_minutes` under `[hitl]`. Beginning an answer stops the
 clock until you send or discard it. When the time runs out, the agent goes on
-without the answer, and you can still give one until it finishes.
+without the answer, and you can still give one until it finishes. An agent
+with the `settings` tool can change this too, once you say yes to it.
 
 ## Approval flow
 

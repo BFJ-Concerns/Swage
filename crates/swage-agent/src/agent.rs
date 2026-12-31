@@ -3011,6 +3011,9 @@ impl Agent {
                         }
                         batches.push((inputs, arrivals));
                     }
+                    if policy == ReplyText::Stream {
+                        Continuations::new(self).work_goes_on(execution).await?;
+                    }
                     if let Some(steps) = &self.model_call_steps {
                         request.messages = steps
                             .before(round, std::mem::take(&mut request.messages))

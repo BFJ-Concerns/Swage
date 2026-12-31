@@ -992,6 +992,12 @@ impl Work<'_> {
         let turn = &request.turn;
         let turn_id = request.turn_id();
         let config = turn.config();
+        if reply.policy == ReplyText::Stream {
+            turn.continuations()
+                .work_goes_on(turn.execution())
+                .await
+                .map_err(Ended::Turn)?;
+        }
         let tools = turn
             .dispatcher()
             .map(ToolDispatcher::tool_definitions)
@@ -1298,6 +1304,14 @@ impl Round {
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
     ) -> Result<(), AgentError> {
+        // A new message is work again, whatever ending stood.
+        if matches!(
+            heard,
+            Heard::InputSent(_) | Heard::InputTaken(_) | Heard::InputSubmitted(_)
+        ) {
+            let turn = &request.turn;
+            turn.continuations().work_goes_on(turn.execution()).await?;
+        }
         match heard {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),

@@ -1492,14 +1492,6 @@ fn refuse_what_an_agent_may_not_reach(
     changed: &Value,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
-    if document["hitl"]["question_minutes"] != changed["hitl"]["question_minutes"] {
-        return Err(ApiError::forbidden(
-            "Nothing was saved, because this change would alter `hitl.question_minutes`, how \
-             long an agent waits for the person's answer to a question before going on without \
-             it. An agent cannot change that: when work may go on without them is the person's \
-             to decide. They set it as Wait for your answer in Settings, under Tools.",
-        ));
-    }
     for path in swage_protocol::client::runtime_settings::host_reach_fields() {
         let held_in = |document: &Value| {
             path.iter()
