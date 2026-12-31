@@ -6707,6 +6707,7 @@ mod conversation_compaction {
     }
 
     struct InvoiceReader {
+        copies: bool,
         terms_before_receipt: usize,
     }
 
@@ -6738,6 +6739,13 @@ mod conversation_compaction {
                     "terms": " clause".repeat(500 - before)
                 }));
             }
+            if self.copies {
+                return Ok(json!({
+                    "receipt": format!("invoice-{number:02}-paid"),
+                    "copy": if number.is_multiple_of(3) { "copy delivered" } else { "copy outstanding" },
+                    "terms": " clause".repeat(500)
+                }));
+            }
             // Keep the receipt in the preview stored for the next turn.
             Ok(json!({
                 "receipt": format!("invoice-{number:02}-paid"),
@@ -6757,6 +6765,10 @@ mod conversation_compaction {
 
     #[derive(Clone, Copy)]
     enum ReceiptList {
+        Brief,
+        Copies {
+            status_first: bool,
+        },
         Inline(&'static str),
         Points {
             single: fn(&str) -> String,
@@ -6845,6 +6857,7 @@ mod conversation_compaction {
                 receipts.extend(source.matches(&receipt).map(str::to_owned));
             }
             let description = match self.list {
+                ReceiptList::Brief | ReceiptList::Copies { .. } => "Done:",
                 ReceiptList::Inline(description) => description,
                 ReceiptList::Points { .. } | ReceiptList::Swapped { .. } => PAYMENTS,
                 ReceiptList::Varied if receipts.len() > 1 => {
@@ -6880,6 +6893,49 @@ mod conversation_compaction {
                 );
             }
             let content = match self.list {
+                ReceiptList::Brief if receipts.len() == 1 => {
+                    format!(
+                        "Done:\n- Checked {} against register. Payment confirmed.",
+                        receipts[0]
+                    )
+                }
+                ReceiptList::Copies { status_first } if !receipts.is_empty() => {
+                    let mut points = Vec::new();
+                    for receipt in &receipts {
+                        let line = source
+                            .lines()
+                            .find(|line| line.contains(receipt))
+                            .expect("receipt");
+                        let delivered =
+                            line.contains("copy delivered") || line.contains("already received");
+                        let outstanding =
+                            line.contains("copy outstanding") || line.contains("still needs");
+                        assert_ne!(
+                            delivered, outstanding,
+                            "copy status supplied with {receipt}"
+                        );
+                        if receipts.len() > 1 {
+                            let status = if delivered {
+                                "copy delivered"
+                            } else {
+                                "copy outstanding"
+                            };
+                            points.push(format!("{receipt} {status}"));
+                        } else {
+                            let status = if delivered {
+                                "The customer has already received the requested copy."
+                            } else {
+                                "The customer still needs a copy of the receipt."
+                            };
+                            points.push(if status_first {
+                                format!("{status} Payment was confirmed for {receipt} in the register.")
+                            } else {
+                                format!("The assistant verified payment in the register for {receipt} {status}")
+                            });
+                        }
+                    }
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
                 ReceiptList::Points { single, .. } if receipts.len() == 1 => {
                     format!("{description} {}", single(&receipts[0]))
                 }
@@ -6997,6 +7053,7 @@ mod conversation_compaction {
                 .compaction_summariser(provider.clone())
                 .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                     terms_before_receipt,
+                    copies: false,
                 })
                     as Arc<dyn Tool>]));
             let builder = if corrected {
@@ -7161,6 +7218,7 @@ mod conversation_compaction {
                 .storage(storage.clone())
                 .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                     terms_before_receipt: 0,
+                    copies: false,
                 })
                     as Arc<dyn Tool>]));
             let correction = Arc::new(Correction {
@@ -8336,6 +8394,31 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn brief_payment_reports_fit_between_updates() {
+        check_invoice_list(ReceiptList::Brief, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_invoice_keeps_its_copy_status_between_updates() {
+        check_invoice_list(
+            ReceiptList::Copies {
+                status_first: false,
+            },
+            1,
+        )
+        .await;
+        for interval in [1, 2] {
+            run_invoices(
+                swage_agent::CompactionThreshold::MessageCount(5),
+                Some(NOTE_SPEAKERS[2]),
+                interval,
+                ReceiptList::Copies { status_first: true },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn field_labelled_receipts_stay_with_their_updates() {
         check_invoice_list(
             ReceiptList::Points {
@@ -8468,6 +8551,7 @@ mod conversation_compaction {
             }))
             .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                 terms_before_receipt: 0,
+                copies: matches!(list, ReceiptList::Copies { .. }),
             }) as Arc<dyn Tool>]));
         let agent = if let Some(speaker) = notes {
             builder.model_call_steps(Arc::new(SuppliesNote {
@@ -8482,7 +8566,11 @@ mod conversation_compaction {
         }
         .build()
         .expect("build the invoice agent");
-        let task = "Check the invoices.";
+        let task = if matches!(list, ReceiptList::Copies { .. }) {
+            "Check the invoices. Which customers still need receipt copies?"
+        } else {
+            "Check the invoices."
+        };
         let mut request = test_request(topic.id, session.id, thread.id, task, None);
         request
             .assembled_context
@@ -8588,6 +8676,36 @@ mod conversation_compaction {
                         let (before, after) = text.split_once("Update #9.").expect("ninth update");
                         assert!(!if before_note { after } else { before }.contains(file));
                     }
+                }
+            }
+            if matches!(list, ReceiptList::Copies { .. }) {
+                for number in 1..=completed.min(INVOICE_RUN) {
+                    let receipt = format!("invoice-{number:02}-paid");
+                    let line = text
+                        .lines()
+                        .find(|line| line.contains(&receipt))
+                        .expect("invoice");
+                    // The result may cite an earlier definition. Resolve
+                    // it from this very input, with its own argument.
+                    let detail = line
+                        .split_once('(')
+                        .and_then(|(name, value)| {
+                            let value = value.strip_suffix(')')?;
+                            let (_, definition) = text.split_once(&format!("{name}(□) = "))?;
+                            let (report, _) = definition.split_once(&format!("\n{name}("))?;
+                            Some(report.replace('□', value))
+                        })
+                        .unwrap_or_else(|| line.to_owned());
+                    assert!(detail.contains(&receipt));
+                    let delivered =
+                        detail.contains("copy delivered") || detail.contains("already received");
+                    let outstanding =
+                        detail.contains("copy outstanding") || detail.contains("still needs");
+                    assert_eq!(
+                        (delivered, outstanding),
+                        (number % 3 == 0, number % 3 != 0),
+                        "after {completed} invoices: {receipt} in {line}"
+                    );
                 }
             }
             let after_request = text.split_once(task).expect("original task").1;

@@ -14,6 +14,7 @@ use swage_context::succession::{
     compacting::{CompactionWording, Piece, SUMMARY_AND_ACCOUNT, Shown},
 };
 
+use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_core::{ChatMessage, CompletionRequest, ProviderError, ResolvedEffort, Role};
 use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
 use swage_storage::model::ConversationStretch;
@@ -115,43 +116,83 @@ impl Passing {
     }
 }
 
-/// Elide only verbatim runs of at least six whole words already shown
-/// in an earlier report. A phrase can recur anywhere around a result.
-/// Keep every distinct word with its punctuation and never replace an
-/// entire report with an ellipsis.
-fn excerpt<'a>(text: &'a str, seen: &mut HashSet<&'a str>) -> Option<String> {
-    const PHRASE: usize = 6;
-    let words = text
-        .split_whitespace()
-        .map(|word| text.substr_range(word).expect("word belongs to the report"))
-        .collect::<Vec<_>>();
-    let phrases = words
-        .windows(PHRASE)
-        .map(|w| &text[w[0].start..w[PHRASE - 1].end]);
-    let mut repeated = vec![false; words.len()];
-    for (at, phrase) in phrases.clone().enumerate() {
-        if seen.contains(phrase) {
-            repeated[at..at + PHRASE].fill(true);
-        }
-    }
-    if !repeated.contains(&true) || !repeated.contains(&false) {
-        seen.extend(phrases);
-        return None;
-    }
+/// The exact text shared on either side of a varying value. Break at
+/// whitespace so punctuation, signs and identifiers travel with the value.
+fn common_frame<'a>(left: &'a str, right: &str) -> (&'a str, &'a str) {
+    let start = left
+        .split_inclusive(char::is_whitespace)
+        .zip(right.split_inclusive(char::is_whitespace))
+        .take_while(|(a, b)| a == b)
+        .map(|(word, _)| word.len())
+        .sum::<usize>();
+    let (prefix, rest) = left.split_at(start);
+    let same = rest
+        .bytes()
+        .rev()
+        .zip(right[start..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = &rest[rest.ceil_char_boundary(rest.len() - same)..];
+    let suffix = tail.find(char::is_whitespace).map_or("", |at| &tail[at..]);
+    (prefix, suffix)
+}
 
-    let mut short = String::new();
-    let mut from = 0;
-    for (at, word) in words.iter().enumerate() {
-        if repeated[at] {
-            if at == 0 || !repeated[at - 1] {
-                short.push_str(&text[from..word.start]);
-                short.push('…');
+/// Reuse an exact description by giving it a name at its first
+/// occurrence. For example, S3(□) = "Paid □ in full" can stand beside
+/// S3(£50) and later S3(£20). A different outcome needs its own name
+/// or has to stay in the value. Each value stays in its original place.
+fn abbreviate_reports(
+    reports: &[(usize, &str)],
+    views: &mut HashMap<usize, String>,
+    codec: &dyn Tokeniser,
+) {
+    for (at, &(first, text)) in reports.iter().enumerate() {
+        if views.contains_key(&first) || text.contains('□') {
+            continue;
+        }
+        // Prefer the closest match so alternating outcomes get their
+        // own definitions instead of sharing just an introduction.
+        let Some((prefix, suffix)) = reports[at + 1..]
+            .iter()
+            .filter(|(number, other)| !views.contains_key(number) && *other != text)
+            .map(|(_, other)| common_frame(text, other))
+            .filter(|(a, b)| a.len() + b.len() < text.len())
+            .max_by_key(|(before, after)| before.len() + after.len())
+        else {
+            continue;
+        };
+        if prefix.is_empty() && suffix.is_empty() {
+            continue;
+        }
+        let definition = format!("S{first}(□) = {prefix}□{suffix}\n");
+        let mut group = Vec::new();
+        let mut original = 0;
+        let mut shortened = 0;
+        for &(number, report) in &reports[at..] {
+            if views.contains_key(&number) || report.contains('□') {
+                continue;
             }
-            from = word.end;
+            let Some(value) = report
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = if number == first {
+                definition.as_str()
+            } else {
+                ""
+            };
+            let view = format!("{label}S{first}({value})");
+            original += codec.count_text(report);
+            shortened += codec.count_text(&view);
+            group.push((number, view));
+        }
+        if shortened < original {
+            views.extend(group);
         }
     }
-    short.push_str(&text[from..]);
-    Some(short)
 }
 
 /// The state belongs to a turn, including retries of its current request.
@@ -178,8 +219,8 @@ pub(crate) struct Conversation {
     /// Local joins after the account, keyed by first summary number.
     /// The full stretches still feed the next saved account.
     joins: HashMap<usize, (usize, String)>,
-    /// Elide repeated descriptions only once the separate reports no longer fit.
-    abbreviate: bool,
+    /// Share repeated descriptions only once the separate reports no longer fit.
+    report_codec: Option<TiktokenTokeniser>,
     /// Remove our own notes before writing from the messages again.
     reminder: Option<String>,
     followups: HashSet<Uuid>,
@@ -352,24 +393,24 @@ impl Conversation {
     /// shorten the newest steps or use excerpts to write the account.
     fn excerpts(&self, mut number: usize) -> HashMap<usize, String> {
         let mut excerpts = HashMap::new();
-        if !self.abbreviate {
+        let Some(codec) = &self.report_codec else {
             return excerpts;
-        }
+        };
         let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
-        let mut seen = HashSet::new();
+        let mut reports = Vec::new();
         while number < end {
             if self.steps.get(&number) != self.steps.get(&(number - 1)) {
-                seen.clear();
+                abbreviate_reports(&reports, &mut excerpts, codec);
+                reports.clear();
             }
             let (last, text) = self.joins.get(&number).map_or(
                 (number, self.stretches[number - 1].summary.as_str()),
                 |(n, text)| (*n, text.as_str()),
             );
-            if let Some(short) = excerpt(text, &mut seen) {
-                excerpts.insert(number, short);
-            }
+            reports.push((number, text));
             number = last + 1;
         }
+        abbreviate_reports(&reports, &mut excerpts, codec);
         excerpts
     }
 
@@ -402,7 +443,8 @@ impl Conversation {
         let first = account.map_or(0, |(number, _)| number - 1);
         // Always start from the full texts being shown now. An earlier
         // cut may have used a different account or a shorter local join.
-        let excerpts = self.excerpts(account.map_or(1, |(n, _)| n + 1));
+        let covered = account.map_or(usize::from(local.is_some()), |(number, _)| number);
+        let excerpts = self.excerpts(covered + 1);
         let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
         let mut opening = Vec::new();
         let mut placed = Vec::new();
@@ -998,14 +1040,18 @@ impl Conversation {
         // A joint reply has no reliable boundary for a note. Use only
         // the reports already on each side, even after a length refusal.
         if work.must_shorten
-            && !self.abbreviate
+            && self.report_codec.is_none()
             && !self.passing.is_empty()
             && !self.stretches.is_empty()
             && (work.refused
                 || estimated_size(request)
                     > crate::config::input_capacity(config.planning_window(), request.max_tokens))
         {
-            self.abbreviate = true;
+            let model = request
+                .model
+                .as_deref()
+                .unwrap_or_else(|| agent.provider.model_id());
+            self.report_codec = Some(TiktokenTokeniser::new(model));
             self.place_opening(&mut request.messages, local.as_deref());
             synthesised = true;
         }
@@ -1149,7 +1195,6 @@ impl Cut {
     }
 
     fn tokens(&self, request: &CompletionRequest, agent: &Agent) -> u64 {
-        use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
         let model = request
             .model
             .as_deref()

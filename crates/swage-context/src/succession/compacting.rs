@@ -254,7 +254,14 @@ impl CompactionWording {
                 note.push_str(wording::STEPS_ALREADY_TAKEN);
                 note.push_str("\n\n");
             }
-            note.push_str(&self.render(text));
+            // Within a platform note the blank line and the original
+            // speaker already separate a message from the preceding work.
+            // A rule before every update can crowd out the work itself.
+            if let Shown::Verbatim { text } = text {
+                note.push_str(text.trim());
+            } else {
+                note.push_str(&self.render(text));
+            }
         }
         note.push(']');
         note
