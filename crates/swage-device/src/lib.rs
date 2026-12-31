@@ -472,6 +472,7 @@ mod tests {
             call_id: None,
             tool_call_record_id: None,
             turn_id: None,
+            result_images_carried: None,
         }
     }
 

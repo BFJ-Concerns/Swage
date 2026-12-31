@@ -1055,6 +1055,7 @@ impl ReplyControlHost {
             call_id: None,
             tool_call_record_id: None,
             turn_id: None,
+            result_images_carried: None,
         };
         let context = GatewayToolContext::new(&context, ws_tx, Arc::clone(&state.storage))
             .with_app_state(Some(state.clone()))

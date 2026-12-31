@@ -289,7 +289,7 @@ pub trait ToolContext: Send + Sync {
 
     /// How many images of its tools' results the model that made the call is
     /// sent, the newest first. Absent where the context was not built for a
-    /// model's call, or reached here from another machine.
+    /// model's call.
     fn result_images_carried(&self) -> Option<usize> {
         None
     }
@@ -502,6 +502,7 @@ pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext 
         call_id: ctx.call_id().map(ToOwned::to_owned),
         tool_call_record_id: ctx.tool_call_record_id(),
         turn_id: ctx.turn_id(),
+        result_images_carried: ctx.result_images_carried(),
     }
 }
 
@@ -546,6 +547,10 @@ impl ToolContext for SerializableToolContext {
 
     fn turn_id(&self) -> Option<uuid::Uuid> {
         self.turn_id
+    }
+
+    fn result_images_carried(&self) -> Option<usize> {
+        self.result_images_carried
     }
 }
 

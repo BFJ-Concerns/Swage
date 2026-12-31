@@ -2027,6 +2027,7 @@ mod tests {
             call_id: Some("fetch-1".into()),
             tool_call_record_id: Some(uuid::Uuid::new_v4()),
             turn_id: Some(uuid::Uuid::from_u128(1)),
+            result_images_carried: None,
         };
         assert_ne!(
             tool_output_artifact_path(&call(), "raw-body.html").absolute,

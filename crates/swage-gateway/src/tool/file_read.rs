@@ -1115,6 +1115,19 @@ mod tests {
             .unwrap();
         assert_eq!(pictures(&two), 2);
         assert_eq!(two["follow_up"]["arguments"]["page"], 3);
+        // Nor where the call runs on a paired machine, which has the turn's
+        // context as it was sent there.
+        let sent = serde_json::to_string(&swage_tool::context::serialise_tool_context(&sent_two));
+        let paired: swage_tool::context::SerializableToolContext =
+            serde_json::from_str(&sent.unwrap()).unwrap();
+        let there = tool
+            .execute(
+                json!({"path": "report.pdf", "as_pictures": true, "page_count": 5}),
+                &paired,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pictures(&there), 2);
 
         write_pdf(&dir, &[BLUE_SQUARE, BLUE_SQUARE]);
         let scan = tool

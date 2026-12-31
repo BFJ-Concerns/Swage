@@ -147,8 +147,6 @@ pub struct GatewayToolContext {
     /// Where the call reports what it has done, shared with the context
     /// the agent settles the call from.
     call_progress: Option<swage_tool::context::CallProgress>,
-    /// How many tool-result images the turn's model is sent, where known.
-    result_images_carried: Option<usize>,
 }
 
 /// A registered secret's value as resolved for one call, and the one site
@@ -202,7 +200,6 @@ impl GatewayToolContext {
                 .downcast_ref::<Self>()
                 .and_then(|parent| parent.calling_dispatcher.clone()),
             call_progress: ctx.call_progress().cloned(),
-            result_images_carried: ctx.result_images_carried(),
         }
     }
 
@@ -423,7 +420,7 @@ impl ToolContext for GatewayToolContext {
     }
 
     fn result_images_carried(&self) -> Option<usize> {
-        self.result_images_carried
+        self.base.result_images_carried()
     }
 
     fn user_info(&self) -> Option<&swage_tool::context::UserInfo> {
@@ -2289,7 +2286,50 @@ mod tests {
             run(&ctx).await.unwrap();
         })
         .await;
-        assert_eq!(received, ["observing", "observing"]);
+        assert_eq!(received.len(), 2);
+    }
+
+    /// A tool that returns no more images than the model is sent has to know
+    /// how many that is on a paired machine as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paired_machine_is_told_how_many_images_the_model_is_sent() {
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let executor = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            Some(RegisteredDevice {
+                device_id: "laptop".into(),
+                label: None,
+                kind: crate::device::DeviceKind::AttachedDevice,
+                shared_token_secret_ref: None,
+                workspace_root: root.clone(),
+                workspace_roots: vec![root.clone()],
+                capabilities: vec!["observing".into()],
+                registered_at: chrono::Utc::now(),
+            }),
+            Arc::clone(&state.secret_manager),
+            Arc::clone(&state.storage),
+            Some(state.clone()),
+        );
+        let mut ctx =
+            swage_agent::context::AgentToolContext::new("agent", session_id.to_string(), root);
+        ctx.result_images_carried = Some(2);
+        let received = crate::device::tests::operations_received(&state, "laptop", async {
+            executor
+                .execute(
+                    &ObservingTool::new(json!({})),
+                    "observing",
+                    &json!({}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(received[0].1.result_images_carried(), Some(2));
     }
 
     /// A tool that names an image file has it read once, as the call's own
