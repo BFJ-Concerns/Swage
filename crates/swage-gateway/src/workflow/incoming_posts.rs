@@ -56,11 +56,13 @@
 //!   not all there only when it has the whole of it.
 //! - What a worker is told of a post it was not given whole is what it can
 //!   do about it. One that can read the board reads the rest there. One that
-//!   can post and cannot read asks the author, unless the author is the
-//!   script, which takes no posts: it may then ask another follower, and
-//!   says in its reply to the turn, which the script receives, what it
-//!   lacked. One that can do neither is told so and says the same in its
-//!   reply. Each is told to treat what is missing as unknown.
+//!   can post and cannot read asks the author, in private where the post
+//!   was a private message, since it has no discussion to reply in. Where
+//!   the author is the script, which takes no posts, it may ask another
+//!   follower, and says in its reply to the turn, which the script
+//!   receives, what it lacked. One that can do neither is told so and says
+//!   the same in its reply. Each is told to treat what is missing as
+//!   unknown.
 //! - A post that is no question leaves nothing open, which is not to say
 //!   that its author wants nothing: a member can ask for something in an
 //!   ordinary post. The worker judges that from the post.
@@ -121,11 +123,15 @@ pub struct IncomingPosts<'a> {
     /// Whether the worker can read the board with `workflow_inspect`.
     pub reads: bool,
     /// Whether the worker can reply, follow and leave with
-    /// `workflow_control`.
+    /// `workflow_control`, in the turn now being put together.
     pub takes_part: bool,
     /// Whether this is what an earlier turn carried, given again with that
-    /// turn's task. What the worker can call is then left to the delivery
-    /// of its current turn.
+    /// turn's task. It then names no tool, which is left to the delivery of
+    /// the current turn. Its opening still says whether the worker can post,
+    /// by [`Self::takes_part`], which is given as it stands now for every
+    /// turn's delivery. So an earlier delivery never disagrees with the
+    /// tools of the turn it is read in, and a question still open from it
+    /// is one a worker that can post now is told to answer.
     pub replayed: bool,
     /// The posts in the order they were made, with neighbours from one place
     /// kept together. Each has at least one.
@@ -221,7 +227,7 @@ impl ArrivingPost<'_> {
             ),
         }
         // A turn shown again is told nothing of what its worker can call.
-        post.write(&mut text, self.tools);
+        post.write(&mut text, &self.thread, self.tools);
         let tools = self.tools.unwrap_or_default();
         let whole = matches!(post.body, PostBody::Whole(_));
         text.push_str("\n\n[End of post.");
@@ -421,7 +427,7 @@ impl IncomingPosts<'_> {
                 Thread::Private => text.push_str("\n\nPrivate messages to you"),
             }
             for post in posts {
-                post.write(&mut text, tools);
+                post.write(&mut text, thread, tools);
             }
         }
         let tools = tools.unwrap_or_default();
@@ -454,7 +460,7 @@ impl IncomingPosts<'_> {
 impl IncomingPost<'_> {
     /// `tools` are those of the turn that reads the post now, or `None`
     /// where an earlier turn's post is shown again as it went.
-    fn write(&self, text: &mut String, tools: Option<BoardTools>) {
+    fn write(&self, text: &mut String, thread: &Thread<'_>, tools: Option<BoardTools>) {
         let _ = write!(text, "\n\nFrom {} ({})", self.author, self.responsibility);
         if let Some(agent) = self.sent_by {
             let _ = write!(text, ", sent in their place by the agent {agent}");
@@ -497,7 +503,7 @@ impl IncomingPost<'_> {
                     "\nOnly the beginning of this post is here: {} of its {of_chars} \
                      characters.{}",
                     shown.chars().count(),
-                    self.elsewhere(tools, Missing::Rest)
+                    self.elsewhere(thread, tools, Missing::Rest)
                 ),
             ),
             PostBody::Withheld { chars } => (
@@ -505,7 +511,7 @@ impl IncomingPost<'_> {
                 format!(
                     "\nThis post is not here, for want of room: it is {chars} characters \
                      long.{}",
-                    self.elsewhere(tools, Missing::All)
+                    self.elsewhere(thread, tools, Missing::All)
                 ),
             ),
         };
@@ -520,8 +526,15 @@ impl IncomingPost<'_> {
     /// board where it can read it, and otherwise the author, where it can
     /// post and the author takes posts. A worker with neither way is told
     /// that it has none, and a turn shown again is told nothing. A question
-    /// is answered once, so the whole of it comes before the answer.
-    fn elsewhere(&self, tools: Option<BoardTools>, missing: Missing) -> String {
+    /// is answered once, so the whole of it comes before the answer. What is
+    /// missing of a private message is asked for in private, since a reply
+    /// in a discussion would show its followers that the message was sent.
+    fn elsewhere(
+        &self,
+        thread: &Thread<'_>,
+        tools: Option<BoardTools>,
+        missing: Missing,
+    ) -> String {
         let Some(tools) = tools else {
             return String::new();
         };
@@ -560,16 +573,26 @@ impl IncomingPost<'_> {
                  {lacked}."
             )
         } else if asked {
+            let how = match thread {
+                Thread::Discussion { .. } => {
+                    "in a reply in this discussion or a private message, either of which leaves"
+                }
+                Thread::Private => "in a private message, which leaves",
+            };
             format!(
                 " You cannot read {rest} on the board, so ask {author} for it before you \
-                 answer, in an ordinary reply or a private message, either of which leaves the \
-                 question open. You answer a question once, so keep your answer until you have \
-                 the whole question."
+                 answer, {how} the question open. You answer a question once, so keep your \
+                 answer until you have the whole question."
             )
         } else {
+            let privately = match thread {
+                Thread::Discussion { .. } => "",
+                Thread::Private => " in private",
+            };
             format!(
                 " You cannot read {rest} on the board. Where your work depends on it, ask \
-                 {author} for what you need, and treat what you have not been given as unknown."
+                 {author}{privately} for what you need, and treat what you have not been given \
+                 as unknown."
             )
         }
     }
