@@ -943,11 +943,12 @@ part went wrong, say so in one line.";
 /// order, and the agent's focus, when it gave one, in `requested_focus`. The
 /// reports' notes are there as well as their failures because no reader saw
 /// across parts: a rule set in one part and broken in another shows only to
-/// a writer holding both. The reply is joined directly after the
-/// conversation summary, under one frame and with no label of its own, so
-/// the synthesis is asked to open by saying what it is and to leave the
-/// conversation's goal and state to the summary. Neither writer needs the
-/// other's reply, so the two can be asked side by side.
+/// a writer holding both. The reply is placed after the notes on what the
+/// conversation established, under a label of its own that says it is what
+/// went wrong (`swage_context::succession::wording`), so the synthesis is
+/// asked to begin with the failures and to leave the conversation's goal
+/// and state to the notes. Neither writer needs the other's reply, so the
+/// two can be asked side by side.
 const SYNTHESIS_INSTRUCTIONS: &str = "\
 You write the part of an assistant's hand-over notes that says what went \
 wrong. The assistant's conversation stalled: its work kept failing, and it \
@@ -974,9 +975,9 @@ Tell the assistant what kept failing, the most likely cause of each failure, \
 and what not to repeat. No reader saw beyond its own part, so look for what \
 only the reports together show: one failure met in several parts, work in a \
 later part that went against a rule or a finding in an earlier one, a route \
-that was never tried, a fact the attempts overlooked. Open by saying that \
-this is an account of what went wrong before this point, since nothing else \
-introduces it. Write to the assistant as \"you\", in plain text without \
+that was never tried, a fact the attempts overlooked. Your account is placed \
+under a label that says it is what went wrong, so begin with the failures \
+themselves. Write to the assistant as \"you\", in plain text without \
 headings, in no more than 300 words.";
 
 /// The degradation-triggered pass. When the previous turn's diagnosis

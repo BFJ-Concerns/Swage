@@ -13,6 +13,8 @@ use crate::element::ContextElement;
 use crate::report::CompactionRecord;
 use crate::tokeniser::Tokeniser;
 
+pub mod wording;
+
 /// The element name the successor's summary is carried under.
 pub const SUCCESSION_ELEMENT: &str = "succession";
 
