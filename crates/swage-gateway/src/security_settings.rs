@@ -1233,8 +1233,7 @@ fn relaxations(
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::Sandbox,
             relaxed_by: relaxed_by(|overrides| overrides.sandbox_enabled.is_some()),
-            detail: "The sandbox is off: shell, Python, and file tools run without isolation."
-                .into(),
+            detail: "The sandbox is off: shell, Python, and file tools run without it.".into(),
         });
     }
     let missing: Vec<&str> = defaults
@@ -1265,10 +1264,7 @@ fn relaxations(
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
-            detail: format!(
-                "Approval prompts are disabled for: {}.",
-                missing.join(", ")
-            ),
+            detail: format!("Approval prompts are disabled for: {}.", missing.join(", ")),
         });
     }
     if PermissionPreset::NEW_INSTALL.is_narrower_than(effective.permission_preset) {
@@ -1332,8 +1328,7 @@ fn relaxations(
             relaxed_by: SettingsScope::Install,
             detail: match effective.access_gate {
                 AccessGateMode::Warn => {
-                    "Non-local requests without a token are allowed and logged."
-                        .into()
+                    "Non-local requests without a token are allowed and logged.".into()
                 }
                 _ => "Non-local requests are allowed without a token.".into(),
             },
@@ -1905,7 +1900,8 @@ fn validate_overrides(
     }
     if overrides.access_gate.is_some() && *scope != SettingsScope::Install {
         return Err(ApiError::validation(
-            "The access gate applies to the whole installation and cannot be changed per topic.".into(),
+            "The access gate applies to the whole installation and cannot be changed per topic."
+                .into(),
         ));
     }
     if let Some(Some(entries)) = &overrides.require_approval
@@ -4801,7 +4797,7 @@ mod tests {
         )
         .await
         .expect_err("blank entry refused");
-        assert!(error.to_string().contains("names no tool"));
+        assert!(error.to_string().contains("missing a tool name"));
         assert!(
             !root.path().join("config.toml").exists(),
             "nothing was written"
@@ -4830,7 +4826,7 @@ mod tests {
         )
         .await
         .expect_err("a topic cannot relax the gate");
-        assert!(refused.to_string().contains("whole install only"));
+        assert!(refused.to_string().contains("cannot be changed per topic"));
 
         let relaxed = save_security_settings(
             &state,

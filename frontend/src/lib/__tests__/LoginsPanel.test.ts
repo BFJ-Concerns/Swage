@@ -218,7 +218,6 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   holds(secret({ status: "revoked" }));
   button("Revoke Library card").click();
   await settle();
-  expect(document.querySelector("li")!.textContent).toContain("nothing can use it");
   for (const selector of ["li", "[role=status]"]) {
     expect(document.querySelector(selector)?.textContent).toContain("Nothing can use it until you or an agent with the secret tool restores it.");
   }
@@ -231,7 +230,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   button("Remove Library card").click();
   await settle();
   expect(generated.removeSecret).not.toHaveBeenCalled();
-  expect(document.body.textContent).toContain("This cannot be undone.");
+  expect(document.body.textContent).toContain("permanently deleted");
   holds();
   button("Remove login").click();
   await settle();
@@ -242,13 +241,13 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
 it("says what commands that go by a login's name cannot do", async () => {
   const byName = { save_command: 'pass insert "$SWAGE_LOGIN_NAME"', read_command: 'pass show "$SWAGE_LOGIN_NAME"', remove_command: 'pass rm "$SWAGE_LOGIN_NAME"' };
   await open(emptySettings(), byName);
-  expect(document.body.textContent).toContain("Swage can read and remove it but not replace it");
+  expect(document.body.textContent).toContain("Update those logins directly in your password store");
 });
 
 it("says nothing of names where the commands go by the entry's id", async () => {
   const byId = { save_command: 'pass insert "$SWAGE_LOGIN_ID"', read_command: 'pass show "$SWAGE_LOGIN_ID"', remove_command: 'pass rm "$SWAGE_LOGIN_ID"' };
   await open(emptySettings(), byId);
-  expect(document.body.textContent).not.toContain("Do your commands file a login under its name?");
+  expect(document.body.textContent).not.toContain("Update those logins directly in your password store");
 });
 
 it("offers what the person's own password store keeps to be replaced and removed there", async () => {
@@ -325,7 +324,7 @@ it("says where the value of a removed login still is", async () => {
   await open();
   button("Remove Library card").click();
   await settle();
-  expect(document.body.textContent).toContain("Its value stays where it is kept");
+  expect(document.body.textContent).toContain("stays in its external source");
   button("Remove login").click();
   await settle();
   expect(document.querySelector("[role=status]")!.textContent).toBe(
@@ -373,10 +372,10 @@ it("tells where a login is kept by the commands that are saved, not by those bei
   holds(secret({ backend_kind: "command", external_reference: "pass show", in_own_store: false }));
   await open(typed, { save_command: "", read_command: "", remove_command: "" });
   expect(document.body.textContent).toContain("Read with the command pass show");
-  expect(document.body.textContent).toContain("Swage keeps logins itself, encrypted.");
+  expect(document.body.textContent).toContain("Swage encrypts and stores logins itself.");
   button("Remove Library card").click();
   await settle();
-  expect(document.body.textContent).toContain("Its value stays where it is kept");
+  expect(document.body.textContent).toContain("stays in its external source");
 });
 
 it("shows the reference a login kept for one website is given to an agent by", async () => {

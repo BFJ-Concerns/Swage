@@ -16,7 +16,7 @@ export interface PermissionChoice {
 /** The checkbox that stands beside the ways, and what it does. */
 export const ASK_BEFORE_CHANGES = "Ask me before it changes anything";
 export const ASK_BEFORE_CHANGES_MEANING =
-  "Swage asks before each command, file edit, or other action. If you are not there to answer, the action waits for you.";
+  "Swage asks before each command, file edit, or other action. If you are not there to answer, it is left undone and the question waits for you.";
 
 export interface WayOfRunning {
   name: string;
@@ -39,9 +39,9 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   takes_what_it_needs: {
     name: "Gets what it needs",
     meaning:
-      "Can read this machine except private keys, stored logins, and Swage's data, and can claim other folders, local services, or sites for the current run without asking. Asks only about items on the short list.",
+      "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list.",
     meaningWhereChangesWait:
-      "Can read this machine except private keys, stored logins, and Swage's data, and can claim other folders, local services, or sites for the current run. Asks before each change and before items on the short list.",
+      "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change and before items on the short list.",
     asksAboutTheShortList: true,
   },
   unrestricted_but_asks: {
@@ -53,14 +53,14 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   },
   unrestricted: {
     name: "No limits",
-    meaning: "Runs as you and can change anything on this machine, including Swage's own files, without asking. Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
-    meaningWhereChangesWait: "Runs as you and can change anything on this machine, including Swage's own files, asking before each change.",
+    meaning: "Runs as you and can change anything your account can, including Swage's own files, without asking. Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
+    meaningWhereChangesWait: "Runs as you and can change anything your account can, including Swage's own files, asking before each change.",
     asksAboutTheShortList: false,
   },
 };
 
 export const THE_SHORT_LIST =
-  "The short list is the \"What waits for your yes\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, unconfined runs, private keys, stored logins, and Swage's data.";
+  "The short list is the \"Always ask before\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, running anything outside Swage's limits, private keys, stored logins, and Swage's data.";
 
 /** The ways a control offers, narrowest first. */
 export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
@@ -112,8 +112,8 @@ export function limitWarning(
   }
   if (host?.problem) {
     return host.allow_degraded_execution
-      ? "This machine cannot run the sandbox, so commands run without isolation and without asking."
-      : "This machine cannot run the sandbox. Swage asks before running commands without isolation, and unattended runs stop.";
+      ? "This machine cannot run the sandbox, so Swage cannot fully enforce these limits. Commands fall back to running without the sandbox, without asking."
+      : "This machine cannot run the sandbox, so Swage cannot fully enforce these limits. Swage asks before running commands without the sandbox, and unattended work stops.";
   }
   if (host?.limits) {
     return `This machine's kernel cannot enforce all of these limits. ${host.limits.finding}`;

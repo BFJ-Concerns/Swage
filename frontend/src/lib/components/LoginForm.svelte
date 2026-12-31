@@ -196,7 +196,7 @@
       <input id={`${id}-site`} class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Optional, such as example.org" bind:value={draft.address} />
     </label>
     <p class="hint">
-      {#if site}Used only on {site}. Not available to shell or Python programs.
+      {#if site}Used only on {site}. Not available to programs.
       {:else}Leave empty to allow use on any site or by programs.{/if}
     </p>
   {/if}

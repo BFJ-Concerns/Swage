@@ -168,10 +168,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("providers.*.has_credential", "Credential"),
     ("providers.*.command", "Command"),
     ("providers.*.plaintext_credentials", "Plaintext credentials"),
-    (
-        "providers.*.program_setup",
-        "Use what the program is set up with",
-    ),
+    ("providers.*.program_setup", "Use program's own setup"),
     ("models.*.aliases", "Name"),
     ("models.*.default_effort", "Default effort"),
     (
@@ -191,7 +188,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "Reasoning before the last message",
     ),
     ("models.*.capabilities.reads_images", "Reads images"),
-    ("models.*.capabilities.supports_tools", "Takes tools"),
+    ("models.*.capabilities.supports_tools", "Supports tools"),
     (
         "models.*.capabilities.effort_change_costs_cache",
         "Prompt cache after an effort change",
@@ -201,10 +198,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "Effort request fields",
     ),
     ("models.*.listed", "Provider listing"),
-    (
-        "models.*.missing_from_listing",
-        "Missing from the provider's listing",
-    ),
+    ("models.*.missing_from_listing", "Missing from listing"),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),
@@ -234,13 +228,13 @@ pub static SECURITY_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
         ("require_approval", "Approval prompts"),
         ("access_gate", "Access gate"),
         ("permission_preset", "How agents run in new sessions"),
-        ("ask_before_changes", "Asking before changes"),
-        ("waits_for_yes", "What waits for your yes"),
+        ("ask_before_changes", "Ask before changes"),
+        ("waits_for_yes", "Always ask before"),
         ("questions_skipped", "Questions"),
         ("approval_bundles", "Tool bundles"),
         ("local_sockets", "Local sockets"),
-        ("egress_hosts", "Hosts reached without asking"),
-        ("browser_hosts", "Sites the browser opens without asking"),
+        ("egress_hosts", "Allowed proxy hosts"),
+        ("browser_hosts", "Allowed browser sites"),
         ("environment_passthrough", "Variables passed to commands"),
     ];
     let mut labels = BTreeMap::new();

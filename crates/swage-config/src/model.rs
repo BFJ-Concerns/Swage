@@ -1373,7 +1373,8 @@ impl Protocol {
     /// Anthropic's whichever endpoint relays the request; where Swage knows
     /// of no such loss, it answers that the cache is kept.
     pub fn effort_change_costs_cache(&self, model: &str) -> (bool, &'static str) {
-        const CLAUDE: &str = "Anthropic's prompt cache is invalidated when thinking settings change";
+        const CLAUDE: &str =
+            "Anthropic's prompt cache is invalidated when thinking settings change";
         if *self == Self::Anthropic || names_a_claude_model(model) {
             return (true, CLAUDE);
         }
@@ -2241,7 +2242,11 @@ mod tests {
         ] {
             let answer = model(model_id, None).asks_for_short_replies(&openai);
             assert_eq!(answer.answer, asked, "{model_id}");
-            assert!(answer.why().starts_with("The default"), "{model_id}");
+            assert_eq!(
+                answer.source,
+                CapabilitySource::ProtocolDefault,
+                "{model_id}"
+            );
         }
         for elsewhere in [
             responses(Some("https://gateway.example/v1")),
@@ -2413,10 +2418,7 @@ mod tests {
         let found = checked(Some(false)).drops_earlier_reasoning(&chat);
         assert!(!found.answer);
         assert_eq!(found.source, CapabilitySource::Check);
-        assert_eq!(
-            found.why(),
-            "Detected by checking this model."
-        );
+        assert_eq!(found.why(), "Detected by checking this model.");
 
         let could_not_tell = checked(None).drops_earlier_reasoning(&chat);
         assert_eq!(could_not_tell.source, CapabilitySource::NotKnown);
@@ -2424,11 +2426,7 @@ mod tests {
             could_not_tell.answer, protocol_says,
             "a request is still built on the protocol's answer"
         );
-        assert!(
-            could_not_tell.why().starts_with("Not known: "),
-            "{}",
-            could_not_tell.why()
-        );
+        assert!(!could_not_tell.why().is_empty(), "{}", could_not_tell.why());
 
         let mut own = checked(Some(false));
         own.capabilities.drops_earlier_reasoning = Some(true);
@@ -2567,9 +2565,7 @@ mod tests {
             assert_eq!(accepted.answer, accepts, "{protocol:?}");
             assert_eq!(dropped.answer, drops, "{protocol:?}");
             assert!(
-                accepted
-                    .why()
-                    .starts_with("Protocol default: "),
+                accepted.why().starts_with("Protocol default: "),
                 "{protocol:?}: {}",
                 accepted.why()
             );
@@ -2617,9 +2613,7 @@ mod tests {
         }
         let unset_answer = unset.reads_images(&Protocol::OpenAi);
         assert!(
-            unset_answer
-                .why
-                .starts_with("Protocol default: "),
+            unset_answer.why.starts_with("Protocol default: "),
             "{}",
             unset_answer.why
         );

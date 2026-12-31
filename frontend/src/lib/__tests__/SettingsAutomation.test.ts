@@ -221,7 +221,7 @@ describe("SettingsPage: automation", () => {
       const unsandboxed = emptySettings();
       unsandboxed.sandbox.enabled = false;
       vi.mocked(settingsApi.fetchSettings).mockResolvedValue(unsandboxed);
-      const sandbox = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!;
+      const sandbox = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this installation"]')!;
       sandbox.value = "off"; sandbox.dispatchEvent(new Event("change", { bubbles: true }));
       buttonNamed("Save security settings").click(); await flushUi();
       page.$set({ tab: "tools" }); await flushUi();
@@ -284,15 +284,15 @@ describe("SettingsPage: automation", () => {
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();
-    expect(document.querySelector('[aria-label="Sandbox for the install"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="Sandbox for this installation"]')).not.toBeNull();
     expect(document.body.textContent).not.toContain("require a gateway restart");
     const choose = (label: string, value: string) => {
       const select = document.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!;
       select.value = value; select.dispatchEvent(new Event("change", { bubbles: true }));
     };
-    choose("Sandbox for the install", "off");
-    choose("Access gate for the install", "warn");
-    choose("Approval prompts for the install", "own");
+    choose("Sandbox for this installation", "off");
+    choose("Access gate for this installation", "warn");
+    choose("Approval prompts for this installation", "own");
     await flushUi();
     choose("Tool to require approval", "shell");
     await flushUi(); buttonNamed("Add tool").click(); await flushUi();
@@ -305,7 +305,7 @@ describe("SettingsPage: automation", () => {
       require_approval: [{ tool: "shell", timeout: 42, timeout_policy: null }],
     });
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    choose("Approval prompts for the install", "own"); await flushUi();
+    choose("Approval prompts for this installation", "own"); await flushUi();
     choose("Tool to require approval", "file_write"); await flushUi();
     buttonNamed("Add tool").click(); await flushUi();
     document.querySelector<HTMLButtonElement>('[aria-label="Remove file_write approval"]')!.click();
@@ -328,7 +328,7 @@ describe("SettingsPage: automation", () => {
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(reading);
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();
-    const approvals = document.querySelector<HTMLSelectElement>('[aria-label="Approval prompts for the install"]')!;
+    const approvals = document.querySelector<HTMLSelectElement>('[aria-label="Approval prompts for this installation"]')!;
     approvals.value = "own"; approvals.dispatchEvent(new Event("change", { bubbles: true }));
     await flushUi();
     const tool = document.querySelector<HTMLSelectElement>('[aria-label="Tool to require approval"]')!;

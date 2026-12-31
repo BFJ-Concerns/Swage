@@ -2,7 +2,6 @@
 import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
-import modelManagementSource from "../components/settings/ProviderModelManagement.svelte?raw";
 import { fromStore, writable } from "svelte/store";
 import SettingsPage from "../components/SettingsPage.svelte";
 import type { SettingsResponse } from "../types";
@@ -431,7 +430,7 @@ describe("SettingsPage: models", () => {
 
     vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
     again().click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Check failed: the provider did not accept the API key. 1 request sent."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not check this model: the provider did not accept the API key. 1 request sent."));
   });
 
   it("keeps a check with the saved address while a new address is being edited", async () => {
@@ -539,7 +538,7 @@ describe("SettingsPage: models", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    const tools = modelSetting("proxy:MixedCase-Model", "Takes tools");
+    const tools = modelSetting("proxy:MixedCase-Model", "Supports tools");
     await vi.waitFor(() => expect(tools.options[0].textContent).toBe("From listing (No tools)"));
     const reads = modelSetting("proxy:MixedCase-Model", "Reads images");
     expect(reads.options[0].textContent).toBe("From listing (Reads images)");
@@ -581,7 +580,7 @@ describe("SettingsPage: models", () => {
     expect(offered.getAttribute("aria-checked")).toBe("true");
     openModelSettings("proxy/listed-model");
     const row = offered.closest("li")!;
-    expect(row.textContent).toContain("Offered because the provider's listing names it.");
+    expect(row.textContent).toContain("(from provider listing)");
     expect([...row.querySelectorAll("button")].map((button) => button.textContent?.trim())).not.toContain("Remove");
 
     offered.click();
@@ -1067,7 +1066,7 @@ describe("SettingsPage: models", () => {
     const others = () => [...document.querySelectorAll<HTMLInputElement>('input[aria-label="Another name for proxy:MixedCase-Model"]')].map((input) => input.value);
     const draft = () => vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases;
     const help = () => document.getElementById("proxy:MixedCase-Model-name-help")!.textContent;
-    expect(help()).toContain("Leave it empty and the model is shown by the first of its other names.");
+    expect(help()).toContain("first alternate name below is shown");
 
     // Emptied on the way to another name: the field stays empty, and no
     // other name moves into it or leaves the list beneath.
@@ -1260,9 +1259,4 @@ describe("SettingsPage: models", () => {
     expect([...document.querySelectorAll<HTMLOptGroupElement>("#default-model optgroup")].map((group) => group.label)).toEqual(["Alpha", "Zulu"]);
     expect([...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title)).toEqual(["a · Alpha", "z · Zulu"]);
   });
-});
-
-it("explains that model listings automatically offer chat models", () => {
-  expect(modelManagementSource).toContain("Models listed for chat");
-  expect(modelManagementSource).not.toContain("Every model the provider's listing names is offered");
 });

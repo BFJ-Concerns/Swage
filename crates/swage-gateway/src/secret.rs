@@ -3728,7 +3728,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(
-            refused.to_string().contains("nothing was changed"),
+            refused.to_string().contains("nothing was saved"),
             "{refused}"
         );
         assert_eq!(
@@ -3921,7 +3921,7 @@ pub(crate) mod tests {
         std::fs::write(root.path().join("locked"), "").unwrap();
         let manager = SecretManager::new(storage.clone()).storing_in(&locked);
         let refused = manager.create_secret(login("bank")).await.unwrap_err();
-        for words in ["could not", "SWAGE_LOGIN_ID"] {
+        for words in ["Could not check", "SWAGE_LOGIN_ID"] {
             assert!(refused.to_string().contains(words), "{refused}");
         }
         let bank = std::fs::read_to_string(root.path().join("bank")).unwrap();

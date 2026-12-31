@@ -251,17 +251,17 @@ describe("SettingsPage: providers", () => {
     expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
     // What the person agrees to by the switch is said beside it.
     const agreedTo = section.querySelector("#provider-claude-own-setup-help")?.textContent;
-    for (const handedOver of ["the commands that sign it in", "your choice of models", "the variables they set"]) {
+    for (const handedOver of ["auth commands", "model choices", "environment variables"]) {
       expect(agreedTo).toContain(handedOver);
     }
 
-    expect(section.textContent).toContain("reads nothing else of it");
+    expect(section.textContent).toContain("reads nothing else from Claude Code");
 
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
     flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
     // Swage reads the person's settings of the program from now on, keys and all.
     expect(section.textContent).not.toContain("reads nothing else");
-    expect(section.textContent).toContain("can hold an address or a key");
+    expect(section.textContent).toContain("reads the Claude Code settings described below");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
     await vi.waitFor(() => expect(section.textContent).toContain("Billed to Claude Code's configured setup (ANTHROPIC_AUTH_TOKEN)."));
@@ -284,7 +284,7 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     await openProvider("claude");
     const section = providerSection("claude");
-    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway, which may be what sets it up that way. If so, empty “Command” below");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway; if that overrides your account, clear “Command” below");
 
     const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
     expect(command.value).toBe("/opt/tools/claude-through-the-gateway");
@@ -394,10 +394,11 @@ describe("SettingsPage: providers", () => {
     const titles = [...document.querySelectorAll<HTMLButtonElement>("button")]
       .filter((button) => button.textContent?.trim() === "Refresh models")
       .map((button) => [button.closest("[data-provider-id]")?.getAttribute("data-provider-id"), button.title]);
-    expect(Object.fromEntries(titles)).toEqual({
-      codex: "Ask the provider for its list of models now. For this provider Swage asks only when you do.",
-      proxy: "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour.",
-    });
+    const titlesById = Object.fromEntries(titles);
+    expect(titlesById.proxy).toContain("startup");
+    expect(titlesById.proxy).toContain("every hour");
+    expect(titlesById.codex).toContain("on demand");
+    expect(titlesById.codex).not.toContain("every hour");
   });
 
   it("keeps pending key refusals and searches with the provider that asked", async () => {

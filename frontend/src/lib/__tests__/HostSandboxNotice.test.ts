@@ -103,7 +103,7 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   show(missing);
   await settle();
   const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain('attended turns in "Only what you gave it" sessions ask before running without isolation');
+  expect(text).toContain('attended turns in "Only what you gave it" sessions ask before running without the sandbox');
   expect(text).toContain("allowing once covers later attended turns in that session");
   expect(text).toContain("Other sandboxed, unattended, and delegated turns fail without asking");
   expect(text).toContain("Sessions using No limits skip the sandbox");

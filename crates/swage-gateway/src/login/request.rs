@@ -242,7 +242,9 @@ pub(crate) async fn store(
         )
         .await?;
     let settled = state.storage.get_login_request(id).await?.ok_or_else(|| {
-        GatewayError::ValidationError("The session that requested this login no longer exists.".into())
+        GatewayError::ValidationError(
+            "The session that requested this login no longer exists.".into(),
+        )
     })?;
     announce_logins_changed(state);
     carry_on(state, &settled, &login.name).await;

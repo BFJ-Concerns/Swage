@@ -445,7 +445,7 @@
         {#if proxied}
           {@render reachList("egress_hosts", "Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains.", "*.example.org")}
         {/if}
-        {@render reachList("browser_hosts", "Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the \"What waits for your yes\" list, Swage asks first.", "wiki.example.org")}
+        {@render reachList("browser_hosts", `Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the "${labels.waits_for_yes}" list, Swage asks first.`, "wiki.example.org")}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">
@@ -464,7 +464,7 @@
             <small>Under No limits, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
           </div>
           <div class="setting-control stack">
-            <select id="security-waits" class="input" aria-label={`What waits for your yes in ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
+            <select id="security-waits" class="input" aria-label={`${labels.waits_for_yes} in ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
               <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
               <option value="own">{topicId ? "This topic's list" : "This installation's list"}</option>
             </select>

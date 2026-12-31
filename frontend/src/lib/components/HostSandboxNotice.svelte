@@ -153,12 +153,12 @@
     <p>
       {firstWayOut}, or run this installation without the sandbox.
       {#if finding.allow_degraded_execution}
-        Until then, sandboxed turns fall back to running without isolation
+        Until then, sandboxed turns fall back to running without the sandbox
         without asking (unless a topic or agent overrides this). Sessions using
         No limits skip the sandbox.
       {:else}
         Until then, unless a topic or agent overrides this, attended turns in
-        "Only what you gave it" sessions ask before running without isolation
+        "Only what you gave it" sessions ask before running without the sandbox
         (allowing once covers later attended turns in that session). Other
         sandboxed, unattended, and delegated turns fail without asking. Sessions
         using No limits skip the sandbox.

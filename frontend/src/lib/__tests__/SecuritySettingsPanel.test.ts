@@ -137,7 +137,7 @@ it.each(["open", "none"] as const)("leaves out the list of hosts while the sandb
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   expect(document.querySelector('[aria-label="Local sockets for this installation"]')).not.toBeNull();
-  expect(document.querySelector('[aria-label="Hosts reached without asking for this installation"]')).toBeNull();
+  expect(document.querySelector('[aria-label="Allowed proxy hosts for this installation"]')).toBeNull();
   expect(document.body.textContent).not.toContain("*.example.org");
 });
 
@@ -165,10 +165,10 @@ it.each([false, true])("saves the sockets and hosts a sandboxed command may reac
   const sockets = document.querySelector<HTMLTextAreaElement>('[aria-label="Local sockets, one to a line"]')!;
   expect(sockets.value).toBe("/run/docker.sock");
   sockets.value = "/run/docker.sock\n\n  ~/db/  \n"; sockets.dispatchEvent(new Event("input", { bubbles: true }));
-  const hosts = document.querySelector<HTMLSelectElement>(`[aria-label="Hosts reached without asking for ${scope}"]`)!;
+  const hosts = document.querySelector<HTMLSelectElement>(`[aria-label="Allowed proxy hosts for ${scope}"]`)!;
   hosts.value = "own"; hosts.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
-  const names = document.querySelector<HTMLTextAreaElement>('[aria-label="Hosts reached without asking, one to a line"]')!;
+  const names = document.querySelector<HTMLTextAreaElement>('[aria-label="Allowed proxy hosts, one to a line"]')!;
   names.value = "*.example.org"; names.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -193,7 +193,7 @@ it("shows the confinement and questions new sessions with no limits use", async 
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
   expect(readout.textContent).toContain("Sandbox for new sessions: Off");
   expect(readout.textContent).toContain("Tools new sessions ask about: none");
-  expect(readout.textContent).toContain("What waits for your yes in new sessions: nothing");
+  expect(readout.textContent).toContain("Always ask before in new sessions: nothing");
   expect(readout.textContent).not.toContain("administrator");
 });
 
@@ -427,8 +427,8 @@ it("saves the sites the browser opens without asking", async () => {
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent)
-    .toContain("Sites the browser opens without asking: wiki.example.org");
-  const sites = document.querySelector<HTMLTextAreaElement>('[aria-label="Sites the browser opens without asking, one to a line"]')!;
+    .toContain("Allowed browser sites: wiki.example.org");
+  const sites = document.querySelector<HTMLTextAreaElement>('[aria-label="Allowed browser sites, one to a line"]')!;
   sites.value = "wiki.example.org\n192.168.1.20\n"; sites.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));

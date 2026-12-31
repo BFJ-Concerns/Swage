@@ -309,10 +309,10 @@
       const { failed, through, requests, failures = [] } = await checkProviderModel(providerId, modelId);
       const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
       checks[key] = failed
-        ? { checking: false, failed: true, said: `Check failed: ${failed}. ${sent}` }
+        ? { checking: false, failed: true, said: `Could not check this model: ${failed}. ${sent}` }
         : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}${unanswered(failures)}` };
     } catch (err) {
-      checks[key] = { checking: false, failed: true, said: `Check failed: ${err instanceof Error ? err.message : "Swage did not answer"}` };
+      checks[key] = { checking: false, failed: true, said: `Could not check this model: ${err instanceof Error ? err.message : "Swage did not answer"}` };
     }
   }
 

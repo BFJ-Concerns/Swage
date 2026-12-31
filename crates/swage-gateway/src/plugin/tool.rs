@@ -1116,10 +1116,7 @@ mod tests {
         );
         assert_eq!(answer["drops_earlier_reasoning"]["answer"], false);
         assert_eq!(answer["reads_images"]["answer"], false);
-        assert_eq!(
-            answer["reads_images"]["why"],
-            "Set on this model."
-        );
+        assert_eq!(answer["reads_images"]["why"], "Set on this model.");
 
         let refused = strategy(None)
             .execute(&tool, "inspect", &serde_json::json!({}), &ctx)

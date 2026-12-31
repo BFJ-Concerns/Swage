@@ -434,7 +434,7 @@ it("notices a login of that name stored elsewhere, and asks for another name whe
   await settle();
   const box = document.querySelector("[role=dialog]")!;
   expect(box.textContent).toContain("for https://example.com only");
-  expect(box.textContent).toContain("another name");
+  expect(box.textContent).toContain("different name");
   expect(button("Let Writer use mail")).toBeUndefined();
   expect(value()).not.toBeNull();
 });

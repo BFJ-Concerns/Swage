@@ -190,11 +190,11 @@ fn limits_under(
         .iter()
         .map(|gap| match (gap, isolates) {
             (HostSandboxGap::GatewayApi, true) => "With an open sandbox network, a command can call this gateway as you: read stored secrets, approve requests, and change settings.",
-            (HostSandboxGap::GatewayApi, false) => "Without isolation, a command can call this gateway as you: read stored secrets, approve requests, and change settings.",
-            (HostSandboxGap::AbstractSockets, true) => "With an open network, a command can reach programs listening on abstract sockets (such as an X display).",
-            (HostSandboxGap::AbstractSockets, false) => "A command can reach programs listening on abstract sockets (such as an X display).",
+            (HostSandboxGap::GatewayApi, false) => "Running without the sandbox, a command can call this gateway as you: read stored secrets, approve requests, and change settings.",
+            (HostSandboxGap::AbstractSockets, true) => "With an open network, a command can reach programs listening on local sockets with no file on disk (such as an X display).",
+            (HostSandboxGap::AbstractSockets, false) => "A command can reach programs listening on local sockets with no file on disk (such as an X display).",
             (HostSandboxGap::LocalSockets, true) => "The sandbox hides local sockets present at startup, but a command can still reach sockets created later (such as Docker after a restart) and some outside /run.",
-            (HostSandboxGap::LocalSockets, false) => "Without isolation, a command can reach your local sockets (including D-Bus and Docker) and launch programs through them.",
+            (HostSandboxGap::LocalSockets, false) => "Running without the sandbox, a command can reach your local sockets (such as your desktop session bus and Docker) and start programs through them.",
         })
         .collect();
     let mut way_out = format!(
@@ -525,7 +525,7 @@ mod tests {
         let turns = [turn("this install", true, SandboxNetwork::None)];
         let limits = limits_under(kernel(false, false), false, &turns).unwrap();
         assert_eq!(limits.gaps, kernel(false, false));
-        assert!(limits.finding.contains("D-Bus and Docker"));
+        assert!(limits.finding.contains("desktop session bus and Docker"));
         assert!(!limits.way_out.contains("network to None"));
     }
 
