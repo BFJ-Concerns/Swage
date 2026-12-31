@@ -151,6 +151,12 @@ pub enum Shown<'a> {
         number: usize,
         text: &'a str,
     },
+    /// A shorter view of consecutive summaries in the same place.
+    Joined {
+        first: usize,
+        last: usize,
+        text: &'a str,
+    },
     /// A summary of what the conversation holds no record of.
     Unstored {
         text: &'a str,
@@ -248,6 +254,10 @@ impl CompactionWording {
                 wording::SUMMARY_LABEL.replace("{number}", &number.to_string()),
                 text,
             ),
+            Shown::Joined { first, last, text } => (
+                wording::SUMMARY_LABEL.replace("{number}", &format!("{first}–{last}")),
+                text,
+            ),
             Shown::Unstored { text } => (wording::UNSTORED_LABEL.to_owned(), text),
         };
         match self.form {
@@ -285,7 +295,7 @@ impl CompactionWording {
             _ => None,
         });
         let summaries = shown()
-            .filter(|text| matches!(text, Shown::Summary { .. }))
+            .filter(|text| matches!(text, Shown::Summary { .. } | Shown::Joined { .. }))
             .count();
         let stands = match (account, summaries) {
             (None, 0) => wording::OPENING_UNSTORED_ALONE.to_owned(),

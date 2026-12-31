@@ -123,8 +123,11 @@ pub(crate) struct Conversation {
     readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
-    /// Which kept message preceded each stretch of work in this turn.
+    /// Which visible request or correction each stretch of work follows.
     steps: HashMap<usize, Uuid>,
+    /// Local joins after the account, keyed by first summary number.
+    /// The full stretches still feed the next saved account.
+    joins: HashMap<usize, (usize, String)>,
     /// Remove our own notes before writing from the messages again.
     reminder: Option<String>,
     followups: HashSet<Uuid>,
@@ -186,27 +189,42 @@ impl Conversation {
         self.restored = true;
         self.pin_request(messages);
         let stretches = agent.storage.conversation_stretches(thread_id).await?;
-        let covered: HashSet<_> = stretches
+        let covered: HashMap<_, _> = stretches
             .iter()
-            .flat_map(|s| s.covered.iter().copied())
+            .flat_map(|s| s.covered.iter().map(move |&id| (id, s.sequence)))
             .collect();
         // An assembly can declare history left out and still pass on
         // messages of it. The account then stands for those it covers.
-        self.apart = agent.history_left_out && !messages.iter().any(|m| covered.contains(&m.id()));
+        self.apart =
+            agent.history_left_out && !messages.iter().any(|m| covered.contains_key(&m.id()));
         if self.apart || stretches.is_empty() {
             return Ok(());
         }
         self.stretches = stretches;
         let mut kept = Vec::new();
         restate(agent, messages, self.current);
+        // The replay puts a steer between the rounds it separated.
+        // Recover that relationship before removing any covered rounds.
+        // A user-role result belongs to its call, never to a new request.
+        let mut on = None;
         for range in rounds(messages) {
             let first = &messages[range.start];
-            if first.role() == Role::System
-                || self.pinned.contains(&first.id())
-                || !covered.contains(&first.id())
+            let user = first.role() == Role::User && !first.carries_tool_result();
+            if first.role() != Role::System
+                && !self.pinned.contains(&first.id())
+                && let Some(&number) = covered.get(&first.id())
             {
-                kept.extend_from_slice(&messages[range]);
+                if user {
+                    on = None;
+                } else if let Some(id) = on {
+                    self.steps.insert(number, id);
+                }
+                continue;
             }
+            if user {
+                on = Some(first.id());
+            }
+            kept.extend_from_slice(&messages[range]);
         }
         self.readable_thread = readable(agent, thread_id);
         // What was saved can be shown whether or not more could be written.
@@ -221,35 +239,58 @@ impl Conversation {
         Ok(())
     }
 
-    /// The latest steps stand with the live request. Earlier work can
-    /// pass into the opening account unless that would take it back
-    /// across a correction or a temporary note.
-    fn position(&self, number: usize) -> Option<Uuid> {
-        let id = *self.steps.get(&number)?;
-        let uninterrupted = self.passing.is_empty() && self.pinned.len() == 1;
-        if uninterrupted && Some(id) == self.current && number < self.stretches.len() {
-            return None;
-        }
-        Some(id)
+    /// Keep the newest summary of work in progress beside the request.
+    /// On a later turn a complete account can cover that summary too.
+    fn latest_steps(&self) -> Option<usize> {
+        let n = self.stretches.len();
+        self.steps
+            .get(&n)
+            .filter(|id| self.pinned.contains(id))
+            .map(|_| n)
     }
 
     /// An account can stand for a prefix only while all its stretches
     /// belong in the same place. Keep the latest steps separate.
     fn account_limit(&self) -> usize {
         let n = self.stretches.len();
-        let through = if n > 1 && self.steps.contains_key(&n) {
-            n - 1
-        } else {
-            n
-        };
-        let position = self.position(1);
+        let through = self.latest_steps().map_or(n, |last| (last - 1).max(1));
+        let position = self.steps.get(&1);
         let through = (2..=through)
-            .find(|&number| self.position(number) != position)
+            .find(|number| self.steps.get(number) != position)
             .map_or(through, |number| number - 1);
         self.passing
             .iter()
             .find(|p| p.after > 0)
             .map_or(through, |p| p.after.min(through))
+    }
+
+    fn saved_account(&self) -> Option<(usize, &str)> {
+        self.stretches[..self.account_limit()]
+            .iter()
+            .rev()
+            .find_map(|s| Some((s.sequence, s.account.as_deref()?)))
+    }
+
+    /// The account covers a prefix. Beyond it each uninterrupted run
+    /// can have its own shorter view, without moving any work across a
+    /// visible input or a temporary note. Leave the latest steps intact.
+    fn joinable(&self) -> Vec<std::ops::RangeInclusive<usize>> {
+        let mut first = self.saved_account().map_or(1, |(n, _)| n + 1);
+        let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
+        let mut ranges = Vec::new();
+        for next in first + 1..=end {
+            let last = next - 1;
+            if next == end
+                || self.steps.get(&last) != self.steps.get(&next)
+                || self.passing.iter().any(|p| p.after == last)
+            {
+                if first < last {
+                    ranges.push(first..=last);
+                }
+                first = next;
+            }
+        }
+        ranges
     }
 
     fn clear_reminders(&self, messages: &mut Vec<ChatMessage>) {
@@ -270,13 +311,13 @@ impl Conversation {
     /// A shorter local version of the prefix can stand in on a small model.
     fn place_opening(&mut self, messages: &mut Vec<ChatMessage>, local: Option<&str>) {
         self.clear_reminders(messages);
+        // A later cut can itself cover a formerly visible request.
+        self.steps
+            .retain(|_, id| messages.iter().any(|m| m.id() == *id));
         let through = self.account_limit();
         let account = match local {
             Some(text) if through > 1 => Some((through, text)),
-            _ => self.stretches[..through]
-                .iter()
-                .rev()
-                .find_map(|s| Some((s.sequence, s.account.as_deref()?))),
+            _ => self.saved_account(),
         };
         let first = account.map_or(0, |(number, _)| number - 1);
         let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
@@ -285,7 +326,7 @@ impl Conversation {
         let mut notes = HashMap::<Uuid, Vec<String>>::new();
         let mut show = |on: Option<Uuid>, shown| {
             if let Some(id) = on.filter(|&id| messages.iter().any(|m| m.id() == id)) {
-                let latest = matches!(shown, Shown::Summary { number, .. } if number == self.stretches.len());
+                let latest = matches!(shown, Shown::Summary { number, .. } if Some(number) == self.latest_steps());
                 notes
                     .entry(id)
                     .or_default()
@@ -296,19 +337,31 @@ impl Conversation {
             }
         };
         let mut passing = self.passing_texts().iter().peekable();
+        let mut joined_through = 0;
         for stretch in &self.stretches[first..] {
             let number = stretch.sequence;
+            if number <= joined_through {
+                continue;
+            }
             while let Some(p) = passing.next_if(|p| p.after < number) {
                 show(p.on, Shown::Unstored { text: &p.text });
             }
-            let shown = match account {
-                Some((through, text)) if through == number => Shown::Account { through, text },
+            let shown = match (account, self.joins.get(&number)) {
+                (Some((through, text)), _) if through == number => Shown::Account { through, text },
+                (_, Some((last, text))) => {
+                    joined_through = *last;
+                    Shown::Joined {
+                        first: number,
+                        last: *last,
+                        text,
+                    }
+                }
                 _ => Shown::Summary {
                     number,
                     text: local.filter(|_| number == 1).unwrap_or(&stretch.summary),
                 },
             };
-            show(self.position(number), shown);
+            show(self.steps.get(&number).copied(), shown);
         }
         for p in passing {
             show(p.on, Shown::Unstored { text: &p.text });
@@ -435,12 +488,19 @@ impl Conversation {
         // Spend the one retry on the whole batch, even if cutting earlier
         // history alone would make the request a little shorter.
         let mut include_latest = refused;
+        // Only the originals are stored. If restoring them overfills the
+        // window, recover the shorter views before cutting away the
+        // requests and corrections that give those views their places.
+        let mut rebuild = !refused
+            && exceeds_window(first.tokens)
+            && self.joins.is_empty()
+            && !self.joinable().is_empty();
         loop {
             let started = std::time::Instant::now();
             let original = request.messages.clone();
             let mut cut = Cut::default();
             let must_shorten = refused || exceeds_window(before);
-            if due || include_latest {
+            if !rebuild && (due || include_latest) {
                 // The writer sees what the person asked for, without a
                 // previous summary masquerading as part of their request.
                 self.clear_reminders(&mut request.messages);
@@ -502,6 +562,7 @@ impl Conversation {
                 execution,
                 round,
                 reason,
+                must_shorten,
                 allow_truncation: round == 1
                     && !refused
                     && !include_latest
@@ -554,6 +615,11 @@ impl Conversation {
             } else {
                 shortened < whole
             };
+            if rebuild && (exceeds_window(after) || !shorter) {
+                rebuild = false;
+                before = after;
+                continue;
+            }
             if exceeds_window(after) || (refused && !shorter) {
                 if held_latest {
                     include_latest = true;
@@ -742,6 +808,29 @@ impl Conversation {
                         .save_stretch_account(execution.thread_id, latest.sequence, text.clone())
                         .await?;
                     latest.account = Some(text);
+                    synthesised = true;
+                }
+                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(error) => return Err(error),
+            }
+        }
+        // Bound the material an overall account cannot replace here.
+        // Reuse a local join until another summary's worth has built up.
+        for range in self.joinable() {
+            let (first, last) = range.into_inner();
+            let covered = self.joins.get(&first).map_or(first - 1, |(n, _)| *n);
+            if covered >= last {
+                continue;
+            }
+            if !work.must_shorten && !work.writer.worth_joining(&self.stretches[covered..last]) {
+                continue;
+            }
+            let texts = self.stretches[first - 1..last]
+                .iter()
+                .map(|s| s.summary.as_str());
+            match work.writer.joined(texts).await {
+                Ok(text) => {
+                    self.joins.insert(first, (last, text));
                     synthesised = true;
                 }
                 Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
@@ -959,6 +1048,7 @@ struct Compaction<'a> {
     execution: &'a TurnExecutionContext,
     round: usize,
     reason: &'static str,
+    must_shorten: bool,
     allow_truncation: bool,
     started: std::time::Instant,
     settled: bool,

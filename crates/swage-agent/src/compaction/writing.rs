@@ -89,6 +89,23 @@ impl<'a> Writer<'a> {
         self.write(source, carried, None).await
     }
 
+    pub fn worth_joining(&self, stretches: &[ConversationStretch]) -> bool {
+        let size: usize = stretches
+            .iter()
+            .map(|s| {
+                let note = self.wording.note(
+                    succession::compacting::Shown::Summary {
+                        number: s.sequence,
+                        text: &s.summary,
+                    },
+                    false,
+                );
+                self.codec.count_text(&note)
+            })
+            .sum();
+        size >= text_allowance(self.window as u64) as usize
+    }
+
     /// One summary in place of several of consecutive parts, or of one that
     /// is too long.
     pub async fn joined(
