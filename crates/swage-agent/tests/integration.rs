@@ -6414,6 +6414,9 @@ mod conversation_compaction {
 
     #[derive(Default)]
     struct Correction {
+        origin: Option<InputOrigin>,
+        after_round: usize,
+        text: Option<&'static str>,
         polled: AtomicUsize,
         offers: Mutex<Vec<InputOffer>>,
     }
@@ -6423,19 +6426,19 @@ mod conversation_compaction {
         async fn pending(
             &self,
             _: &TurnExecutionContext,
-            _: usize,
+            round: usize,
             _: &[ChatMessage],
         ) -> Result<Vec<Arrival>, AgentError> {
-            if self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
+            if round <= self.after_round || self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
                 return Ok(vec![]);
             }
             Ok(vec![Arrival::new(
-                InputOrigin::Person {
+                self.origin.clone().unwrap_or_else(|| InputOrigin::Person {
                     queued_id: Uuid::new_v4(),
-                },
+                }),
                 chrono::Utc::now(),
                 vec![swage_core::ContentPart::Text {
-                    text: "Use violet.".into(),
+                    text: self.text.unwrap_or("Use violet.").into(),
                 }],
             )])
         }
@@ -6849,7 +6852,8 @@ mod conversation_compaction {
         }
         use History::{EarlierCut, Empty, Stored, Temporary, User};
         use Note::{Absent, Long, Oversized, Short};
-        for ((window, limit, history, through_step, supplied), speaker) in [
+        const JUNE: &str = "Include the June invoices as well.";
+        for ((window, limit, history, through_step, supplied), speaker, corrected) in [
             (Some(8192), 8192, User(RULE), false, Oversized),
             (None, 8192, User(ONCE), true, Oversized),
             (Some(32768), 4096, User(DECISION), false, Oversized),
@@ -6872,6 +6876,7 @@ mod conversation_compaction {
             (None, 8192, Stored(1), false, Absent),
             (Some(32768), 8192, Stored(100), true, Absent),
             (None, 4096, Empty, true, Absent),
+            (Some(32768), 4096, Empty, false, Absent),
             (Some(32768), 4096, Stored(100), false, Absent),
             (Some(8192), 8192, Empty, false, Short),
             (None, 8192, Empty, true, Short),
@@ -6885,7 +6890,12 @@ mod conversation_compaction {
             } else {
                 &NOTE_SPEAKERS[..]
             };
-            speakers.iter().map(move |&speaker| (case, speaker))
+            speakers.iter().flat_map(move |&speaker| {
+                let amend =
+                    matches!(case.2, Empty) || matches!((case.2, case.4), (Stored(1), Oversized));
+                std::iter::once((case, speaker, false))
+                    .chain(amend.then_some((case, speaker, true)))
+            })
         }) {
             let stored = matches!(history, Stored(_) | User(_) | EarlierCut);
             let (role, original) = match history {
@@ -6933,6 +6943,15 @@ mod conversation_compaction {
                 .tool_dispatcher(ToolDispatcher::allow_all([
                     Arc::new(InvoiceReader) as Arc<dyn Tool>
                 ]));
+            let correction = Arc::new(Correction {
+                text: Some(JUNE),
+                ..Default::default()
+            });
+            let builder = if corrected {
+                builder.request_inputs(correction.clone())
+            } else {
+                builder
+            };
             let builder = if note {
                 builder.model_call_steps(Arc::new(SuppliesNote {
                     speaker,
@@ -7038,25 +7057,47 @@ mod conversation_compaction {
                 let (earlier, _) = first.split_once("elaborate replacement").unwrap();
                 assert_eq!(first.matches("previous deliveries").count(), 1);
                 check_speaker(earlier);
+                assert!(
+                    earlier.contains(task),
+                    "the shortened note moved ahead of the request"
+                );
                 assert!(!first.contains("It says a little more."));
                 assert!(history[0].round < history[1].round);
             }
             let last = &sent.last().unwrap().messages;
             let transcript = swage_core::transcript_for_model_context(last);
             assert_eq!(transcript.matches(task).count(), 1);
-            let current = last
-                .iter()
-                .find(|m| m.text_content().starts_with(task))
-                .unwrap();
-            assert!(
-                current.text_content()[task.len()..].contains(&history.last().unwrap().summary)
-            );
-            assert!(!transcript.contains("hidden-value"));
             let marker = if long_note {
                 "elaborate replacement"
             } else {
                 "A passing note."
             };
+            let after_request = transcript.split_once(task).unwrap().1;
+            if corrected {
+                let offers = correction.offers.lock().unwrap();
+                assert_eq!(offers.len(), 1 + refused * usize::from(oversized));
+                for (request, offer) in sent.iter().zip(offers.iter()) {
+                    assert_eq!(request.messages[offer.position].text_content(), JUNE);
+                }
+                assert_eq!(transcript.matches(JUNE).count(), 1);
+                let after_correction = after_request.split_once(JUNE).unwrap().1;
+                assert!(
+                    after_correction.contains("invoice-01-paid"),
+                    "work preceded the correction"
+                );
+                if note {
+                    assert!(after_correction.contains(marker));
+                }
+            } else {
+                let current = last
+                    .iter()
+                    .find(|m| m.text_content().starts_with(task))
+                    .unwrap();
+                assert!(
+                    current.text_content()[task.len()..].contains(&history.last().unwrap().summary)
+                );
+            }
+            assert!(!transcript.contains("hidden-value"));
             assert_eq!(transcript.matches(marker).count(), usize::from(note));
             if !long_note {
                 assert!(!transcript.contains("elaborate replacement"));
@@ -7129,6 +7170,7 @@ mod conversation_compaction {
             }
             if note {
                 let (before, after) = transcript.split_once(marker).unwrap();
+                assert!(before.contains(task), "note preceded the request");
                 assert!(
                     after.contains("invoice-01-paid"),
                     "{speaker:?} note followed the invoices"
@@ -7994,6 +8036,75 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn corrections_stay_between_the_steps_done_before_and_after_them() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            for (threshold, board) in [(5, false), (9, false), (5, true), (9, true)] {
+                let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                let provider = Arc::new(StreamingProvider::new(counting_rounds(5)));
+                let mut config = resolved_config("agent-a");
+                config.compaction_threshold =
+                    swage_agent::CompactionThreshold::MessageCount(threshold);
+                let amendment = Arc::new(Correction {
+                    origin: board.then(|| InputOrigin::Board {
+                        run_id: Uuid::new_v4(),
+                        post_id: Uuid::new_v4(),
+                        member_id: Uuid::new_v4(),
+                        author_id: Uuid::new_v4(),
+                        source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                            surface: "board".into(),
+                            agent_id: None,
+                            agent_display_name: None,
+                            session_id: None,
+                            turn_id: None,
+                        },
+                    }),
+                    after_round: 2,
+                    text: Some("Include June."),
+                    ..Default::default()
+                });
+                let agent = AgentBuilder::new()
+                    .config(config)
+                    .provider(provider.clone())
+                    .storage(storage)
+                    .request_inputs(amendment.clone())
+                    .tool_dispatcher(ToolDispatcher::allow_all([
+                        Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                    ]))
+                    .compaction_summariser(Arc::new(Covers(wording)))
+                    .build()
+                    .unwrap();
+                let task = "Count the deliveries.";
+                let request = test_request(topic.id, session.id, thread.id, task, None);
+                agent
+                    .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap();
+                let sent = provider.requests();
+                let offers = amendment.offers.lock().unwrap();
+                assert_eq!(offers.len(), 1);
+                let offered = &sent[2].messages[offers[0].position];
+                assert_eq!(offered.text_content(), "Include June.");
+                assert_eq!(offered.is_delivered(), board);
+                for (round, request) in (1..).zip(&sent).skip(2) {
+                    let text = swage_core::transcript_for_model_context(&request.messages);
+                    assert_eq!(text.matches("Include June.").count(), 1);
+                    let (before, after) = text.split_once("Include June.").unwrap();
+                    let before = before.split_once(task).unwrap().1;
+                    for i in 1..round {
+                        let fact = format!("count-{i}");
+                        assert_eq!(
+                            (before.contains(&fact), after.contains(&fact)),
+                            (i <= 2, i > 2),
+                            "{round}: {fact} on wrong side of correction"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn what_was_supplied_for_one_turn_is_never_saved_and_stays_in_its_place() {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
         for ((wording, short), speaker) in [
@@ -8081,6 +8192,11 @@ mod conversation_compaction {
                             assert!(text.contains(&format!("A {name}.")), "{text}");
                         }
                         let (earlier, later) = text.split_once(name).unwrap();
+                        assert_eq!(
+                            earlier.contains("Count"),
+                            before_request != Some(from),
+                            "round {round}: {name} on the wrong side of the request"
+                        );
                         for count in 1..round {
                             let fact = format!("count-{count}");
                             // A live call and its result share an ID. Once

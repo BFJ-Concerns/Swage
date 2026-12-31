@@ -220,49 +220,53 @@ impl CompactionWording {
     /// and each text. `readable` is the thread, for an agent that can read
     /// it again.
     pub fn opening(&self, shown: &[Shown<'_>], readable: Option<Uuid>) -> String {
-        self.opening_with_steps(shown, readable, None)
+        self.opening_with_notes(shown, &[], readable)
     }
 
-    /// Where a stretch covers work on the request in hand, show the
-    /// summary on that request. The opening still tells the assistant
-    /// what it is and where to find the messages behind it.
-    pub fn steps<'a>(
-        &self,
-        number: usize,
-        summary: &str,
-        following: impl Iterator<Item = &'a str>,
-    ) -> Option<String> {
-        if self.form == Form::Single {
-            return None;
-        }
-        let label = wording::SUMMARY_LABEL.replace("{number}", &number.to_string());
-        let mut note = format!(
-            "{}{}\n\n{label}\n\n{summary}]",
+    /// Show a text where it belongs in the ongoing request, with the
+    /// reminder about completed steps over the latest such summary.
+    pub fn note(&self, shown: Shown<'_>, latest: bool) -> String {
+        let steps = if self.form == Form::Apart && latest {
+            format!("{}\n\n", wording::STEPS_ALREADY_TAKEN)
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{steps}{}]",
             crate::opening::PLATFORM_NOTE,
-            wording::STEPS_ALREADY_TAKEN
-        );
-        for text in following {
-            note.push_str(&format!(
-                "\n\n{}{}\n\n{text}]",
-                crate::opening::PLATFORM_NOTE,
-                wording::UNSTORED_LABEL
-            ));
-        }
-        Some(note)
+            self.render(shown)
+        )
     }
 
-    pub fn opening_with_steps(
+    fn render(&self, shown: Shown<'_>) -> String {
+        let (label, text) = match shown {
+            Shown::Account { through, text } => (
+                wording::ACCOUNT_LABEL.replace("{covered}", &through.to_string()),
+                text,
+            ),
+            Shown::Summary { number, text } => (
+                wording::SUMMARY_LABEL.replace("{number}", &number.to_string()),
+                text,
+            ),
+            Shown::Unstored { text } => (wording::UNSTORED_LABEL.to_owned(), text),
+        };
+        match self.form {
+            Form::Single => text.trim().to_owned(),
+            Form::Apart => format!("{label}\n\n{}", text.trim()),
+        }
+    }
+
+    /// Describe the whole record, including the texts placed on the
+    /// messages they follow. Only the texts in `at_head` go here.
+    pub fn opening_with_notes(
         &self,
-        shown: &[Shown<'_>],
+        at_head: &[Shown<'_>],
+        on_messages: &[Shown<'_>],
         readable: Option<Uuid>,
-        on_request: Option<usize>,
     ) -> String {
+        let shown = || at_head.iter().chain(on_messages);
         let readable = readable
-            .filter(|_| {
-                shown
-                    .iter()
-                    .any(|text| !matches!(text, Shown::Unstored { .. }))
-            })
+            .filter(|_| shown().any(|text| !matches!(text, Shown::Unstored { .. })))
             .map(|id| id.to_string());
         if self.form == Form::Single {
             let mut opening = SUCCESSOR_FRAME.to_owned();
@@ -270,21 +274,17 @@ impl CompactionWording {
                 opening.push(' ');
                 opening.push_str(&EARLIER_MESSAGES_READABLE.replace("{thread_id}", thread));
             }
-            for text in shown {
-                let (Shown::Account { text, .. }
-                | Shown::Summary { text, .. }
-                | Shown::Unstored { text }) = text;
+            for &text in at_head {
                 opening.push_str("\n\n");
-                opening.push_str(text.trim());
+                opening.push_str(&self.render(text));
             }
             return opening;
         }
-        let account = shown.iter().find_map(|text| match text {
+        let account = shown().find_map(|text| match text {
             Shown::Account { through, .. } => Some(*through),
             _ => None,
         });
-        let summaries = shown
-            .iter()
+        let summaries = shown()
             .filter(|text| matches!(text, Shown::Summary { .. }))
             .count();
         let stands = match (account, summaries) {
@@ -296,7 +296,7 @@ impl CompactionWording {
                 .replace("{covered}", &through.to_string()),
         };
         let stored = usize::from(account.is_some()) + summaries;
-        let stands = if stored > 0 && stored < shown.len() {
+        let stands = if stored > 0 && stored < at_head.len() + on_messages.len() {
             format!("{stands} {}", wording::UNSTORED_BESIDE)
         } else {
             stands
@@ -310,22 +310,7 @@ impl CompactionWording {
                 |thread| wording::LOOK_IT_UP.replace("{thread_id}", &thread),
             ),
         ];
-        for text in shown {
-            let (label, text) = match text {
-                Shown::Account { through, text } => (
-                    wording::ACCOUNT_LABEL.replace("{covered}", &through.to_string()),
-                    text,
-                ),
-                Shown::Summary { number, .. } if Some(*number) == on_request => continue,
-                Shown::Summary { number, text } => (
-                    wording::SUMMARY_LABEL.replace("{number}", &number.to_string()),
-                    text,
-                ),
-                Shown::Unstored { text } => (wording::UNSTORED_LABEL.to_owned(), text),
-            };
-            opening.push(label);
-            opening.push(text.trim().to_owned());
-        }
+        opening.extend(at_head.iter().map(|&text| self.render(text)));
         opening.join("\n\n")
     }
 }

@@ -7,7 +7,7 @@ mod writing;
 
 use crate::{Agent, AgentError, AgentEvent, CompactionThreshold, context::TurnExecutionContext};
 pub use size::{SuppliedReasoning, ThresholdEvaluation, exceeds_threshold_with_model};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use swage_context::compaction::{request_position, rounds};
 use swage_context::succession::{
     self,
@@ -100,6 +100,8 @@ struct Passing {
     text: String,
     /// How many of the saved stretches it comes after.
     after: usize,
+    /// The request or correction it followed, if any.
+    on: Option<Uuid>,
 }
 
 /// The state belongs to a turn, including retries of its current request.
@@ -121,11 +123,11 @@ pub(crate) struct Conversation {
     readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
-    /// The latest stretch of work on this request. Earlier steps pass
-    /// into the account, so the reminder never grows with the turn.
-    steps: Option<usize>,
-    /// The exact reminder to remove before writing from the request again.
+    /// Which kept message preceded each stretch of work in this turn.
+    steps: HashMap<usize, Uuid>,
+    /// Remove our own notes before writing from the messages again.
     reminder: Option<String>,
+    followups: HashSet<Uuid>,
     tried_account: bool,
     restored: bool,
 }
@@ -219,79 +221,119 @@ impl Conversation {
         Ok(())
     }
 
-    /// The saved account cannot include a note supplied for one turn.
-    /// Only use an account up to the first interruption. The summaries
-    /// that follow it can then stand on either side of each later note.
-    /// An account covering steps shown on the request would also tell
-    /// them twice. A lone summary can still be shortened in place.
+    /// The latest steps stand with the live request. Earlier work can
+    /// pass into the opening account unless that would take it back
+    /// across a correction or a temporary note.
+    fn position(&self, number: usize) -> Option<Uuid> {
+        let id = *self.steps.get(&number)?;
+        let uninterrupted = self.passing.is_empty() && self.pinned.len() == 1;
+        if uninterrupted && Some(id) == self.current && number < self.stretches.len() {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// An account can stand for a prefix only while all its stretches
+    /// belong in the same place. Keep the latest steps separate.
     fn account_limit(&self) -> usize {
-        let through = self
-            .reminder
-            .as_ref()
-            .and(self.steps)
-            .map_or(self.stretches.len(), |n| (n - 1).max(1));
+        let n = self.stretches.len();
+        let through = if n > 1 && self.steps.contains_key(&n) {
+            n - 1
+        } else {
+            n
+        };
+        let position = self.position(1);
+        let through = (2..=through)
+            .find(|&number| self.position(number) != position)
+            .map_or(through, |number| number - 1);
         self.passing
             .iter()
             .find(|p| p.after > 0)
             .map_or(through, |p| p.after.min(through))
     }
 
-    /// Use the last complete account and the summaries it leaves out.
-    /// A shorter local version of the prefix can stand in on a small model.
-    fn place_opening(&mut self, messages: &mut Vec<ChatMessage>, local: Option<&str>) {
-        let summary = |number: usize| {
-            if number == 1
-                && let Some(text) = local
-            {
-                return text;
-            }
-            self.stretches[number - 1].summary.as_str()
-        };
-        self.reminder = self.steps.and_then(|number| {
-            let message = messages.iter_mut().find(|m| Some(m.id()) == self.current)?;
-            let following = self
-                .passing_texts()
-                .iter()
-                .filter(|p| p.after == number)
-                .map(|p| p.text.as_str());
-            let note = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT).steps(
-                number,
-                summary(number),
-                following,
-            )?;
+    fn clear_reminders(&self, messages: &mut Vec<ChatMessage>) {
+        messages.retain(|m| !self.followups.contains(&m.id()));
+        if let Some(note) = &self.reminder
+            && let Some(message) = messages.iter_mut().find(|m| Some(m.id()) == self.current)
+        {
             swage_context::opening::restated(
                 std::slice::from_mut(message),
                 0,
-                self.reminder.as_slice(),
-                Some(&note),
+                std::slice::from_ref(note),
+                None,
             );
-            Some(note)
-        });
+        }
+    }
+
+    /// Use the last complete account and the summaries it leaves out.
+    /// A shorter local version of the prefix can stand in on a small model.
+    fn place_opening(&mut self, messages: &mut Vec<ChatMessage>, local: Option<&str>) {
+        self.clear_reminders(messages);
         let through = self.account_limit();
-        let prefix = &self.stretches[..through];
         let account = match local {
             Some(text) if through > 1 => Some((through, text)),
-            _ => prefix
+            _ => self.stretches[..through]
                 .iter()
                 .rev()
                 .find_map(|s| Some((s.sequence, s.account.as_deref()?))),
         };
         let first = account.map_or(0, |(number, _)| number - 1);
-        let shown = self.stretches[first..]
-            .iter()
-            .map(|stretch| {
-                let number = stretch.sequence;
-                match account {
-                    Some((through, text)) if through == number => Shown::Account { through, text },
-                    _ => Shown::Summary {
-                        number,
-                        text: summary(number),
-                    },
-                }
-            })
-            .collect();
+        let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
+        let mut opening = Vec::new();
+        let mut placed = Vec::new();
+        let mut notes = HashMap::<Uuid, Vec<String>>::new();
+        let mut show = |on: Option<Uuid>, shown| {
+            if let Some(id) = on.filter(|&id| messages.iter().any(|m| m.id() == id)) {
+                let latest = matches!(shown, Shown::Summary { number, .. } if number == self.stretches.len());
+                notes
+                    .entry(id)
+                    .or_default()
+                    .push(wording.note(shown, latest));
+                placed.push(shown);
+            } else {
+                opening.push(shown);
+            }
+        };
+        let mut passing = self.passing_texts().iter().peekable();
+        for stretch in &self.stretches[first..] {
+            let number = stretch.sequence;
+            while let Some(p) = passing.next_if(|p| p.after < number) {
+                show(p.on, Shown::Unstored { text: &p.text });
+            }
+            let shown = match account {
+                Some((through, text)) if through == number => Shown::Account { through, text },
+                _ => Shown::Summary {
+                    number,
+                    text: local.filter(|_| number == 1).unwrap_or(&stretch.summary),
+                },
+            };
+            show(self.position(number), shown);
+        }
+        for p in passing {
+            show(p.on, Shown::Unstored { text: &p.text });
+        }
+        let opening = wording.opening_with_notes(&opening, &placed, self.readable_thread);
 
-        let opening = self.opening_with(first, shown, self.reminder.as_ref().and(self.steps));
+        self.reminder = None;
+        self.followups.clear();
+        for at in (0..messages.len()).rev() {
+            let id = messages[at].id();
+            let Some(texts) = notes.remove(&id) else {
+                continue;
+            };
+            let note = texts.join("\n\n");
+            if Some(id) == self.current {
+                messages[at] = swage_context::opening::noted(messages[at].clone(), &note);
+                self.reminder = Some(note);
+            } else {
+                // A correction or board delivery must still match its
+                // source exactly when the runtime records its offer.
+                let message = ChatMessage::new(Role::User, note).with_delivered(true);
+                self.followups.insert(message.id());
+                messages.insert(at + 1, message);
+            }
+        }
         self.insert_opening(messages, opening);
     }
 
@@ -301,33 +343,13 @@ impl Conversation {
             .map_or(self.passing.as_slice(), std::slice::from_ref)
     }
 
-    /// The opening with `shown`, which stands for the saved stretches from
-    /// `first` on, and what holds for this turn alone in the places it came
-    /// in.
-    fn opening_with(
-        &self,
-        first: usize,
-        shown: Vec<Shown<'_>>,
-        on_request: Option<usize>,
-    ) -> String {
-        let mut passing = self
-            .passing_texts()
+    /// Joining across a kept message would put one side of it out of order.
+    fn passing_place(&self) -> Option<(usize, Option<Uuid>)> {
+        let first = self.passing.first()?;
+        self.passing
             .iter()
-            .filter(|p| Some(p.after) != on_request)
-            .peekable();
-        let mut texts = Vec::new();
-        for (index, stored) in (first..).zip(shown) {
-            while let Some(earlier) = passing.next_if(|p| p.after <= index) {
-                texts.push(Shown::Unstored {
-                    text: &earlier.text,
-                });
-            }
-            texts.push(stored);
-        }
-        texts.extend(passing.map(|p| Shown::Unstored { text: &p.text }));
-        self.wording
-            .unwrap_or(&SUMMARY_AND_ACCOUNT)
-            .opening_with_steps(&texts, self.readable_thread, on_request)
+            .all(|p| p.after == first.after && p.on == first.on)
+            .then_some((first.after, first.on))
     }
 
     /// Put `opening` at the head of the conversation, in place of what stood
@@ -421,19 +443,7 @@ impl Conversation {
             if due || include_latest {
                 // The writer sees what the person asked for, without a
                 // previous summary masquerading as part of their request.
-                if let Some(note) = &self.reminder
-                    && let Some(message) = request
-                        .messages
-                        .iter_mut()
-                        .find(|m| Some(m.id()) == self.current)
-                {
-                    swage_context::opening::restated(
-                        std::slice::from_mut(message),
-                        0,
-                        std::slice::from_ref(note),
-                        None,
-                    );
-                }
+                self.clear_reminders(&mut request.messages);
                 restate(agent, &mut request.messages, self.current);
                 cut = self
                     .cut(&request.messages, execution, agent, include_latest)
@@ -580,10 +590,6 @@ impl Conversation {
         } = cut;
         let before = self.stretches.len();
         let supplied_before = self.passing.len();
-        let current = request
-            .messages
-            .iter()
-            .position(|m| Some(m.id()) == self.current);
         // An exchange too short to summarise must not prevent a later
         // batch from fitting. Leave originals where they are until a
         // following stretch makes room, even for this turn alone.
@@ -619,13 +625,26 @@ impl Conversation {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(summary) = summary else {
+            if summary.is_none() {
                 if !run.is_text(&request.messages) {
                     break;
                 }
                 waiting.push(run);
-                continue;
-            };
+                // Once an earlier cut has made room, a short temporary
+                // note can still save a message by riding on the request.
+                let remaining =
+                    request.messages.len() - gone.len() + usize::from(self.opening.is_none());
+                let over_cap = matches!(config.compaction_threshold,
+                    CompactionThreshold::MessageCount(n) if remaining > n as usize);
+                if !over_cap
+                    || gone.is_empty()
+                    || saved
+                    || run.on != self.current
+                    || waiting.len() > 1
+                {
+                    continue;
+                }
+            }
             let originals = waiting.drain(..).map(|earlier| {
                 let messages = earlier
                     .indices
@@ -637,7 +656,7 @@ impl Conversation {
                     agent.scan_output(&succession::transcript(&messages)),
                 )
             });
-            for (run, text) in originals.chain([(run, summary)]) {
+            for (run, text) in originals.chain(summary.map(|text| (run, text))) {
                 if run.stored() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
@@ -650,14 +669,15 @@ impl Conversation {
                         reason: work.reason.into(),
                     };
                     agent.storage.save_stretch(stretch.clone()).await?;
-                    if current.is_some_and(|at| at < run.last()) {
-                        self.steps = Some(stretch.sequence);
+                    if let Some(id) = run.on {
+                        self.steps.insert(stretch.sequence, id);
                     }
                     self.stretches.push(stretch);
                 } else {
                     self.passing.push(Passing {
                         text,
                         after: self.stretches.len(),
+                        on: run.on,
                     });
                     self.passing_account = None;
                 }
@@ -697,20 +717,17 @@ impl Conversation {
             work.record.tokens_after = estimated_size(request) as usize;
         }
         let mut synthesised = false;
+        let passing_place = self.passing_place();
         if self.passing.len() > supplied_before
             && self.passing.len() > 1
-            && self
-                .passing
-                .iter()
-                .all(|p| p.after == self.passing[0].after)
+            && let Some((after, on)) = passing_place
         {
-            let place = self.passing[0].after;
             match work
                 .writer
                 .joined(self.passing.iter().map(|p| p.text.as_str()))
                 .await
             {
-                Ok(text) => self.passing_account = Some(Passing { text, after: place }),
+                Ok(text) => self.passing_account = Some(Passing { text, after, on }),
                 Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
                 Err(error) => return Err(error),
             }
@@ -733,7 +750,11 @@ impl Conversation {
         }
         if updated || synthesised {
             self.place_opening(&mut request.messages, None);
-        } else if !pending && failure.is_none() && self.opening.is_some() {
+        } else if !pending
+            && failure.is_none()
+            && self.opening.is_some()
+            && (!self.stretches.is_empty() || passing_place.is_some())
+        {
             // A smaller model may not fit even the previous opening.
             // Fit a local version from the originals, leaving the saved
             // summary and account available in full.
@@ -753,7 +774,8 @@ impl Conversation {
             match shorter {
                 Ok(text) => {
                     if self.stretches.is_empty() {
-                        self.passing_account = Some(Passing { text, after: 0 });
+                        self.passing_account =
+                            passing_place.map(|(after, on)| Passing { text, after, on });
                         self.place_opening(&mut request.messages, None);
                     } else {
                         self.place_opening(&mut request.messages, Some(&text));
@@ -805,6 +827,7 @@ impl Conversation {
             .iter()
             .position(|m| pinned.contains(&m.id()))
             .unwrap_or(messages.len());
+        let mut on = None;
         for range in groups {
             let first = &messages[range.start];
             if Some(first.id()) == self.opening {
@@ -814,6 +837,7 @@ impl Conversation {
             if first.role() == Role::System || pinned.contains(&first.id()) {
                 cut.carried.extend_from_slice(group);
                 if first.role() != Role::System {
+                    on = Some(first.id());
                     cut.kept.extend(range);
                 }
             } else if cut.held_latest
@@ -826,7 +850,7 @@ impl Conversation {
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
                 let record = (recorded && !self.apart).then_some(first.id());
-                cut.take(range, record);
+                cut.take(range, record, on, self.current);
             }
         }
         Ok(cut)
@@ -837,6 +861,7 @@ impl Conversation {
 /// exchanges ends a stored stretch, even when one cut takes all three.
 #[derive(Default)]
 struct Run {
+    on: Option<Uuid>,
     indices: Vec<usize>,
     /// Empty for material supplied for this turn alone.
     covered: Vec<Uuid>,
@@ -879,15 +904,23 @@ struct Cut {
 }
 
 impl Cut {
-    fn take(&mut self, range: std::ops::Range<usize>, record: Option<Uuid>) {
-        if self
-            .parts
-            .last()
-            .is_none_or(|run| run.stored() != record.is_some())
-        {
+    fn take(
+        &mut self,
+        range: std::ops::Range<usize>,
+        record: Option<Uuid>,
+        on: Option<Uuid>,
+        current: Option<Uuid>,
+    ) {
+        // The first summary of work may include the end of the history.
+        // A correction or a temporary note must keep its own place.
+        if self.parts.last().is_none_or(|run| {
+            let spans_request = run.on.is_none() && on == current && record.is_some();
+            run.stored() != record.is_some() || (run.on != on && !spans_request)
+        }) {
             self.parts.push(Run::default());
         }
         let run = self.parts.last_mut().expect("a run of messages");
+        run.on = on;
         run.covered.extend(record);
         run.indices.extend(range);
     }
