@@ -244,7 +244,7 @@ it("shows an asker who still owes an answer and links to the one that came", asy
 it("tells whoever asks a member with no way to post that no answer can come", async () => {
   const members = team.directory.members.map(member => ({ ...member, cannot_post: member.id === "copy" }));
   const mute = { ...team, directory: { ...team.directory, members } };
-  const told = () => all("form").some(item => item.textContent?.includes("can’t answer"));
+  const told = () => all("form").some(item => item.textContent?.includes("no way to post"));
   await visit("private/press", mute);
   flushSync(() => all('form input[type="checkbox"]')[0].click());
   expect(told()).toBe(false);

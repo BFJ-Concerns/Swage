@@ -606,7 +606,7 @@
       {/if}
       {#if unanswerable.length}
         <p class="meta" role="status">
-          {unanswerable.join(", ")} {unanswerable.length > 1 ? "have" : "has"} no way to post here, so can read your question but can’t answer it.
+          {unanswerable.join(", ")} can read your question but {unanswerable.length > 1 ? "have" : "has"} no way to post an answer.
         </p>
       {/if}
       {#if !opening && !partner}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
@@ -702,7 +702,7 @@
     padding-top: var(--space-3);
   }
   .split .entries { display: none; }
-  .entry { padding-inline: var(--space-3); }
+  .entry, .entries > div > .meta { padding-inline: var(--space-3); }
   .entry:hover { background: var(--surface-2); }
   .entry[aria-current] {
     background: var(--surface-3);

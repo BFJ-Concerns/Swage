@@ -44,7 +44,7 @@ pub(super) async fn dispatch(
     cancellation: CancellationToken,
 ) -> Outcome<CallResult, impl Future<Output = CallResult> + Send + 'static + use<>> {
     let worker_id = request.worker.or_else(|| worker_of_session(run, &request));
-    let outcome = place(run, request, cancellation).await;
+    let outcome = Box::pin(place(run, request, cancellation)).await;
     // A turn refused here has carried nothing, and the script may have been
     // told of the worker's mail and catch this. A turn that does start sees
     // to the same as it ends.

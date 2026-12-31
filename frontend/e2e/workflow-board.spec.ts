@@ -267,7 +267,7 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   await button("Post reply").click();
   const asked = board.getByRole("article").filter({ hasText: "does the caption fit?" });
   await expect(asked).toContainText(/editor.*Asked.*Waiting/);
-  await expect(board.getByText(/Followers · You$/)).toBeVisible();
+  await expect(board.getByText(/Followers · script, You$/)).toBeVisible();
 
   await link("Private message").click();
   await link(/Prepares the copy/).click();
