@@ -689,9 +689,10 @@ pub fn picture_shown_smaller(
         Some(((width, height), to)) if (width > height) != (to.0 > to.1) && to.0 != to.1 => {
             format!(
                 " The copy is turned the way up the file says the picture is to be seen, a \
-                 quarter turn from the {width} × {height} its pixels are stored as, so a \
-                 program that does not apply the file's orientation sees the original on its \
-                 side."
+                 quarter turn from the {width} × {height} its pixels are stored as. A program \
+                 that does not apply the file's orientation sees the original on its side, \
+                 and a position taken from the copy holds in the original only once that \
+                 orientation is applied."
             )
         }
         _ => String::new(),
@@ -699,8 +700,9 @@ pub fn picture_shown_smaller(
     if same_pixels {
         return format!(
             " The file is too large to send as it is, so the image attached is a copy of the \
-             same size in pixels, saved again to take fewer bytes.{frame}{turned} The original \
-             is unchanged, and the file that `images` names is the copy."
+             same size in pixels, saved again to take fewer bytes, which can soften only the \
+             very finest detail.{frame}{turned} The original is unchanged, and the file that \
+             `images` names is the copy."
         );
     }
     let size = copy
@@ -709,7 +711,7 @@ pub fn picture_shown_smaller(
         .unwrap_or_default();
     let scale = match sizes {
         Some((from, to)) => format!(
-            ": multiply by {:.2} for the original's",
+            ": multiply by about {:.2} for the original's",
             f64::from(longer(from)) / f64::from(longer(to))
         ),
         None => ", not the original's".to_owned(),
