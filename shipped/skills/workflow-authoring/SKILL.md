@@ -740,12 +740,39 @@ turn under way.
 
 A request that has been answered is not repeated when a run resumes. One
 under way when the gateway stopped may run again, so keep what `run` does
-safe to do twice. When the script returns, work under way ends and no more
-starts. The script cannot read the board, so it knows of work still under way
-only from its members: where the last answers matter, have a member say in
-its reply when it is waiting for one, and give it a further turn before the
-script returns. `awaitEvent` refuses the kind `board.specialist_requested`
+safe to do twice. `awaitEvent` refuses the kind `board.specialist_requested`
 with `RunEventError`, because the board takes those events itself.
+
+When the script returns, work under way ends and no more starts, and each
+unfinished request shows as failed because the run ended first. A script
+whose result rests on the last answers therefore stays until they have come
+and been read. One more turn for the member that asked does not do that by
+itself: a job can have minutes still to run, so the turn carries no answer
+and the script then returns over the work. The script can tell when a job is
+over, because `run` is its own function. Keep the promise each call returns,
+and wait for those still pending before the members' last turns:
+
+```js
+const underWay = new Set();
+const counted = (run) => (request) => {
+  const job = run(request);
+  underWay.add(job);
+  const over = () => underWay.delete(job);
+  job.then(over, over);
+  return job;
+};
+// In the entry of `specialists`: run: counted(research)
+
+// Once the members have done their work, and before their last turns:
+while (underWay.size > 0) await Promise.allSettled([...underWay]);
+```
+
+The reply, an answer or the reason the work failed, is posted as `run` ends,
+so the turn a member is given after that wait carries what came of the work
+it asked for. `request.asked_by` is the asker's address, `operator` where the
+person asked, for a script that gives that turn only to those who asked. Work
+asked for during it would end with the script, so say in its prompt that the
+run is closing and no more work can be asked for.
 
 A worker asks a specialist through `workflow_control`, with
 `workflow_board_post`, and opens findings through `workflow_inspect`, with
