@@ -372,6 +372,39 @@ struct ResponsesResponse {
     error: Option<Value>,
 }
 
+impl ResponsesResponse {
+    fn finish_reason(&self, output: &ResponseOutput) -> Result<FinishReason, ProviderError> {
+        ResponsesProvider::finish_reason(
+            terminal_status(
+                self.status.as_deref(),
+                &self.output,
+                self.incomplete_details.is_some(),
+            ),
+            self.incomplete_details
+                .as_ref()
+                .and_then(|details| details.reason.as_deref()),
+            !output.calls.is_empty(),
+            output.refused,
+        )
+    }
+}
+
+/// An item or the event itself can be the only indication that generation
+/// was cut short. A later "completed" envelope cannot undo that evidence.
+fn terminal_status<'a>(
+    status: Option<&'a str>,
+    items: &[Value],
+    incomplete: bool,
+) -> Option<&'a str> {
+    match status {
+        Some("failed" | "cancelled" | "in_progress" | "queued") => status,
+        _ if incomplete || items.iter().any(|item| item["status"] == "incomplete") => {
+            Some("incomplete")
+        }
+        _ => status,
+    }
+}
+
 #[derive(Deserialize, Debug)]
 struct IncompleteDetails {
     #[serde(default)]
@@ -814,6 +847,7 @@ struct SeenOutput {
     item_types: BTreeMap<u64, String>,
     tool_call: bool,
     refused: bool,
+    incomplete: bool,
     error: Option<Value>,
     positions: OutputPositions,
     summaries: std::collections::BTreeSet<(u64, u64)>,
@@ -821,6 +855,15 @@ struct SeenOutput {
 }
 
 impl SeenOutput {
+    fn calls_closed(&self) -> bool {
+        self.refused || self.incomplete
+    }
+
+    fn observe_item(&mut self, item: &Value) {
+        self.refused |= ResponsesProvider::item_refused(item);
+        self.incomplete |= item["status"] == "incomplete";
+    }
+
     fn next_seq(&mut self) -> u64 {
         let seq = self.next_delta_seq;
         self.next_delta_seq = seq.saturating_add(1);
@@ -924,7 +967,7 @@ impl SeenOutput {
     /// Emit any pending calls that are now complete and no longer risk missing
     /// buffered fragments from an unbound `item_id`.
     fn emit_ready(&mut self, focus: Option<u64>, chunks: &mut Vec<StreamChunk>) {
-        if self.refused {
+        if self.calls_closed() {
             return;
         }
         if let Some(index) = focus
@@ -1087,6 +1130,9 @@ impl SeenOutput {
             return chunks;
         }
 
+        if self.calls_closed() {
+            return Vec::new();
+        }
         let mut chunks = Vec::new();
         let (name, fragment) = match kind {
             "response.function_call_arguments.delta" => {
@@ -1893,7 +1939,9 @@ impl ResponsesProvider {
                         }
                     }
                 }
-                Some("function_call") => output.calls.push(Self::parse_function_call_item(item)?),
+                Some("function_call") if item["status"] != "incomplete" => {
+                    output.calls.push(Self::parse_function_call_item(item)?);
+                }
                 _ => {}
             }
         }
@@ -1948,23 +1996,27 @@ impl ResponsesProvider {
         incomplete_reason: Option<&str>,
         has_tool_calls: bool,
         refused: bool,
-    ) -> FinishReason {
-        // A response the output limit, filter or refusal stopped says so even
-        // when it carries calls that finished before the stop.
-        match (status, incomplete_reason) {
-            (Some("incomplete"), Some("max_output_tokens")) => return FinishReason::Length,
-            (Some("incomplete"), Some("content_filter")) => return FinishReason::ContentFilter,
-            _ => {}
-        }
-        if refused {
-            return FinishReason::Refusal;
-        }
-        if has_tool_calls {
-            return FinishReason::ToolUse;
-        }
+    ) -> Result<FinishReason, ProviderError> {
+        // A cutoff takes precedence over any calls completed before it.
         match status {
-            Some("completed") => FinishReason::Stop,
-            _ => FinishReason::Unknown,
+            Some("cancelled") => Err(ProviderError::InvalidResponse(
+                "The provider cancelled the Responses request".into(),
+            )),
+            Some("queued" | "in_progress") => Err(ProviderError::InvalidResponse(
+                "The provider returned a Responses reply before generation finished".into(),
+            )),
+            Some("incomplete") => match incomplete_reason {
+                Some("max_output_tokens") => Ok(FinishReason::Length),
+                Some("content_filter") => Ok(FinishReason::ContentFilter),
+                _ if refused => Ok(FinishReason::Refusal),
+                _ => Err(ProviderError::InvalidResponse(
+                    "The provider returned an incomplete Responses reply without a recognised reason".into(),
+                )),
+            },
+            _ if refused => Ok(FinishReason::Refusal),
+            _ if has_tool_calls => Ok(FinishReason::ToolUse),
+            Some("completed") => Ok(FinishReason::Stop),
+            _ => Ok(FinishReason::Unknown),
         }
     }
 
@@ -2025,7 +2077,7 @@ impl ResponsesProvider {
             | "response.function_call_arguments.done" => {
                 match serde_json::from_str::<Value>(&event.data) {
                     Ok(payload) => {
-                        seen.refused |= Self::item_refused(&payload["item"]);
+                        seen.observe_item(payload.get("item").unwrap_or(&payload));
                         seen.tool_progress(kind, &payload)
                     }
                     Err(error) => vec![Self::parse_error(error)],
@@ -2036,6 +2088,7 @@ impl ResponsesProvider {
                     let Some(item) = payload.get("item") else {
                         return Vec::new();
                     };
+                    seen.observe_item(item);
                     let item_type = item
                         .get("type")
                         .and_then(Value::as_str)
@@ -2076,9 +2129,6 @@ impl ResponsesProvider {
                                     "Responses stream changed item type at index {index} from '{prev}' to '{item_type}'"
                                 ),
                             }];
-                        }
-                        if Self::item_refused(item) {
-                            seen.refused = true;
                         }
                         seen.item_types.insert(index, item_type.to_owned());
                         let mut chunks = seen.finished_summary(index, item);
@@ -2128,6 +2178,9 @@ impl ResponsesProvider {
                             Err(message) => vec![StreamChunk::Error { message }],
                         };
                     }
+                    if seen.calls_closed() {
+                        return Vec::new();
+                    }
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
                             if let Some(pending) = seen.tools.pending(index) {
@@ -2163,9 +2216,6 @@ impl ResponsesProvider {
                             ) {
                                 return vec![StreamChunk::Error { message }];
                             }
-                            if seen.refused {
-                                return Vec::new();
-                            }
                             seen.tool_call = true;
                             let mut chunks = vec![seen.tools.finished(index, call)];
                             seen.emit_ready(None, &mut chunks);
@@ -2187,9 +2237,26 @@ impl ResponsesProvider {
                 let failed = kind == "response.failed"
                     || response["status"] == "failed"
                     || !response["error"].is_null();
-                let refused = seen.refused || Self::output_refused(&response);
-                let incomplete =
-                    kind == "response.incomplete" || response["status"] == "incomplete";
+                seen.refused |= Self::output_refused(&response);
+                let status = terminal_status(
+                    response["status"].as_str(),
+                    response["output"].as_array().map_or(&[], Vec::as_slice),
+                    seen.incomplete
+                        || kind == "response.incomplete"
+                        || !response["incomplete_details"].is_null(),
+                );
+                let mut finish = Self::finish_reason(
+                    status,
+                    response
+                        .pointer("/incomplete_details/reason")
+                        .and_then(Value::as_str),
+                    seen.tool_call,
+                    seen.refused,
+                );
+                let allow_calls = !failed
+                    && finish
+                        .as_ref()
+                        .is_ok_and(|reason| !reason.cuts_off_tool_calls());
                 // A failed response still reports what it spent; the counts
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
@@ -2250,11 +2317,7 @@ impl ResponsesProvider {
                                         Err(message) => output_error = Some(message),
                                     }
                                 }
-                            } else if !failed
-                                && !refused
-                                && !incomplete
-                                && item["status"] != "incomplete"
-                            {
+                            } else if allow_calls {
                                 if let Some(prev) = seen.item_types.get(&resolved)
                                     && prev != "function_call"
                                 {
@@ -2346,9 +2409,7 @@ impl ResponsesProvider {
                         }
                     }
                 }
-                if !failed
-                    && !refused
-                    && !incomplete
+                if allow_calls
                     && output_error.is_none()
                     && seen
                         .unplaced_args
@@ -2358,9 +2419,10 @@ impl ResponsesProvider {
                     output_error =
                         Some("Responses stream finished with unbound tool arguments".to_owned());
                 }
-                if !failed && !refused && !incomplete && output_error.is_none() {
+                if allow_calls && output_error.is_none() {
                     for (resolved, call) in final_calls {
                         seen.tool_call = true;
+                        finish = Ok(FinishReason::ToolUse);
                         chunks.push(seen.tools.finished(resolved, call));
                     }
                 }
@@ -2386,17 +2448,11 @@ impl ResponsesProvider {
                     chunks.push(StreamChunk::Error { message });
                     return chunks;
                 }
-                let status = response.get("status").and_then(Value::as_str);
-                let incomplete_reason = response
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str);
-                chunks.push(StreamChunk::Done {
-                    finish_reason: Some(Self::finish_reason(
-                        status,
-                        incomplete_reason,
-                        seen.tool_call,
-                        refused,
-                    )),
+                chunks.push(match finish {
+                    Ok(reason) => StreamChunk::Done {
+                        finish_reason: Some(reason),
+                    },
+                    Err(error) => crate::http::failure_chunk(error),
                 });
                 chunks
             }
@@ -2572,15 +2628,7 @@ impl LlmProvider for ResponsesProvider {
 
         Ok(CompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
-            finish_reason: Self::finish_reason(
-                response.status.as_deref(),
-                response
-                    .incomplete_details
-                    .as_ref()
-                    .and_then(|details| details.reason.as_deref()),
-                !output.calls.is_empty(),
-                output.refused,
-            ),
+            finish_reason: response.finish_reason(&output)?,
             content: output.text,
             provider_stop_reason: None,
             cost: None,
@@ -2607,15 +2655,7 @@ impl LlmProvider for ResponsesProvider {
 
         Ok(ToolCompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
-            finish_reason: Self::finish_reason(
-                response.status.as_deref(),
-                response
-                    .incomplete_details
-                    .as_ref()
-                    .and_then(|details| details.reason.as_deref()),
-                !output.calls.is_empty(),
-                output.refused,
-            ),
+            finish_reason: response.finish_reason(&output)?,
             cost: None,
             content: output.text,
             tool_calls: if output.refused {
@@ -2750,6 +2790,24 @@ async fn forward_responses_stream(
             Ok(event) if event.data == crate::http::END_OF_EVENTS => break None,
             Ok(event) => event.with_payload_type(),
         };
+        let was_closed = seen.calls_closed();
+        let chunks =
+            ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen);
+        // Close before forwarding even the accounting for this event. A
+        // failure before any calls must still be free to retry.
+        if !was_closed
+            && (seen.calls_closed()
+                || chunks.iter().any(|chunk| {
+                    chunk.cuts_off_tool_calls()
+                        || (seen.tool_call
+                            && matches!(
+                                chunk,
+                                StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                            ))
+                }))
+        {
+            let _ = tx.send(StreamChunk::ToolCallsClosed);
+        }
         if witness.observe(&event, tx) {
             let snapshot = witness.snapshot();
             if snapshot != latest {
@@ -2763,12 +2821,6 @@ async fn forward_responses_stream(
             }
         }
 
-        let was_refused = seen.refused;
-        let chunks =
-            ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen);
-        if !was_refused && (seen.refused || chunks.iter().any(StreamChunk::cuts_off_tool_calls)) {
-            let _ = tx.send(StreamChunk::ToolCallsClosed);
-        }
         if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
             let _ = tx.send(chunk);
         }
@@ -4326,7 +4378,7 @@ mod tests {
     #[test]
     fn finish_reason_maps_status_and_tool_calls() {
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("completed"), None, false, false),
+            ResponsesProvider::finish_reason(Some("completed"), None, false, false).unwrap(),
             FinishReason::Stop
         );
         assert_eq!(
@@ -4335,7 +4387,8 @@ mod tests {
                 Some("max_output_tokens"),
                 false,
                 false
-            ),
+            )
+            .unwrap(),
             FinishReason::Length
         );
         assert_eq!(
@@ -4344,19 +4397,20 @@ mod tests {
                 Some("content_filter"),
                 false,
                 false
-            ),
+            )
+            .unwrap(),
             FinishReason::ContentFilter
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("completed"), None, true, false),
+            ResponsesProvider::finish_reason(Some("completed"), None, true, false).unwrap(),
             FinishReason::ToolUse
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(None, None, false, false),
+            ResponsesProvider::finish_reason(None, None, false, false).unwrap(),
             FinishReason::Unknown
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("completed"), None, false, true),
+            ResponsesProvider::finish_reason(Some("completed"), None, false, true).unwrap(),
             FinishReason::Refusal
         );
     }

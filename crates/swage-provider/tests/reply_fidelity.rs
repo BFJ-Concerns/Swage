@@ -2606,4 +2606,126 @@ async fn a_failed_generation_cannot_supply_a_whole_tool_call() {
     .await;
     check(GoogleProvider::from_config, json!({"candidates":[{"content":{"parts":[
         {"functionCall":{"name":"write","args":{"page":3}}}]},"finishReason":"MALFORMED_RESPONSE"}]})).await;
+    for mut reply in [
+        json!({"status":"incomplete"}),
+        json!({"status":"incomplete","incomplete_details":{"reason":"unrecognised"}}),
+        json!({"status":"cancelled"}),
+        json!({"status":"in_progress"}),
+        json!({"status":"queued"}),
+        json!({"status":"completed","output":[{"type":"message","status":"incomplete"}]}),
+    ] {
+        let call = json!({"type":"function_call","call_id":"a","name":"write","arguments":"{}"});
+        if let Some(items) = reply["output"].as_array_mut() {
+            items.insert(0, call);
+        } else {
+            reply["output"] = json!([call]);
+        }
+        check(ResponsesProvider::from_config, reply).await;
+    }
+}
+
+/// The last word on why generation stopped can arrive after the first
+/// incomplete item. Only the two calls sent before that item can escape.
+#[tokio::test]
+async fn responses_closes_waiting_calls_at_an_incomplete_item() {
+    for kind in ["response.output_item.done", "response.output_item.added"] {
+        for item in [
+            json!({"type":"function_call","status":"incomplete","call_id":"cut","name":"write","arguments":"{"}),
+            json!({"type":"message","status":"incomplete","content":[]}),
+        ] {
+            let frames = events(
+                &[
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"write","arguments":"{}"}}),
+                    json!({"type":kind,"output_index":2,"item":item}),
+                    json!({"type":"response.output_text.delta","delta":"trailing text"}),
+                    json!({"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"late","name":"write","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.done","output_index":3,"arguments":"{}"}),
+                    json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","call_id":"late","name":"write","arguments":"{}"}}),
+                    json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"output_tokens":7}}}),
+                ],
+                true,
+            );
+            let (config, endpoint) = server("text/event-stream", frames);
+            let chunks: Vec<_> = ResponsesProvider::from_config(config)
+                .stream(request())
+                .collect()
+                .await;
+            endpoint.join().unwrap();
+            let text = chunks
+                .iter()
+                .position(|part| matches!(part, StreamChunk::Delta { .. }))
+                .unwrap();
+            assert!(
+                chunks[..text].contains(&StreamChunk::ToolCallsClosed),
+                "{kind} {item} {chunks:?}"
+            );
+            assert_closed_before_usage(&chunks, FinishReason::Length);
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_never_treats_an_unexplained_cutoff_as_a_successful_tool_round() {
+    for mut terminal in [
+        json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
+        json!({"type":"response.incomplete","response":{}}),
+        json!({"type":"response.completed","response":{"status":"incomplete"}}),
+        json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"unrecognised"}}}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"write","arguments":"{}"},
+            {"type":"function_call","call_id":"late","name":"write","arguments":"{}"},
+            {"type":"message","status":"incomplete"}]}}),
+        json!({"type":"response.completed","response":{"status":"cancelled"}}),
+        json!({"type":"response.completed","response":{"status":"in_progress"}}),
+        json!({"type":"response.completed","response":{"status":"queued"}}),
+    ] {
+        terminal["response"]["usage"] = json!({"input_tokens":9,"output_tokens":7});
+        let frames = events(
+            &[
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}}),
+                json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"write","arguments":"{}"}}),
+                terminal,
+            ],
+            true,
+        );
+        let (config, endpoint) = server("text/event-stream", frames);
+        let chunks: Vec<_> = ResponsesProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        endpoint.join().unwrap();
+        assert_closed_before_usage(&chunks, None);
+    }
+}
+
+#[tokio::test]
+async fn a_whole_responses_reply_keeps_the_cutoff_reason_and_only_complete_calls() {
+    for (reason, expected) in [
+        ("content_filter", FinishReason::ContentFilter),
+        ("max_output_tokens", FinishReason::Length),
+    ] {
+        let body = json!({"status":"incomplete","incomplete_details":{"reason":reason},"output":[
+            {"type":"function_call","call_id":"read","name":"read","status":"completed","arguments":"{}"},
+            {"type":"function_call","call_id":"cut","name":"write","status":"incomplete","arguments":"{"}
+        ]});
+        let (config, endpoint) = server("application/json", body.to_string());
+        let reply = ResponsesProvider::from_config(config)
+            .complete_with_tools(swage_core::ToolCompletionRequest {
+                messages: request().messages,
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .unwrap();
+        endpoint.join().unwrap();
+        assert_eq!(reply.finish_reason, expected);
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].call_id, "read");
+    }
 }

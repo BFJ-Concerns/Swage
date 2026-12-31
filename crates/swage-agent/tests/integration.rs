@@ -6214,13 +6214,13 @@ mod concurrent_calls {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn refusal_withdraws_a_pending_change_before_the_reply_finishes() {
+    async fn a_refusal_or_incomplete_item_withdraws_a_pending_change_before_the_reply_finishes() {
         use swage_provider::{
             ProviderConfig, openai::OpenAiProvider, responses::ResponsesProvider,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        for responses in [false, true] {
+        for (responses, incomplete) in [(false, false), (true, false), (true, true)] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let (opened, mut pages) = mpsc::unbounded_channel();
             let changes = Arc::new(CountingTool::new());
@@ -6257,7 +6257,14 @@ mod concurrent_calls {
                     json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":name,"function":{"name":name,"arguments":args}}]}}]})
                 }
             };
-            let (refusal, done) = if responses {
+            let (notice, done) = if incomplete {
+                (
+                    json!({"type":"response.output_item.done","output_index":2,"item":{
+                        "type":"function_call","call_id":"cut","name":"counting","arguments":"{","status":"incomplete"
+                    }}),
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+                )
+            } else if responses {
                 (
                     json!({"type":"response.refusal.delta","delta":"No."}),
                     json!({"type":"response.completed","response":{"status":"completed"}}),
@@ -6276,11 +6283,21 @@ mod concurrent_calls {
             let page = next_page(&mut pages).await;
             let change = call(1, "counting", "{}");
             socket
-                .write_all(format!("data: {change}\n\ndata: {refusal}\n\n").as_bytes())
+                .write_all(format!("data: {change}\n\ndata: {notice}\n\n").as_bytes())
                 .await
                 .unwrap();
+            // Wait until the turn has consumed the notice before releasing
+            // the read. For a cutoff, the next text delta is the barrier.
+            if incomplete {
+                let text = json!({"type":"response.output_text.delta","delta":"Partial."});
+                socket
+                    .write_all(format!("data: {text}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let marker = if incomplete { "Partial." } else { "No." };
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !matches!(events.recv().await.unwrap(), AgentEvent::Token {content} if content.contains("No.")) {}
+                while !matches!(events.recv().await.unwrap(), AgentEvent::Token {content} if content.contains(marker)) {}
             }).await.unwrap();
             page.release.send(()).unwrap();
             assert_eq!(ended(&mut events).await, "fetch");
@@ -6288,7 +6305,7 @@ mod concurrent_calls {
                 tokio::time::timeout(Duration::from_millis(150), ended(&mut events))
                     .await
                     .is_err(),
-                "a change ran after refusal (Responses = {responses})"
+                "a change ran after {notice}"
             );
             socket
                 .write_all(format!("data: {done}\n\n").as_bytes())
@@ -6296,10 +6313,17 @@ mod concurrent_calls {
                 .unwrap();
             socket.shutdown().await.unwrap();
             let outcome = turn.await.unwrap();
-            assert!(
-                matches!(outcome, Err(AgentError::ProviderRefused)),
-                "{outcome:?}"
-            );
+            if incomplete {
+                assert_eq!(
+                    outcome.unwrap().incomplete_reason.as_deref(),
+                    Some("length")
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(AgentError::ProviderRefused)),
+                    "{outcome:?}"
+                );
+            }
             assert_eq!(changes.call_count(), 0);
         }
     }
