@@ -1173,6 +1173,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         if let Some(access) = &self.access {
             access.running_in(ctx);
             of_this_call = Some(access.obtain(&needs, call).await?);
+            // A one-call approval never enters the turn's holdings. The
+            // reader must still be visible for its own next-page call.
+            access.note_tool_named(call.grant()?);
         } else if !needs.is_empty() {
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),

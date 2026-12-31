@@ -9,7 +9,12 @@ export type TextCut = { "kind": "leading",
 /**
  * Source bytes per U+FFFD in the output, omitted for valid UTF-8.
  */
-replacement_widths?: Array<number>, } | { "kind": "page", before: string, after: string,
+replacement_widths?: Array<number>, } | { "kind": "page",
+/**
+ * For a shell read, where the page ends in output, before any
+ * newline and labelled stderr appended by the shell.
+ */
+stdout_bytes?: number | null, before: string, after: string,
 /**
  * Whether the text goes on behind `after`.
  */

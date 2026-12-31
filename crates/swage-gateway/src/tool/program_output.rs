@@ -412,17 +412,25 @@ impl Capture {
 /// character the limit splits, or after the first character where that
 /// one alone is longer than the limit.
 fn leading_cut(bytes: &[u8], limit: usize) -> usize {
-    let is_continuation = |byte: u8| byte & 0b1100_0000 == 0b1000_0000;
-    let most = limit.min(bytes.len());
-    let mut end = most;
-    while end > 0 && end < bytes.len() && is_continuation(bytes[end]) && most - end < 3 {
-        end -= 1;
-    }
-    if end == 0 && !bytes.is_empty() {
-        end = 1;
-        while end < bytes.len().min(4) && is_continuation(bytes[end]) {
-            end += 1;
+    // Decode invalid sequences the same way as the page that follows.
+    // A stray continuation byte need not belong to the character before it.
+    let mut end = 0;
+    for chunk in bytes.utf8_chunks() {
+        let text = chunk.valid();
+        if end + text.len() > limit {
+            let cut = end + text.floor_char_boundary(limit - end);
+            return if cut == 0 {
+                text.ceil_char_boundary(1)
+            } else {
+                cut
+            };
         }
+        end += text.len();
+        let next = end + chunk.invalid().len();
+        if next > limit {
+            return if end == 0 { next } else { end };
+        }
+        end = next;
     }
     end
 }
@@ -471,7 +479,7 @@ impl swage_python::PrintoutSink for Printout<'_> {
 pub(super) async fn report_streams(
     ctx: &dyn ToolContext,
     mut stdout: Capture,
-    mut stderr: Capture,
+    stderr: Capture,
     cap: usize,
     result: &mut Value,
 ) {
@@ -482,25 +490,70 @@ pub(super) async fn report_streams(
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let (mut output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
-    let (errors, err_left) = stderr.report(ctx, "stderr", err, broken_off, result).await;
+    let (output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
     note_stream(result, 0, output.len(), broken_off, out_left);
-    let mislabelled = labelled_lines(&output);
-    if mislabelled > 0 {
-        result[STDOUT_LINES_LABELLED] = json!(mislabelled);
-    }
-    if !errors.is_empty() {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(STDERR_LABEL);
-        let from = output.len();
-        output.push_str(&errors);
-        note_stream(result, from, output.len(), broken_off, err_left);
-    }
-    result["output"] = Value::String(output);
+    stderr
+        .finish_streams(ctx, err, output, broken_off, result)
+        .await;
     stdout.retain(ctx, "stdout", result);
-    stderr.retain(ctx, "stderr", result);
+}
+
+/// The saved file is already the full stdout artifact. Decode its page
+/// before joining the streams so neither the private context around it
+/// nor a second, truncated copy of the file can reach the caller.
+pub(super) async fn report_page(
+    ctx: &dyn ToolContext,
+    page: super::lone_command::SavedPage,
+    stdout: Capture,
+    stderr: Capture,
+    cap: usize,
+    result: &mut Value,
+) {
+    let interrupted = result["partial"] == true || result["success"] != true;
+    let bytes = stdout.page_bytes();
+    let (out, err) = share_output_limit(page.available(bytes), stderr.total_bytes, cap);
+    let mut fields = page.result(bytes, out, interrupted);
+    let fields = fields.as_object_mut().expect("a file page is an object");
+    let Some(Value::String(output)) = fields.remove("output") else {
+        unreachable!("file pages have text output")
+    };
+    result
+        .as_object_mut()
+        .expect("command results are objects")
+        .append(fields);
+    stderr
+        .finish_streams(ctx, err, output, interrupted, result)
+        .await;
+}
+
+impl Capture {
+    /// Append stderr after the decoded stdout, labelling the two streams
+    /// for scripts and recording any cuts in their final positions.
+    async fn finish_streams(
+        mut self,
+        ctx: &dyn ToolContext,
+        limit: usize,
+        mut output: String,
+        broken_off: bool,
+        result: &mut Value,
+    ) {
+        let (errors, err_left) = self.report(ctx, "stderr", limit, broken_off, result).await;
+        let mislabelled = labelled_lines(&output);
+        if mislabelled > 0 {
+            result[STDOUT_LINES_LABELLED] = json!(mislabelled);
+        }
+        if !errors.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(STDERR_LABEL);
+            let from = output.len();
+            output.push_str(&errors);
+            note_stream(result, from, output.len(), broken_off, err_left);
+        }
+        result["output"] = Value::String(output);
+        self.retain(ctx, "stderr", result);
+    }
 }
 
 /// Say of the stream at `from..to` of the output where it was cut.
@@ -620,6 +673,29 @@ mod tests {
             report_streams(&ctx, stdout, stderr, 1_000, &mut result).await;
             assert_eq!(split_streams(&result), (written, errors), "{result}");
         }
+    }
+
+    #[tokio::test]
+    async fn saved_page_after_a_stray_byte_keeps_each_character_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let mut stream = Capture::leading(5, "stdout.txt");
+        let bytes = b"A\xf0\x9f\x8d\x8e\x80 and some more text";
+        stream.read(&ctx, &bytes[..]).await.unwrap();
+        let mut result = json!({});
+        stream.report_leading(&ctx, 5, &mut result).await;
+        let reader = super::super::file_read::FileReadTool {
+            max_output_bytes: 100,
+        };
+        use swage_tool::tool::Tool;
+        let rest = reader
+            .execute(result["follow_up"]["arguments"].clone(), &ctx)
+            .await
+            .unwrap();
+        let joined =
+            result["output"].as_str().unwrap().to_owned() + rest["output"].as_str().unwrap();
+        assert_eq!(joined, String::from_utf8_lossy(bytes));
     }
 
     // The writer can put one more byte into the full pipe only once

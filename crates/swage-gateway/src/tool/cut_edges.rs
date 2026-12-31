@@ -102,20 +102,33 @@ pub(crate) fn settle(result: &mut Value, values: &[String]) {
                 Some(())
             }
             TextCut::Page {
+                stdout_bytes,
                 before,
                 after,
                 goes_on,
                 replacement_widths,
             } => {
-                output = settled_page(
+                let end = stdout_bytes.unwrap_or(output.len());
+                let Some((page, suffix)) = output.split_at_checked(end) else {
+                    return withhold(result);
+                };
+                let mut settled = settled_page(
                     result,
                     &before,
-                    &output,
+                    page,
                     &after,
                     goes_on,
                     values,
                     &replacement_widths,
                 );
+                if stdout_bytes.is_some() {
+                    let ends = settled.len();
+                    // Rejoin after moving the edge. An inserted newline was
+                    // never part of the file.
+                    settled.push_str(suffix.strip_prefix('\n').unwrap_or(suffix));
+                    label_streams(result, &mut settled, ends);
+                }
+                output = settled;
                 Some(())
             }
             TextCut::Stream {
