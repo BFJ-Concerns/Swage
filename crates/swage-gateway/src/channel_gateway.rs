@@ -571,7 +571,7 @@ async fn answer_question(
 ) -> Result<Option<String>, GatewayError> {
     let kept_id = kept.map(|row| row.id);
     let mut taken = if let Some(result) =
-        crate::agent_questions::chats::answer(state, origin, session_id, text, kept).await?
+        crate::agent_questions::chats::answer(state, origin, text, kept).await?
     {
         result
     } else {

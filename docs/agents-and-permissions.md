@@ -1737,7 +1737,10 @@ An answer tells the agent what you want. It never gives permission: whatever
 you.
 
 A schedule's run can ask too. It ends without holding anything up, and your
-answer takes the work up again. Helpers and workflow workers cannot ask you.
+answer takes the work up again. To get its questions in a linked chat, choose
+that chat as a destination for the schedule before the run starts. Removing
+the chat from the schedule stops it receiving or answering the run’s questions.
+Helpers and workflow workers cannot ask you.
 
 Every agent in a conversation can ask, whatever tools it was given. To switch
 that off, add `ask_person` to **Tool deny rules** under **Settings → Tools**, or

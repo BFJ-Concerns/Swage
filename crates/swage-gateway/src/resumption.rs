@@ -168,7 +168,8 @@ async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>,
     Ok(schedules)
 }
 
-async fn schedule_routing_of_turn(
+/// The runs admitted to this turn, including work resumed from earlier runs.
+pub(crate) async fn schedule_routing_of_turn(
     state: &AppState,
     turn_id: Uuid,
 ) -> Result<Vec<ResumedScheduleRouting>, GatewayError> {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    channel_gateway::DeliveryTarget,
     config_change::RouteCaller,
     error::{Json, Path},
     handlers::agent_questions::respond,
@@ -10,7 +11,12 @@ use swage_protocol::client::agent_question::{
     PersonAnswer, QuestionProgress, QuestionWording, RespondToQuestion,
 };
 use swage_storage::{
-    NewToolCall, ToolCallStore, TurnState, TurnStore, agent_questions::AgentQuestionStore,
+    NewToolCall, ToolCallStore, TurnState, TurnStore,
+    agent_questions::AgentQuestionStore,
+    model::{
+        NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunTrigger,
+        ScheduleRunUpdate, ScheduleStatus, SessionPolicy, UpdateSchedule,
+    },
 };
 
 /// The questions as a call that is no tool's leaves them.
@@ -247,22 +253,18 @@ async fn unattended_work_leaves_a_wait_for_the_conversation() {
     gateway.state.shutdown_signal.cancel();
 }
 
-/// The answer comes after the person has added a place to the schedule. What
-/// the run goes on to say reaches only the place it was begun for.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_report() {
-    use crate::channel_gateway::DeliveryTarget;
-    use swage_storage::model::{
-        NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunTrigger,
-        ScheduleRunUpdate, ScheduleStatus, SessionPolicy, UpdateSchedule,
-    };
+fn reports_to(targets: &[DeliveryTarget]) -> serde_json::Value {
+    serde_json::json!({ "deliver_to_origin": false, "explicit_targets": targets })
+}
 
-    let gateway = started().await;
-    let run = running(&gateway, false).await;
-    let hook = |name: &str| DeliveryTarget::Webhook {
-        url: format!("http://127.0.0.1:9001/{name}"),
-    };
-    let reports_to = |targets: &[DeliveryTarget]| serde_json::json!({ "deliver_to_origin": false, "explicit_targets": targets });
+async fn scheduled_run(
+    gateway: &mut Fixture,
+    policy: SessionPolicy,
+    targets: &[DeliveryTarget],
+) -> (Uuid, TurnExecutionContext) {
+    use swage_storage::{SessionOrigin, SessionStore, TopicStore};
+
+    let fresh = matches!(policy, SessionPolicy::Fresh { .. });
     let schedule = gateway
         .state
         .storage
@@ -272,11 +274,9 @@ async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_repo
             status: ScheduleStatus::Active,
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
-            session_policy: SessionPolicy::Continuation {
-                session_id: run.session_id,
-            },
+            session_policy: policy,
             creator: ScheduleCreator::User,
-            delivery_routing: reports_to(&[hook("first")]),
+            delivery_routing: reports_to(targets),
             gate: None,
             script: None,
             next_run_at: None,
@@ -285,6 +285,30 @@ async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_repo
         })
         .await
         .unwrap();
+    if fresh {
+        let general = gateway.storage.general_scope().await.unwrap();
+        let session = gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                origin: SessionOrigin::ScheduleRun {
+                    schedule_id: schedule.id,
+                },
+                ..swage_storage::fixtures::new_session(general.id)
+            })
+            .await
+            .unwrap();
+        ThreadStore::create(
+            gateway.storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id,
+            },
+        )
+        .await
+        .unwrap();
+        gateway.session_id = session.id;
+    }
+    let run = running(gateway, false).await;
     let fired = gateway
         .state
         .storage
@@ -302,30 +326,35 @@ async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_repo
             fired.id,
             ScheduleRunUpdate {
                 turn_id: Some(run.turn_id),
+                session_id: Some(run.session_id),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
+    (schedule.id, run)
+}
+
+/// The answer comes after the person has added a place to the schedule. What
+/// the run goes on to say reaches only the place it was begun for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_report() {
+    let mut gateway = started().await;
+    let policy = SessionPolicy::Continuation {
+        session_id: gateway.session_id,
+    };
+    let hook = |name: &str| DeliveryTarget::Webhook {
+        url: format!("http://127.0.0.1:9001/{name}"),
+    };
+    let (schedule, run) = scheduled_run(&mut gateway, policy, &[hook("first")]).await;
     let asked = ask(&gateway, &run, vec![question(true)]).await;
     gateway
         .storage
         .update_turn_state(run.turn_id, TurnState::Completed)
         .await
         .unwrap();
-    gateway
-        .state
-        .storage
-        .update_schedule(
-            schedule.id,
-            UpdateSchedule {
-                delivery_routing: Some(reports_to(&[hook("first"), hook("added")])),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    change_destinations(&gateway, schedule, &[hook("first"), hook("added")]).await;
     // Other work holds the conversation, so the answer stays where it can be
     // looked at.
     gateway
@@ -352,16 +381,172 @@ async fn a_late_answer_to_a_schedules_run_replies_only_where_the_run_was_to_repo
         crate::channel_gateway::reply_targets(&gateway.state, run.session_id, (&queued[0]).into())
             .await
             .unwrap();
-    assert_eq!(replies.output, vec![(schedule.id, hook("first"))]);
+    assert_eq!(replies.output, vec![(schedule, hook("first"))]);
     gateway.state.shutdown_signal.cancel();
+}
+
+async fn link(gateway: &Fixture, chat: &str, session_id: Uuid) -> DeliveryTarget {
+    use swage_storage::{NewChannelLink, TopicStore, store::ChannelLinkStore};
+
+    let general = gateway.storage.general_scope().await.unwrap();
+    let linked = gateway
+        .storage
+        .upsert_channel_link(NewChannelLink {
+            integration: "dev_dm".into(),
+            account: "local".into(),
+            conversation: chat.into(),
+            topic_id: general.id,
+            agent_id: gateway.agent_id.clone(),
+            session_id: Some(session_id),
+            home_target: None,
+        })
+        .await
+        .unwrap();
+    crate::channel_gateway::origin_of_link(&linked)
+        .unwrap()
+        .home_target()
+}
+
+async fn change_destinations(gateway: &Fixture, schedule: Uuid, targets: &[DeliveryTarget]) {
+    gateway
+        .state
+        .storage
+        .update_schedule(
+            schedule,
+            UpdateSchedule {
+                delivery_routing: Some(reports_to(targets)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn scheduled_question(fresh: bool) {
+    use crate::channel_gateway::{DevDmInboundRequest, handle_dev_dm_inbound};
+    use swage_storage::{SessionStore, TopicStore};
+
+    let mut gateway = started().await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let other = gateway
+        .storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap();
+    let conversation = link(&gateway, "conversation", gateway.session_id).await;
+    let removed = link(&gateway, "removed", other.id).await;
+    let reports = link(&gateway, "reports", other.id).await;
+    let policy = if fresh {
+        SessionPolicy::Fresh {
+            topic_id: Some(general.id),
+            agent_id: gateway.agent_id.clone(),
+        }
+    } else {
+        SessionPolicy::Continuation {
+            session_id: gateway.session_id,
+        }
+    };
+    let (schedule, run) = scheduled_run(&mut gateway, policy, &[removed, reports.clone()]).await;
+    // One place was withdrawn and a new one added while the run was working.
+    change_destinations(&gateway, schedule, &[reports.clone(), conversation.clone()]).await;
+
+    let asked = ask(&gateway, &run, vec![question(true)]).await;
+    assert!(
+        gateway
+            .comes_to(|| async {
+                gateway
+                    .storage
+                    .agent_questions(Scope::One(asked[0].view.id))
+                    .await
+                    .unwrap()[0]
+                    .chats
+                    .iter()
+                    .any(|copy| copy.delivered_at.is_some())
+            })
+            .await
+    );
+    let deliveries = gateway.state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target, serde_json::json!(reports));
+    let code = deliveries[0]
+        .content
+        .split_whitespace()
+        .find(|w| w.starts_with("#q"))
+        .unwrap();
+    gateway
+        .storage
+        .update_turn_state(run.turn_id, TurnState::Completed)
+        .await
+        .unwrap();
+    gateway
+        .state
+        .occupy_session(run.session_id, Default::default())
+        .await;
+    let send = |name: &str| {
+        handle_dev_dm_inbound(
+            &gateway.state,
+            DevDmInboundRequest {
+                account: "local".into(),
+                user_id: name.into(),
+                text: format!("{code} Bristol"),
+                routing: Default::default(),
+            },
+        )
+    };
+    send("conversation").await.unwrap();
+    // A delivered copy alone cannot answer once its chat has been removed.
+    change_destinations(&gateway, schedule, &[conversation]).await;
+    send("reports").await.unwrap();
+    assert_eq!(
+        gateway
+            .storage
+            .agent_questions(Scope::Open)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    change_destinations(&gateway, schedule, std::slice::from_ref(&reports)).await;
+    send("reports").await.unwrap();
+    let queued = gateway
+        .state
+        .storage
+        .list_queued_turn_inputs(run.session_id)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].content.contains("Bristol"));
+    assert!(
+        gateway
+            .state
+            .storage
+            .list_queued_turn_inputs(other.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let replies =
+        crate::channel_gateway::reply_targets(&gateway.state, run.session_id, (&queued[0]).into())
+            .await
+            .unwrap();
+    assert_eq!(replies.output, vec![(schedule, reports)]);
+    gateway.state.shutdown_signal.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_scheduled_question_can_be_answered_from_its_reporting_chat() {
+    scheduled_question(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_scheduled_question_goes_only_to_the_runs_reporting_chat() {
+    scheduled_question(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permission() {
     use crate::channel_gateway::{DevDmInboundRequest, handle_dev_dm_inbound};
     use swage_protocol::client::agent_question::SuggestedAnswer;
-    use swage_storage::{NewChannelLink, TopicStore, store::ChannelLinkStore};
-
     let gateway = started().await;
     let run = running(&gateway, true).await;
     let owner = gateway
@@ -372,20 +557,7 @@ async fn a_chat_reply_uses_the_copy_the_person_received_and_cannot_give_permissi
         .await
         .unwrap()
         .start(run.turn_id, Default::default());
-    let general = gateway.storage.general_scope().await.unwrap();
-    gateway
-        .storage
-        .upsert_channel_link(NewChannelLink {
-            integration: "dev_dm".into(),
-            account: "local".into(),
-            conversation: "home".into(),
-            topic_id: general.id,
-            agent_id: gateway.agent_id.clone(),
-            session_id: Some(run.session_id),
-            home_target: None,
-        })
-        .await
-        .unwrap();
+    link(&gateway, "home", run.session_id).await;
     let permit = gateway
         .ask_for_administrator(run.session_id, "Use administrator rights?".into())
         .await;

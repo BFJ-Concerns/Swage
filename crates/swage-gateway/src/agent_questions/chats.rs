@@ -7,6 +7,8 @@ use crate::{
         origin_of_link,
     },
     question::in_words,
+    resumption::schedule_routing_of_turn,
+    schedule,
     state::AppState,
 };
 use chrono::Utc;
@@ -63,21 +65,59 @@ pub(super) fn tell_of(state: &AppState, view: &AgentQuestion) {
     });
 }
 
+/// A scheduled turn can ask outside its own conversation, but only in a
+/// linked chat the run began for and the schedule still names. A withdrawn
+/// destination must not turn into permission to use the conversation's chats.
+async fn chats_for(
+    state: &AppState,
+    view: &AgentQuestion,
+) -> Result<Vec<ChannelOrigin>, GatewayError> {
+    let links = state.storage.list_channel_links().await?;
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs = schedule_routing_of_turn(state, view.turn_id).await?;
+    if runs.is_empty() {
+        return links
+            .into_iter()
+            .filter(|link| link.session_id == Some(view.session_id))
+            .map(|link| origin_of_link(&link))
+            .collect();
+    }
+    let mut targets = Vec::new();
+    for run in runs {
+        if let Some(routing) = run.delivery_routing {
+            let live = schedule::output_targets(state, run.schedule_id).await?;
+            targets.extend(
+                schedule::routing_targets(&routing)?
+                    .into_iter()
+                    .filter(|target| live.contains(target)),
+            );
+        }
+    }
+    let mut chats = Vec::new();
+    for link in links {
+        let chat = origin_of_link(&link)?;
+        if targets.contains(&chat.home_target()) {
+            chats.push(chat);
+        }
+    }
+    Ok(chats)
+}
+
+fn address(origin: &ChannelOrigin) -> PendingChannelOrigin {
+    PendingChannelOrigin {
+        integration: origin.integration.as_metadata_value().into(),
+        account: origin.account.clone(),
+        conversation: origin.conversation.clone(),
+    }
+}
+
 async fn tell(state: &AppState, view: &AgentQuestion) -> Result<(), GatewayError> {
-    for link in state
-        .storage
-        .list_channel_links()
-        .await?
-        .into_iter()
-        .filter(|link| link.session_id == Some(view.session_id))
-    {
-        let target = origin_of_link(&link)?.home_target();
+    for chat in chats_for(state, view).await? {
+        let target = chat.home_target();
         let mut copy = ChatCopy {
-            chat: PendingChannelOrigin {
-                integration: link.integration,
-                account: link.account,
-                conversation: link.conversation,
-            },
+            chat: address(&chat),
             revision: view.revision,
             delivered_at: None,
             message_ids: Vec::new(),
@@ -153,7 +193,6 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
 pub(crate) async fn answer(
     state: &AppState,
     origin: &ChannelOrigin,
-    session: Uuid,
     text: &str,
     kept: Option<&ChannelInboundMessage>,
 ) -> Result<Option<String>, GatewayError> {
@@ -165,14 +204,10 @@ pub(crate) async fn answer(
     if !named && native.is_none() && !bare {
         return Ok(None);
     }
-    let chat = PendingChannelOrigin {
-        integration: origin.integration.as_metadata_value().into(),
-        account: origin.account.clone(),
-        conversation: origin.conversation.clone(),
-    };
+    let chat = address(origin);
     let mut candidates = Vec::new();
     let rows = state.storage.agent_questions(Scope::Open).await?;
-    for row in rows.iter().filter(|row| row.view.session_id == session) {
+    for row in &rows {
         for copy in row.chats.iter().filter(|copy| copy.chat == chat) {
             if native.is_some_and(|id| !copy.message_ids.contains(&id)) {
                 continue;
@@ -200,6 +235,11 @@ pub(crate) async fn answer(
             "I couldn’t match that to one open question in this chat. Nothing has changed.".into(),
         ));
     };
+    if !chats_for(state, &row.view).await?.contains(origin) {
+        return Ok(Some(
+            "This question is no longer for this chat. Nothing has changed.".into(),
+        ));
+    }
     let had_arrived = |copy: &ChatCopy| {
         copy.delivered_at.is_some_and(|at| {
             kept.is_none_or(|m| {
