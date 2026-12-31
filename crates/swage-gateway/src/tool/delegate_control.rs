@@ -158,9 +158,11 @@ impl Tool for DelegateWaitTool {
          The answer gives `results`, each finished child's answer with the ids and name \
          that say which child it is; `still_running`, the chosen children still at work; \
          and `timed_out`. A result given here is not brought to you again. An id you gave \
-         that is in neither list is in `already_delivered` where the child's result had \
-         reached this conversation before the call, and otherwise in `not_found`: it \
-         matched no child at work and no result waiting."
+         that is in neither list matched no child at work and no result waiting. It is in \
+         `already_delivered` where its result is found to have reached this conversation \
+         before the call, and otherwise in `not_found`. A child that finished earlier can \
+         be listed in `not_found` too, so look at what has already reached you before \
+         taking its work as lost or starting it again."
     }
 
     fn fixed_effect(&self) -> CallEffect {
@@ -423,13 +425,14 @@ impl Tool for DelegateStopTool {
     fn description(&self) -> &str {
         "Stop one child you started with `delegate` that is still at work, when its work is \
          no longer wanted. Only that child stops: your other children and your own work go \
-         on. Nothing more comes from a stopped child, and its ending does not start this \
+         on. A child you stop sends you nothing more, and its ending does not start this \
          conversation again.\n\n\
          The answer is `stopped: true` with the child's `delegate_message_id`, \
          `child_session_id`, `target_agent_id` and, where it has a name, `child_name`. A \
-         child that had already finished gives `stopped: false` and `already_finished: \
-         true`, with `helper` saying which child it was; its result reaches you as any \
-         other does."
+         child that had already finished is not stopped, and its result reaches you as any \
+         other does: the answer is then `stopped: false` and `already_finished: true`, with \
+         `helper` saying which child it was, or an error saying that no child at work \
+         matched `id`, which an id that matches no child of yours gives too."
     }
 
     fn fixed_effect(&self) -> CallEffect {

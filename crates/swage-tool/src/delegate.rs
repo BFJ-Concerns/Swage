@@ -88,7 +88,7 @@ impl Tool for DelegateTool {
                 },
                 "child": {
                     "type": "string",
-                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it. A named child takes one task at a time: a call that names one still at work is refused with an error, so give it its next task once it has finished, and give work that should go on meanwhile to a child under another name or none."
+                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it. A named child takes one task at a time: a call that names one still at work returns an error and starts nothing, so give that child its next task once it has finished, and give work that should go on meanwhile to a child under another name or none."
                 },
                 "light_work": {
                     "type": "boolean",
