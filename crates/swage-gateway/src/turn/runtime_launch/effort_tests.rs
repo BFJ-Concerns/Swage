@@ -529,9 +529,9 @@ async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let mut report = serde_json::json!({
+    let mut report = crate::turn::TurnReport::new(serde_json::json!({
         "provider_visible": {"output_limit": {"tokens": 64_000, "source": "adapter"}}
-    });
+    }));
     let turn_id = uuid::Uuid::new_v4();
     for (attempt, limit) in [(1, 64_000), (2, 16_000)] {
         super::super::provider_record::apply_provider_snapshot_event(
@@ -563,12 +563,15 @@ async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
     }
 
     assert_eq!(
-        report["provider_visible"]["requests"][0]["request"]["body"]["max_tokens"],
+        report.value()["provider_visible"]["requests"][0]["request"]["body"]["max_tokens"],
         64_000
     );
-    assert_eq!(report["provider_visible"]["output_limit"]["tokens"], 16_000);
     assert_eq!(
-        report["provider_visible"]["output_limit"]["source"],
+        report.value()["provider_visible"]["output_limit"]["tokens"],
+        16_000
+    );
+    assert_eq!(
+        report.value()["provider_visible"]["output_limit"]["source"],
         "adapter"
     );
 }

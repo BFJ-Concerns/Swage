@@ -1835,6 +1835,28 @@ pub trait ContextSnapshotStore: Send + Sync {
         session_id: Uuid,
         model_key: String,
     ) -> Result<bool, StorageError>;
+    /// Bring the report stored for `turn_id` up to date with what has changed
+    /// of it, or begin it where the update has its base. The cost is that of
+    /// the changes, however long the report has grown.
+    async fn update_snapshot(
+        &self,
+        turn_id: Uuid,
+        update: crate::ReportUpdate,
+    ) -> Result<(), StorageError> {
+        let mut report = match self.get_snapshot(turn_id).await? {
+            Some(stored) => serde_json::from_str(&stored)
+                .map_err(|error| StorageError::QueryFailed(error.to_string()))?,
+            None if update.base.is_some() => serde_json::json!({}),
+            None => {
+                return Err(StorageError::NotFound {
+                    entity: "context snapshot".into(),
+                    id: turn_id.to_string(),
+                });
+            }
+        };
+        update.apply(&mut report);
+        self.store_snapshot(turn_id, &report.to_string()).await
+    }
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError>;
@@ -3436,12 +3458,14 @@ pub trait ProviderRoundStore: Send + Sync {
         &self,
         turn_id: Uuid,
         round: i64,
+        started_at: DateTime<Utc>,
         outcome: serde_json::Value,
     ) -> Result<ProviderRoundRecord, StorageError>;
     async fn settle_provider_round(
         &self,
         turn_id: Uuid,
         round: i64,
+        completed_at: DateTime<Utc>,
         outcome: serde_json::Value,
     ) -> Result<(), StorageError>;
     async fn list_provider_rounds_by_turn(
@@ -6250,6 +6274,7 @@ mod tests {
             &self,
             _: Uuid,
             _: i64,
+            _: DateTime<Utc>,
             _: serde_json::Value,
         ) -> Result<ProviderRoundRecord, StorageError> {
             unimplemented!()
@@ -6258,6 +6283,7 @@ mod tests {
             &self,
             _: Uuid,
             _: i64,
+            _: DateTime<Utc>,
             _: serde_json::Value,
         ) -> Result<(), StorageError> {
             unimplemented!()
