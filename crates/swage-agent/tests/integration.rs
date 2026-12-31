@@ -6648,6 +6648,10 @@ mod conversation_compaction {
         }
     }
 
+    const RULE: &str = "Never edit previous deliveries.";
+    const ONCE: &str = "Check previous deliveries for May.";
+    const DECISION: &str = "We chose Leeds for previous deliveries because storage was free.";
+
     // Carry through the receipts each portion actually shows. Even one
     // missing portion would leave the next request short of an invoice.
     struct Receipts {
@@ -6693,10 +6697,16 @@ mod conversation_compaction {
                 });
             }
             let mut notes = vec!["Details: Checked".to_owned()];
-            if source.contains("A passing note.") {
+            if source.contains("A passing note.") || source.contains("elaborate replacement") {
                 notes.push("An unnecessarily elaborate replacement for the note.".into());
             }
-            if source.contains("previous deliveries") {
+            if source.contains(RULE) {
+                notes.insert(0, format!("Rules from the user: {RULE}\n"));
+            } else if source.contains(ONCE) {
+                notes.insert(0, format!("Details: The user asked once, “{ONCE}”\n"));
+            } else if source.contains(DECISION) {
+                notes.insert(0, format!("Decided: The user said, “{DECISION}”\n"));
+            } else if source.contains("previous deliveries") {
                 notes.push(
                     "the delivery records. The assistant had already checked the previous deliveries before the invoice review.".into(),
                 );
@@ -6740,6 +6750,7 @@ mod conversation_compaction {
         enum History {
             Empty,
             Stored(usize),
+            User(&'static str),
             Temporary(usize),
             EarlierCut,
         }
@@ -6747,10 +6758,18 @@ mod conversation_compaction {
             Absent,
             Short,
             Long,
+            Oversized,
         }
-        use History::{EarlierCut, Empty, Stored, Temporary};
-        use Note::{Absent, Long, Short};
+        use History::{EarlierCut, Empty, Stored, Temporary, User};
+        use Note::{Absent, Long, Oversized, Short};
         for (window, limit, history, through_step, supplied) in [
+            (Some(8192), 8192, User(RULE), false, Oversized),
+            (None, 8192, User(ONCE), true, Oversized),
+            (Some(32768), 4096, User(DECISION), false, Oversized),
+            (Some(8192), 8192, User(RULE), true, Short),
+            (Some(8192), 8192, Stored(1), false, Oversized),
+            (None, 8192, Stored(1), true, Oversized),
+            (Some(32768), 4096, Stored(1), false, Oversized),
             (Some(8192), 8192, Stored(1), false, Short),
             (Some(8192), 8192, Stored(1), true, Long),
             (None, 8192, Stored(1), true, Short),
@@ -6771,11 +6790,17 @@ mod conversation_compaction {
             (None, 8192, Empty, true, Short),
             (Some(32768), 4096, Stored(100), false, Short),
         ] {
-            let stored = matches!(history, Stored(_) | EarlierCut);
+            let stored = matches!(history, Stored(_) | User(_) | EarlierCut);
+            let (role, original) = match history {
+                User(text) => (Role::User, text),
+                _ => (Role::Assistant, "I checked the previous deliveries."),
+            };
             let note = !matches!(supplied, Absent);
-            let long_note = matches!(supplied, Long);
+            let long_note = matches!(supplied, Long | Oversized);
+            let oversized = matches!(supplied, Oversized);
             let earlier = match history {
                 EarlierCut => 100,
+                User(_) => 1,
                 Empty => 0,
                 Stored(n) | Temporary(n) => n,
             };
@@ -6815,7 +6840,13 @@ mod conversation_compaction {
                 builder.model_call_steps(Arc::new(SuppliesNote {
                     before_request: None,
                     after_results: &[1],
-                    short: !long_note,
+                    padding: if oversized {
+                        1700
+                    } else if long_note {
+                        20
+                    } else {
+                        0
+                    },
                 }))
             } else {
                 builder
@@ -6830,19 +6861,17 @@ mod conversation_compaction {
             let task = "Check all eighteen invoices.";
             let mut request = test_request(topic.id, session.id, thread.id, task, None);
             if earlier > 0 {
-                let mut text = "I checked the previous deliveries. ".repeat(earlier);
-                if long_note {
+                let mut text = format!("{original} ").repeat(earlier);
+                if matches!(supplied, Long) {
                     swage_storage::SecretStore::registered_secret_values(storage.as_ref())
                         .replace(vec!["hidden-value".into()]);
                     text.push_str("Key hidden-value.");
                 }
-                let mut message = ChatMessage::new(Role::Assistant, text.clone());
+                let mut message = ChatMessage::new(role, text.clone());
                 if stored {
                     let row = storage
                         .append_message(swage_storage::fixtures::append_message(
-                            thread.id,
-                            Role::Assistant,
-                            &text,
+                            thread.id, role, &text,
                         ))
                         .await
                         .unwrap();
@@ -6885,9 +6914,38 @@ mod conversation_compaction {
                 }
             }
             let sent = provider.conversation.requests();
-            assert_eq!(sent.len(), if window == Some(8192) { 2 } else { 3 });
+            let refused = usize::from(window != Some(8192));
+            assert_eq!(sent.len(), 2 + refused * (1 + usize::from(oversized)));
+            let check_speaker = |text: &str| {
+                let speaker = if role == Role::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                assert_eq!(text.matches(original).count(), 1);
+                let (before, _) = text.split_once(original).unwrap();
+                assert!(
+                    before
+                        .split_whitespace()
+                        .next_back()
+                        .unwrap()
+                        .contains(speaker),
+                    "{before}"
+                );
+            };
+            if oversized {
+                // The note alone needed a cut, before any tools could run.
+                let first = swage_core::transcript_for_model_context(&sent[refused].messages);
+                assert_eq!(first.matches(task).count(), 1);
+                let (earlier, _) = first.split_once("elaborate replacement").unwrap();
+                assert_eq!(first.matches("previous deliveries").count(), 1);
+                check_speaker(earlier);
+                assert!(!first.contains("It says a little more."));
+                assert!(history[0].round < history[1].round);
+            }
             let last = &sent.last().unwrap().messages;
             let transcript = swage_core::transcript_for_model_context(last);
+            assert_eq!(transcript.matches(task).count(), 1);
             let current = last
                 .iter()
                 .find(|m| m.text_content().starts_with(task))
@@ -6910,6 +6968,24 @@ mod conversation_compaction {
                 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
                 let codec = TiktokenTokeniser::new(provider.model_id());
                 let requests = provider.writing.lock().unwrap();
+                if role == Role::User {
+                    // Inspect the evidence the account writer has to go on.
+                    // Its judgement of what is a rule is a model trial.
+                    let account = requests
+                        .iter()
+                        .find(|r| {
+                            let body = r.messages[1].text_content();
+                            body.contains(original) && body.contains("invoice-18-paid")
+                        })
+                        .expect("an account written from both stretches");
+                    let material = account.messages[1].text_content();
+                    check_speaker(&material);
+                    assert!(
+                        !material.contains(task)
+                            && !material.contains("passing note")
+                            && !material.contains("elaborate replacement")
+                    );
+                }
                 let mut parts = 0;
                 for request in requests.iter() {
                     let size = codec.count_messages(&request.messages);
@@ -6957,7 +7033,7 @@ mod conversation_compaction {
                     assert!(before.contains("previous deliveries"));
                     assert!(after.contains("invoice-01-paid"));
                     if earlier == 1 {
-                        assert!(before.contains("I checked the previous deliveries."));
+                        check_speaker(before);
                     }
                 }
             }
@@ -6986,6 +7062,9 @@ mod conversation_compaction {
                 let resumed =
                     swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
                 assert_eq!(resumed.matches("previous deliveries").count(), 1);
+                if role == Role::User {
+                    assert_eq!(resumed.matches(original).count(), 1);
+                }
                 assert!(
                     !resumed.contains("passing note") && !resumed.contains("elaborate replacement")
                 );
@@ -7750,7 +7829,7 @@ mod conversation_compaction {
     }
 
     struct SuppliesNote {
-        short: bool,
+        padding: usize,
         before_request: Option<usize>,
         after_results: &'static [usize],
     }
@@ -7760,9 +7839,7 @@ mod conversation_compaction {
         async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             let note = |name| {
                 let mut text = format!("A {name} note.");
-                if !self.short {
-                    text.push_str(&" It says a little more.".repeat(20));
-                }
+                text.push_str(&" It says a little more.".repeat(self.padding));
                 ChatMessage::new(Role::Assistant, text)
             };
             if self.before_request == Some(round) {
@@ -7833,7 +7910,7 @@ mod conversation_compaction {
                         .compaction_summariser(Arc::new(Covers(wording)));
                     if steps {
                         builder.model_call_steps(Arc::new(SuppliesNote {
-                            short,
+                            padding: if short { 0 } else { 20 },
                             before_request,
                             after_results,
                         }))

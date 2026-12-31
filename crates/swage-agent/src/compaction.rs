@@ -573,7 +573,7 @@ impl Conversation {
             .position(|m| Some(m.id()) == self.current);
         // An exchange too short to summarise must not prevent a later
         // batch from fitting. Leave originals where they are until a
-        // following stored stretch actually makes room.
+        // following stretch makes room, even for this turn alone.
         let mut waiting = Vec::new();
         for run in &parts {
             let part = &run.indices;
@@ -606,23 +606,25 @@ impl Conversation {
                 }
                 Err(error) => return Err(error),
             };
-            if summary.is_none() && !run.is_text(&request.messages) {
-                break;
-            }
-            let defer = summary.is_none() || (!saved && !waiting.is_empty());
-            waiting.push((run, summary));
-            if defer {
+            let Some(summary) = summary else {
+                if !run.is_text(&request.messages) {
+                    break;
+                }
+                waiting.push(run);
                 continue;
-            }
-            for (run, summary) in waiting.drain(..) {
-                let text = summary.unwrap_or_else(|| {
-                    let messages = run
-                        .indices
-                        .iter()
-                        .map(|&at| request.messages[at].clone())
-                        .collect::<Vec<_>>();
-                    agent.scan_output(&succession::transcript(&messages))
-                });
+            };
+            let originals = waiting.drain(..).map(|earlier| {
+                let messages = earlier
+                    .indices
+                    .iter()
+                    .map(|&at| request.messages[at].clone())
+                    .collect::<Vec<_>>();
+                (
+                    earlier,
+                    agent.scan_output(&succession::transcript(&messages)),
+                )
+            });
+            for (run, text) in originals.chain([(run, summary)]) {
                 if run.stored() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
