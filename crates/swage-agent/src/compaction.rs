@@ -682,11 +682,31 @@ impl Conversation {
                 .filter(|(at, _)| *at <= last)
                 .collect::<Vec<_>>();
             source.sort_unstable();
-            let source = source
-                .into_iter()
-                .map(|(at, kept)| Piece::message(&request.messages[at], kept))
-                .collect();
-            let summary = match work.writer.summary(source, &carried).await {
+            let mut pieces = Vec::new();
+            for (at, kept) in source {
+                let message = &request.messages[at];
+                // A provider can carry a batch in one message. Give the
+                // writer each replay entry as a separate piece so it can
+                // break between results before splitting any one of them.
+                if !kept
+                    && message.content().is_empty()
+                    && matches!(message.role(), Role::Assistant | Role::User)
+                    && let Some(replay) = message.tool_replay()
+                    && replay.len() > 1
+                    // Keep any text carried alongside tool results under
+                    // the tool's name, never under the user's.
+                    && (!message.carries_tool_result()
+                        || replay.iter().all(|part| matches!(part, swage_core::ToolReplayPart::ToolResult { .. })))
+                {
+                    for part in replay {
+                        let one = ChatMessage::with_tool_replay(message.role(), vec![part.clone()]);
+                        pieces.push(Piece::message(&one, false));
+                    }
+                } else {
+                    pieces.push(Piece::message(message, kept));
+                }
+            }
+            let summary = match work.writer.summary(pieces, &carried).await {
                 Ok(Some(text)) => Some(text),
                 Ok(None) => {
                     failure = Some(writing::NO_SHORTER.into());

@@ -6746,6 +6746,7 @@ mod conversation_compaction {
     // Carry through the receipts each portion actually shows. Even one
     // missing portion would leave the next request short of an invoice.
     struct Receipts {
+        wording: &'static CompactionWording,
         conversation: StreamingProvider,
         writing: Mutex<Vec<CompletionRequest>>,
     }
@@ -6825,6 +6826,10 @@ mod conversation_compaction {
     // with the calls it made. An embedder can also return the provider error.
     #[async_trait]
     impl CompactionSummariser for Receipts {
+        async fn wording(&self) -> Result<&'static CompactionWording, String> {
+            Ok(self.wording)
+        }
+
         async fn summarise(
             &self,
             request: CompletionRequest,
@@ -6834,6 +6839,109 @@ mod conversation_compaction {
                 .await
                 .map_err(|error| error.to_string());
             Ok(SummaryAnswer { summary, calls })
+        }
+    }
+
+    fn invoice_batch() -> Vec<StreamChunk> {
+        let mut batch = (1..=18)
+            .map(|number| StreamChunk::ToolUse {
+                call_id: format!("read-{number}"),
+                name: "invoice".into(),
+                arguments: json!({"number":number}),
+            })
+            .collect::<Vec<_>>();
+        batch.push(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        });
+        batch
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_part_of_a_batch_has_the_question_even_after_a_long_paste() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+        const FIRST: &str = "Use the signed copies.";
+        const LAST: &str = "Check all eighteen invoices. Preserve the exact terms of clause seven.";
+        const ALSO: &str = "Include the June invoices as well.";
+        for (window, items, corrected, wording) in [
+            (Some(4096), 1200, false, &SUMMARY_AND_ACCOUNT),
+            (Some(4096), 600, true, &SUMMARY_AND_ACCOUNT),
+            (Some(4096), 2100, true, &SUMMARY_AND_ACCOUNT),
+            (None, 1200, true, &SUMMARY_AND_ACCOUNT),
+            (Some(32768), 1200, false, &SUMMARY_AND_ACCOUNT),
+            (Some(4096), 2100, true, &SINGLE_SUMMARY),
+            (None, 2100, false, &SINGLE_SUMMARY),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(Receipts {
+                wording,
+                conversation: StreamingProvider {
+                    input_limit: Some(4096),
+                    ..StreamingProvider::new(vec![invoice_batch(), done()])
+                },
+                writing: Mutex::default(),
+            });
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            config.compaction_threshold =
+                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None);
+            let builder = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .compaction_summariser(provider.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(InvoiceReader) as Arc<dyn Tool>
+                ]));
+            let builder = if corrected {
+                builder.request_inputs(Arc::new(Correction {
+                    text: Some(ALSO),
+                    ..Default::default()
+                }))
+            } else {
+                builder
+            };
+            let agent = builder.build().unwrap();
+            let task = format!("{FIRST}\n{}\n{LAST}", " item".repeat(items));
+            agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, &task, None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+            let codec = TiktokenTokeniser::new(provider.model_id());
+            let mut parts = 0;
+            for request in provider.writing.lock().unwrap().iter() {
+                let size = codec.count_messages(&request.messages);
+                if window == Some(4096) {
+                    assert!(size + request.max_tokens.unwrap() as usize <= 4096);
+                }
+                let body = request.messages.last().unwrap().text_content();
+                if size <= 4096 && body.contains(" clause clause") {
+                    parts += 1;
+                    if items <= 1200 {
+                        assert!(body.contains(&task));
+                    }
+                    for fact in [FIRST, LAST].into_iter().chain(corrected.then_some(ALSO)) {
+                        assert_eq!(
+                            body.matches(fact).count(),
+                            1,
+                            "{window:?}, {items} items, portion {parts}: {fact}"
+                        );
+                    }
+                }
+            }
+            assert!(parts > 1);
+            let sent = provider.conversation.requests();
+            let text = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+            assert_eq!(text.matches(&task).count(), 1);
+            for number in 1..=18 {
+                assert_eq!(
+                    text.matches(&format!("invoice-{number:02}-paid")).count(),
+                    1
+                );
+            }
         }
     }
 
@@ -6918,17 +7026,9 @@ mod conversation_compaction {
                 Stored(n) | Temporary(n) => n,
             };
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-            let mut batch = (1..=18)
-                .map(|number| StreamChunk::ToolUse {
-                    call_id: format!("read-{number}"),
-                    name: "invoice".into(),
-                    arguments: json!({"number":number}),
-                })
-                .collect::<Vec<_>>();
-            batch.push(StreamChunk::Done {
-                finish_reason: Some(FinishReason::ToolUse),
-            });
+            let batch = invoice_batch();
             let provider = Arc::new(Receipts {
+                wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
                 conversation: StreamingProvider {
                     input_limit: Some(limit),
                     ..StreamingProvider::new(vec![batch, done(), done()])
@@ -8122,6 +8222,7 @@ mod conversation_compaction {
             .collect::<Vec<_>>();
         rounds.extend([done(), done()]);
         let provider = Arc::new(Receipts {
+            wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
             conversation: StreamingProvider {
                 input_limit: Some(4096),
                 ..StreamingProvider::new(rounds)

@@ -14,6 +14,9 @@ use swage_storage::model::ConversationStretch;
 
 pub(super) const NO_SHORTER: &str = "The summary did not shorten the conversation.";
 
+// Room for a piece's tags, separators and speaker.
+const FRAMING: usize = 16;
+
 pub(super) fn text_allowance(window: u64) -> u64 {
     (window / 12).clamp(1, 4096)
 }
@@ -86,7 +89,14 @@ impl<'a> Writer<'a> {
         source: Vec<Piece>,
         carried: &[ChatMessage],
     ) -> Result<Option<String>, AgentError> {
-        self.write(source, carried, None).await
+        // The request and corrections are already in the source, at the
+        // points from which they apply. Count and carry them only once.
+        let standing = carried
+            .iter()
+            .filter(|m| m.role() == swage_core::Role::System)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.write(source, &standing, None).await
     }
 
     pub fn worth_joining(&self, stretches: &[ConversationStretch]) -> bool {
@@ -161,6 +171,10 @@ impl<'a> Writer<'a> {
         request
     }
 
+    fn counting_margin(&self) -> usize {
+        self.window / 10
+    }
+
     /// The tokens a request has for pieces of `kind` beside everything else.
     fn room(&self, kind: PieceKind, beside: Beside<'_>) -> usize {
         let nothing = Piece {
@@ -171,13 +185,13 @@ impl<'a> Writer<'a> {
         self.window.saturating_sub(
             self.codec.count_messages(&request.messages)
                 + request.max_tokens.unwrap_or_default() as usize
-                + self.window / 10,
+                + self.counting_margin(),
         )
     }
 
     /// A piece with the tag it may come in.
     fn cost(&self, piece: &Piece) -> usize {
-        self.codec.count_text(&piece.text) + 16
+        self.codec.count_text(&piece.text) + FRAMING
     }
 
     /// What has to be told in fewer words. A kept message stays as it is.
@@ -186,19 +200,96 @@ impl<'a> Writer<'a> {
         told.map(|piece| self.codec.count_text(&piece.text)).sum()
     }
 
-    fn budget(&self, kind: PieceKind, beside: &mut Beside<'_>) -> Result<usize, AgentError> {
+    fn budget(
+        &self,
+        kind: PieceKind,
+        beside: &mut Beside<'_>,
+        pieces: &mut VecDeque<Piece>,
+    ) -> Result<usize, AgentError> {
         // Standing material is an aid to avoiding repetition. It must
         // never crowd out the transcript itself.
         if self.room(kind, *beside) < self.window / 2 {
             beside.carried = &[];
         }
         let budget = self.room(kind, *beside);
-        if budget < 32 {
+        let questions = pieces.iter().filter(|p| p.is_kept());
+        let count = questions.clone().count();
+        let available = budget + self.counting_margin().saturating_sub(32);
+        if budget < 32 || (count > 0 && available < 64) {
             return Err(AgentError::CompactionFailed(
                 "There is no room for the summary request on this model.".into(),
             ));
         }
+        if count == 0 {
+            return Ok(budget);
+        }
+        // Use some of the counting margin if this lets us repeat the
+        // entire request with a useful portion of the result. The reply
+        // allowance and room for framing still stand.
+        let needed: usize = questions.map(|p| self.cost(p)).sum();
+        if needed + 128 <= available {
+            return Ok(budget.max((needed + 256).min(available)));
+        }
+        // Otherwise share the space between the question and the work.
+        let budget = budget.max(64);
+        self.fit_questions(pieces, count, budget / 2);
         Ok(budget)
+    }
+
+    /// Give short corrections their full text before sharing the rest
+    /// between longer messages.
+    fn fit_questions(&self, pieces: &mut VecDeque<Piece>, count: usize, mut room: usize) {
+        // At the smallest sizes prefer the original request and the most
+        // recent corrections to a fragment of every message.
+        let capacity = room / 32;
+        if count > capacity {
+            let mut index = 0;
+            pieces.retain(|p| {
+                if !p.is_kept() {
+                    return true;
+                }
+                index += 1;
+                index == 1 || count - index < capacity - 1
+            });
+        }
+        let mut questions = pieces
+            .iter_mut()
+            .filter(|p| p.is_kept())
+            .collect::<Vec<_>>();
+        questions.sort_by_cached_key(|p| self.cost(p));
+        let total = questions.len();
+        for (i, question) in questions.into_iter().enumerate() {
+            let allowance = room / (total - i);
+            if self.cost(question) > allowance {
+                // Mask first so an excerpt cannot split a registered value.
+                self.agent
+                    .storage
+                    .registered_secret_values()
+                    .mask(&mut question.text);
+                self.excerpt(&mut question.text, allowance - FRAMING);
+            }
+            room -= self.cost(question);
+        }
+    }
+
+    /// A paste can precede or follow the instruction. Keep both ends in
+    /// the writer's copy. The continuing agent retains the whole message.
+    fn excerpt(&self, text: &mut String, budget: usize) {
+        if self.codec.count_text(text) <= budget {
+            return;
+        }
+        let mut bytes = (text.len() / 2).min(budget * 4);
+        loop {
+            let head = &text[..text.floor_char_boundary(bytes)];
+            let tail = &text[text.ceil_char_boundary(text.len() - bytes)..];
+            let excerpt = format!("{head}\n…\n{tail}");
+            let tokens = self.codec.count_text(&excerpt);
+            if tokens <= budget {
+                *text = excerpt;
+                return;
+            }
+            bytes = (bytes * budget / tokens).min(bytes - 1);
+        }
     }
 
     async fn write(
@@ -221,28 +312,23 @@ impl<'a> Writer<'a> {
             previous_account: None,
             focus: self.focus,
         };
-        let mut budget = self.budget(kind, &mut beside)?;
         let whole = self.size(&source);
         let mut pieces = source;
-        pieces.retain(|piece| self.wording.takes(piece));
         loop {
             let before = self.size(&pieces);
             let mut remaining = VecDeque::from(pieces);
+            let mut budget = self.budget(kind, &mut beside, &mut remaining)?;
             let mut parts = Vec::new();
             // A later portion of a tool result still needs the question
-            // the tool was answering. Repeat only messages already reached,
-            // and reserve at least half the room for the work itself.
+            // the tool was answering. Repeat only messages already reached.
             let mut kept = Vec::new();
             let mut repeat = 0;
             while !remaining.is_empty() {
                 let mut portion = self.portion(&mut remaining, budget - repeat)?;
                 let earlier = kept.len();
                 for message in portion.iter().filter(|piece| piece.is_kept()) {
-                    let cost = self.cost(message);
-                    if repeat + cost <= (budget / 2).min(budget - 32) {
-                        kept.push(message.clone());
-                        repeat += cost;
-                    }
+                    kept.push(message.clone());
+                    repeat += self.cost(message);
                 }
                 if portion.iter().all(Piece::is_kept) {
                     continue;
@@ -270,19 +356,16 @@ impl<'a> Writer<'a> {
                 let input = self.codec.count_messages(&request.messages);
                 let answer = match self.ask(request).await {
                     Err(error) if length_refusal(&error) => {
-                        // Only the rejected portion goes back on the queue.
-                        // Keep successful work and the original messages, not
-                        // the copies of context added to this portion.
+                        // The refused portion includes the questions that
+                        // still apply. Refit them to the smaller budget along
+                        // with the remaining work, including later corrections.
                         self.window = (self.window - self.window / 4).min(input);
-                        for piece in portion.into_iter().skip(earlier).rev() {
+                        for piece in portion.into_iter().rev() {
                             remaining.push_front(piece);
                         }
-                        budget = self.budget(remaining[0].kind, &mut beside)?;
-                        kept.truncate(earlier);
-                        repeat = kept.iter().map(|message| self.cost(message)).sum();
-                        while repeat > (budget / 2).min(budget - 32) {
-                            repeat -= self.cost(&kept.pop().expect("a repeated request"));
-                        }
+                        budget = self.budget(kind, &mut beside, &mut remaining)?;
+                        kept.clear();
+                        repeat = 0;
                         continue;
                     }
                     outcome => outcome?,
@@ -319,7 +402,8 @@ impl<'a> Writer<'a> {
         let mut left = budget;
         while let Some(piece) = remaining.pop_front() {
             // Bound the text tokenised here, for a very large old message.
-            let cost = (piece.text.len() <= budget.saturating_mul(8)).then(|| self.cost(&piece));
+            let cost = (piece.is_kept() || piece.text.len() <= budget.saturating_mul(8))
+                .then(|| self.cost(&piece));
             // One that needs several requests anyway can start in this one.
             let starts_here =
                 portion.is_empty() || (cost.is_none_or(|cost| cost > budget) && left > budget / 2);
@@ -328,15 +412,13 @@ impl<'a> Writer<'a> {
                     left -= cost;
                     portion.push(piece);
                 }
-                // A kept message is context, never material to shorten.
-                // Don't present the tail of a long one as a fresh request.
-                _ if piece.is_kept() && portion.is_empty() => continue,
                 _ if !starts_here || piece.is_kept() => {
                     remaining.push_front(piece);
                     break;
                 }
                 _ => {
-                    let (head, tail) = split(&piece.text, left.saturating_sub(16), &self.codec)?;
+                    let (head, tail) =
+                        split(&piece.text, left.saturating_sub(FRAMING), &self.codec)?;
                     if !tail.is_empty() {
                         // A transcript message starts with its speaker. A
                         // tool result carried on a user role is still a tool.

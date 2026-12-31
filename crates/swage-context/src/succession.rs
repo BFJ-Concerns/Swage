@@ -633,6 +633,16 @@ pub fn summary_request_for_text(
     focus: Option<&str>,
     model: Option<&str>,
 ) -> CompletionRequest {
+    summary_request_for_transcript(instructions, &transcript(carried), text, focus, model)
+}
+
+fn summary_request_for_transcript(
+    instructions: &str,
+    carried: &str,
+    text: &str,
+    focus: Option<&str>,
+    model: Option<&str>,
+) -> CompletionRequest {
     let inert = |text: &str| {
         inert(
             text,
@@ -644,7 +654,7 @@ pub fn summary_request_for_text(
         )
     };
     let focus_block = requested_focus(focus.map(inert).as_deref());
-    let carried_text = inert(&transcript(carried));
+    let carried_text = inert(carried);
     let older_text = inert(text);
     summary_request(
         instructions,

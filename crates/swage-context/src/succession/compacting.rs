@@ -172,12 +172,6 @@ impl CompactionWording {
         self.form == Form::Apart
     }
 
-    /// Whether this wording's requests hold `piece`. A wording that sends a
-    /// kept message with the standing material does not send it twice.
-    pub fn takes(&self, piece: &Piece) -> bool {
-        self.labels_messages() || !piece.is_kept()
-    }
-
     /// The request for one text from `pieces`, which are all of one part,
     /// to be written within `allowance` tokens.
     pub fn request(
@@ -187,11 +181,24 @@ impl CompactionWording {
         allowance: u32,
     ) -> CompletionRequest {
         if self.form == Form::Single {
-            let text = pieces.iter().map(|piece| piece.text.as_str());
-            return super::summary_request_for_text(
+            // This wording puts the messages the assistant keeps in the
+            // standing context, outside the material to be summarised.
+            let mut standing = transcript(beside.carried);
+            let mut text = Vec::new();
+            for piece in pieces {
+                if piece.is_kept() {
+                    if !standing.is_empty() {
+                        standing.push_str("\n\n");
+                    }
+                    standing.push_str(&piece.text);
+                } else {
+                    text.push(piece.text.as_str());
+                }
+            }
+            return super::summary_request_for_transcript(
                 self.summary,
-                beside.carried,
-                &text.collect::<Vec<_>>().join("\n\n"),
+                &standing,
+                &text.join("\n\n"),
                 beside.focus,
                 None,
             );
