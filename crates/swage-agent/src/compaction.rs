@@ -308,11 +308,16 @@ impl Conversation {
         ranges
     }
 
-    fn report(&self, number: usize) -> (usize, &str) {
-        self.joins.get(&number).map_or_else(
+    fn report(&self, number: usize) -> descriptions::Report<'_> {
+        let (last, text) = self.joins.get(&number).map_or_else(
             || (number, self.stretches[number - 1].summary.as_str()),
             |(last, text)| (*last, text.as_str()),
-        )
+        );
+        descriptions::Report {
+            first: number,
+            last,
+            text,
+        }
     }
 
     /// When notes separate many short reports, the same description
@@ -320,23 +325,24 @@ impl Conversation {
     /// and show the distinct part of each later report in its own slot.
     /// Only compare reports following the same visible input. Never
     /// shorten the newest steps or use excerpts to write the account.
-    fn excerpts(&self, mut number: usize) -> HashMap<usize, (usize, String)> {
+    fn excerpts(&self, mut number: usize) -> descriptions::Views {
         let mut excerpts = HashMap::new();
         let Some(codec) = &self.report_codec else {
             return excerpts;
         };
         let end = self.latest_steps().unwrap_or(self.stretches.len() + 1);
         let mut reports = Vec::new();
+        let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
         while number < end {
             if self.steps.get(&number) != self.steps.get(&(number - 1)) {
-                descriptions::abbreviate(&reports, &mut excerpts, codec);
+                descriptions::abbreviate(&reports, &mut excerpts, codec, wording);
                 reports.clear();
             }
-            let (last, text) = self.report(number);
-            reports.push((number, text));
-            number = last + 1;
+            let report = self.report(number);
+            reports.push(report);
+            number = report.last + 1;
         }
-        descriptions::abbreviate(&reports, &mut excerpts, codec);
+        descriptions::abbreviate(&reports, &mut excerpts, codec, wording);
         excerpts
     }
 
@@ -396,29 +402,15 @@ impl Conversation {
             let shown = if let Some((through, text)) = account.filter(|(n, _)| *n == number) {
                 Shown::Account { through, text }
             } else {
-                let (last, original) = self.report(number);
-                joined_through = last;
-                let (definition, text) = excerpts
-                    .get(&number)
-                    .map_or((number, original), |(n, text)| (*n, text.as_str()));
-                if definition != number {
-                    Shown::Reference {
-                        first: number,
-                        last,
-                        text,
-                    }
-                } else if last > number {
-                    Shown::Joined {
-                        first: number,
-                        last,
-                        text,
-                    }
-                } else {
-                    Shown::Summary {
-                        number,
-                        text: local.filter(|_| number == 1).unwrap_or(text),
-                    }
+                let mut report = self.report(number);
+                joined_through = report.last;
+                if number == 1
+                    && report.last == 1
+                    && let Some(text) = local
+                {
+                    report.text = text;
                 }
+                report.shown(excerpts.get(&number))
             };
             show(self.steps.get(&number).copied(), shown);
         }

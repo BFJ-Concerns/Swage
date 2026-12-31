@@ -6708,6 +6708,7 @@ mod conversation_compaction {
 
     struct InvoiceReader {
         copies: bool,
+        branch: bool,
         terms_before_receipt: usize,
     }
 
@@ -6747,10 +6748,14 @@ mod conversation_compaction {
                 }));
             }
             // Keep the receipt in the preview stored for the next turn.
-            Ok(json!({
+            let mut result = json!({
                 "receipt": format!("invoice-{number:02}-paid"),
                 "terms": " clause".repeat(500)
-            }))
+            });
+            if self.branch {
+                result["branch"] = json!(700 + number);
+            }
+            Ok(result)
         }
     }
 
@@ -6768,6 +6773,7 @@ mod conversation_compaction {
         Brief,
         Numbered {
             with_branch: bool,
+            varied: bool,
         },
         Copies {
             status_first: bool,
@@ -6904,12 +6910,18 @@ mod conversation_compaction {
                         receipts[0]
                     )
                 }
-                ReceiptList::Numbered { with_branch } if !receipts.is_empty() => {
+                ReceiptList::Numbered {
+                    with_branch,
+                    varied,
+                } if !receipts.is_empty() => {
                     let points = receipts.iter().map(|receipt| {
                         let number = &receipt[8..10];
                         let branch = if with_branch { format!(" from branch 7{number}") } else { String::new() };
                         if receipts.len() == 1 {
-                            format!("Checked invoice {number}{branch} against register. Payment confirmed with receipt {receipt}.")
+                            let verb = if varied {
+                                ["Checked", "Verified", "Reviewed"][number.parse::<usize>().expect("invoice number") % 3]
+                            } else { "Checked" };
+                            format!("{verb} invoice {number}{branch} against register. Payment confirmed with receipt {receipt}.")
                         } else {
                             format!("{number}{branch} {receipt}")
                         }
@@ -7072,6 +7084,7 @@ mod conversation_compaction {
                 .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                     terms_before_receipt,
                     copies: false,
+                    branch: false,
                 })
                     as Arc<dyn Tool>]));
             let builder = if corrected {
@@ -7237,6 +7250,7 @@ mod conversation_compaction {
                 .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                     terms_before_receipt: 0,
                     copies: false,
+                    branch: false,
                 })
                     as Arc<dyn Tool>]));
             let correction = Arc::new(Correction {
@@ -8418,12 +8432,34 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn invoice_numbers_and_receipts_stay_together_between_updates() {
-        check_invoice_list(ReceiptList::Numbered { with_branch: false }, 1).await;
+        check_invoice_list(
+            ReceiptList::Numbered {
+                with_branch: false,
+                varied: false,
+            },
+            1,
+        )
+        .await;
         run_invoices(
             swage_agent::CompactionThreshold::MessageCount(5),
             Some(NOTE_SPEAKERS[2]),
             1,
-            ReceiptList::Numbered { with_branch: true },
+            ReceiptList::Numbered {
+                with_branch: true,
+                varied: false,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn varying_reports_keep_the_invoice_branch_and_receipt_between_updates() {
+        check_invoice_list(
+            ReceiptList::Numbered {
+                with_branch: true,
+                varied: true,
+            },
+            1,
         )
         .await;
     }
@@ -8628,6 +8664,13 @@ mod conversation_compaction {
             .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
                 terms_before_receipt: 0,
                 copies: matches!(list, ReceiptList::Copies { .. }),
+                branch: matches!(
+                    list,
+                    ReceiptList::Numbered {
+                        with_branch: true,
+                        ..
+                    }
+                ),
             }) as Arc<dyn Tool>]));
         let agent = if let Some(speaker) = notes {
             builder.model_call_steps(Arc::new(SuppliesNote {
@@ -8767,7 +8810,7 @@ mod conversation_compaction {
                 let (since_previous, rest) = remaining
                     .split_once(&receipt)
                     .expect("receipts in check order");
-                if let ReceiptList::Numbered { with_branch } = list
+                if let ReceiptList::Numbered { with_branch, .. } = list
                     && saved
                         .iter()
                         .any(|s| s.round <= completed + 1 && s.summary.contains(&receipt))

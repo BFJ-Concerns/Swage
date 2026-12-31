@@ -273,7 +273,8 @@ impl CompactionWording {
         note
     }
 
-    fn render(&self, shown: Shown<'_>) -> String {
+    /// Render one entry with the source attribution used in this wording.
+    pub fn render(&self, shown: Shown<'_>) -> String {
         let (label, text) = match shown {
             Shown::Account { through, text } => (
                 wording::ACCOUNT_LABEL.replace("{covered}", &through.to_string()),

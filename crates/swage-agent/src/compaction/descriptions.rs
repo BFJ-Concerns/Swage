@@ -2,10 +2,14 @@
 //! temporary notes. Only complete summaries go to storage or the writer.
 
 use std::collections::HashMap;
-use swage_context::tokeniser::Tokeniser;
+use swage_context::{
+    succession::compacting::{CompactionWording, Shown},
+    tokeniser::Tokeniser,
+};
 
 /// The literal text around and between whole values in a series
 /// of reports. Keep punctuation and signs with the words they touch.
+#[derive(PartialEq, Eq)]
 struct Description<'a> {
     prefix: &'a str,
     separators: Vec<&'a str>,
@@ -56,10 +60,8 @@ impl<'a> Description<'a> {
         }
     }
 
-    fn shared_len(&self) -> usize {
-        self.prefix.len()
-            + self.suffix.len()
-            + self.separators.iter().map(|s| s.len()).sum::<usize>()
+    fn has_shared_text(&self) -> bool {
+        !self.prefix.is_empty() || !self.suffix.is_empty() || !self.separators.is_empty()
     }
 
     fn values(&self, report: &str) -> Option<String> {
@@ -99,72 +101,144 @@ impl<'a> Description<'a> {
         Some(values.join(","))
     }
 
-    fn definition(&self, first: usize) -> String {
-        let slots = (1..=self.separators.len() + 1)
-            .map(|n| format!("□{n}"))
-            .collect::<Vec<_>>();
-        let mut text = format!(
-            "S{first}({}) = {}{}",
-            slots.join(", "),
-            self.prefix,
-            slots[0]
-        );
-        for (separator, slot) in self.separators.iter().zip(&slots[1..]) {
-            text.push_str(separator);
-            text.push_str(slot);
+    fn definition(&self, name: &str) -> String {
+        let mut text = format!("{name} = {}□1", self.prefix);
+        for (i, separator) in self.separators.iter().enumerate() {
+            text.push_str(&format!("{separator}□{}", i + 2));
         }
         text.push_str(self.suffix);
         text.push('\n');
         text
     }
-}
 
-/// Reuse an exact description by giving it a name at its first
-/// occurrence. Each report supplies its own values in order. A different
-/// outcome needs its own name or has to stay in one of the values.
-pub(super) fn abbreviate(
-    reports: &[(usize, &str)],
-    views: &mut HashMap<usize, (usize, String)>,
-    codec: &dyn Tokeniser,
-) {
-    for (at, &(first, text)) in reports.iter().enumerate() {
-        if views.contains_key(&first) || text.contains('□') {
-            continue;
-        }
-        // Prefer the closest match so alternating outcomes get their
-        // own definitions instead of sharing just an introduction.
-        let Some(description) = reports[at + 1..]
-            .iter()
-            .filter(|(number, other)| !views.contains_key(number) && *other != text)
-            .map(|(_, other)| Description::shared(text, other))
-            .filter(|d| d.shared_len() > 0 && d.values(text).is_some())
-            .max_by_key(Description::shared_len)
-        else {
-            continue;
-        };
-        let definition = description.definition(first);
-        let mut group = Vec::new();
-        let mut original = 0;
+    /// Charge the definition once and each use with its own source.
+    /// Only the text changes. Every view stays in its original position.
+    fn group(
+        &self,
+        reports: &[(Report<'_>, usize)],
+        claimed: &Views,
+        count: impl Fn(Shown<'_>) -> usize,
+    ) -> (usize, Views) {
+        let first = reports[0].0.first;
+        let name = ('A'..='Z')
+            .nth(first - 1)
+            .map_or_else(|| format!("S{first}"), |c| c.to_string());
+        let mut group = Views::new();
+        let mut original = 0usize;
         let mut shortened = 0;
-        for &(number, report) in &reports[at..] {
-            if views.contains_key(&number) {
+        for &(row, cost) in reports {
+            if claimed.contains_key(&row.first) {
                 continue;
             }
-            let Some(value) = description.values(report) else {
+            let Some(value) = self.values(row.text) else {
+                if row.first == first {
+                    return (0, group);
+                }
                 continue;
             };
-            let label = if number == first {
-                definition.as_str()
+            let mut text = format!("{name}({value})");
+            if row.first == first {
+                text.insert_str(0, &self.definition(&name));
+            }
+            let view = (first, text);
+            original += cost;
+            shortened += count(row.shown(Some(&view)));
+            group.insert(row.first, view);
+        }
+        (original.saturating_sub(shortened), group)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Report<'a> {
+    pub first: usize,
+    pub last: usize,
+    pub text: &'a str,
+}
+
+pub(super) type Views = HashMap<usize, (usize, String)>;
+
+impl<'a> Report<'a> {
+    /// Count and show the same attribution, including ranges where
+    /// consecutive summaries already stand together.
+    pub fn shown(self, view: Option<&'a (usize, String)>) -> Shown<'a> {
+        let Self { first, last, text } = self;
+        let (definition, text) = view.map_or((first, text), |(n, s)| (*n, s.as_str()));
+        if definition != first {
+            Shown::Reference { first, last, text }
+        } else if last > first {
+            Shown::Joined { first, last, text }
+        } else {
+            Shown::Summary {
+                number: first,
+                text,
+            }
+        }
+    }
+}
+
+fn plan(
+    reports: &[(Report<'_>, usize)],
+    count: impl Fn(Shown<'_>) -> usize,
+    per_report: bool,
+) -> (usize, Views) {
+    let mut views = Views::new();
+    let mut total = 0;
+    for (at, (report, _)) in reports.iter().enumerate() {
+        if views.contains_key(&report.first) || report.text.contains('□') {
+            continue;
+        }
+        let remaining = &reports[at..];
+        let mut candidates = Vec::new();
+        for (peer, _) in remaining
+            .iter()
+            .filter(|(r, _)| !views.contains_key(&r.first) && r.text != report.text)
+            .take(8)
+        {
+            let shared = Description::shared(report.text, peer.text);
+            if shared.has_shared_text() && !candidates.contains(&shared) {
+                candidates.push(shared);
+            }
+        }
+        let mut chosen = Views::new();
+        let mut saving = 0;
+        for description in candidates {
+            let (gain, group) = description.group(remaining, &views, &count);
+            let better = if per_report {
+                gain * chosen.len().max(1) > saving * group.len()
             } else {
-                ""
+                gain > saving
             };
-            let view = format!("{label}S{first}({value})");
-            original += codec.count_text(report);
-            shortened += codec.count_text(&view);
-            group.push((number, (first, view)));
+            if better {
+                saving = gain;
+                chosen = group;
+            }
         }
-        if shortened < original {
-            views.extend(group);
-        }
+        views.extend(chosen);
+        total += saving;
+    }
+    (total, views)
+}
+
+/// The biggest saving in one group can leave several smaller groups
+/// repeating their descriptions. Compare two complete plans, favouring
+/// either the total saving or the saving per report at each choice.
+pub(super) fn abbreviate(
+    reports: &[Report<'_>],
+    views: &mut Views,
+    codec: &dyn Tokeniser,
+    wording: &CompactionWording,
+) {
+    let count = |entry: Shown<'_>| codec.count_text(&wording.render(entry));
+    // Limit both the number of peers tried per report and how far
+    // a candidate has to look for matches in a long history.
+    for block in reports.chunks(64) {
+        let priced = block
+            .iter()
+            .map(|&r| (r, count(r.shown(None))))
+            .collect::<Vec<_>>();
+        let (broad, together) = plan(&priced, count, false);
+        let (specific, separate) = plan(&priced, count, true);
+        views.extend(if specific > broad { separate } else { together });
     }
 }
