@@ -2,7 +2,7 @@
 //! row of its own (`crate::report_update`).
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -260,23 +260,13 @@ fn object_text(mut fields: Map<String, Value>, texts: Vec<(&str, String)>) -> St
     format!("{{{}}}", members.join(","))
 }
 
-/// A report holding only the requests of `round`, or `None` where the turn's
-/// requests are all in its report as assembled.
+/// A report holding only the requests of `round`, or `None` where none of
+/// them has a row of its own: the report as assembled may hold them.
 pub(super) fn requests_of_round(
     conn: &Connection,
     turn_id: &str,
     round: i64,
 ) -> rusqlite::Result<Option<Value>> {
-    let apart = conn
-        .prepare_cached(
-            "SELECT 1 FROM context_report_entries
-             WHERE turn_id = ?1 AND list IN ('provider_attempts', 'requests') LIMIT 1",
-        )?
-        .query_row([turn_id], |_| Ok(()))
-        .optional()?;
-    if apart.is_none() {
-        return Ok(None);
-    }
     let mut report = json!({});
     let mut statement = conn.prepare_cached(
         "SELECT id, entry_json, shared_bytes, list FROM context_report_entries
@@ -290,7 +280,10 @@ pub(super) fn requests_of_round(
         let entry = serde_json::from_str(&read_entry(conn, row)?).map_err(json_error)?;
         list.entries_mut(&mut report).push(entry);
     }
-    Ok(Some(report))
+    Ok(report
+        .as_object()
+        .is_some_and(|lists| !lists.is_empty())
+        .then_some(report))
 }
 
 #[cfg(test)]
