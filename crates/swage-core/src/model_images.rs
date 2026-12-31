@@ -32,11 +32,31 @@ pub const IMAGE_ADDRESS_NOT_SENT: &str =
 pub const IMAGES_NOT_SHOWN_FIELD: &str = "images_not_shown";
 
 /// What a tool result says of one of its images that does not go to the
-/// model with it. The result's own text may say that it does: the tool
-/// wrote it before anything was known of the other images there would be.
+/// model with it. Instruction text, read by whoever is given the result: the
+/// agent that made the call, the same agent many requests later, or a reader
+/// handed the conversation as text.
+///
+/// It says three things, each true wherever the words stand:
+///
+/// - that the image is not shown now, and nothing of before. The same words
+///   stand where the image was never sent and where it was sent and has
+///   since given way to newer ones, so they say neither;
+/// - that this holds even if the result says the image is attached, since
+///   the tool wrote its text before anything was known of the other images
+///   there would be;
+/// - the rule that decides which images are shown, from which a model works
+///   out for itself which of the two happened. Told only that an older
+///   picture is not shown, a model takes the notes it made from that picture
+///   to be groundless and reads it again.
+///
+/// It names no way to look again. The path is there for a model that needs
+/// the image, and a long session carries these words once for every old
+/// screenshot, where an invitation would be taken up.
 fn image_not_included(path: &str) -> String {
     format!(
-        "\n[The image saved at {path} is not included here, so nothing here shows what is in it.]"
+        "\n[The image saved at {path} is not shown now, even if this result says it is \
+         attached. Only the most recent images are shown: older ones drop out as newer ones \
+         arrive.]"
     )
 }
 

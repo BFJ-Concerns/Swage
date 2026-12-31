@@ -756,15 +756,25 @@ pub fn pdf_page(page: usize, has_text: bool) -> String {
 
 /// What pages returned as pictures are. `no_text` is whether they came as
 /// pictures because the pages the call named hold no text.
+///
+/// It says what the result returns, and never that a picture is attached or
+/// shown: which of a result's images reach a model is settled after this is
+/// written, and changes from one request to the next
+/// (`swage_core::carry_result_images`). A model told that the image saved at
+/// some path is not shown finds which page that is by the order of `images`
+/// alone, so the text names that order.
 pub fn pdf_pages_drawn(first: usize, last: usize, of: usize, no_text: bool) -> String {
     let (pages, text) = if first == last {
         (
-            format!("Page {first} of {of} is attached as a picture."),
+            format!("Page {first} of {of} is returned as a picture."),
             "Its text is read with `as_pictures` left out.",
         )
     } else {
         (
-            format!("Pages {first} to {last} of {of} are attached as pictures, in order."),
+            format!(
+                "Pages {first} to {last} of {of} are returned as pictures, listed in `images` \
+                 in page order."
+            ),
             "Their text is read with `as_pictures` left out.",
         )
     };
