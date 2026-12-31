@@ -83,7 +83,7 @@ export const securitySettingsLabels = {
   "effective.require_approval": "Approval prompts",
   "effective.sandbox_enabled": "Sandbox",
   "effective.sandbox_network": "Sandbox network",
-  "effective.waits_for_yes": "Always ask before",
+  "effective.waits_for_yes": "Actions that always ask",
   "egress_hosts": "Allowed proxy hosts",
   "environment_passthrough": "Variables passed to commands",
   "local_sockets": "Local sockets",
@@ -99,14 +99,14 @@ export const securitySettingsLabels = {
   "overrides.require_approval": "Approval prompts",
   "overrides.sandbox_enabled": "Sandbox",
   "overrides.sandbox_network": "Sandbox network",
-  "overrides.waits_for_yes": "Always ask before",
+  "overrides.waits_for_yes": "Actions that always ask",
   "permission_preset": "How agents run in new sessions",
   "questions_skipped": "Questions",
   "require_approval": "Approval prompts",
   "sandbox_enabled": "Sandbox",
   "sandbox_network": "Sandbox network",
   "skip_questions": "Questions",
-  "waits_for_yes": "Always ask before"
+  "waits_for_yes": "Actions that always ask"
 } as const;
 export const topicSettingsLabels = {
   "description": "About",

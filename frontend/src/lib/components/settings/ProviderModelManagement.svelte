@@ -232,7 +232,7 @@
     drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
     reads_images: { yes: "Reads images", no: "Text only" },
     several_tool_calls: { yes: "Yes", no: "No" },
-    supports_tools: { yes: "Takes tools", no: "No tools" },
+    supports_tools: { yes: "Supports tools", no: "No tools" },
     effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
 

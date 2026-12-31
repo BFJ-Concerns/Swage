@@ -229,7 +229,7 @@ pub static SECURITY_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
         ("access_gate", "Access gate"),
         ("permission_preset", "How agents run in new sessions"),
         ("ask_before_changes", "Ask before changes"),
-        ("waits_for_yes", "Always ask before"),
+        ("waits_for_yes", "Actions that always ask"),
         ("questions_skipped", "Questions"),
         ("approval_bundles", "Tool bundles"),
         ("local_sockets", "Local sockets"),

@@ -60,7 +60,7 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
 };
 
 export const THE_SHORT_LIST =
-  "The short list is the \"Always ask before\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, running anything outside Swage's limits, private keys, stored logins, and Swage's data.";
+  "The short list is the \"Actions that always ask\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, running anything outside Swage's limits, private keys, stored logins, and Swage's data.";
 
 /** The ways a control offers, narrowest first. */
 export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];

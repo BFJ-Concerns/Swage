@@ -464,7 +464,7 @@
             <small>Under No limits, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
           </div>
           <div class="setting-control stack">
-            <select id="security-waits" class="input" aria-label={`${labels.waits_for_yes} in ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
+            <select id="security-waits" class="input" aria-label={`${labels.waits_for_yes} for ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
               <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
               <option value="own">{topicId ? "This topic's list" : "This installation's list"}</option>
             </select>

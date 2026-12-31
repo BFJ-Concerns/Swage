@@ -193,7 +193,7 @@ it("shows the confinement and questions new sessions with no limits use", async 
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
   expect(readout.textContent).toContain("Sandbox for new sessions: Off");
   expect(readout.textContent).toContain("Tools new sessions ask about: none");
-  expect(readout.textContent).toContain("Always ask before in new sessions: nothing");
+  expect(readout.textContent).toContain("Actions that always ask in new sessions: nothing");
   expect(readout.textContent).not.toContain("administrator");
 });
 
