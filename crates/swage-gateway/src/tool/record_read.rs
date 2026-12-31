@@ -11,10 +11,25 @@ use super::{call_limits, cut_edges, output_window::text_page, require_gateway_st
 
 pub(super) const PAGE_BYTES: usize = 8192;
 
+/// Beside `changed`, for a reader whose place went with the record it was
+/// reading.
+const CHANGED: &str = "What you were reading changed after the part you had, so the place \
+    you had reached no longer holds. `follow_up` starts the read again from its beginning.";
+
+/// The refusal of a `cursor` that no answer of this read gave.
+#[expect(dead_code, reason = "awaits the answer that carries it")]
+pub(super) const UNKNOWN_CURSOR: &str = "That `cursor` is not one this read gave. Send the \
+    last answer's `follow_up` as it stands, or leave `cursor` out to start the read again.";
+
 pub(super) fn schema() -> Value {
     json!({"type":"object", "additionalProperties":false, "properties":{
-        "max_output_bytes": call_limits::page_schema(),
-        "cursor":{"type":"string"}
+        "max_output_bytes": {"type":"integer","minimum":1,
+            "description":"Fewer bytes in one answer than the usual limit. It cannot raise \
+                the limit."},
+        "cursor":{"type":"string",
+            "description":"Arrives inside `follow_up`, the call an answer too long for one \
+                part gives for its next part. Send that call as it stands, and never write \
+                a `cursor` yourself."}
     }})
 }
 
@@ -100,9 +115,8 @@ impl Read {
             let (version, index, offset): (String, usize, usize) =
                 serde_json::from_str(cursor.as_str().ok_or_else(bad)?).map_err(|_| bad())?;
             if version != revision {
-                return Ok(
-                    json!({"changed":true, "follow_up":{"tool":self.tool,"arguments":self.args}}),
-                );
+                return Ok(json!({"changed":true, "note":CHANGED,
+                    "follow_up":{"tool":self.tool,"arguments":self.args}}));
             }
             (index, offset)
         } else {
