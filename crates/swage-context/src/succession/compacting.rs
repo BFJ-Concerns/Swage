@@ -226,16 +226,29 @@ impl CompactionWording {
     /// Where a stretch covers work on the request in hand, show the
     /// summary on that request. The opening still tells the assistant
     /// what it is and where to find the messages behind it.
-    pub fn steps(&self, number: usize, summary: &str) -> Option<String> {
+    pub fn steps<'a>(
+        &self,
+        number: usize,
+        summary: &str,
+        following: impl Iterator<Item = &'a str>,
+    ) -> Option<String> {
         if self.form == Form::Single {
             return None;
         }
         let label = wording::SUMMARY_LABEL.replace("{number}", &number.to_string());
-        Some(format!(
+        let mut note = format!(
             "{}{}\n\n{label}\n\n{summary}]",
             crate::opening::PLATFORM_NOTE,
             wording::STEPS_ALREADY_TAKEN
-        ))
+        );
+        for text in following {
+            note.push_str(&format!(
+                "\n\n{}{}\n\n{text}]",
+                crate::opening::PLATFORM_NOTE,
+                wording::UNSTORED_LABEL
+            ));
+        }
+        Some(note)
     }
 
     pub fn opening_with_steps(

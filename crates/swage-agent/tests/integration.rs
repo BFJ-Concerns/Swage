@@ -6389,6 +6389,7 @@ mod conversation_compaction {
     use super::*;
     use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
     use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
+    use swage_context::succession::compacting::CompactionWording;
     use swage_storage::{ContextSnapshotStore, ProviderRoundStore};
 
     #[derive(Default)]
@@ -7474,44 +7475,65 @@ mod conversation_compaction {
 
     /// Repeats what it was given to sum up, so what a summary covers can be
     /// read from the summary.
-    struct Covers;
+    struct Covers(&'static CompactionWording);
 
     #[async_trait]
     impl CompactionSummariser for Covers {
+        async fn wording(&self) -> Result<&'static CompactionWording, String> {
+            Ok(self.0)
+        }
+
         async fn summarise(
             &self,
             request: CompletionRequest,
         ) -> Result<SummaryAnswer, ProviderError> {
             let body = request.messages.last().expect("the request").text_content();
-            let seen = ["passing note", "count-1", "count-2", "count-3", "count-4"]
-                .into_iter()
-                .filter(|text| body.contains(text))
-                .collect::<Vec<_>>();
+            let mut seen = [
+                "passing note",
+                "later note",
+                "count-1",
+                "count-2",
+                "count-3",
+                "count-4",
+                "count-5",
+            ]
+            .into_iter()
+            .filter_map(|text| body.find(text).map(|at| (at, text)))
+            .collect::<Vec<_>>();
+            seen.sort_unstable();
+            let facts = seen.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
             Ok(SummaryAnswer {
-                summary: Ok(format!("({})", seen.join(", "))),
+                summary: Ok(format!("From the log: {}", facts.join(", "))),
                 calls: vec![],
             })
         }
     }
 
-    /// Supplies one note of its own before the given round.
-    struct SuppliesNote(usize);
+    struct SuppliesNote {
+        before_request: Option<usize>,
+        after_results: &'static [usize],
+    }
 
     #[async_trait]
     impl swage_agent::ModelCallSteps for SuppliesNote {
         async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-            if round == self.0 {
+            let note = |name| {
+                ChatMessage::new(
+                    Role::Assistant,
+                    format!("A {name} note. {}", "It says a little more. ".repeat(20)),
+                )
+            };
+            if self.before_request == Some(round) {
                 let at = messages
                     .iter()
                     .position(|m| m.role() == Role::User)
                     .expect("the person's request");
-                messages.insert(
-                    at,
-                    ChatMessage::new(
-                        Role::Assistant,
-                        format!("A passing note. {}", "It says a little more. ".repeat(20)),
-                    ),
-                );
+                messages.insert(at, note("passing"));
+            }
+            if self.after_results.contains(&round) {
+                let first =
+                    self.before_request.is_none() && self.after_results.first() == Some(&round);
+                messages.push(note(if first { "passing" } else { "later" }));
             }
             messages
         }
@@ -7532,58 +7554,102 @@ mod conversation_compaction {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn what_was_supplied_for_one_turn_is_never_saved_and_stays_in_its_place() {
-        // Supplied before anything was cut, or together with rounds that a
-        // cut takes along.
-        for supplied in [1, 3] {
-            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-            let mut rounds = counting_rounds(5);
-            rounds.push(done());
-            let provider = Arc::new(StreamingProvider::new(rounds));
-            let mut config = resolved_config("agent-a");
-            config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(5);
-            let agent = |steps: bool| {
-                let builder = AgentBuilder::new()
-                    .config(config.clone())
-                    .provider(provider.clone())
-                    .storage(storage.clone())
-                    .tool_dispatcher(ToolDispatcher::allow_all([
-                        Arc::new(CountingTool::new()) as Arc<dyn Tool>
-                    ]))
-                    .compaction_summariser(Arc::new(Covers));
-                if steps {
-                    builder.model_call_steps(Arc::new(SuppliesNote(supplied)))
-                } else {
-                    builder
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            // A note before any work, between two results, after the latest
+            // result held whole, or between results taken in the same cut.
+            for (before_request, after_results, threshold) in [
+                (Some(1), &[][..], 5),
+                (Some(3), &[], 5),
+                (None, &[2], 5),
+                (None, &[2], 3),
+                (None, &[2], 7),
+                (Some(1), &[2], 5),
+                (None, &[2, 4], 5),
+            ] {
+                let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                let mut rounds = counting_rounds(5);
+                rounds.push(done());
+                let provider = Arc::new(StreamingProvider::new(rounds));
+                let mut config = resolved_config("agent-a");
+                config.compaction_threshold =
+                    swage_agent::CompactionThreshold::MessageCount(threshold);
+                let agent = |steps: bool| {
+                    let builder = AgentBuilder::new()
+                        .config(config.clone())
+                        .provider(provider.clone())
+                        .storage(storage.clone())
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                        ]))
+                        .compaction_summariser(Arc::new(Covers(wording)));
+                    if steps {
+                        builder.model_call_steps(Arc::new(SuppliesNote {
+                            before_request,
+                            after_results,
+                        }))
+                    } else {
+                        builder
+                    }
+                    .build()
+                    .unwrap()
+                };
+                let request = test_request(topic.id, session.id, thread.id, "Count", None);
+                agent(true)
+                    .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap();
+                let saved = storage.conversation_stretches(thread.id).await.unwrap();
+                assert!(saved.iter().any(|s| s.account.is_some()), "{saved:?}");
+                for stretch in &saved {
+                    for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
+                        assert!(
+                            !text.contains("passing note") && !text.contains("later note"),
+                            "{stretch:?}"
+                        );
+                    }
                 }
-                .build()
-                .unwrap()
-            };
-            let request = test_request(topic.id, session.id, thread.id, "Count", None);
-            agent(true)
-                .process_turn_streaming(request, mpsc::unbounded_channel().0)
-                .await
-                .unwrap();
-            let saved = storage.conversation_stretches(thread.id).await.unwrap();
-            assert!(!saved.is_empty());
-            for stretch in &saved {
-                assert!(!stretch.summary.contains("passing note"), "{stretch:?}");
-            }
-            let sent = provider.requests();
-            let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
-            let note = last.find("passing note").expect("held for its own turn");
-            let latest = last.find("count-3").expect("the work done since");
-            assert!(note < latest, "{last}");
+                let sent = provider.requests();
+                let mut notes = Vec::new();
+                if let Some(round) = before_request {
+                    notes.push((round, 0));
+                }
+                notes.extend(after_results.iter().map(|&round| (round, round - 1)));
+                for (index, (from, after)) in notes.into_iter().enumerate() {
+                    let name = if index == 0 {
+                        "passing note"
+                    } else {
+                        "later note"
+                    };
+                    for (round, request) in (1..).zip(&sent).skip(from - 1) {
+                        let text = swage_core::transcript_for_model_context(&request.messages);
+                        assert_eq!(text.matches(name).count(), 1, "{text}");
+                        let (earlier, later) = text.split_once(name).unwrap();
+                        for count in 1..round {
+                            let fact = format!("count-{count}");
+                            assert_eq!(
+                                (earlier.contains(&fact), later.contains(&fact)),
+                                (count <= after, count > after),
+                                "round {round}, {fact} on the wrong side of {name}: {text}"
+                            );
+                        }
+                    }
+                }
 
-            agent(false)
-                .process_turn_streaming(
-                    test_request(topic.id, session.id, thread.id, "What now?", None),
-                    mpsc::unbounded_channel().0,
-                )
-                .await
-                .unwrap();
-            let sent = provider.requests();
-            let next = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
-            assert!(!next.contains("passing note"), "{next}");
+                agent(false)
+                    .process_turn_streaming(
+                        test_request(topic.id, session.id, thread.id, "What now?", None),
+                        mpsc::unbounded_channel().0,
+                    )
+                    .await
+                    .unwrap();
+                let sent = provider.requests();
+                let next = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+                assert!(
+                    !next.contains("passing note") && !next.contains("later note"),
+                    "{next}"
+                );
+            }
         }
     }
 

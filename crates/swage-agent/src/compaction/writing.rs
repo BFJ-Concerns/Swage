@@ -61,10 +61,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub fn wording(&self) -> &CompactionWording {
-        self.wording
-    }
-
     pub fn take_calls(&mut self) -> Vec<SuccessionCall> {
         self.calls.extend(self.asking.take());
         std::mem::take(&mut self.calls)
