@@ -333,20 +333,20 @@ describe("WorkflowRunView", () => {
       } as unknown as WorkflowRunDetailResponse,
       loadState: "loaded", errorMessage: "",
     } });
-    const shown = (text: string) => [...document.querySelectorAll("li")].filter((item) => item.textContent?.includes(text));
+    // What a person can read: text that stands in nothing closed or hidden.
+    const readable = (text: string) => [...document.querySelectorAll("li *")].filter((element) =>
+      element.textContent === text && element.children.length === 0
+      && !element.closest("[hidden], details:not([open])")).length;
     const places = standing === "ended" ? 2 : 1;
-    const folded = shown("The price is a secret");
-    expect(folded).toHaveLength(places);
-    for (const item of folded) {
-      const fold = item.querySelector("details")!;
-      expect(fold.open).toBe(false);
-      expect(fold.textContent).toContain("The price is a secret");
-      fold.remove();
-      expect(item.textContent).not.toContain("The price is a secret");
-    }
-    const open = shown("Plates ready");
-    expect(open).toHaveLength(places);
-    for (const item of open) expect(item.querySelector("details")).toBeNull();
+    expect(readable("Plates ready")).toBe(places);
+    expect(readable("The price is a secret")).toBe(0);
+    const controls = [...document.querySelectorAll<HTMLElement>("button, summary")]
+      .filter((control) => control.textContent?.trim() === "Show the reply");
+    expect(controls).toHaveLength(places);
+    controls.forEach((control, opened) => {
+      flushSync(() => control.click());
+      expect(readable("The price is a secret")).toBe(opened + 1);
+    });
   });
 
   it("shows each interruption the run lived through and marks workers redispatched after one", async () => {

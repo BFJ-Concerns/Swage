@@ -381,6 +381,11 @@ test("several private exchanges reach only whom the person and the agents were t
   const going: WorkflowRunDetailResponse = await (await request.get(`/api${href}`)).json();
   const written = going.journal.filter(entry => entry.kind === "agent_call" && entry.label === "writer");
   expect(written).toHaveLength(2);
+  const earlier = page.getByRole("region", { name: "Workers so far" }).getByRole("listitem")
+    .filter({ hasText: "I said the price is four pounds." });
+  await expect(earlier.getByText("I said the price is four pounds.")).toBeHidden();
+  await earlier.getByText("Show the reply").click();
+  await expect(earlier.getByText("I said the price is four pounds.")).toBeVisible();
   await signal("issue.read", written.map(entry => entry.id));
 
   // The person opens what was said without them. The printer's reply came of
