@@ -22,7 +22,7 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
-    complete_object, spawn_stream_forwarder,
+    complete_object, settled_arguments, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -2032,6 +2032,9 @@ fn reply_pieces(pieces: Vec<ReplyPiece>) -> impl Iterator<Item = StreamChunk> {
 /// arguments string. This accumulator gathers them into complete ToolCalls.
 struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
+    /// A call's arguments went wrong and no later fragment can mend them, so
+    /// the reply cannot end as one whose calls may run. The finish says why.
+    unreadable: bool,
 }
 
 #[derive(Default)]
@@ -2044,7 +2047,10 @@ struct AccumulatingToolCall {
 
 impl ToolCallAccumulator {
     fn new() -> Self {
-        Self { calls: Vec::new() }
+        Self {
+            calls: Vec::new(),
+            unreadable: false,
+        }
     }
 
     /// Report the name once, even if the provider repeats it on every fragment.
@@ -2085,7 +2091,15 @@ impl ToolCallAccumulator {
     /// A closed argument object can finish before an earlier one. In
     /// that case tell the turn which names are still ahead of the call,
     /// so it can decide whether running it now preserves effect order.
+    /// Once one call is unreadable none is sent.
     fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
+        self.unreadable |= self
+            .calls
+            .iter()
+            .any(|call| !call.sent && matches!(settled_arguments(&call.arguments), Some(Err(_))));
+        if self.unreadable {
+            return;
+        }
         let mut gap = false;
         for index in 0..self.calls.len() {
             let entry = &mut self.calls[index];
@@ -2295,6 +2309,7 @@ impl LlmProvider for OpenAiProvider {
             let terminal = 'events: loop {
                 let next = read_on.next(&mut sse_stream).await;
                 let was_refused = refused;
+                let was_unreadable = tool_acc.unreadable;
                 let mut account = None;
                 let chunks = match next {
                     // The provider's last word: the rest of the body is
@@ -2376,7 +2391,8 @@ impl LlmProvider for OpenAiProvider {
                             .any(|chunk| matches!(chunk, StreamChunk::ProviderCallStopped { .. }))
                 } else {
                     (refused && !was_refused)
-                        || (ended && output.sent_tool_calls)
+                        || (output.sent_tool_calls
+                            && (ended || (tool_acc.unreadable && !was_unreadable)))
                         || chunks.iter().any(|chunk| output.closes_queue(chunk))
                 };
                 if known {

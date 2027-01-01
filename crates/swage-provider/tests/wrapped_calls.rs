@@ -1651,7 +1651,37 @@ async fn an_empty_failure_leaves_the_next_attempt_free_to_call_a_tool() {
     let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"page\":1}"}}]}}]});
     let failed = json!({"error":{"message":"upstream failed","type":"server_error"}});
     // Each failing reply, and whether it had handed over a call first.
-    let replies: [(&str, Build, String, bool); 8] = [
+    let replies: [(&str, Build, String, bool); 10] = [
+        (
+            "Anthropic unreadable call before a whole one",
+            anthropic,
+            events(
+                &[
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write","input":{}}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"page\":"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"write","input":{"page":2}}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                true,
+            ),
+            false,
+        ),
+        (
+            "chat unreadable call before a whole one",
+            chat,
+            events(
+                &[
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"page\":}"}}]}}]}),
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"write","arguments":"{}"}}]}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                ],
+                false,
+            ),
+            false,
+        ),
         (
             "chat error",
             chat,

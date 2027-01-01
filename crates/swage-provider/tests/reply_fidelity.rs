@@ -2512,6 +2512,126 @@ async fn a_known_failure_closes_waiting_calls_before_the_rest_of_the_reply() {
     }
 }
 
+/// Once one call's arguments can never be read the reply has failed, so a
+/// whole call that follows it is not given out, whether or not one before it
+/// was.
+#[tokio::test]
+async fn no_call_follows_one_whose_arguments_cannot_be_read() {
+    async fn check<P: LlmProvider>(
+        build: fn(ProviderConfig) -> P,
+        frames: &[Value],
+        named: bool,
+        before: &[&str],
+    ) {
+        let (config, endpoint) = server("text/event-stream", events(frames, named));
+        let chunks: Vec<_> = build(config).stream(request()).collect().await;
+        endpoint.join().unwrap();
+        let ids: Vec<_> = delivered_calls(&chunks).iter().map(|call| call.0).collect();
+        assert_eq!(ids, before, "{chunks:?}");
+        assert_eq!(
+            chunks.contains(&StreamChunk::ToolCallsClosed),
+            !before.is_empty(),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+            "{chunks:?}"
+        );
+    }
+    for first in [false, true] {
+        let before: &[&str] = if first { &["a"] } else { &[] };
+        // The bad call's arguments stop short, or go wrong part-way.
+        for bad in ["{\"page\":", "{\"page\":}"] {
+            let block = |index: u32, id: &str, arguments: &str| {
+                [
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"write","input":{}}}),
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                    json!({"type":"content_block_stop","index":index}),
+                ]
+            };
+            let mut frames = Vec::new();
+            if first {
+                frames.extend(block(0, "a", "{}"));
+            }
+            frames.extend(block(1, "b", bad));
+            frames.extend(block(2, "c", "{}"));
+            frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+            frames.push(json!({"type":"message_stop"}));
+            check(AnthropicProvider::from_config, &frames, true, before).await;
+
+            let item = |index: u32, id: &str, arguments: &str| json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","call_id":id,"name":"write","arguments":arguments}});
+            let mut frames = Vec::new();
+            if first {
+                frames.push(item(0, "a", "{}"));
+            }
+            frames.push(item(1, "b", bad));
+            frames.push(item(2, "c", "{}"));
+            frames.push(json!({"type":"response.completed","response":{"status":"completed"}}));
+            check(ResponsesProvider::from_config, &frames, true, before).await;
+        }
+
+        // Chat Completions does not say where a call ends, and a later frame
+        // may go on with arguments that only stop short.
+        let call = |index: usize, id: &str, arguments: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"function":{"name":"write","arguments":arguments}}]}}]});
+        let mut frames = Vec::new();
+        if first {
+            frames.push(call(0, "a", "{}"));
+        }
+        frames.push(call(before.len(), "b", "{\"page\":}"));
+        frames.push(call(before.len() + 1, "c", "{}"));
+        frames.push(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+        check(OpenAiProvider::from_config, &frames, false, before).await;
+    }
+}
+
+/// A call waiting its turn loses it when a later call's arguments go wrong,
+/// not when the provider comes to the end of that call or of the reply.
+#[tokio::test]
+async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
+    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, frames: &[Value], named: bool) {
+        let (config, endpoint) = server("text/event-stream", events(frames, named));
+        let chunks: Vec<_> = build(config).stream(request()).collect().await;
+        endpoint.join().unwrap();
+        let text = chunks
+            .iter()
+            .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }))
+            .unwrap();
+        assert!(
+            chunks[..text].contains(&StreamChunk::ToolCallsClosed),
+            "{chunks:?}"
+        );
+    }
+    let block = |index: u32, id: &str, arguments: &str| {
+        [
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"write","input":{}}}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+        ]
+    };
+    let mut frames = block(0, "a", "{}").to_vec();
+    frames.push(json!({"type":"content_block_stop","index":0}));
+    frames.extend(block(1, "b", "{\"page\":}"));
+    frames.push(
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+    );
+    frames.push(json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"More."}}));
+    frames.push(json!({"type":"content_block_stop","index":1}));
+    frames.push(json!({"type":"message_stop"}));
+    check(AnthropicProvider::from_config, &frames, true).await;
+
+    let call = |index: usize, id: &str, arguments: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"function":{"name":"write","arguments":arguments}}]}}]});
+    check(
+        OpenAiProvider::from_config,
+        &[
+            call(0, "a", "{}"),
+            call(1, "b", "{\"page\":}"),
+            json!({"choices":[{"delta":{"content":"More."}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        false,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn gemini_closes_waiting_calls_before_trailing_usage_and_withholds_the_cut_off_call() {
     async fn check(cutoff: Value, expected: impl Into<Option<FinishReason>>) {

@@ -18,7 +18,7 @@ use swage_core::{
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
+    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin, settled_arguments,
     spawn_stream_forwarder, stream_ended_early,
 };
 use swage_config::effort_control::{
@@ -768,9 +768,6 @@ async fn forward_anthropic_stream(
     // The stop reason says the reply was refused or cut short, so a call
     // left open or unparsed is no fault of its own.
     let mut cut_off = false;
-    // A call's arguments were already whole and unusable when its block
-    // ended, whatever stop reason follows.
-    let mut unusable_call = false;
 
     while let Some(result) = sse_stream.next().await {
         let sent_tool_calls = witness.tool_outputs > 0;
@@ -838,12 +835,16 @@ async fn forward_anthropic_stream(
             return;
         }
 
-        let progress = (!cut_off).then(|| tool_acc.process_event(&event)).flatten();
-        if !unusable_call && tool_acc.unparsed.is_some() {
-            unusable_call = true;
-            if sent_tool_calls && tx.send(StreamChunk::ToolCallsClosed).is_err() {
-                return;
-            }
+        // Once a call's arguments cannot be read, the reply fails or was cut
+        // short, so nothing after them is offered as a call.
+        let calls_open = !cut_off && tool_acc.unparsed.is_none();
+        let progress = calls_open.then(|| tool_acc.process_event(&event)).flatten();
+        if calls_open
+            && tool_acc.unparsed.is_some()
+            && sent_tool_calls
+            && tx.send(StreamChunk::ToolCallsClosed).is_err()
+        {
+            return;
         }
         if let Some(chunk) = progress {
             if matches!(chunk, StreamChunk::Error { .. }) {
@@ -1053,10 +1054,15 @@ struct ToolUseAccumulator {
     /// Tool block indexes already closed by `content_block_stop`.
     closed: std::collections::BTreeSet<u32>,
     tools: crate::provider::ToolBlocks,
-    /// Why a closed tool_use block's arguments did not parse. It is reported
-    /// once the stream ends, unless the stop reason shows the output limit
-    /// cut the arguments off.
+    /// Why a tool_use block's arguments cannot be read, known when they go
+    /// wrong or when the block closes on them unfinished. It is reported once
+    /// the stream ends, unless the stop reason shows the output limit cut the
+    /// arguments off.
     unparsed: Option<String>,
+}
+
+fn unreadable_arguments(error: &serde_json::Error) -> String {
+    format!("invalid Anthropic tool arguments: {error}")
 }
 
 impl ToolUseAccumulator {
@@ -1211,10 +1217,11 @@ impl ToolUseAccumulator {
                                 ),
                             });
                         }
-                        self.tools
-                            .pending(index.into())?
-                            .arguments
-                            .push_str(&fragment);
+                        let pending = self.tools.pending(index.into())?;
+                        pending.arguments.push_str(&fragment);
+                        if let Some(Err(error)) = settled_arguments(&pending.arguments) {
+                            self.unparsed = Some(unreadable_arguments(&error));
+                        }
                         return Some(StreamChunk::ToolPreparing {
                             index,
                             name: None,
@@ -1240,8 +1247,7 @@ impl ToolUseAccumulator {
                     match serde_json::from_str(&pending.arguments) {
                         Ok(arguments) => arguments,
                         Err(error) => {
-                            self.unparsed =
-                                Some(format!("invalid Anthropic tool arguments: {error}"));
+                            self.unparsed = Some(unreadable_arguments(&error));
                             return None;
                         }
                     }

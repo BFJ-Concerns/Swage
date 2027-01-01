@@ -16,17 +16,29 @@ use crate::corrections::Corrections;
 /// Before a normal finish an empty string is indistinguishable from
 /// the opening fragment of a call. Only an explicit object is complete.
 pub(crate) fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
-    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
+    if id.trim().is_empty() || name.trim().is_empty() {
         return None;
     }
-    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
-        return None;
-    };
+    let arguments = settled_arguments(json)?.ok()?;
     Some(ToolCall {
         call_id: id.to_owned(),
         name: name.to_owned(),
         arguments,
     })
+}
+
+/// Streamed arguments that nothing further can change: a whole object, or
+/// text that went wrong and that no later fragment can mend. `None` while
+/// they may only be unfinished. Read at a closing brace alone, so that long
+/// arguments are not parsed again for every fragment.
+pub(crate) fn settled_arguments(json: &str) -> Option<serde_json::Result<serde_json::Value>> {
+    if !json.trim_end().ends_with('}') {
+        return None;
+    }
+    match serde_json::from_str(json) {
+        Err(error) if error.is_eof() => None,
+        read => Some(read),
+    }
 }
 
 /// A call can be complete before the provider closes its output block.
