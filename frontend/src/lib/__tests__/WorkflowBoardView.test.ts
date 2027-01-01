@@ -250,6 +250,13 @@ it("asks a member in private when the person needs an answer", async () => {
   expect(requests[0].addressed).toEqual([{ kind: "question", member_id: "press" }]);
 });
 
+it.each(["private", "private/press"])("says before anything is written how far a private message can travel (%s)", async place => {
+  await visit(place);
+  const told = all("p").map(item => item.textContent ?? "").join(" ");
+  expect(told).toMatch(/workflow/);
+  expect(told).toMatch(/agents/i);
+});
+
 it("shows an asker who still owes an answer and links to the one that came", async () => {
   await visit("asked");
   const answers = all("a").filter(item => item.getAttribute("href")?.endsWith("/yes"));
