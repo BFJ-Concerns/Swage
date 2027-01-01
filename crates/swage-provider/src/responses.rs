@@ -1104,6 +1104,7 @@ impl SeenOutput {
                             .push((seq, delta.to_owned()));
                     } else if kind == "response.function_call_arguments.done"
                         && let Some(args) = payload["arguments"].as_str()
+                        && !args.trim().is_empty()
                     {
                         self.note_finished(args);
                         self.unplaced_args
@@ -1322,9 +1323,12 @@ impl SeenOutput {
                 }
                 // An opening frame can carry a placeholder. Never replace
                 // arguments that arrived before the name with that prefix.
+                // Nor does a finishing event that leaves them out take away
+                // those already here.
                 if let Some(args) = item["arguments"].as_str()
-                    && (!opening
-                        || (call.arguments.is_empty()
+                    && ((!opening && !args.trim().is_empty())
+                        || (opening
+                            && call.arguments.is_empty()
                             && !serde_json::from_str::<serde_json::Map<String, Value>>(args)
                                 .is_ok_and(|fields| fields.is_empty())))
                 {
@@ -1422,6 +1426,9 @@ impl SeenOutput {
                         ),
                     }];
                 };
+                if raw.trim().is_empty() {
+                    return Vec::new();
+                }
                 match serde_json::from_str::<Value>(raw) {
                     Ok(parsed) if parsed == emitted.arguments => Vec::new(),
                     Ok(_) => vec![StreamChunk::Error {
@@ -1494,7 +1501,7 @@ impl SeenOutput {
                             ),
                         }];
                     };
-                    if !raw.is_empty()
+                    if !raw.trim().is_empty()
                         && !serde_json::from_str::<serde_json::Map<String, Value>>(raw)
                             .is_ok_and(|fields| fields.is_empty())
                     {

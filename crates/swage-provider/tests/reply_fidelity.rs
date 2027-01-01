@@ -2700,6 +2700,90 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
     }
 }
 
+/// A server may say that a call's arguments are finished without repeating
+/// them, whether or not it has said by then which item it means. The call is
+/// whole in its pieces or its item, and nothing waiting is lost.
+#[tokio::test]
+async fn a_finishing_event_without_the_arguments_takes_nothing_from_the_reply() {
+    let whole = r#"{"page":1}"#;
+    let item = |index: u32, id: &str, arguments: &str| json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,"name":"write","arguments":arguments});
+    for blank in ["", " "] {
+        for bound in [true, false] {
+            // What came of the arguments before the event, and after it.
+            for (before, after) in [
+                ("", ""),
+                ("", whole),
+                (r#"{"page":"#, ""),
+                (r#"{"page":"#, "1}"),
+                (whole, ""),
+            ] {
+                for item_done in [true, false] {
+                    let about = |mut event: Value| {
+                        event["item_id"] = json!("item_1");
+                        if bound {
+                            event["output_index"] = json!(1);
+                        }
+                        event
+                    };
+                    let delta = |arguments: &str| {
+                        about(
+                            json!({"type":"response.function_call_arguments.delta","delta":arguments}),
+                        )
+                    };
+                    let mut opened = item(1, "b", "");
+                    if !bound {
+                        opened.as_object_mut().unwrap().remove("id");
+                    }
+                    let mut frames = vec![
+                        json!({"type":"response.output_item.done","output_index":0,"item":item(0, "a", "{}")}),
+                        json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+                    ];
+                    frames.extend((!before.is_empty()).then(|| delta(before)));
+                    frames.push(about(
+                        json!({"type":"response.function_call_arguments.done","arguments":blank}),
+                    ));
+                    frames.extend((!after.is_empty()).then(|| delta(after)));
+                    frames.push(json!({"type":"response.output_text.delta","output_index":2,"delta":"More."}));
+                    if item_done {
+                        frames.push(json!({"type":"response.output_item.done","output_index":1,"item":item(1, "b", whole)}));
+                    }
+                    frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[
+                        item(0, "a", "{}"), item(1, "b", whole),
+                    ]}}));
+                    let (config, endpoint) = server("text/event-stream", events(&frames, true));
+                    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+                        .stream(request())
+                        .collect()
+                        .await;
+                    endpoint.join().unwrap();
+                    assert_eq!(
+                        delivered_calls(&chunks),
+                        [("a", json!({})), ("b", json!({"page": 1}))],
+                        "{frames:?} {chunks:?}"
+                    );
+                    assert!(
+                        matches!(
+                            chunks.last(),
+                            Some(StreamChunk::Done {
+                                finish_reason: Some(FinishReason::ToolUse)
+                            })
+                        ),
+                        "{frames:?} {chunks:?}"
+                    );
+                    let text = chunks
+                        .iter()
+                        .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }))
+                        .unwrap();
+                    assert!(
+                        !chunks[..text].contains(&StreamChunk::ToolCallsClosed),
+                        "{frames:?} {chunks:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Arguments cut off by the output limit are not the provider's mistake,
 /// even where the cut leaves text that could never have been finished.
 #[tokio::test]
