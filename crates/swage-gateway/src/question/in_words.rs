@@ -61,6 +61,10 @@ const BARE_YES: &[&str] = &[
     "yes go ahead",
     "do it",
     "yes do it",
+    "approve",
+    "approve it",
+    "approved",
+    "allowed",
 ];
 const ALLOW: &[&str] = &[
     "allow",
@@ -69,10 +73,6 @@ const ALLOW: &[&str] = &[
     "allow this",
     "yes allow it",
     "yes allow",
-    "approve",
-    "approve it",
-    "approved",
-    "allowed",
 ];
 const BARE_NO: &[&str] = &[
     "no",
@@ -84,6 +84,12 @@ const BARE_NO: &[&str] = &[
     "do not",
     "not now",
     "no dont",
+    "deny",
+    "deny it",
+    "refuse",
+    "refuse it",
+    "reject",
+    "reject it",
 ];
 const REFUSE: &[&str] = &[
     "dont allow",
@@ -92,12 +98,6 @@ const REFUSE: &[&str] = &[
     "do not allow",
     "do not allow it",
     "no dont allow it",
-    "deny",
-    "deny it",
-    "refuse",
-    "refuse it",
-    "reject",
-    "reject it",
 ];
 const KEEP: &[&str] = &[
     "keep it",

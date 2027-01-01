@@ -3643,6 +3643,16 @@ mod tests {
                 "yes, for this conversation",
                 "ok for everyone",
                 "do it once",
+                "Approved",
+                "approve",
+                "Approve it",
+                "allowed",
+                "approve, always",
+                "approved for everyone",
+                "approve 1",
+                "reject it",
+                "deny",
+                "refuse",
                 "yes 1",
                 "yes, always 1",
             ] {
@@ -3721,7 +3731,14 @@ mod tests {
             })
             .await
             .unwrap();
-        for words in ["yes", "Yes, everywhere", "yes, just this once"] {
+        for words in [
+            "yes",
+            "Yes, everywhere",
+            "yes, just this once",
+            "Approved",
+            "approve, always",
+            "reject it",
+        ] {
             let after = (2 * telegram.sent.lock().unwrap().len() + 1) as i64;
             telegram.updates.lock().unwrap().push(TelegramUpdate {
                 update_id: after,
@@ -3772,6 +3789,17 @@ mod tests {
             ("yes, for this conversation", "allow for this conversation"),
             ("ok for everyone", "allow everywhere 1"),
             ("do it once", "yes #1"),
+            ("Approved", "allow"),
+            ("approved.", "approved #1"),
+            ("approve", "allow everywhere"),
+            ("Approve it", "approve #1"),
+            ("allowed", "allow"),
+            ("approve, always", "allow everywhere"),
+            ("approved for everyone", "allow everywhere 1"),
+            ("approve 1", "approve #1"),
+            ("reject it", "allow"),
+            ("deny", "allow"),
+            ("refuse", "allow"),
             ("yes 1", "yes #1"),
             ("yes 1", "allow 1"),
         ] {
@@ -3891,44 +3919,50 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plain_yes_still_answers_a_permission_asked_after_the_agents_question_closed() {
         use swage_storage::ApprovalState;
-        let (gateway, client, telegram) = linked_questions().await;
-        let state = &gateway.state;
-        let turn = crate::question::fixture::running(&gateway, false)
-            .await
-            .turn_id;
-        ask_in_telegram(state, turn, "Where next?".into()).await;
-        state.drain_sends().await;
-        state
-            .storage
-            .update_turn_state(turn, TurnState::Cancelled)
-            .await
-            .unwrap();
-        let open = swage_storage::agent_questions::Scope::Open;
-        assert!(
+        for words in ["yes", "approve"] {
+            let (gateway, client, telegram) = linked_questions().await;
+            let state = &gateway.state;
+            let turn = crate::question::fixture::running(&gateway, false)
+                .await
+                .turn_id;
+            ask_in_telegram(state, turn, "Where next?".into()).await;
+            state.drain_sends().await;
             state
                 .storage
-                .agent_questions(open)
+                .update_turn_state(turn, TurnState::Cancelled)
                 .await
-                .unwrap()
-                .is_empty()
-        );
-        gateway
-            .storage
-            .with_conn(|db| {
-                db.execute(
-                    "UPDATE agent_questions SET record = json_set(record, '$.closed_at', ?1)",
-                    [(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339()],
-                )
-            })
-            .await
-            .unwrap();
-        let permit = gateway
-            .ask_for_administrator(gateway.session_id, "Restart the server?".into())
-            .await;
-        say_in_chat(&telegram, "yes");
-        Box::pin(poll_once(state, &client)).await.unwrap();
-        let stored = state.storage.get_approval(permit.id).await;
-        assert_eq!(stored.unwrap().unwrap().state, ApprovalState::Approved);
+                .unwrap();
+            let open = swage_storage::agent_questions::Scope::Open;
+            assert!(
+                state
+                    .storage
+                    .agent_questions(open)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            gateway
+                .storage
+                .with_conn(|db| {
+                    db.execute(
+                        "UPDATE agent_questions SET record = json_set(record, '$.closed_at', ?1)",
+                        [(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339()],
+                    )
+                })
+                .await
+                .unwrap();
+            let permit = gateway
+                .ask_for_administrator(gateway.session_id, "Restart the server?".into())
+                .await;
+            say_in_chat(&telegram, words);
+            Box::pin(poll_once(state, &client)).await.unwrap();
+            let stored = state.storage.get_approval(permit.id).await;
+            assert_eq!(
+                stored.unwrap().unwrap().state,
+                ApprovalState::Approved,
+                "{words}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

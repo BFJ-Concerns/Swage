@@ -14,6 +14,10 @@ fn a_message_that_only_says_yes_or_no_is_an_answer() {
         ("Yes.", true, None, true),
         ("OK!", true, None, true),
         ("allow it", true, None, false),
+        ("Approved", true, None, true),
+        ("approve it", true, None, true),
+        ("allowed", true, None, true),
+        ("approve, always", true, Some(AnswerScope::Everywhere), true),
         ("Yes, always", true, Some(AnswerScope::Everywhere), true),
         (
             "yes, for this schedule.",
@@ -24,6 +28,9 @@ fn a_message_that_only_says_yes_or_no_is_an_answer() {
         ("Allow just this once", true, Some(AnswerScope::Once), false),
         ("Yes for this agent", true, Some(AnswerScope::Agent), true),
         ("no", false, None, true),
+        ("deny it", false, None, true),
+        ("refuse", false, None, true),
+        ("reject it", false, None, true),
         ("Don’t allow it", false, None, false),
         ("Do not allow", false, None, false),
     ] {
@@ -793,6 +800,16 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
         "yes, for this conversation",
         "ok for everyone",
         "do it once",
+        "Approved",
+        "approve",
+        "approve it",
+        "allowed",
+        "approve, always",
+        "approved for everyone",
+        "deny",
+        "refuse",
+        "reject",
+        "reject it",
     ];
 
     for closed in [false, true] {
@@ -803,7 +820,7 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
             .turn_id;
         let ask = Edit::Ask {
             wording: QuestionWording {
-                question: "Should I use British spelling everywhere?".into(),
+                question: "Do you approve this outline?".into(),
                 suggestions: Vec::new(),
                 multiple: false,
             },
@@ -831,16 +848,21 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
                     .is_ok()
             );
         }
-        for words in phrases {
-            let err = answer(&gateway.state, gateway.session_id, None, words, Some(open))
-                .await
-                .err();
-            assert!(err.is_some(), "closed={closed}, words={words:?}");
-            assert_eq!(
-                state_of(&gateway, open).await,
-                ApprovalState::Pending,
-                "closed={closed}, words={words:?}"
-            );
+        for shown in [Some(open), None] {
+            for words in phrases {
+                let err = answer(&gateway.state, gateway.session_id, None, words, shown)
+                    .await
+                    .err();
+                assert!(
+                    err.is_some(),
+                    "closed={closed}, shown={shown:?}, words={words:?}"
+                );
+                assert_eq!(
+                    state_of(&gateway, open).await,
+                    ApprovalState::Pending,
+                    "closed={closed}, shown={shown:?}, words={words:?}"
+                );
+            }
         }
         let decided = answer(
             &gateway.state,
@@ -857,6 +879,24 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
             ApprovalState::Approved,
             "closed={closed}"
         );
+    }
+
+    // With no agent question in play, "Approved" and "reject it" still answer
+    // the permission directly.
+    for (words, expected) in [
+        ("Approved", ApprovalState::Approved),
+        ("reject it", ApprovalState::Rejected),
+    ] {
+        let gateway = started().await;
+        let open = left(&gateway, "example.org", None).await;
+        assert!(
+            answer(&gateway.state, gateway.session_id, None, words, Some(open))
+                .await
+                .unwrap()
+                .is_some(),
+            "{words}"
+        );
+        assert_eq!(state_of(&gateway, open).await, expected, "{words}");
     }
 
     // A prose question from the agent also claims a scoped yes without "allow".
