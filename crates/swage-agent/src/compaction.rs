@@ -118,6 +118,37 @@ impl Passing {
     }
 }
 
+/// Historical questions and corrections apply through the answer. A cut
+/// can read further than it saves, so remember where the saved prefix ends.
+#[derive(Default)]
+struct HistoricalInputs<'m> {
+    inputs: Vec<&'m ChatMessage>,
+    after_reply: usize,
+    saved: std::ops::Range<usize>,
+}
+
+impl<'m> HistoricalInputs<'m> {
+    fn observe(&mut self, boundary: Boundary<'m>) {
+        match boundary {
+            Boundary::Input { original, .. } => self.inputs.push(original),
+            Boundary::Reply => self.after_reply = self.inputs.len(),
+            Boundary::None => {}
+        }
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved = self.after_reply..self.inputs.len();
+    }
+
+    fn saved_inputs(&self) -> Vec<ChatMessage> {
+        self.inputs[self.saved.clone()]
+            .iter()
+            .copied()
+            .cloned()
+            .collect()
+    }
+}
+
 /// The state belongs to a turn, including retries of its current request.
 #[derive(Default)]
 pub(crate) struct Conversation {
@@ -140,9 +171,9 @@ pub(crate) struct Conversation {
     /// Inputs already shown to the writer beside the work now restored.
     /// They can still be visible, but are never part of a later stretch.
     restored_inputs: HashSet<Uuid>,
-    /// Of those inputs, the ones still guiding work at the end of the
-    /// last saved stretch. Earlier answers can themselves be covered.
-    tail_inputs: HashSet<Uuid>,
+    /// Context for the unfinished exchange. The question itself can
+    /// already be covered, leaving only the answer in the next cut.
+    tail_inputs: Vec<ChatMessage>,
     /// Which visible request or correction each stretch of work follows.
     steps: HashMap<usize, Uuid>,
     /// Local joins after the account, keyed by first summary number.
@@ -229,40 +260,43 @@ impl Conversation {
         // Recover that relationship before removing any covered rounds.
         // A user-role result belongs to its call, never to a new request.
         let mut on = None;
-        let mut inputs = Vec::new();
-        let mut after_reply = 0;
-        let mut tail = 0..0;
+        let mut history = HistoricalInputs::default();
         for range in rounds(messages) {
             let first = &messages[range.start];
-            let user = first.role() == Role::User && !first.carries_tool_result();
-            if first.role() == Role::Assistant && !messages[range.end - 1].carries_tool_result() {
-                after_reply = inputs.len();
+            let pinned = self.pinned.contains(&first.id());
+            let number = covered.get(&first.id());
+            // Only a saved answer ends the exchange in the saved prefix.
+            // A temporary assistant message can stand between its rounds.
+            if first.role() == Role::User || number.is_some() {
+                history.observe(Boundary::of(first, pinned));
             }
             if first.role() != Role::System
-                && !self.pinned.contains(&first.id())
-                && let Some(&number) = covered.get(&first.id())
+                && !pinned
+                && let Some(&number) = number
             {
                 // A covered message, even a later request, no longer
                 // separates this work from the last *visible* input.
-                tail = after_reply..inputs.len();
+                history.mark_saved();
                 if let Some(id) = on {
                     self.steps.insert(number, id);
                 }
                 continue;
             }
-            if user {
+            if first.role() == Role::User && !first.carries_tool_result() {
                 on = Some(first.id());
-                if !self.pinned.contains(&first.id()) {
-                    inputs.push(first.id());
-                }
             }
             kept.extend_from_slice(&messages[range]);
         }
         // Include the entire batch, even when several inputs came
         // before the first round of work. Messages after the last
         // covered round still belong to the next stretch.
-        self.restored_inputs.extend(&inputs[..tail.end]);
-        self.tail_inputs.extend(&inputs[tail]);
+        self.restored_inputs.extend(
+            history.inputs[..history.saved.end]
+                .iter()
+                .map(|m| m.id())
+                .filter(|id| !covered.contains_key(id)),
+        );
+        self.tail_inputs = history.saved_inputs();
         self.readable_thread = readable(agent, thread_id);
         // What was saved can be shown whether or not more could be written.
         if let Err(error) = self.wording(agent).await {
@@ -702,7 +736,6 @@ impl Conversation {
                     !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
                 });
                 self.restored_inputs.clear();
-                self.tail_inputs.clear();
                 used_saved = true;
                 work.record.messages_removed += before - request.messages.len();
                 work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
@@ -759,9 +792,11 @@ impl Conversation {
             parts,
             carried,
             live_inputs,
-            mut tail_inputs,
+            restored_at,
             ..
         } = cut;
+        let mut history = HistoricalInputs::default();
+        history.inputs.extend(&self.tail_inputs);
         let before = self.stretches.len();
         let supplied_before = self.passing.len();
         // An exchange too short to summarise must not prevent a later
@@ -774,27 +809,34 @@ impl Conversation {
             let last = run.last();
             // The tail of an earlier exchange needs its own question and
             // corrections. Never repeat them with work on the live request.
-            let history = run.on.is_none_or(|id| self.restored_inputs.contains(&id));
-            let kept = if history { &tail_inputs } else { &live_inputs };
-            let mut source = part
-                .iter()
-                .map(|&at| (at, false))
-                .chain(kept.iter().map(|&at| (at, true)))
-                .filter(|(at, _)| *at <= last)
-                .collect::<Vec<_>>();
-            source.sort_unstable();
+            let historical = run.on.is_none_or(|id| self.restored_inputs.contains(&id));
             let mut pieces = Vec::new();
+            let mut source = part.iter().map(|&at| (at, false)).collect::<Vec<_>>();
+            if historical {
+                for message in &history.inputs[history.after_reply..] {
+                    // A temporary message can precede a visible correction
+                    // even when the saved work already extends beyond it.
+                    if restored_at.get(&message.id()).is_some_and(|&at| at > last) {
+                        break;
+                    }
+                    pieces.push((Piece::message(message, true), Boundary::None));
+                }
+            } else {
+                source.extend(
+                    live_inputs
+                        .iter()
+                        .filter(|&&at| at <= last)
+                        .map(|&at| (at, true)),
+                );
+                source.sort_unstable();
+            }
             for (at, kept) in source {
                 let message = &request.messages[at];
                 let boundary = Boundary::of(message, kept);
                 // A temporary note can divide a stored exchange into
                 // separate runs. Only stored inputs cross that gap.
-                if saved && history {
-                    match boundary {
-                        Boundary::Input { .. } => tail_inputs.push(at),
-                        Boundary::Reply => tail_inputs.clear(),
-                        Boundary::None => {}
-                    }
+                if saved && historical {
+                    history.observe(boundary);
                 }
                 // A provider can carry a batch in one message. Give the
                 // writer each replay entry as a separate piece so it can
@@ -897,8 +939,14 @@ impl Conversation {
                 }
                 gone.extend_from_slice(&run.indices);
             }
+            // This also commits any waiting originals. A reply still
+            // waiting at the end of the cut needs its question next time.
+            history.mark_saved();
             work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
             work.record.messages_removed = gone.len();
+        }
+        if self.stretches.len() > before {
+            self.tail_inputs = history.saved_inputs();
         }
         let updated = !gone.is_empty();
         // Preserve the explicit message cap for embedders whose writer is
@@ -1069,7 +1117,7 @@ impl Conversation {
     }
 
     async fn cut(
-        &self,
+        &mut self,
         messages: &[ChatMessage],
         execution: &TurnExecutionContext,
         agent: &Agent,
@@ -1089,6 +1137,10 @@ impl Conversation {
             }
             stored.insert(row.id);
         }
+        // Replay can also include temporary user messages. Only inputs
+        // belonging to the thread may guide a new saved summary.
+        self.tail_inputs
+            .retain(|message| stored.contains(&message.id()));
         let groups = rounds(messages).collect::<Vec<_>>();
         let latest = groups
             .iter()
@@ -1115,9 +1167,7 @@ impl Conversation {
                 // Keep the input in place. It can explain the remaining
                 // work without becoming part of a later stretch.
                 on = Some(first.id());
-                if self.tail_inputs.contains(&first.id()) {
-                    cut.tail_inputs.extend(range);
-                }
+                cut.restored_at.insert(first.id(), range.start);
             } else if cut.held_latest
                 || (range.start >= last_request && Some(range.start) == latest && !include_latest)
             {
@@ -1128,7 +1178,12 @@ impl Conversation {
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
                 let record = (recorded && !self.apart).then_some(first.id());
-                cut.take(range, record, on, self.current);
+                cut.take(
+                    range,
+                    record,
+                    on,
+                    on == self.current && self.tail_inputs.is_empty(),
+                );
             }
         }
         Ok(cut)
@@ -1179,8 +1234,8 @@ struct Cut {
     carried: Vec<ChatMessage>,
     /// Kept context for work on the current request.
     live_inputs: Vec<usize>,
-    /// Kept context for the unfinished stretch on replay.
-    tail_inputs: Vec<usize>,
+    /// Positions of inputs still visible after restoring a saved stretch.
+    restored_at: HashMap<Uuid, usize>,
 }
 
 impl Cut {
@@ -1189,12 +1244,14 @@ impl Cut {
         range: std::ops::Range<usize>,
         record: Option<Uuid>,
         on: Option<Uuid>,
-        current: Option<Uuid>,
+        can_span_request: bool,
     ) {
-        // The first summary of work may include the end of the history.
-        // A correction or a temporary note must keep its own place.
+        // Only an uninterrupted first stretch can share a summary with
+        // the live work. After a gap the reply may need inputs from an
+        // earlier stretch, which do not belong with the current request.
         if self.parts.last().is_none_or(|run| {
-            let spans_request = run.on.is_none() && on == current && record.is_some();
+            let spans_request =
+                can_span_request && self.parts.len() == 1 && run.on.is_none() && record.is_some();
             run.stored() != record.is_some() || (run.on != on && !spans_request)
         }) {
             self.parts.push(Run::default());

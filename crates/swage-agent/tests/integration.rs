@@ -8350,15 +8350,14 @@ mod conversation_compaction {
         }
     }
 
-    // Replay the original request, one stored call per round, the input
+    // Replay the original request, one stored call per round, any input
     // offered between rounds, and the completed reply. Preserve
     // the record IDs used by the gateway when rebuilding a thread.
-    async fn replay_with_correction(
+    async fn replay_tool_rounds(
         storage: &SqliteStorage,
         turn_id: Uuid,
         mut history: Vec<ChatMessage>,
-        correction: &ChatMessage,
-        after_round: usize,
+        correction: Option<(usize, &ChatMessage)>,
         reply: ChatMessage,
     ) -> Vec<ChatMessage> {
         let calls = storage
@@ -8366,8 +8365,10 @@ mod conversation_compaction {
             .await
             .expect("stored calls");
         for (index, call) in calls.into_iter().enumerate() {
-            if index == after_round {
-                history.push(correction.clone());
+            if let Some((after, message)) = correction
+                && index == after
+            {
+                history.push(message.clone());
             }
             let mut messages = swage_core::build_tool_round_messages(
                 &[swage_core::ToolCall {
@@ -8732,12 +8733,11 @@ mod conversation_compaction {
             .iter()
             .find(|m| m.text_content() == amendment)
             .expect("correction after invoice two");
-        let mut history = replay_with_correction(
+        let mut history = replay_tool_rounds(
             &storage,
             result.turn_id,
             opening,
-            offered,
-            2,
+            Some((2, offered)),
             ChatMessage::new(Role::Assistant, result.response),
         )
         .await;
@@ -8984,6 +8984,7 @@ mod conversation_compaction {
         CompleteAccount,
         LongReply,
         SplitResult,
+        RetryAnswer,
     }
 
     const JUNE_DELIVERIES: &str =
@@ -8995,6 +8996,7 @@ mod conversation_compaction {
     struct CountHistory {
         wording: &'static CompactionWording,
         follow_up: FollowUp,
+        requested_detail: (&'static str, &'static str, &'static str),
         new_inputs: Vec<&'static str>,
         requests: Mutex<Vec<String>>,
     }
@@ -9014,11 +9016,16 @@ mod conversation_compaction {
                 .last()
                 .expect("material to summarise")
                 .text_content();
-            self.requests
-                .lock()
-                .expect("writing requests")
-                .push(body.clone());
-            let summary = if self.follow_up == FollowUp::EmptyAccount
+            let (instruction, source, detail) = self.requested_detail;
+            let mut requests = self.requests.lock().expect("writing requests");
+            let repeat = self.follow_up == FollowUp::RetryAnswer
+                && body.contains(source)
+                && !requests.iter().any(|s| s.contains(source));
+            requests.push(body.clone());
+            let summary = if repeat {
+                // Leave the answer for the next cut after saving its question.
+                body
+            } else if self.follow_up == FollowUp::EmptyAccount
                 && body.contains("count-1")
                 && body.contains("Finished.")
             {
@@ -9026,8 +9033,8 @@ mod conversation_compaction {
             } else {
                 let mut details = vec!["Finished.", "Check July.", "depot"];
                 details.extend_from_slice(&self.new_inputs);
-                if body.contains(JUNE_DELIVERIES) || !body.contains("dispatch_code") {
-                    details.push(DISPATCH);
+                if body.contains(instruction) || !body.contains(source) {
+                    details.push(detail);
                 }
                 let facts = counts_in_order(&body, &details);
                 if facts.is_empty() {
@@ -9040,6 +9047,189 @@ mod conversation_compaction {
                 summary: Ok(summary),
                 calls: vec![],
             })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_historical_answer_keeps_its_question_when_current_work_is_cut_too() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            mixed_history(wording, None, FollowUp::CompleteAccount).await;
+            mixed_history(wording, None, FollowUp::Restore).await;
+            for speaker in [
+                (Role::User, false),
+                (Role::User, true),
+                (Role::Assistant, false),
+            ] {
+                mixed_history(wording, Some(speaker), FollowUp::CompleteAccount).await;
+                mixed_history(wording, Some(speaker), FollowUp::RetryAnswer).await;
+            }
+        }
+    }
+
+    async fn mixed_history(
+        wording: &'static CompactionWording,
+        speaker: Option<(Role, bool)>,
+        follow_up: FollowUp,
+    ) {
+        const ASK: &str = "List the boxes. Keep the reference.";
+        const REFERENCE: &str = "carton-ref-44";
+        const NOTE: &str = "A temporary instruction.";
+        const CURRENT: &str = "What arrived?";
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, ASK),
+            (
+                Role::Assistant,
+                "The packing list shows three large boxes with reference carton-ref-44.",
+            ),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
+                .await
+                .expect("stored exchange");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        if follow_up == FollowUp::Restore {
+            // The previous turn stopped between saving the question
+            // and shortening the answer. The note is gone on replay.
+            let prior = storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "agent-a".into(),
+                    state: TurnState::Completed,
+                    user_input: Some(ASK.into()),
+                    parent_turn_id: None,
+                })
+                .await
+                .expect("earlier turn");
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    thread_id: thread.id,
+                    sequence: 1,
+                    turn_id: prior.id,
+                    round: 1,
+                    covered: vec![history[0].id()],
+                    summary: "Asked for the boxes and their reference.".into(),
+                    account: None,
+                    reason: "Low space".into(),
+                })
+                .await
+                .expect("saved question");
+        }
+        let mut request = test_request(topic.id, session.id, thread.id, CURRENT, None);
+        history.append(&mut request.assembled_context);
+        request.assembled_context = history.clone();
+        if let Some((role, delivered)) = speaker {
+            request
+                .assembled_context
+                .insert(1, ChatMessage::new(role, NOTE).with_delivered(delivered));
+        }
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(4096);
+        let retry = follow_up == FollowUp::RetryAnswer;
+        config.compaction_threshold =
+            swage_agent::CompactionThreshold::MessageCount(if retry { 5 } else { 6 });
+        let writer = Arc::new(CountHistory {
+            wording,
+            follow_up,
+            new_inputs: vec![NOTE],
+            requested_detail: (ASK, "packing list", REFERENCE),
+            requests: Mutex::default(),
+        });
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(2)));
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .expect("agent");
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("count arrivals");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("saved work");
+        let requests = writer.requests.lock().expect("writer requests").clone();
+        let answers = requests
+            .iter()
+            .filter(|body| body.contains("packing list"))
+            .collect::<Vec<_>>();
+        assert_eq!(answers.len(), 1 + usize::from(retry));
+        let separate = speaker.is_some() || follow_up == FollowUp::Restore;
+        for answer in answers {
+            assert_eq!(answer.matches(ASK).count(), 1, "{answer}");
+            assert!(!answer.contains(NOTE));
+            if separate {
+                assert!(!answer.contains(CURRENT));
+            }
+        }
+        let work = requests
+            .iter()
+            .find(|body| body.contains("count-1") && body.contains(CURRENT))
+            .expect("current work");
+        if separate {
+            assert!(!work.contains(ASK) && !work.contains(REFERENCE));
+        } else {
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].account.is_none());
+        }
+        let covered: Vec<_> = saved.iter().flat_map(|s| &s.covered).copied().collect();
+        assert_eq!(covered.len(), 3);
+        assert_eq!(&covered[..2], &[history[0].id(), history[1].id()]);
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|s| s.summary.contains(REFERENCE))
+                .count(),
+            1
+        );
+        for stretch in &saved {
+            assert!(!stretch.summary.contains(NOTE));
+            assert!(
+                !stretch
+                    .account
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(NOTE)
+            );
+        }
+        let history = replay_tool_rounds(
+            &storage,
+            result.turn_id,
+            history,
+            None,
+            ChatMessage::new(Role::Assistant, result.response),
+        )
+        .await;
+        let replay = agent
+            .restored_conversation(thread.id, history)
+            .await
+            .expect("replay");
+        let sent = provider.requests();
+        let last = &sent.last().expect("continuing request").messages;
+        for (messages, notes) in [(last, usize::from(speaker.is_some())), (&replay, 0)] {
+            let text = swage_core::transcript_for_model_context(messages);
+            assert_eq!(text.matches(NOTE).count(), notes);
+            assert_eq!(text.matches(REFERENCE).count(), 1);
+            assert_eq!(text.matches("count-1").count(), 1);
+            let (before, after) = text.split_once(CURRENT).expect("current request");
+            assert!(after.contains("count-1"));
+            if separate {
+                assert!(before.contains(REFERENCE));
+            }
+            if notes == 1 {
+                assert!(before.split_once(NOTE).expect("note").1.contains(REFERENCE));
+            }
         }
     }
 
@@ -9129,14 +9319,17 @@ mod conversation_compaction {
     async fn corrections_stay_between_the_steps_done_before_and_after_them() {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
         for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
-            resume_counting(wording, 5, true, 2, FollowUp::LongReply).await;
+            resume_counting(wording, 5, true, 2, FollowUp::LongReply, None).await;
+            for role in [Role::Assistant, Role::User] {
+                resume_counting(wording, 5, true, 2, FollowUp::LongReply, Some(role)).await;
+            }
             for (threshold, board) in [(5, false), (9, false), (5, true), (9, true)] {
                 for follow_up in [
                     FollowUp::Restore,
                     FollowUp::EmptyAccount,
                     FollowUp::CompleteAccount,
                 ] {
-                    resume_counting(wording, threshold, board, 2, follow_up).await;
+                    resume_counting(wording, threshold, board, 2, follow_up, None).await;
                 }
             }
         }
@@ -9149,7 +9342,7 @@ mod conversation_compaction {
             for threshold in [9, 99] {
                 for board in [false, true] {
                     for follow_up in [FollowUp::SplitResult, FollowUp::LongReply] {
-                        resume_counting(wording, threshold, board, 4, follow_up).await;
+                        resume_counting(wording, threshold, board, 4, follow_up, None).await;
                     }
                 }
             }
@@ -9162,7 +9355,9 @@ mod conversation_compaction {
         board: bool,
         after_round: usize,
         follow_up: FollowUp,
+        note: Option<Role>,
     ) {
+        const NOTE: &str = "A temporary observation.";
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let mut rounds = counting_rounds(5);
         if follow_up == FollowUp::LongReply {
@@ -9254,12 +9449,11 @@ mod conversation_compaction {
             .into_iter()
             .find(|m| m.turn_id == Some(result.turn_id) && m.role == Role::Assistant)
             .expect("stored answer");
-        let mut history = replay_with_correction(
+        let mut history = replay_tool_rounds(
             &storage,
             result.turn_id,
             opening,
-            &offered.clone().with_record_id(change.id),
-            after_round,
+            Some((after_round, &offered.clone().with_record_id(change.id))),
             ChatMessage::new(Role::Assistant, reply.content).with_record_id(reply.id),
         )
         .await;
@@ -9279,6 +9473,10 @@ mod conversation_compaction {
         let mut next = test_request(topic.id, session.id, thread.id, "What is left?", None);
         history.append(&mut next.assembled_context);
         next.assembled_context = history.clone();
+        if let Some(role) = note {
+            next.assembled_context
+                .insert(1, ChatMessage::new(role, NOTE));
+        }
         let mut config = resolved_config("agent-a");
         if matches!(follow_up, FollowUp::LongReply | FollowUp::SplitResult) {
             config.context_window = Some(4096);
@@ -9299,6 +9497,7 @@ mod conversation_compaction {
             new_inputs,
             wording,
             follow_up,
+            requested_detail: (JUNE_DELIVERIES, "dispatch_code", DISPATCH),
             requests: Mutex::default(),
         });
         let next_agent = AgentBuilder::new()
@@ -9341,7 +9540,17 @@ mod conversation_compaction {
             if follow_up == FollowUp::LongReply {
                 assert!(portions.len() > 1);
             }
+            for body in requests.iter().filter(|body| body.contains(NOTE)) {
+                assert!(
+                    !body.contains(JUNE_DELIVERIES),
+                    "correction applied too early"
+                );
+            }
             for tail in portions {
+                assert!(
+                    !tail.contains(NOTE),
+                    "temporary material reached the saved summary"
+                );
                 for instruction in [task, JUNE_DELIVERIES] {
                     assert_eq!(
                         tail.matches(instruction).count(),
