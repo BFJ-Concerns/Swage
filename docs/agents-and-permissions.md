@@ -1714,8 +1714,9 @@ often with answers to pick from, the one the agent advises first. Pick one,
 write your own answer, or choose **Let the agent decide**. **Activity** lists
 the open questions of every conversation, and a linked chat gets them too:
 reply to the message, or start your reply with the `#q` code it shows.
-Wait for the whole question to arrive. If it has closed, send a new message
-without the code or reply link to start work.
+Wait for the whole question to arrive. If Swage closes before it has, it sends
+the whole question again when it next starts. If the question has closed, send a
+new message without the code or reply link to start work.
 
 A question either waits for you or is optional:
 

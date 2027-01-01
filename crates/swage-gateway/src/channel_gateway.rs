@@ -1617,7 +1617,13 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             );
             recording_failure.get_or_insert(record_error);
         }
+        // The next start sends the whole of a question that shutdown cut off.
+        let sent_again = matches!(question, Some(ChatQuestion::Agent { .. }))
+            && state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire);
         if let Some(failure) = unconfirmed
+            && !sent_again
             && attribution.schedule_run.is_none()
             && let (Some(session), Some(turn)) = (session_id, attribution.turn_id)
             && let Err(error) =

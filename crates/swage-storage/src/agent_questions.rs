@@ -310,6 +310,15 @@ impl Record {
         }
     }
 
+    /// Whether `chat` has the whole of the question as it now reads. A send
+    /// that stopped part-way, or never began, leaves it owing.
+    pub fn whole_in(&self, chat: &crate::model::PendingChannelOrigin) -> bool {
+        self.chats
+            .iter()
+            .rfind(|copy| copy.chat == *chat && copy.revision == self.view.revision)
+            .is_some_and(|copy| copy.delivered_at.is_some())
+    }
+
     fn leave_wait(&mut self) {
         self.view.waiting = false;
         self.view.deadline = None;

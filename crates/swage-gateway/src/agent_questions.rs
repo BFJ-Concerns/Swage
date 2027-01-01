@@ -416,9 +416,12 @@ fn arm(state: &AppState, view: &AgentQuestion) {
     });
 }
 
+/// Take up the open questions as the gateway starts: their clocks, the chats
+/// that are still to have them whole, and the answers still to be delivered.
 pub(crate) async fn restore(state: &AppState) -> Result<(), StorageError> {
     for row in state.storage.agent_questions(Scope::Open).await? {
         arm(state, &row.view);
+        chats::finish_telling(state, &row);
     }
     let due = state
         .storage

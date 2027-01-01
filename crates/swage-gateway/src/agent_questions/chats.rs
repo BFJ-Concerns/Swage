@@ -13,6 +13,7 @@ use crate::{
     telegram::ChatQuestion,
 };
 use chrono::{DateTime, Utc};
+use std::sync::atomic::Ordering;
 use swage_core::GatewayError;
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, RespondToQuestion};
 use swage_storage::{
@@ -55,11 +56,26 @@ fn message(view: &AgentQuestion) -> String {
     lines.join("\n")
 }
 
+/// Put the question in every chat that is to have it.
 pub(super) fn tell_of(state: &AppState, row: &Record) {
+    send(state, row, row.route.links.clone());
+}
+
+/// Send the question whole to each chat that stopping left with a part of it,
+/// or with none.
+pub(super) fn finish_telling(state: &AppState, row: &Record) {
+    let mut owed = row.route.links.clone();
+    owed.retain(|link| !row.whole_in(&link.chat));
+    if !owed.is_empty() {
+        send(state, row, owed);
+    }
+}
+
+fn send(state: &AppState, row: &Record, links: Vec<QuestionLink>) {
     let gateway = state.clone();
     let row = row.clone();
     state.sends.spawn(async move {
-        if let Err(error) = tell(&gateway, &row).await {
+        if let Err(error) = tell(&gateway, &row, &links).await {
             tracing::warn!(%error, question = %row.view.id, "could not send question to linked chats");
         }
     });
@@ -150,9 +166,17 @@ fn address(origin: &ChannelOrigin) -> PendingChannelOrigin {
     }
 }
 
-async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
+/// The next start sends what shutdown leaves unsent.
+fn shutting_down(state: &AppState) -> bool {
+    state.turn_shutdown_started.load(Ordering::Acquire)
+}
+
+async fn tell(state: &AppState, row: &Record, links: &[QuestionLink]) -> Result<(), GatewayError> {
     let view = &row.view;
-    for link in &row.route.links {
+    for link in links {
+        if shutting_down(state) {
+            return Ok(());
+        }
         if !entitled(state, row, &link.chat).await? {
             continue;
         }
@@ -243,20 +267,31 @@ pub(crate) async fn sending(
     digest: [u8; 48],
     last: bool,
 ) -> Result<(), GatewayError> {
+    if shutting_down(state) {
+        return Err(GatewayError::DeliveryFailed(
+            "Swage is closing. It sends the whole question again when it next starts.".into(),
+        ));
+    }
+    let rows = state.storage.agent_questions(Scope::One(id)).await?;
+    let Some(row) = rows.first().filter(|row| row.open()) else {
+        return Err(withdrawn());
+    };
+    let Some(chat) = row.chats.get(copy) else {
+        return Err(withdrawn());
+    };
+    if !entitled(state, row, &chat.chat).await? {
+        return Err(withdrawn());
+    }
     let part = swage_storage::agent_questions::PendingPart {
         digest: digest.to_vec(),
         last,
         started_at: Utc::now(),
     };
-    let rows = state
+    state
         .storage
         .change_agent_questions(Change::Sending { id, copy, part })
         .await?
         .map_err(|_| withdrawn())?;
-    let row = &rows[0];
-    if state.shutdown_signal.is_cancelled() || !entitled(state, row, &row.chats[copy].chat).await? {
-        return Err(withdrawn());
-    }
     Ok(())
 }
 
@@ -341,23 +376,55 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
 fn code_and_answer(text: &str) -> Option<(&str, &str)> {
     static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r#"^[\p{Ps}\p{Pi}"'`*<]*"#,
+            r#"^([\p{Ps}\p{Pi}"'`*<]*)"#,
             r"(#[qQ][[:xdigit:]]{8}-([0-9]+))\b",
-            r#"[\p{Pe}\p{Pf}"'`*>]*[.,;:!?…。，；：！？]*"#,
         ))
         .expect("valid question code pattern")
     });
-    let (prefix, [code, revision]) = CODE.captures(text)?.extract();
+    static CLOSING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^[\p{Pe}\p{Pf}"'`*>]"#).expect("valid closing mark pattern")
+    });
+    let (matched, [opened, code, revision]) = CODE.captures(text)?.extract();
     if revision.parse::<u32>().ok()? == 0 {
         return None;
     }
-    let answer = text[prefix.len()..].trim_start();
-    // A dash separating the code and the answer isn't a minus sign.
-    let answer = answer
+    let mut rest = &text[matched.len()..];
+    for _ in opened.chars() {
+        if let Some(mark) = CLOSING.find(rest) {
+            rest = &rest[mark.end()..];
+        }
+    }
+    Some((code, after_separator(rest)))
+}
+
+/// The answer as the person wrote it, less the one mark that can stand
+/// between it and the code. A mark that could begin the answer, as in ".5",
+/// "../reports" or "-5", belongs to it.
+fn after_separator(rest: &str) -> &str {
+    const MARKS: &[char] = &[
+        '.', ',', ';', ':', '!', '?', '…', '。', '，', '；', '：', '！', '？',
+    ];
+    if rest.chars().all(|c| MARKS.contains(&c)) {
+        return "";
+    }
+    let ends_word = |rest: &str| rest.is_empty() || rest.starts_with(char::is_whitespace);
+    let separates = |mark: char, after: &str| match mark {
+        ',' | ';' | ':' | '。' | '，' | '；' | '：' | '！' | '？' => true,
+        '.' | '!' | '?' | '…' | ')' | ']' => ends_word(after),
+        _ => false,
+    };
+    let mut after = rest.chars();
+    if let Some(mark) = after.next()
+        && separates(mark, after.as_str())
+    {
+        return after.as_str().trim_start();
+    }
+    // A dash on a line of its own begins a list, not the answer.
+    rest.trim_start_matches([' ', '\t'])
         .strip_prefix(['-', '–', '—'])
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map_or(answer, str::trim_start);
-    Some((code, answer))
+        .filter(|after| ends_word(after))
+        .unwrap_or(rest)
+        .trim_start()
 }
 
 /// Only called for an original marked by this bot in this chat. The
@@ -575,5 +642,42 @@ pub(crate) async fn answer(
         Err(_) => Ok(Some(
             "That question is closed. You can still send a message.".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_and_answer;
+
+    #[test]
+    fn an_answer_keeps_every_mark_that_is_not_the_one_after_the_code() {
+        for (written, answer) in [
+            ("#q12345678-1 Bath", "Bath"),
+            ("#q12345678-1: Bath, please!", "Bath, please!"),
+            ("#q12345678-1. Bath", "Bath"),
+            ("(#q12345678-1) Bath", "Bath"),
+            ("“#q12345678-1”：Bath", "Bath"),
+            ("#q12345678-1 — Bath", "Bath"),
+            ("#q12345678-1:5", "5"),
+            ("#q12345678-1:.5", ".5"),
+            ("#q12345678-1.5", ".5"),
+            ("#q12345678-1:../reports", "../reports"),
+            ("#q12345678-1../reports", "../reports"),
+            ("#q12345678-1: ...or York", "...or York"),
+            ("#q12345678-1 -5", "-5"),
+            ("#q12345678-1:-5", "-5"),
+            ("#q12345678-1 `Bath`", "`Bath`"),
+            ("#q12345678-1:'Bath'", "'Bath'"),
+            ("#q12345678-1:\n- Bath\n- York", "- Bath\n- York"),
+            ("#q12345678-1\n- Bath\n- York", "- Bath\n- York"),
+            ("#q12345678-1", ""),
+            ("#q12345678-1:", ""),
+            ("#q12345678-1...", ""),
+        ] {
+            let read = code_and_answer(written).map(|(_, answer)| answer);
+            assert_eq!(read, Some(answer), "{written}");
+        }
+        assert!(code_and_answer("#q12345678-1st draft").is_none());
+        assert!(code_and_answer("#quarter-end prepare the report").is_none());
     }
 }
