@@ -14,7 +14,7 @@ afterEach(() => {
 describe("what waits for a yes, in words", () => {
   it.each([
     ["administrator", "Run commands as an administrator"],
-    ["private", "Open private keys, stored logins or Swage’s own data"],
+    ["private", "Open protected files on disk (private keys, login store files, or Swage’s own data)"],
     ["unconfined", "Run something outside Swage's limits"],
     ["folder:/srv/a::b", "Read and write /srv/a::b"],
     ["something:else", "something:else"],

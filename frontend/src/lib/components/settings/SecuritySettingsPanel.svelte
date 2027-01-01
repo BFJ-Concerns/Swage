@@ -372,11 +372,11 @@
       <p>{labels.browser_hosts}: {security.effective.browser_hosts.join(", ") || "none"}</p>
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.ask_before_changes}
-        <p>Approval prompts for new sessions: before each change</p>
+        <p>Approval prompts for new sessions: before each change (and actions taken in your place)</p>
       {:else if effectivePreset !== "unrestricted" && !security.effective.questions_skipped}
-        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
+        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"} (actions taken in your place always ask)</p>
       {:else}
-        <p>Tools new sessions ask about: none</p>
+        <p>Tools new sessions ask about: none (actions taken in your place still ask each time)</p>
       {/if}
       <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped && !security.effective.ask_before_changes ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (installation setting)" : ""}</p>

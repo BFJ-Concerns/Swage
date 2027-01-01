@@ -246,6 +246,10 @@ export function whoWords(details: LoginDetails, agents: readonly LoginAgent[]): 
 
 export const RESTORATION = "Nothing can use it until you or an agent with the secret tool restores it.";
 
+/** Shared explanation of how stored login values are kept from tool results and masked. */
+export const LOGIN_VALUE_MASKING =
+  "Swage keeps stored values out of tool results and masks values printed by programs, unless a value is shorter than 4 characters.";
+
 export function revocationWords(name: string): string {
   return `Revoked ${name}. ${RESTORATION}`;
 }

@@ -36,40 +36,40 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   workspace: {
     name: "Only what you gave it",
     meaning:
-      "Asks before using files outside the folders you gave it. Commands can write only in those folders, and can read the rest of this machine except private keys, stored logins, and Swage's data.",
+      "Asks before using files outside the folders you gave it. Commands can write only in those folders, and can read the rest of this machine except private keys, login store files, and Swage's data.",
     meaningWhenQuestionsSkipped:
-      "Questions are skipped in this scope, so it can open files, folders, sites, and non-denied tools without asking. Commands still run in the sandbox unless it is off.",
+      "Questions are skipped in this scope, so it can open files, folders, sites, and ordinary non-denied tools without asking. Commands still run in the sandbox unless it is off. Actions taken in your place still ask each time.",
     asksAboutTheShortList: false,
   },
   takes_what_it_needs: {
     name: "Gets what it needs",
     meaning:
-      "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list.",
+      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list and actions taken in your place.",
     meaningWhereChangesWait:
-      "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change and before items on the short list.",
+      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change, before items on the short list, and before actions taken in your place.",
     meaningWhenQuestionsSkipped:
-      "Questions are skipped in this scope, so it can use folders, local services, sites, non-denied tools, and items on the short list without asking.",
+      "Questions are skipped in this scope, so it can use folders, local services, sites, ordinary non-denied tools, and items on the short list without asking. Actions taken in your place still ask each time.",
     asksAboutTheShortList: true,
   },
   unrestricted_but_asks: {
     name: "No limits, but asks about the short list",
-    meaning: "Can do anything you can do on this machine. Asks only about items on the short list.",
+    meaning: "Can do anything you can do on this machine. Asks only about items on the short list and actions taken in your place.",
     meaningWhereChangesWait:
-      "Can do anything you can do on this machine, asking before each change and before items on the short list.",
+      "Can do anything you can do on this machine, asking before each change, before items on the short list, and before actions taken in your place.",
     meaningWhenQuestionsSkipped:
-      "Can do anything you can do on this machine. Questions are skipped in this scope, so items on the short list run without asking.",
+      "Can do anything you can do on this machine. Questions are skipped in this scope, so ordinary tools and items on the short list run without asking. Actions taken in your place still ask each time.",
     asksAboutTheShortList: true,
   },
   unrestricted: {
     name: "No limits",
-    meaning: "Runs as you and can change anything your account can, including Swage's own files, without asking. Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
-    meaningWhereChangesWait: "Runs as you and can change anything your account can, including Swage's own files, asking before each change.",
+    meaning: "Runs as you and can change anything your account can, including Swage's own files, without asking (actions taken in your place still ask each time). Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
+    meaningWhereChangesWait: "Runs as you and can change anything your account can, including Swage's own files, asking before each change and before actions taken in your place.",
     asksAboutTheShortList: false,
   },
 };
 
 export const THE_SHORT_LIST =
-  "The short list is the \"Actions that always ask\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, running anything outside Swage's limits, private keys, stored logins, and Swage's data.";
+  "The short list is the \"Actions that always ask\" list in Settings → Security, plus any tools set to require approval. By default it includes administrator commands, running anything outside Swage's limits, and protected files on disk (private keys, login store files, and Swage's data), plus any saved login marked \"Ask me before an agent uses it\".";
 
 /** The ways a control offers, narrowest first. */
 export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];

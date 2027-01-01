@@ -12,7 +12,7 @@
   import { untrack } from "svelte";
   import * as generated from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
+  import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, LOGIN_VALUE_MASKING, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
   import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../login-drafts.svelte";
   import type { Schedule } from "../protocol/Schedule";
   import type { SecretResponse } from "../protocol/SecretResponse";
@@ -186,8 +186,9 @@
 
 {#snippet privacy()}
   <p class="lead">
-    Saved directly to Settings → Logins, never added to this session or shown to models.
+    Saved directly to Settings → Logins, never added to this conversation.
     Allowed agents see only the name, username, website, and purpose.
+    {LOGIN_VALUE_MASKING}
   </p>
 {/snippet}
 

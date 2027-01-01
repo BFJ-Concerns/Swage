@@ -16,7 +16,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
   import {
     addSeparateLogin, answer, draftBeside, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
-    LOGIN_KINDS, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
+    LOGIN_KINDS, LOGIN_VALUE_MASKING, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
     type LoginAgent, type LoginDraft,
   } from "../../logins";
   import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../../login-drafts.svelte";
@@ -344,8 +344,7 @@
   </div>
   <p class="settings-group-lead">
     Agents use these to sign in to websites, and programs they run can fetch
-    them by name. Swage keeps stored values out of tool results and masks
-    values printed by programs, unless a value is shorter than 4 characters.
+    them by name. {LOGIN_VALUE_MASKING}
   </p>
   {#if adding}
     <LoginForm
