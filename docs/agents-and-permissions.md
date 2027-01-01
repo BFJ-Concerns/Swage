@@ -17,8 +17,8 @@ before you set up individual agents.
   `AGENTS.md`](#operator-guidance-agentsmd), [web
   search](#search-configuration).
 - **Deciding what they may do:** [permission presets](#permission-presets),
-  [tool permissions](#tool-permission-model), [what waits for your
-  yes](#what-waits-for-your-yes), [limits on delegated
+  [tool permissions](#tool-permission-model), [actions that always
+  ask](#actions-that-always-ask), [limits on delegated
   work](#dispatch-bound-grant-intersection).
 - **Confining commands and answering questions:** [the
   sandbox](#sandbox-isolation), [a machine that cannot
@@ -186,20 +186,35 @@ plugins add later) stay in reach unless you deny them too.
 
 Getting a tool by name is separate from permission to make the call. `allow`
 sets only the tools the agent starts with: under **Only what you gave it**
-with questions enabled, Swage asks before the agent gets a non-denied tool
-outside `allow`; under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits** or [skipping questions](#skipping-questions), the
-agent gets any non-denied tool by name without asking (unless that tool is on
-**What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow` and
-`workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits when the tool is on **What waits for
-your yes** or `require_approval` (in any session that reviews calls), or — for a
-call that changes or acts, rather than a read-only observation such as
-`file_read` — whenever **Ask me before it changes anything** is on. **No
-limits** and skipping questions pass over **What waits for your yes** and
-`require_approval`, while `deny` and **Ask me before it changes anything**
-(for calls that change or act) still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
+when questions are not skipped, Swage asks before the agent gets a non-denied
+tool outside `allow`; under **Gets what it needs** or **No limits, but asks
+about the short list** when questions are not skipped, the agent gets any
+other non-denied tool by name without asking unless that tool is on
+`require_approval` (which still waits); under **No limits**, or when
+[skipping questions](#skipping-questions) without **Ask me before it changes
+anything**, the agent gets any other non-denied tool by name without asking
+even if it is on `require_approval`. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants always need naming in the rules, and
+acting in your place on a workflow run (`workflow_question`), on a workflow
+board (`workflow_board_post_for_person`), or in a conversation still waits for
+your yes each time. Once the agent has the tool, making the call still waits
+when the tool is on `require_approval` (including read-only tools such as
+`file_read`), or needs something on **Actions that always ask** (in any session
+that reviews calls), or — for a call that changes or acts, rather than a
+read-only observation such as `file_read` — whenever **Ask me before it
+changes anything** is on. **No limits** itself passes over **Actions that
+always ask**, `require_approval`, and ordinary folder or site reviews even when
+**Ask me before it changes anything** is on; skipping questions passes over
+them and over keep-change confirmations only when **Ask me before it changes
+anything** is off (when it is on, switching off questions skips nothing in that
+conversation, so change approvals and keep-change confirmations still apply
+under every preset, and — under presets other than **No limits** —
+`require_approval` even for read-only calls, **Actions that always ask**, and
+any folder or site read prompts their preset requires still apply). `deny`,
+**Ask me before it changes anything** (for calls that change or act and for
+keep-change confirmations), named-only grants (`workflow`, `workflow_question`,
+`workflow_board_read_for_person`, `workflow_board_post_for_person`), and acting
+in your place still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
 what you gave it** with questions enabled and/or turn on **Ask me before it
 changes anything**, alongside any specific `deny` rules you want enforced
 everywhere.
@@ -229,8 +244,8 @@ with one of them is checked and applied as the same change made on the
 Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
 
 An agent with the default grants has all the tools below. Swage asks you
-before the agent changes how freely agents run or [what waits for your
-yes](#what-waits-for-your-yes) unless you have chosen **No limits** or
+before the agent changes how freely agents run or [actions that always
+ask](#actions-that-always-ask) unless you have chosen **No limits** or
 [skipped questions](#skipping-questions). **Ask me before it changes
 anything** still applies with either choice.
 
@@ -239,7 +254,7 @@ anything** still applies with either choice.
 | `agent_definition` | List agents and choose or clear who starts new conversations. The `agent_definition` permission covers the installation and this conversation’s topic, including editing definitions. The `topic` permission allows listing and choosing for any topic and the installation, without editing definitions. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, and choose the saved surfaces each new session in the topic opens with. The same permission allows choosing a starting agent through `agent_definition`. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
-| `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of actions that always ask. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to whether Claude Code may run turns on whatever it is set up with follows the same rules as a change to security settings. A change to the default model, to the voice, or to what the model that answers you depends on is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
@@ -753,7 +768,7 @@ apply to new turns. Until one is configured, no agent is offered
 ### Permission presets
 
 Every session runs in one of four ways, narrowest first, and may [ask before
-every change](#asking-before-changes) as well. The allow list says which tools
+changes](#ask-before-changes) as well. The allow list says which tools
 a session starts with. The way it runs decides whether it can have another,
 what its tools may reach and what you are asked about. A tool you deny stays
 denied however it runs. The name in brackets is the value `permission_preset`
@@ -772,14 +787,14 @@ takes in a configuration file.
 - **Gets what it needs** (`takes_what_it_needs`). The agent has its own
   folders and can read the machine except those private places. Any other
   folder, local service or site it gets by naming it, for that run only,
-  with nobody asked. It asks you about what [waits for your
-  yes](#what-waits-for-your-yes).
+  with nobody asked. It asks you about [actions that always
+  ask](#actions-that-always-ask).
 - **No limits, but asks about the short list** (`unrestricted_but_asks`). It
   can do anything you can do on the machine, and asks you only about the short
-  list of [what waits for your yes](#what-waits-for-your-yes).
+  list of [actions that always ask](#actions-that-always-ask).
 - **No limits** (`unrestricted`). It runs as you: it can change anything you
   can, Swage's own files included. It asks nothing. When it uses Swage's own
-  tools to change how freely agents run, what waits for your yes, or the tools
+  tools to change how freely agents run, **Actions that always ask**, or the tools
   an agent or a task has, Swage tells you afterwards what changed. An edit it
   makes to a file such as `config.toml`, with a file tool or a command, changes
   the same settings and is not told to you. **Activity** shows a change to the
@@ -842,7 +857,7 @@ normally has Swage put the question to you. Under **No limits** or with
 [questions skipped](#skipping-questions), it can make the switch without
 asking unless you have it ask before changes.
 
-### Sites the browser opens without asking
+### Allowed browser sites
 
 **Settings → Security** and a topic's security settings list the sites an
 agent's browser opens without asking you (`tools.browser.allow_hosts`), one
@@ -852,11 +867,11 @@ no scheme, port, path or `*`. A topic's own list stands in place of the
 install's. Swage's own address is refused whatever the list says. A listed
 site is also open to `url_fetch` and, where the sandbox's network is `proxy`,
 to commands. A whole host listed under `sandbox.egress_hosts` opens in the
-browser in the same way. A site you also put on the list of [what waits for
-your yes](#what-waits-for-your-yes) is asked about first all the same. An
+browser in the same way. A site you also put on the list of [actions that
+always ask](#actions-that-always-ask) is asked about first all the same. An
 agent you grant `security_settings` can change the list for you.
 
-### Asking before changes
+### Ask before changes
 
 A session that asks before changes puts each call that would change
 something to you first: a file edit, a command, a browser action, a changed
@@ -969,14 +984,19 @@ In the install's `config.toml` it covers every session, once the gateway has
 restarted. In a topic's or an agent's `config.toml` it covers the sessions
 there, from their next turn. A topic cannot turn it off while the install has
 it on. Settings has no control for it, but **Settings → Security** says
-**Questions: skipped** where it is on.
+**Questions: skipped** where it is on (or notes that questions are skipped only
+where **Ask me before it changes anything** is off, and under **No limits**
+that the preset itself still bypasses tool, folder, and site reviews).
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
-have other tools by calling them. The `workflow` and `workflow_question`
-grants still need naming and acting in your place on a workflow run
-still waits for your yes each time. A session that
-asks before changes still asks. A change an agent makes to a model or a voice
-then stays without your saying so.
+have other tools by calling them. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants still need naming, and acting in your
+place on a workflow run or board still waits for your yes each time. A session that asks before changes skips
+nothing from this setting: it still asks before each change, for keep-change
+confirmations, and for any tool, folder, or site prompt its preset requires
+(including reads). Where **Ask me
+before it changes anything** is off, a change an agent makes to a model, voice,
+or provider setting stays without a keep-change confirmation.
 
 ### Default grants
 
@@ -986,8 +1006,8 @@ source, stopping and resuming runs, and answering in your place are
 [granted separately](#tools-outside-the-bundle). The deny list
 and the list of tools to ask about start empty. The session's other
 checks still apply. A tool on the `require_approval` list waits for your yes,
-even if the agent gets it by naming it during the run. **No limits** and
-[skipping questions](#skipping-questions) bypass this list.
+even if the agent gets it by naming it during the run. **No limits**, and [skipping questions](#skipping-questions) when **Ask me before
+it changes anything** is off, bypass this list.
 
 An attended session pauses for your answer. Work nobody attends, such as a
 schedule's run, [leaves the question with you](#a-question-that-waits) and
@@ -1001,7 +1021,7 @@ A `require_approval` list in a global, topic or agent config file replaces
 the inherited list. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.
 
-### What waits for your yes
+### Actions that always ask
 
 The short list says what an agent needs your permission for. **No limits**
 and [skipping questions](#skipping-questions) pass over the whole list.
@@ -1014,7 +1034,7 @@ These are the initial entries.
 - a change to how freely an agent runs, to the tools that an agent or a task
   you already have may use, or to this list. This entry stays on the list.
 
-Change the list under **Settings → Security → What waits for your yes**,
+Change the list under **Settings → Security → Actions that always ask**,
 for the installation or for one topic. You can also ask an agent to change
 it. Where the list applies, Swage asks you before making the change.
 
@@ -1168,7 +1188,7 @@ checks permissions in this order:
    [permission preset](#permission-presets) decides what the agent can
    have by naming it and what needs your permission.
 3. **Approval.** Where the session asks about a tool or the call needs
-   something that [waits for your yes](#what-waits-for-your-yes), the call waits for permission. Work
+   something on [Actions that always ask](#actions-that-always-ask), the call waits for permission. Work
    nobody attends leaves the question with you.
 4. **Allowed.** The call proceeds.
 
@@ -1180,20 +1200,35 @@ With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just
 `knowledge_search`, with both evidence and cards available. With `allow: []` it starts with none. Getting another tool by name
 is separate from permission to make the call. Under **Only what you gave it**
-with questions enabled, Swage asks before the agent gets a non-denied tool
-outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits** or [skipping questions](#skipping-questions), the
-agent gets any non-denied tool by name without asking (unless that tool is on
-**What waits for your yes**, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow` and
-`workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits if the tool is on **What waits for your
-your yes** or `require_approval` and the session reviews calls, or — for a call
-that changes or acts, rather than a read-only observation such as `file_read`
-— whenever **Ask me before it changes anything** is on. **No limits** and
-skipping questions pass over **What waits for your yes** and
-`require_approval`, while `deny` and **Ask me before it changes anything**
-(for calls that change or act) still hold under every preset.
+when questions are not skipped, Swage asks before the agent gets a non-denied
+tool outside `allow`. Under **Gets what it needs** or **No limits, but asks
+about the short list** when questions are not skipped, the agent gets any
+other non-denied tool by name without asking unless that tool is on
+`require_approval` (which still waits). Under **No limits**, or when
+[skipping questions](#skipping-questions) without **Ask me before it changes
+anything**, the agent gets any other non-denied tool by name without asking
+even if it is on `require_approval`. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants always need naming in the rules, and
+acting in your place on a workflow run (`workflow_question`), on a workflow
+board (`workflow_board_post_for_person`), or in a conversation still waits for
+your yes each time. Once the agent has the tool, making the call still waits if
+the tool is on `require_approval` (including read-only tools such as
+`file_read`), or needs something on **Actions that always ask**, and the
+session reviews calls, or — for a call that changes or acts, rather than a
+read-only observation such as `file_read` — whenever **Ask me before it changes
+anything** is on. **No limits** itself passes over **Actions that always ask**,
+`require_approval`, and ordinary folder or site reviews even when **Ask me
+before it changes anything** is on; skipping questions passes over them and
+over keep-change confirmations only when **Ask me before it changes anything**
+is off (when it is on, switching off questions skips nothing in that
+conversation, so change approvals and keep-change confirmations still hold
+under every preset, and — under presets other than **No limits** —
+`require_approval` even for read-only calls, **Actions that always ask**, and
+any folder or site read prompts their preset requires still hold). `deny`,
+**Ask me before it changes anything** (for calls that change or act and for
+keep-change confirmations), named-only grants (`workflow`, `workflow_question`,
+`workflow_board_read_for_person`, `workflow_board_post_for_person`), and acting
+in your place still hold under every preset.
 
 To keep a specific tool or bundle from an agent however it runs, add it to the
 agent's `deny` list (or **Settings → Tools → Tool deny rules** for all
@@ -1367,7 +1402,7 @@ choice. A read-only attachment limits file tools and sandboxed commands.
 | A local service, by its socket | That socket, or the folder of sockets it named |
 | Running without the sandbox | The one command that asked for it |
 
-The list below is [what waits for your yes](#what-waits-for-your-yes), and the
+The list below is [Actions that always ask](#actions-that-always-ask), and the
 tools and logins you marked to be asked about first. Where nobody is there to
 answer, such as in a schedule's run, the question is [left with
 you](#a-question-that-waits) and the agent goes on without the thing.
@@ -1579,7 +1614,7 @@ config options govern sandbox behaviour:
 | `sandbox.enabled` | `true` | Whether to set up sandbox isolation for each turn |
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
-| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts open to a run subject to its limits: **Hosts reached without asking** under **Settings → Security**, shown there only with that network |
+| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts open to a run subject to its limits: **Allowed proxy hosts** under **Settings → Security**, shown there only with that network |
 | `sandbox.local_sockets` | `[]` | Local sockets, or folders of them, a command may also connect to (see *What a command cannot do as you*) |
 | `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
 
@@ -1760,7 +1795,7 @@ chat.
 | An administrator command | The agent wants to run a command or script with `sudo`. Check the computer and login before [choosing what to allow](guides/run-administrator-commands.md#ask-for-the-work). |
 | A login | The agent wants to use a login you marked to be asked about first or, under **Only what you gave it**, any login that names no agents. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
-| Something on the list | An agent needs something that [waits for your yes](#what-waits-for-your-yes) |
+| Something on the list | An agent needs something on [Actions that always ask](#actions-that-always-ask) |
 | What a schedule needs | An agent makes or changes a schedule whose runs will need something that waits for your yes |
 | Keeping a change | An agent changed the model or the voice you talk to Swage with ([below](#changes-that-go-back-unless-you-keep-them)) |
 | Switching to no limits | You choose **No limits** from the conversation's **Permissions** menu |

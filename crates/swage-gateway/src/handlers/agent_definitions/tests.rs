@@ -107,6 +107,7 @@ async fn a_definition_says_how_a_session_opened_with_it_starts() {
                 permission_preset: PermissionPreset::TakesWhatItNeeds,
                 ask_before_changes: false,
                 sandbox_enabled: false,
+                questions_skipped: false,
             })
         );
     }

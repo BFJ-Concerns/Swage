@@ -100,7 +100,7 @@ it("can be put away and brought back, and takes no for an answer", async () => {
   expect(document.querySelector("[role=dialog]")).toBeNull();
   expect(generated.declineLoginRequest).not.toHaveBeenCalled();
   flushSync(() => component.reopenRequests());
-  button("Don’t store it").click();
+  button("Decline").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r1");
   expect(document.querySelector("[role=dialog]")).toBeNull();
@@ -114,7 +114,7 @@ it("offers the login the person has of that name, or to enter another", async ()
   vi.mocked(generated.allowStoredLogin).mockResolvedValue(request({ state: "stored" }) as never);
   await show();
   const box = document.querySelector("[role=dialog]")!;
-  expect(box.textContent).toContain("You already have a login called Mail. Writer may not use it");
+  expect(box.textContent).toContain("You already have a login named Mail. Writer is not allowed to use it");
   expect(box.textContent).toContain("diary only");
   expect(value()).toBeNull();
   button("Enter a different login").click();
@@ -238,7 +238,7 @@ it("keeps what is typed when a login of that name turns up, and when the request
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   expect(value()!.value).toBe("s3cret");
-  expect(document.body.textContent).toContain("You now have a login called mail, which Writer may not use.");
+  expect(document.body.textContent).toContain("You already have a login named mail, which Writer is not allowed to use.");
   vi.mocked(generated.allowStoredLogin).mockRejectedValueOnce(new Error("The login has changed."));
   button("Let Writer use mail").click();
   await settle();
@@ -250,7 +250,7 @@ it("keeps what is typed when a login of that name turns up, and when the request
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   expect(value()!.value).toBe("s3cret");
-  expect(document.body.textContent).toContain("What you typed here has not been stored.");
+  expect(document.body.textContent).toContain("What you typed has not been saved");
   button("Store login").click();
   await settle();
   expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
@@ -370,7 +370,7 @@ it("shows an error from letting an agent use a login with that request alone", a
   await settle();
   expect(document.querySelector("[role=alert]")!.textContent).toContain("The login has changed.");
   vi.mocked(generated.declineLoginRequest).mockResolvedValue(request({ state: "declined" }) as never);
-  button("Don’t store it").click();
+  button("Decline").click();
   await settle();
   expect(document.querySelector("[role=dialog]")!.textContent).toContain("bank");
   expect(document.querySelector("[role=alert]")).toBeNull();
@@ -402,8 +402,8 @@ it("follows an agent that puts right what it asks for, and keeps the password", 
   await settle();
   expect(document.querySelectorAll("[role=dialog]")).toHaveLength(1);
   expect(value()!.value).toBe("s3cret");
-  expect(document.body.textContent).toContain("Writer has changed what it asks for");
-  expect(document.body.textContent).not.toContain("answered since");
+  expect(document.body.textContent).toContain("Writer updated its request while you were typing.");
+  expect(document.body.textContent).not.toContain("already answered");
   vi.mocked(generated.storeRequestedLogin).mockResolvedValue(request({ state: "stored" }) as never);
   button("Store login").click();
   await settle();
@@ -434,7 +434,7 @@ it("notices a login of that name stored elsewhere, and asks for another name whe
   await settle();
   const box = document.querySelector("[role=dialog]")!;
   expect(box.textContent).toContain("for https://example.com only");
-  expect(box.textContent).toContain("another name");
+  expect(box.textContent).toContain("different name");
   expect(button("Let Writer use mail")).toBeUndefined();
   expect(value()).not.toBeNull();
 });
@@ -445,7 +445,7 @@ it("says that the requests could not be read, and tries again", async () => {
   await show();
   expect(document.querySelector("[role=alert]")!.textContent).toContain("Could not check whether an agent is waiting");
   asks(request());
-  button("Try again").click();
+  button("Reload").click();
   await settle();
   expect(document.querySelector("[role=alert]")).toBeNull();
   expect(document.querySelector("[role=dialog]")!.textContent).toContain("mail");

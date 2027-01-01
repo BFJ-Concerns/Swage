@@ -211,9 +211,9 @@ fn left_behind(
         name: format!("{name} (unused entry)"),
         kind: SecretProblemKind::LeftInOwnStore,
         detail: format!(
-            "Swage does not use this entry. It may still be in your password store. Check entry \
-             {entry} and remove it there if present. {or_leave_it}Clearing this notice leaves \
-             your password store as it is. The entry's read command is {command}"
+            "Unused entry that may still exist in your password store (entry {entry}). Remove it \
+             there if present. {or_leave_it}Clearing this notice does not touch your password \
+             store. Read command: {command}"
         ),
     }
 }
@@ -273,21 +273,34 @@ impl SecretManager {
             Place::Unknown if by_the_id => {}
             Place::Unknown => {
                 return Err(GatewayError::ValidationError(format!(
-                    "Swage could not tell whether your password store already has something where \
-                     \"{name}\" would be saved, so nothing was changed. The command that reads a \
-                     login failed, as it does both where there is no entry and where the store is \
-                     locked. In Settings, under Logins, use SWAGE_LOGIN_ID in all three commands, \
-                     so that every login has a place of its own. Or have the read command succeed \
-                     and print nothing where there is no entry."
+                    "Could not check whether \"{name}\" already exists in your password store, \
+                     so nothing was saved. The read command failed (which happens for both \
+                     missing entries and a locked store). In Settings → Logins, make the read \
+                     command succeed with empty output when an entry is missing. Switching all \
+                     three commands to SWAGE_LOGIN_ID avoids this for logins saved afterwards, \
+                     though existing logins saved under the old commands will no longer offer \
+                     New value."
+                )));
+            }
+            Place::Taken if replaces => {
+                return Err(GatewayError::ValidationError(format!(
+                    "Your password store already has an entry where \"{name}\" would be saved, \
+                     so nothing was saved. Your commands look up logins by name instead of \
+                     SWAGE_LOGIN_ID. Update this login directly in your password store. \
+                     Switching all three commands in Settings → Logins to SWAGE_LOGIN_ID lets \
+                     Swage replace logins saved afterwards here, while existing logins saved \
+                     under the old commands keep working but no longer offer New value."
                 )));
             }
             Place::Taken => {
                 return Err(GatewayError::ValidationError(format!(
-                    "Your password store already has something where \"{name}\" would be saved, so \
-                 nothing was changed. The commands under Logins in Settings go by the login's \
-                 name, and not by SWAGE_LOGIN_ID, which every save has its own of. Change the \
-                 login in your password store itself, and Swage reads what is there. Or give the \
-                 commands SWAGE_LOGIN_ID to go by, which later logins are then saved with."
+                    "Your password store already has an entry where \"{name}\" would be saved, \
+                     so this new login was not created. Your commands look up logins by name \
+                     instead of SWAGE_LOGIN_ID, and updating the entry in your password store \
+                     will not add it to Swage. Save it under another name, or switch all three \
+                     commands in Settings → Logins to SWAGE_LOGIN_ID so new logins save by ID \
+                     (existing logins saved under the old commands keep working but no longer \
+                     offer New value)."
                 )));
             }
         }
@@ -470,8 +483,8 @@ impl Drop for CommandGroup {
 
 fn failed(doing: &str, name: &str, why: String) -> GatewayError {
     GatewayError::RuntimeError(format!(
-        "Your password store did not {doing} the login \"{name}\": {why}. Run the command \
-         yourself on the machine Swage runs on to see what it says."
+        "Your password store could not {doing} \"{name}\": {why}. Run the command on the gateway \
+         machine to see the full error."
     ))
 }
 

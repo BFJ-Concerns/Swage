@@ -42,7 +42,7 @@
       }
       sessionNames = await namesOfSessions(answers);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load remembered answers.";
+      error = err instanceof Error ? err.message : "Could not load remembered answers.";
     }
   });
 
@@ -71,7 +71,7 @@
       await generated.forgetRememberedAnswer(id);
       answers = answers?.filter((answer) => answer.id !== id) ?? null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to forget the answer.";
+      error = err instanceof Error ? err.message : "Could not forget this answer.";
     } finally {
       forgetting = null;
     }
@@ -81,8 +81,8 @@
 <section class="settings-group" aria-label="Remembered answers">
   <div class="settings-group-head"><h2>Allowed without asking</h2></div>
   <p class="settings-group-lead">
-    Answers you chose to remember{topicId ? " in this topic" : ""}. Forgetting an answer
-    removes its allowance.
+    Permissions you chose to remember{topicId ? " in this topic" : ""}. Forgetting one
+    makes Swage ask again unless a wider remembered answer still covers it (such as a parent folder).
   </p>
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
   {#if answers}
@@ -93,7 +93,7 @@
           : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id), (id) => scheduleNames.get(id))}
         {@const agentsWork = answer.leaves_out?.length ? answer.leaves_out[0] : null}
         {@const leftOut = agentsWork
-          ? `, except in the work of the agent that answered (${sessionNames.has(agentsWork) ? `the session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and every other session in the same work tree)`
+          ? `, except for the agent that answered (${sessionNames.has(agentsWork) ? `session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and its related sessions)`
           : ""}
         {@const description = `${allowedWords(answer.subject)} ${reach}${leftOut}`}
         <li>

@@ -30,7 +30,9 @@ function itemOf(entry: string): ResourceItem | null {
 
 /** What an agent does that waits for the yes `entry` asks for. */
 export function waitsWords(entry: string): string {
-  if (entry === PRIVATE_PLACES) return "Open private keys, stored logins or Swage’s own data";
+  if (entry === PRIVATE_PLACES) {
+    return "Open protected files on disk (private keys, login store files, or Swage’s own data)";
+  }
   const item = itemOf(entry);
   return item ? capitalised(resourceWords({ item })) : entry;
 }

@@ -522,7 +522,7 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "security" } });
     await flushUi();
 
-    expect(document.body.textContent).toContain("Sandbox — relaxed by the install");
+    expect(document.body.textContent).toContain("Sandbox — relaxed by this installation");
     expect(document.body.textContent).toContain("The per-turn sandbox is off.");
     expect(document.body.textContent).toContain("shell, file_write");
 
@@ -536,7 +536,7 @@ describe("TopicSettingsPage", () => {
       sandbox_enabled: true,
       require_approval: undefined,
     });
-    expect(document.body.textContent).toContain("Every shipped check is in force for this topic.");
+    expect(document.body.textContent).toContain("All default checks are on for this topic.");
   });
 
   it("refreshes the topic’s tools and bundles without losing an approval edit", async () => {

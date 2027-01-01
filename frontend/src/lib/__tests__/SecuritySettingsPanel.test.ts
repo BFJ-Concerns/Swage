@@ -82,7 +82,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   // Another approval action persists its decision after this form has loaded.
   reading.overrides.require_approval = ["file_write"];
   reading.effective.require_approval = ["file_write"];
-  const sandbox = document.querySelector<HTMLSelectElement>(`[aria-label="Sandbox for ${topic ? "this topic" : "the install"}"]`)!;
+  const sandbox = document.querySelector<HTMLSelectElement>(`[aria-label="Sandbox for ${topic ? "this topic" : "this installation"}"]`)!;
   sandbox.value = "off"; sandbox.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -136,8 +136,8 @@ it.each(["open", "none"] as const)("leaves out the list of hosts while the sandb
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
-  expect(document.querySelector('[aria-label="Local sockets for the install"]')).not.toBeNull();
-  expect(document.querySelector('[aria-label="Hosts reached without asking for the install"]')).toBeNull();
+  expect(document.querySelector('[aria-label="Local sockets for this installation"]')).not.toBeNull();
+  expect(document.querySelector('[aria-label="Allowed proxy hosts for this installation"]')).toBeNull();
   expect(document.body.textContent).not.toContain("*.example.org");
 });
 
@@ -157,7 +157,7 @@ it.each([false, true])("saves the sockets and hosts a sandboxed command may reac
   expect(readout.textContent).toContain("Local sockets: /run/docker.sock");
   expect(readout.textContent).toContain("Variables passed to commands: EDITOR");
 
-  const scope = topic ? "this topic" : "the install";
+  const scope = topic ? "this topic" : "this installation";
   const mode = document.querySelector<HTMLSelectElement>(`[aria-label="Local sockets for ${scope}"]`)!;
   mode.value = "own"; mode.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
@@ -165,10 +165,10 @@ it.each([false, true])("saves the sockets and hosts a sandboxed command may reac
   const sockets = document.querySelector<HTMLTextAreaElement>('[aria-label="Local sockets, one to a line"]')!;
   expect(sockets.value).toBe("/run/docker.sock");
   sockets.value = "/run/docker.sock\n\n  ~/db/  \n"; sockets.dispatchEvent(new Event("input", { bubbles: true }));
-  const hosts = document.querySelector<HTMLSelectElement>(`[aria-label="Hosts reached without asking for ${scope}"]`)!;
+  const hosts = document.querySelector<HTMLSelectElement>(`[aria-label="Allowed proxy hosts for ${scope}"]`)!;
   hosts.value = "own"; hosts.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
-  const names = document.querySelector<HTMLTextAreaElement>('[aria-label="Hosts reached without asking, one to a line"]')!;
+  const names = document.querySelector<HTMLTextAreaElement>('[aria-label="Allowed proxy hosts, one to a line"]')!;
   names.value = "*.example.org"; names.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -193,7 +193,7 @@ it("shows the confinement and questions new sessions with no limits use", async 
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
   expect(readout.textContent).toContain("Sandbox for new sessions: Off");
   expect(readout.textContent).toContain("Tools new sessions ask about: none");
-  expect(readout.textContent).toContain("What waits for your yes in new sessions: nothing");
+  expect(readout.textContent).toContain("Actions that always ask in new sessions: nothing");
   expect(readout.textContent).not.toContain("administrator");
 });
 
@@ -244,7 +244,7 @@ it("confines the sandbox network for the install", async () => {
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
-  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
+  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for this installation"]')!;
   expect([...network.options].map((option) => option.value)).toEqual(["inherit", "open", "none"]);
   network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -263,7 +263,7 @@ it("follows the install's sandbox saved elsewhere on the page", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading(true));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
   await settle();
-  const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!;
+  const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this installation"]')!;
   expect(select().value).toBe("inherit");
   savedElsewhere(reading(false));
   await settle();
@@ -305,13 +305,13 @@ it("shows a save made elsewhere while keeping the draft being edited", async () 
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(installReading(true));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
   await settle();
-  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
+  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for this installation"]')!;
   network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
   savedElsewhere(installReading(false));
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this installation"]')!.value).toBe("off");
   expect(network.value, "the draft survives the save shown beneath it").toBe("none");
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
@@ -329,7 +329,7 @@ it("keeps a save made elsewhere while its first reading was still on its way", a
   answer(installReading(true));
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this installation"]')!.value).toBe("off");
 });
 
 it("keeps a topic draft through the reading a save elsewhere starts", async () => {
@@ -427,8 +427,8 @@ it("saves the sites the browser opens without asking", async () => {
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent)
-    .toContain("Sites the browser opens without asking: wiki.example.org");
-  const sites = document.querySelector<HTMLTextAreaElement>('[aria-label="Sites the browser opens without asking, one to a line"]')!;
+    .toContain("Allowed browser sites: wiki.example.org");
+  const sites = document.querySelector<HTMLTextAreaElement>('[aria-label="Allowed browser sites, one to a line"]')!;
   sites.value = "wiki.example.org\n192.168.1.20\n"; sites.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -449,13 +449,13 @@ it.each([false, true])("offers the ways an agent can run with what the chosen on
   vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValue(reading);
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: topic ? "topic-1" : null } });
   await settle();
-  const scope = topic ? "this topic" : "the install";
+  const scope = topic ? "this topic" : "this installation";
   const menu = document.querySelector<HTMLSelectElement>(`[aria-label="How agents run in new sessions in ${scope}"]`)!;
   const meaning = () => document.getElementById("security-preset-meaning")!.textContent;
   expect([...menu.options].map((option) => option.value))
     .toEqual(["inherit", "workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"]);
   expect(meaning()).toContain(WAYS_OF_RUNNING.workspace.meaning);
-  expect(meaning()).not.toContain("The sandbox is off here");
+  expect(meaning()).not.toContain("The sandbox is off,");
 
   menu.value = "takes_what_it_needs"; menu.dispatchEvent(new Event("change", { bubbles: true }));
   const sandbox = document.querySelector<HTMLSelectElement>(`[aria-label="Sandbox for ${scope}"]`)!;
@@ -463,7 +463,7 @@ it.each([false, true])("offers the ways an agent can run with what the chosen on
   await settle();
   expect(meaning()).toContain(WAYS_OF_RUNNING.takes_what_it_needs.meaning);
   // The limit is not claimed for the sandbox about to be turned off.
-  expect(meaning()).toContain("The sandbox is off here");
+  expect(meaning()).toContain("The sandbox is off,");
 });
 
 // A reading with every check in force, for the scope given.
@@ -490,9 +490,9 @@ it.each([
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   const relaxed = document.querySelector('[aria-label="Relaxed checks"]')!;
-  expect(relaxed.textContent).toContain(`${label} — relaxed by the install`);
+  expect(relaxed.textContent).toContain(`${label} — relaxed by this installation`);
   expect(relaxed.textContent).toContain(detail);
-  expect(document.body.textContent).not.toContain("Every shipped check is in force");
+  expect(document.body.textContent).not.toContain("All default checks are on");
 });
 
 it("says beside the install's checks which topics relax one of their own, with the way to each", async () => {
@@ -518,11 +518,11 @@ it("says beside the install's checks which topics relax one of their own, with t
   const relaxed = document.querySelector('[aria-label="Relaxed checks"]')!;
   const lines = [...relaxed.querySelectorAll("p")].map((line) => line.textContent?.replace(/\s+/g, " ").trim());
   // The install's own sentence stays, about the install.
-  expect(lines[0]).toBe("Every shipped check is in force for the install.");
+  expect(lines[0]).toBe("All default checks are on for this installation.");
   expect(lines.slice(1)).toEqual([
-    "The topic General relaxes a check of its own: Local sockets. Open General’s Security settings",
-    "The topic Research relaxes checks of its own: Sandbox and Local sockets. Open Research’s Security settings",
-    "Whether the topic Ledger relaxes a check of its own could not be read: its settings file could not be parsed Open Ledger’s Security settings",
+    "General relaxes Local sockets. Open General’s Security settings",
+    "Research relaxes Sandbox and Local sockets. Open Research’s Security settings",
+    "Could not load security overrides for Ledger: its settings file could not be parsed Open Ledger’s Security settings",
   ]);
   const link = [...relaxed.querySelectorAll("a")].find((anchor) => anchor.textContent?.includes("Research"))!;
   expect(link.getAttribute("href")).toBe("/settings/topic/research/security");
@@ -536,7 +536,7 @@ it("says so where the topics' own checks could not be read", async () => {
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent)
-    .toContain("Whether a topic relaxes a check of its own could not be read: the gateway did not answer");
+    .toContain("Could not check topic security overrides: the gateway did not answer");
 });
 
 it("names no other topic on a topic's own page", async () => {
@@ -544,7 +544,7 @@ it("names no other topic on a topic's own page", async () => {
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
   await settle();
   expect(topicsApi.listTopics).not.toHaveBeenCalled();
-  expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("Every shipped check is in force for this topic.");
+  expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("All default checks are on for this topic.");
 });
 
 it("keeps a timeout being typed through an install refresh and saves from its original rules", async () => {
@@ -678,7 +678,7 @@ it("shows what is running after a save that got no answer, and keeps what was ty
   hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  expect(document.querySelector('form [role="alert"]')!.textContent).toContain("may not have been saved");
+  expect(document.querySelector('form [role="alert"]')!.textContent).toContain("Could not confirm whether this saved");
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
   expect(hostsControl().value).toContain("typed.test");
 });
@@ -696,7 +696,7 @@ it("says a save was made though the rest of Settings could not be read after it"
   expect(onSaved).toHaveBeenCalledOnce();
   expect(document.querySelector('form [role="alert"]')).toBeNull();
   expect(document.body.textContent).toContain("Saved.");
-  expect(document.body.textContent).toContain("could not be read again");
+  expect(document.body.textContent).toContain("Could not refresh other Settings pages");
   expect(document.querySelector<HTMLFieldSetElement>("form fieldset")!.disabled).toBe(false);
 });
 
@@ -713,7 +713,7 @@ it("tells what is running from what a hand edit put in the file", async () => {
   const later = [...document.querySelectorAll('[aria-label="Checks after a restart"] li')].map((line) => line.textContent);
   expect(later).toHaveLength(2);
   expect(later.join(" ")).toMatch(/Off \(now On\).*written\.test \(now running\.test\)/);
-  expect(document.querySelector("form")!.textContent).toContain("what config.toml holds, not what is running now");
+  expect(document.querySelector("form")!.textContent).toContain("These controls show what is in config.toml");
   expect(hostsControl().value).toBe("written.test");
 });
 
@@ -774,4 +774,140 @@ it("does not call a save refused, or lost, when Swage says it is in force", asyn
   expect(alert).toContain("saved and in force");
   expect(alert).not.toMatch(/not (have been )?saved/i);
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
+});
+
+it("keeps Actions that always ask and Questions accurate across presets and restart directions under Ask before changes", async () => {
+  // 1a. workspace, ask_before_changes=false, removing bypass (true -> false)
+  const skippedOnly = installReading(true);
+  skippedOnly.effective.questions_skipped = true;
+  skippedOnly.effective.ask_before_changes = false;
+  skippedOnly.effective.require_approval = ["file_read"];
+  skippedOnly.tools_asked_about = [];
+  skippedOnly.after_restart = {
+    ...skippedOnly.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(skippedOnly);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const skippedText = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(skippedText).toContain("Actions that always ask in new sessions: nothing");
+  expect(skippedText).toContain(
+    "Questions: skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toContain(
+    "file_read (now none)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "asked (including model, voice, and provider confirmations) (now skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations))"
+  );
+  expect(document.body.textContent).toContain("asks first in sessions that review that list");
+  expect(document.querySelector("#security-preset-meaning")!.textContent).toContain(
+    "Questions are skipped in this scope"
+  );
+  expect(document.querySelector("#security-preset-meaning")!.textContent).not.toContain(
+    "Asks before using files outside the folders you gave it."
+  );
+  // Expand the installation's Actions that always ask list and verify the fixed row
+  // only states it cannot be removed (no contradictory "Except under No limits").
+  const waitsSelect = document.querySelector<HTMLSelectElement>('select[aria-label^="Actions that always ask"]')!;
+  waitsSelect.value = "own";
+  waitsSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const waitsGroup = document.querySelector('[role="group"][aria-label="Actions that always ask"]')!.textContent!;
+  expect(waitsGroup).toContain("Always on this list");
+  expect(waitsGroup).not.toContain("Except under No limits");
+  unmount(component);
+
+  // 1b. workspace, ask_before_changes=false, adding bypass (false -> true)
+  const addingBypassNoAsk = installReading(true);
+  addingBypassNoAsk.effective.questions_skipped = false;
+  addingBypassNoAsk.effective.ask_before_changes = false;
+  addingBypassNoAsk.effective.require_approval = ["file_read"];
+  addingBypassNoAsk.tools_asked_about = ["file_read"];
+  addingBypassNoAsk.after_restart = {
+    ...addingBypassNoAsk.effective,
+    questions_skipped: true,
+    tools_asked_about: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(addingBypassNoAsk);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toContain(
+    "none (now file_read)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations) (now asked (including model, voice, and provider confirmations))"
+  );
+  unmount(component);
+
+  // 2. workspace, ask_before_changes=true, adding bypass (false -> true)
+  const addingBypass = installReading(true);
+  addingBypass.effective.questions_skipped = false;
+  addingBypass.effective.ask_before_changes = true;
+  addingBypass.effective.require_approval = ["file_read"];
+  addingBypass.tools_asked_about = ["file_read"];
+  addingBypass.after_restart = {
+    ...addingBypass.effective,
+    questions_skipped: true,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(addingBypass);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "skipped where Ask me before it changes anything is off (new sessions still ask) (now asked (including model, voice, and provider confirmations))"
+  );
+  unmount(component);
+
+  // 3. workspace, ask_before_changes=true, removing bypass (true -> false)
+  const asking = installReading(true);
+  asking.effective.questions_skipped = true;
+  asking.effective.ask_before_changes = true;
+  asking.effective.require_approval = ["file_read"];
+  asking.tools_asked_about = ["file_read"];
+  asking.after_restart = {
+    ...asking.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(asking);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const text = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(text).not.toContain("Actions that always ask in new sessions: nothing");
+  expect(text).toContain("administrator");
+  expect(text).toContain(
+    "Questions: skipped where Ask me before it changes anything is off (new sessions still ask)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "asked (including model, voice, and provider confirmations) (now skipped where Ask me before it changes anything is off (new sessions still ask))"
+  );
+  unmount(component);
+
+  // 4. unrestricted (No limits), ask_before_changes=true, bypass on: never promises tool/folder/site reviews
+  const unrestrictedAsking = installReading(true);
+  unrestrictedAsking.effective.permission_preset = "unrestricted";
+  unrestrictedAsking.effective.questions_skipped = true;
+  unrestrictedAsking.effective.ask_before_changes = true;
+  unrestrictedAsking.effective.require_approval = ["file_read"];
+  unrestrictedAsking.tools_asked_about = ["file_read"];
+  unrestrictedAsking.after_restart = {
+    ...unrestrictedAsking.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(unrestrictedAsking);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const unrestrictedText = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(unrestrictedText).toContain("Actions that always ask in new sessions: nothing");
+  expect(unrestrictedText).not.toContain("tool, folder, and site prompts stay on");
+  expect(unrestrictedText).toContain(
+    "No limits bypasses tool, folder, and site reviews"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
 });

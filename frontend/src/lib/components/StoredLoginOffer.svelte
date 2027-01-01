@@ -31,7 +31,7 @@
     try {
       await what();
     } catch (err) {
-      error = err instanceof Error ? err.message : "That did not reach Swage. Try again.";
+      error = err instanceof Error ? err.message : "Could not reach Swage. Try again.";
     } finally {
       busy = false;
     }
@@ -40,8 +40,7 @@
 
 <div class="offer">
   <p>
-    You already have a login called <strong>{login.name}</strong>. {agent} may not use it, and
-    has not been told of it.
+    You already have a login named <strong>{login.name}</strong>. {agent} is not allowed to use it and cannot see that it exists.
   </p>
   <small>
     {kindWords(login.material_kind)}{login.details.username ? ` for ${login.details.username}` : ""}{login.scope_kind === "site" ? `, for ${login.scope_id} only` : ""}.
@@ -51,7 +50,7 @@
   <div class="actions">
     <button type="button" class="btn primary" disabled={busy} onclick={() => act(allow)}>Let {agent} use it</button>
     <button type="button" class="btn" disabled={busy} onclick={another}>Enter a different login</button>
-    <button type="button" class="btn" disabled={busy} onclick={() => act(decline)}>Don’t give it one</button>
+    <button type="button" class="btn" disabled={busy} onclick={() => act(decline)}>Decline</button>
   </div>
 </div>
 

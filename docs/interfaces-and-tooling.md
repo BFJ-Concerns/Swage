@@ -1047,7 +1047,7 @@ matches your endpoint:
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 | Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account |
 | Antigravity | `antigravity` | Google's Antigravity CLI (`agy`) installed on the computer Swage runs on, signed in to a Google account |
-| Claude subscription | `claude-subscription` | Claude Code on Swage's computer. For [a gateway, API key or cloud account](#claude-code-on-a-gateway-or-a-key), turn on **Use what the program is set up with**. Otherwise you need a Claude subscription. |
+| Claude subscription | `claude-subscription` | Claude Code on Swage's computer. For [a gateway, API key or cloud account](#claude-code-on-a-gateway-or-a-key), turn on **Use program's own setup**. Otherwise you need a Claude subscription. |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -1764,7 +1764,7 @@ A model takes tools unless its own setting or its provider's listing says
 otherwise. A turn on a model that takes none runs with no tools offered,
 whatever tools its agent has: the request carries no tool definitions, and
 the turn's record notes that tools were withheld, with where that answer
-comes from and why. Set it on the model's row with **Takes tools** (Takes
+comes from and why. Set it on the model's row with **Supports tools** (Supports
 tools or No tools), as `supports_tools` under
 `[models.entries.<model>.capabilities]`, or through `model_provider`.
 `swage.model()` gives a plugin the same answer as `supports_tools`.
@@ -2006,7 +2006,7 @@ while the turn runs.
   and sandbox as on any other model. Swage gives it the session's
   instructions, and it reads none of your own Claude Code settings, memory or
   `CLAUDE.md` files.
-  Where you turned on **Use what the program is set up with**, it is also
+  Where you turned on **Use program's own setup**, it is also
   given [the part of your settings that connects
   it](#claude-code-on-a-gateway-or-a-key).
 - Antigravity keeps tools of its own for commands and files beside the

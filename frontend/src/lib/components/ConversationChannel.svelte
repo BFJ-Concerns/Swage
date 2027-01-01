@@ -418,6 +418,7 @@
             ask_before_changes: activeConversation.ask_before_changes ?? false,
           }}
           sandboxEnabled={sessionStart?.sandbox_enabled}
+          questionsSkipped={sessionStart?.questions_skipped ?? false}
         />
         {#if onSetSurfacesOpen}
           <button
@@ -494,6 +495,7 @@
         <DraftPermissionControl
           given={sessionStart && { preset: sessionStart.permission_preset, ask_before_changes: sessionStart.ask_before_changes }}
           sandboxEnabled={sessionStart?.sandbox_enabled ?? true}
+          questionsSkipped={sessionStart?.questions_skipped ?? false}
           chosen={draftPermissions}
           onChoose={onChooseDraftPermissions}
         />

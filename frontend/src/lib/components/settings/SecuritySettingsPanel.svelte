@@ -81,9 +81,9 @@
     beginEdit("ask_before_changes");
   }
   const NETWORK_LABELS: Record<SandboxNetwork, string> = {
-    open: "Open, as the host reaches it",
+    open: "Open (same as this machine)",
     none: "None",
-    proxy: "Through the recording proxy",
+    proxy: "Recording proxy",
   };
   const approvalWords = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry
     : [entry.tool, entry.timeout != null && `after ${entry.timeout} seconds`, entry.timeout_policy].filter(Boolean).join(", ");
@@ -100,6 +100,17 @@
     const newSessionsAsk = checks.permission_preset !== "unrestricted";
     return approvalList(asked) + (asked.length && !newSessionsAsk ? " (none in new sessions)" : "");
   }
+  function questionsWords(checks: EffectiveSecurityChecks): string {
+    if (!checks.questions_skipped) {
+      return "asked (including model, voice, and provider confirmations)";
+    }
+    if (!checks.ask_before_changes) {
+      return "skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations)";
+    }
+    return checks.permission_preset === "unrestricted"
+      ? "skipped where Ask me before it changes anything is off (new sessions still ask before changes and keep-change confirmations; No limits bypasses tool, folder, and site reviews)"
+      : "skipped where Ask me before it changes anything is off (new sessions still ask)";
+  }
   // Each check by its name here, and what a set of checks makes of it.
   const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks, asked: RequireApprovalEntry[]) => string][] = [
     [labels.permission_preset, (checks) => WAYS_OF_RUNNING[checks.permission_preset].name],
@@ -114,7 +125,7 @@
     [labels.require_approval, (checks) => approvalList(checks.require_approval)],
     [labels.waits_for_yes, (checks) => checks.waits_for_yes.map(waitsWords).join("; ") || "nothing"],
     [labels.access_gate, (checks) => checks.access_gate],
-    ["Questions", (checks) => checks.questions_skipped ? "skipped (dangerously_skip_permissions)" : "asked"],
+    ["Questions", questionsWords],
   ];
   const askedAbout = $derived(security?.tools_asked_about ?? security?.effective.require_approval ?? []);
   // What the install's file holds otherwise than what is running.
@@ -140,7 +151,7 @@
   // shipped, for the install, and for a topic with a setting of its own,
   // until that is saved, what is in force.
   const inheritedSandbox = $derived(!topicId || (security?.effective.sandbox_enabled ?? true));
-  const scopeLabel = $derived(topicId ? "this topic" : "the install");
+  const scopeLabel = $derived(topicId ? "this topic" : "this installation");
   /** What the menu's first choice gives: known for the install, and for a
    *  topic only while nothing of its own hides the install's. */
   function inheritedChoice(): PermissionChoice | null {
@@ -218,7 +229,7 @@
     } catch (err) {
       if (asked !== topicsAsked) return;
       topicsOwnChecks = [];
-      topicsUnread = err instanceof Error ? err.message : "The topics could not be listed.";
+      topicsUnread = err instanceof Error ? err.message : "Could not list topics.";
     }
   }
   function topicSecurityPath(topic: TopicOwnChecks): string {
@@ -316,7 +327,7 @@
         else await reload();
       }
       showControls(security!);
-      notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
+      notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. All default checks are on for ${scopeLabel}.`;
     } catch (err) {
       const outcome = !(err instanceof ApiError) ? "unanswered" : err.status < 500 ? "refused" : "failed";
       saveError = { message: err instanceof Error ? err.message : "Swage did not answer.", outcome };
@@ -325,7 +336,7 @@
     }
     if (notice) {
       try { await onSaved?.(); }
-      catch { notice += " The other Settings pages could not be read again, so reload before you change anything there."; }
+      catch { notice += " Could not refresh other Settings pages; reload before editing them."; }
     }
     busy = false;
   }
@@ -336,8 +347,8 @@
     <div class="setting-text"><label for={`security-${field}`}>{labels[field]}</label><small id={`security-${field}-hint`}>{hint}</small></div>
     <div class="setting-control stack">
       <select id={`security-${field}`} class="input" aria-label={`${labels[field]} for ${scopeLabel}`} aria-describedby={`security-${field}-hint`} bind:value={reachMode[field]} onchange={() => beginEdit(field)}>
-        <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (none)"}</option>
-        <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+        <option value="inherit">{topicId ? "Follow this installation" : "Use default (none)"}</option>
+        <option value="own">{topicId ? "This topic's list" : "This installation's list"}</option>
       </select>
       {#if reachMode[field] === "own"}
         <textarea class="input mono" rows="3" spellcheck="false" aria-label={`${labels[field]}, one to a line`} aria-describedby={`security-${field}-hint`} placeholder={example} bind:value={reachLines[field]} oninput={() => beginEdit(field)}></textarea>
@@ -348,9 +359,9 @@
 
 <section class="settings-group" aria-label="Security settings">
   <div class="settings-group-head"><h2>In force now</h2></div>
-  <p class="settings-group-lead">Every check Swage ships with is on unless it is relaxed here. A saved change applies from the next turn, with no restart, and relaxing a check is recorded in the audit trail.</p>
+  <p class="settings-group-lead">Default checks stay on unless relaxed here. Saved changes apply on the next turn without a restart. Relaxing a check is recorded in the audit trail.</p>
   {#if loadError}<p class="notice error" role="alert"><span>{loadError}</span></p>{/if}
-  {#if loadError && security}<p class="setting-note">What is shown below was read before this, and may have changed since.</p>{/if}
+  {#if loadError && security}<p class="setting-note">The settings below were loaded earlier and may be out of date.</p>{/if}
   {#if security}
     <div class="in-force" aria-label="Effective security checks">
       <p>{labels.permission_preset}: {WAYS_OF_RUNNING[effectivePreset].name}</p>
@@ -361,20 +372,20 @@
       <p>{labels.browser_hosts}: {security.effective.browser_hosts.join(", ") || "none"}</p>
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.ask_before_changes}
-        <p>Approval prompts for new sessions: before each change</p>
+        <p>Approval prompts for new sessions: before each change (and acting or posting in your place; reading for you asks only if listed for approval under presets that review calls)</p>
       {:else if effectivePreset !== "unrestricted" && !security.effective.questions_skipped}
-        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
+        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"} (acting or posting in your place always asks; reading for you asks only if listed above)</p>
       {:else}
-        <p>Tools new sessions ask about: none</p>
+        <p>Tools new sessions ask about: none (acting or posting in your place still asks each time; reading for you does not)</p>
       {/if}
-      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
-      <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
-      {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
+      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped && !security.effective.ask_before_changes ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
+      <p>Access gate: {security.effective.access_gate}{topicId ? " (installation setting)" : ""}</p>
+      {#if security.effective.questions_skipped}<p>Questions: {questionsWords(security.effective)}</p>{/if}
     </div>
     {#if waiting.length}
       <div class="notice warning" role="status" aria-label="Checks after a restart">
         <div>
-          <strong>config.toml holds other settings than those running now.</strong> They take effect when Swage restarts:
+          <strong>config.toml differs from the running settings.</strong> These take effect after a restart:
           <ul>{#each waiting as check (check.name)}<li>{check.name}: {check.then} (now {check.now})</li>{/each}</ul>
         </div>
       </div>
@@ -382,37 +393,37 @@
     <div class="relaxed" aria-label="Relaxed checks">
       {#each security.relaxed as entry (entry.check)}
         <p class="notice warning"><span><strong>{CHECK_LABELS[entry.check]} — {relaxedBy(entry)}</strong><br />{entry.detail}</span></p>
-      {:else}<p class="notice success"><span>Every shipped check is in force for {scopeLabel}.</span></p>{/each}
+      {:else}<p class="notice success"><span>All default checks are on for {scopeLabel}.</span></p>{/each}
       {#each topicsOwnChecks as topic (topic.id)}
         <p class="notice warning">
           <span>
             {#if topic.unread}
-              Whether the topic <strong>{topic.name}</strong> relaxes a check of its own could not be read: {topic.unread}
+              Could not load security overrides for <strong>{topic.name}</strong>: {topic.unread}
             {:else}
-              The topic <strong>{topic.name}</strong> relaxes {topic.relaxed.length === 1 ? "a check" : "checks"} of its own: {listed(topic.relaxed.map((check) => CHECK_LABELS[check]))}.
+              <strong>{topic.name}</strong> relaxes {listed(topic.relaxed.map((check) => CHECK_LABELS[check]))}.
             {/if}
             <a href={topicSecurityPath(topic)} onclick={follow}>Open {topic.name}’s Security settings</a>
           </span>
         </p>
       {/each}
       {#if topicsUnread}
-        <p class="notice warning"><span>Whether a topic relaxes a check of its own could not be read: {topicsUnread}</span></p>
+        <p class="notice warning"><span>Could not check topic security overrides: {topicsUnread}</span></p>
       {/if}
     </div>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
         <div class="settings-group-head"><h2>Change the checks</h2></div>
-        {#if waiting.length}<p class="settings-group-lead">These controls show what config.toml holds, not what is running now. What you change and save here applies to both. The rest of the file waits for a restart.</p>{/if}
+        {#if waiting.length}<p class="settings-group-lead">These controls show what is in config.toml. Saving a changed setting applies it now and updates the file; unchanged settings wait for a restart.</p>{/if}
         <div class="setting stacked">
           <label class="setting-text" for="security-preset">{labels.permission_preset}</label>
           <div class="setting-control stack">
             <select id="security-preset" class="input" aria-label={`${labels.permission_preset} in ${scopeLabel}`} aria-describedby="security-preset-meaning" bind:value={presetDefault} onchange={() => beginChoiceEdit()}>
-              <option value="inherit">{topicId ? "Follow the install" : `Use shipped default (${WAYS_OF_RUNNING.workspace.name})`}</option>
+              <option value="inherit">{topicId ? "Follow this installation" : `Use default (${WAYS_OF_RUNNING.workspace.name})`}</option>
               {#each OFFERED_WAYS as way (way)}
                 <option value={way}>{WAYS_OF_RUNNING[way].name}</option>
               {/each}
             </select>
-            {#if chosen}<WayMeaning id="security-preset-meaning" choice={chosen} sandboxEnabled={sandbox === "inherit" ? inheritedSandbox : sandbox === "on"} />{/if}
+            {#if chosen}<WayMeaning id="security-preset-meaning" choice={chosen} sandboxEnabled={sandbox === "inherit" ? inheritedSandbox : sandbox === "on"} questionsSkipped={security.effective.questions_skipped} />{/if}
             {#if presetDefault !== "inherit"}
               <AskBeforeChanges
                 checked={asksBeforeChanges}
@@ -426,7 +437,7 @@
           <label class="setting-text" for="security-sandbox">{labels.sandbox_enabled}</label>
           <div class="setting-control">
             <select id="security-sandbox" class="input" aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => beginEdit("sandbox_enabled")}>
-              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
               <option value="on">On</option><option value="off">Off (relaxed)</option>
             </select>
           </div>
@@ -435,23 +446,23 @@
           <label class="setting-text" for="security-network">{labels.sandbox_network}</label>
           <div class="setting-control">
             <select id="security-network" class="input" aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => beginEdit("sandbox_network")}>
-              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
               <option value="open">{NETWORK_LABELS.open}</option><option value="none">{NETWORK_LABELS.none}</option>
               {#if network === "proxy"}<option value="proxy">{NETWORK_LABELS.proxy}</option>{/if}
             </select>
           </div>
         </div>
-        {@render reachList("local_sockets", "Services on this machine a sandboxed command may connect to, such as Docker or a database: the path of a socket, or of a folder of them, one to a line. Whatever listens on one runs outside the sandbox and can act as you.", "/run/docker.sock")}
+        {@render reachList("local_sockets", "Local sockets or socket folders sandboxed commands may connect to (such as Docker or a database), one per line. Services listening on these sockets run outside the sandbox and can act as you.", "/run/docker.sock")}
         {#if proxied}
-          {@render reachList("egress_hosts", "Hosts a command reaches through the recording proxy without the request being judged first, one to a line. *.example.org covers example.org and every name under it.", "*.example.org")}
+          {@render reachList("egress_hosts", `Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains. In sessions that review "${labels.waits_for_yes}", if a host is also on that list, the proxy refuses it until the run has prior permission (an agent can ask by naming the site in its needs).`, "*.example.org")}
         {/if}
-        {@render reachList("browser_hosts", "Sites an agent's browser opens without asking you, one to a line, including ones on this machine or your own network. Name the whole host, with no https:// and no *. An agent can also fetch a page from a listed site without a browser. A site that also waits for your yes is asked about first.", "wiki.example.org")}
+        {@render reachList("browser_hosts", `Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the "${labels.waits_for_yes}" list, Swage asks first in sessions that review that list.`, "wiki.example.org")}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">
             <select id="security-approvals" class="input" aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => beginEdit("require_approval")}>
-              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
-              <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+              <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
+              <option value="own">{topicId ? "This topic's list" : "This installation's list"}</option>
             </select>
             {#if approvalMode === "own"}
               <ApprovalToolPicker tools={offeredTools ?? security.available_tools} bundles={Object.keys(bundles ?? {})} entries={approvals} onTyping={(typing) => { typingTimeout = typing; if (typing) beginEdit("require_approval"); }} onChange={(entries) => { approvals = entries; beginEdit("require_approval"); }} />
@@ -461,12 +472,12 @@
         <div class="setting" class:stacked={waitsMode === "own"}>
           <div class="setting-text">
             <label for="security-waits">{labels.waits_for_yes}</label>
-            <small>Under No limits, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
+            <small>Under No limits, or when questions are skipped with {ASK_BEFORE_CHANGES} off, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
           </div>
           <div class="setting-control stack">
-            <select id="security-waits" class="input" aria-label={`What waits for your yes in ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
-              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
-              <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+            <select id="security-waits" class="input" aria-label={`${labels.waits_for_yes} for ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
+              <option value="inherit">{topicId ? "Follow this installation" : "Use default"}</option>
+              <option value="own">{topicId ? "This topic's list" : "This installation's list"}</option>
             </select>
             {#if waitsMode === "own"}
               <WaitsForYesList entries={waits} onChange={(entries) => { waits = entries; beginEdit("waits_for_yes"); }} />
@@ -477,8 +488,8 @@
           <div class="setting">
             <label class="setting-text" for="security-access">{labels.access_gate}</label>
             <div class="setting-control">
-              <select id="security-access" class="input" aria-label="Access gate for the install" bind:value={access} onchange={() => beginEdit("access_gate")}>
-                <option value="inherit">Use shipped default</option><option value="token">Require token</option>
+              <select id="security-access" class="input" aria-label="Access gate for this installation" bind:value={access} onchange={() => beginEdit("access_gate")}>
+                <option value="inherit">Use default</option><option value="token">Require token</option>
                 <option value="warn">Warn (relaxed)</option><option value="off">Off (relaxed)</option>
               </select>
             </div>
@@ -487,10 +498,10 @@
         <button type="submit" class="btn primary reactive">{busy ? "Saving…" : "Save security settings"}</button>
         {#if saveError}
           <p class="notice error" role="alert"><span>
-            {#if saveError.outcome === "refused"}Not saved, so the checks in force are as they were. Your changes are still here to save again.
+            {#if saveError.outcome === "refused"}Not saved. Current checks are unchanged, and your edits are still in the form.
             {:else}
-              {saveError.outcome === "failed" ? "Something went wrong with this save." : "This may not have been saved."}
-              {loadError ? "What is running could not be read since." : "In force now, above, shows what is running."}
+              {saveError.outcome === "failed" ? "Save failed." : "Could not confirm whether this saved."}
+              {loadError ? "Could not reload running settings." : "See \"In force now\" above for the running settings."}
             {/if}
             <br />{saveError.message}
           </span></p>

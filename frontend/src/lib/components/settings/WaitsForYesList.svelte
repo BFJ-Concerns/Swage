@@ -27,9 +27,9 @@
   }
 </script>
 
-<div class="waits" role="group" aria-label="What waits for your yes">
+<div class="waits" role="group" aria-label="Actions that always ask">
   <ul class="ruled-list">
-    <li><span>{ALWAYS_WAITS}</span><span class="tag">Except under No limits</span></li>
+    <li><span>{ALWAYS_WAITS}</span><span class="tag">Always on this list</span></li>
     {#each entries as listed (listed)}
       <li>
         <span>{waitsWords(listed)}</span>
@@ -43,7 +43,7 @@
     {/each}
   </ul>
   <div class="add">
-    <select class="input" aria-label="What else should wait for your yes" bind:value={choice}>
+    <select class="input" aria-label="Add action that always asks" bind:value={choice}>
       <option value="">Add something…</option>
       {#each FIXED_ENTRIES.filter((fixed) => !entries.includes(fixed)) as fixed (fixed)}
         <option value={fixed}>{waitsWords(fixed)}</option>

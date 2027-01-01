@@ -117,8 +117,8 @@
     const count = switchable.length;
     if (requiredModels.size) return `${verb} ${count} available ${count === 1 ? "model" : "models"} for ${providerName}`;
     return needle
-      ? `${verb} the ${count === 1 ? "one" : count} of ${providerName}'s models the search found`
-      : `${verb} all ${count} of ${providerName}'s models`;
+      ? `${verb} ${count} matching ${count === 1 ? "model" : "models"} for ${providerName}`
+      : `${verb} all ${count} models for ${providerName}`;
   }
 
   /** Switch each of those models that is not already so; a model already there is left as it was. */
@@ -132,9 +132,9 @@
   let openModel = $state<string | null>(null);
 
   function contextWords(model: ModelSettings): string {
-    if (model.context_window) return `${model.context_window.toLocaleString()} tokens of context`;
-    if (model.listed?.context_window) return `${model.listed.context_window.toLocaleString()} tokens of context`;
-    return "context size unknown";
+    if (model.context_window) return `${model.context_window.toLocaleString()} token context`;
+    if (model.listed?.context_window) return `${model.listed.context_window.toLocaleString()} token context`;
+    return "Context size unknown";
   }
 
   /** Whether anything is set on the model here, over what its listing and provider give. */
@@ -232,7 +232,7 @@
     drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
     reads_images: { yes: "Reads images", no: "Text only" },
     several_tool_calls: { yes: "Yes", no: "No" },
-    supports_tools: { yes: "Takes tools", no: "No tools" },
+    supports_tools: { yes: "Supports tools", no: "No tools" },
     effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
 
@@ -309,10 +309,10 @@
       const { failed, through, requests, failures = [] } = await checkProviderModel(providerId, modelId);
       const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
       checks[key] = failed
-        ? { checking: false, failed: true, said: `The model could not be checked: ${failed}. ${sent}` }
+        ? { checking: false, failed: true, said: `Could not check this model: ${failed}. ${sent}` }
         : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}${unanswered(failures)}` };
     } catch (err) {
-      checks[key] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
+      checks[key] = { checking: false, failed: true, said: `Could not check this model: ${err instanceof Error ? err.message : "Swage did not answer"}` };
     }
   }
 
@@ -367,16 +367,16 @@
       class="btn small"
       disabled={isPersisting || !!missingSignIn}
       onclick={() => onrefresh(providerId)}
-      title={listingReadOnItsOwn ? "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour." : "Ask the provider for its list of models now. For this provider Swage asks only when you do."}
+      title={listingReadOnItsOwn ? "Fetch the model list now. Swage also refreshes it at startup and every hour." : "Fetch the model list now. This provider is only refreshed on demand."}
     ><Icon name="retry" /><span>Refresh models</span></button>
   </div>
-  <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
+  <p class="models-lead">Offered models appear in model pickers. Switching a model off hides it without deleting its settings.</p>
   {#if !checkEndpoint && models.some(([, row]) => row.answers || row.found)}
     <p class="listing-note" role="status">Results from the saved connection are hidden while you edit this provider.</p>
   {/if}
-  {#if missingSignIn}<p class="sign-in-guidance warning">These models cannot be used until the {missingSignIn} is signed in.</p>{/if}
+  {#if missingSignIn}<p class="sign-in-guidance warning">Sign in with your {missingSignIn} to use these models.</p>{/if}
   {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
-  {:else if listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+  {:else if listedCount !== null}<p class="listing-note" role="status">Provider lists {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
 
   {#if models.length > 1 && matchingModels.length > 0}
     <div class="switch-together">
@@ -417,7 +417,7 @@
             disabled={requiredModels.has(modelKey)}
             aria-describedby={requiredModels.has(modelKey) ? `${providerId}-required-models` : undefined}
             aria-label={`Offer ${modelKey}`}
-            title={requiredModels.get(modelKey)?.join(" and ") ?? (isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen.")}
+            title={requiredModels.get(modelKey)?.join(" and ") ?? (isDefault ? "Offered in model pickers. Switching off the default selects another offered model." : "Offered in model pickers.")}
             onclick={() => { model.offered = !offered; }}
           ></button>
           <div class="model-main">
@@ -432,8 +432,8 @@
           <div class="model-tags">
             {#if isDefault}<span class="tag fact-strong">Default</span>{/if}
             {#if !offered}<span class="tag">Switched off</span>{/if}
-            {#if model.missing_from_listing}<span class="tag warn fact-strong" title="When last read, the provider's listing did not name this model. It keeps what the listing said of it before, until it is removed.">Not in the provider's listing</span>{/if}
-            {#if customised(model)}<span class="tag" title="Something is set on this model here, over what its listing and provider give.">Customised</span>{/if}
+            {#if model.missing_from_listing}<span class="tag warn fact-strong" title="Missing from the provider's latest model list. Previous metadata is kept until you remove it.">Not in listing</span>{/if}
+            {#if customised(model)}<span class="tag" title="Has custom overrides.">Customised</span>{/if}
           </div>
           {#if models.length > 1 && (offeredCount > 1 || !offered)}
             <button type="button" class="btn small quiet"
@@ -447,7 +447,7 @@
               class="btn small quiet make-default"
               disabled={!!missingSignIn || !offered}
               onclick={() => ondefault(modelKey)}
-              title={isDefault ? "Swage chose this default. Make it your choice, so it stays the default." : "Use this model for new sessions"}
+              title={isDefault ? "Chosen automatically. Pin this model as your default." : "Use this model for new sessions"}
             >{isDefault ? "Keep as default" : "Make default"}</button>
           {/if}
           <button
@@ -472,7 +472,7 @@
           {@const refusedName = model.aliases.map((name) => nameRefusal(modelKey, name)).find((reason) => reason) ?? null}
           {@const others = otherNames(modelKey, model)}
           <div class="model-settings" id={`${modelKey}-settings`}>
-            <p class="model-key">Catalogue key <code>{modelKey}</code>{model.from_listing ? ". Offered because the provider's listing names it." : ""}</p>
+            <p class="model-key">Key: <code>{modelKey}</code>{model.from_listing ? " (from provider listing)" : ""}</p>
             <div class="detail">
               <label for={`${modelKey}-name`}>{nameLabel}</label>
               <input
@@ -488,7 +488,7 @@
                 placeholder={model.listed?.name || model.model_id}
                 autocomplete="off"
               />
-              <small id={`${modelKey}-name-help`}>Your own name for this model. It is shown in place of the key wherever a model is chosen, and the model answers to it wherever one is named, an agent's definition included. {others.length > 0 ? "Leave it empty and the model is shown by the first of its other names." : "Leave it empty to go by the name above."}</small>
+              <small id={`${modelKey}-name-help`}>Display name shown in pickers and accepted anywhere a model is named (including agent definitions). {others.length > 0 ? "If empty, the first alternate name below is shown." : "Leave empty to use the default name."}</small>
               {#if refusedName}<p id={`${modelKey}-name-error`} class="setting-error field-error" role="alert">{refusedName}</p>{/if}
             </div>
             {#if others.length > 0}
@@ -502,7 +502,7 @@
                     </li>
                   {/each}
                 </ul>
-                <small>The model answers to these too wherever a model is named. Only the name above is shown.</small>
+                <small>Alternate names accepted wherever a model is named. Only the primary name above is displayed.</small>
               </div>
             {/if}
             {#if canBeChecked && model.answers}
@@ -513,7 +513,7 @@
                 {#if checkEndpoint && model.checked?.through?.length}<p>Checked through {model.checked.through.join(", ")}.</p>{/if}
                 <div class="check-line">
                   <button type="button" class="btn small" disabled={!checkEndpoint || isPersisting || check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
-                  <small>Sends the model a few small requests to find out what it does here. They are listed with your other model calls. What you set below still wins.</small>
+                  <small>Sends a few small test requests to detect capabilities. These appear in your model calls log. Explicit overrides below still take precedence.</small>
                 </div>
                 {#if !checkEndpoint}<p role="status">Save the provider changes before checking this model.</p>{/if}
                 {#if check && !check.checking}<p class:check-failed={check.failed} role="status">{check.said}</p>{/if}
@@ -540,14 +540,14 @@
                   {:else if !model.default_effort && !choices.listed_default}
                     Swage sends no effort setting. The model chooses how much to reason.
                   {:else}
-                    Used unless the conversation sets its own effort.
+                    Used unless the session sets its own effort.
                   {/if}
                 </small>
               </div>
             {/if}
             <ModelEffortOverride {model} {modelKey} {protocol} {usesChat} automatic={found?.effort?.answer ?? model.listed?.effort} labels={effortLabels} />
             {#if efforts.length || switchOn || model.capabilities?.effort_change_costs_cache != null}
-              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null, found?.effort_change_costs_cache)}
+              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether changing effort invalidates the provider's prompt cache. When lost, Swage asks before changing a session's effort.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null, found?.effort_change_costs_cache)}
             {/if}
             {#if supportsReasoningReplay}
               <div class="detail">
@@ -558,21 +558,21 @@
                   <option value="tool_rounds">Within a turn only</option>
                   <option value="off">Not sent back</option>
                 </select>
-                <small>Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back wherever Swage knows the form the provider takes it in.</small>
+                <small>Whether earlier reasoning is sent back on later requests. Provider default sends it whenever the provider's format is supported.</small>
               </div>
             {/if}
-            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning, found?.accepts_supplied_reasoning)}
-            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning, found?.drops_earlier_reasoning)}
+            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model accepts reasoning supplied by a plugin step.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning, found?.accepts_supplied_reasoning)}
+            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from turns before your latest message.", null, dropsEarlierReasoning, found?.drops_earlier_reasoning)}
             {#if carriesImages}
-              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages, found?.reads_images)}
+              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "Models that do not read images reject attached images before the turn starts and receive file paths instead of tool images.", model.listed?.reads_images, readsImages, found?.reads_images)}
             {/if}
-            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools, found?.supports_tools)}
+            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "Models that do not support tools run without them.", model.listed?.supports_tools, supportsTools, found?.supports_tools)}
             {@render answerSetting(modelKey, model, "several_tool_calls", "Multiple tool calls per reply", "Records what the model supports. This does not change how many calls Swage allows.", model.listed?.several_tool_calls, null, found?.several_tool_calls)}
             {#if usesChat}<ModelInstructionLayout {model} {modelKey} />{/if}
             {#if !model.from_listing}
               <div class="detail remove">
                 <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
-                <small>{model.missing_from_listing ? "Removes the model and what is set on it." : "Removes what is set on the model. If the provider's listing names it, it is then offered as the listing describes it."}</small>
+                <small>{model.missing_from_listing ? "Removes the model and its overrides." : "Removes your overrides. If the provider still lists this model, it reverts to the listed defaults."}</small>
               </div>
             {/if}
           </div>
@@ -587,7 +587,7 @@
   {/if}
 
   <form class="manual" onsubmit={(event) => { event.preventDefault(); addManual(); }}>
-    <label for={`${providerId}-manual-model`}>Add a model the listing does not name</label>
+    <label for={`${providerId}-manual-model`}>Add model by ID</label>
     <input id={`${providerId}-manual-model`} type="text" class="input mono" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!!missingSignIn} />
     <button type="submit" class="btn small" disabled={!!missingSignIn || !manualModelId.trim()}>Add model</button>
   </form>

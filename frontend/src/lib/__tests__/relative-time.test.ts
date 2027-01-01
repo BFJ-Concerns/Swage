@@ -4,7 +4,7 @@
  * Covers the boundaries between each display tier so the output is
  * predictable without needing to freeze the system clock.
  */
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 import { relativeTime } from "../utils/relative-time";
 
@@ -26,6 +26,10 @@ const DAY = 24 * HOUR;
 // ---------------------------------------------------------------------------
 
 describe("relativeTime", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("returns 'just now' for timestamps within the last minute", () => {
     expect(relativeTime(ago(30 * 1000))).toBe("just now");
     expect(relativeTime(ago(59 * 1000))).toBe("just now");
@@ -49,10 +53,20 @@ describe("relativeTime", () => {
     expect(relativeTime(ago(1.9 * DAY))).toBe("yesterday");
   });
 
-  it("returns a short date for timestamps older than 2 days", () => {
-    const result = relativeTime(ago(3 * DAY));
-    // A day+month format (en-GB locale: "17 Mar"; "1 Sept" under newer ICU data) — not a relative string.
+  it("returns a short date without the year for older timestamps in the same year", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2027, 5, 15, 12, 0, 0));
+    const result = relativeTime(new Date(2027, 5, 12, 12, 0, 0).toISOString());
+    // A day+month format (en-GB locale: "12 Jun"; "1 Sept" under newer ICU data) — no year.
     expect(result).toMatch(/^\d{1,2} [A-Z][a-z]{2,3}$/);
+    expect(result).not.toContain("2027");
+  });
+
+  it("includes the year for older timestamps across New Year", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2027, 0, 1, 12, 0, 0));
+    const result = relativeTime(new Date(2026, 11, 29, 12, 0, 0).toISOString());
+    expect(result).toMatch(/^\d{1,2} [A-Z][a-z]{2,3} 2026$/);
   });
 
   it("handles ISO string input (not just Date objects)", () => {

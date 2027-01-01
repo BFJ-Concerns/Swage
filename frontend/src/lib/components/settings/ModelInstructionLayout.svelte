@@ -24,7 +24,7 @@
 </script>
 
 <details bind:open>
-  <summary><Icon name="chevron" size={0.75} /><span>If this model misses some of its instructions</span></summary>
+  <summary><Icon name="chevron" size={0.75} /><span>If this model ignores instructions</span></summary>
   <div class="choice">
     <label for={`${modelKey}-layout`}>{label}</label>
     <select id={`${modelKey}-layout`} class="input" aria-label={`${label} for ${modelKey}`} aria-describedby={`${modelKey}-layout-help`} value={layout} onchange={(event) => setLayout(event.currentTarget.value as InstructionLayout)}>
@@ -32,7 +32,7 @@
       <option value="single_system">One system message</option>
       <option value="in_user_message">In a user message</option>
     </select>
-    <small id={`${modelKey}-layout-help`}>Swage sends a model several system messages, and some servers pass on only the first of them, or none, without saying so. Choose One system message to send them joined into one. If the model still misses them, choose In a user message. Automatic keeps them apart, and joins them only for a server that refuses them.</small>
+    <small id={`${modelKey}-layout-help`}>Swage normally sends multiple system messages, but some servers silently drop all but the first. Choose "One system message" to combine them, or "In a user message" if the model still ignores them. Automatic sends them separately and combines them only if the server refuses.</small>
   </div>
 </details>
 

@@ -38,13 +38,13 @@ it("names what stops the sandbox and both ways out", async () => {
   const text = document.body.textContent ?? "";
   expect(text).toContain("bwrap not found on PATH");
   expect(text).toContain("Install bubblewrap and restart the gateway");
-  expect(text).toContain("run this install without the sandbox");
+  expect(text).toContain("run this installation without the sandbox");
 });
 
 it("names the start failure's own way out", async () => {
   show({ problem: "cannot_start", detail: "No permissions to create new namespace", sandbox_enabled: true, allow_degraded_execution: false });
   await settle();
-  expect(document.body.textContent).toContain("Let bubblewrap start a sandbox on this machine");
+  expect(document.body.textContent).toContain("Allow bubblewrap to start a sandbox on this machine");
 });
 
 it.each([
@@ -103,17 +103,17 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   show(missing);
   await settle();
   const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain("attended turns in a session with Only what you gave it ask before falling back to running without isolation");
-  expect(text).toContain("allowing once lets later attended turns in that session do the same");
-  expect(text).toContain("turns in the other sessions that use the sandbox, unattended and delegated turns fail without asking");
-  expect(text).toContain("sessions with No limits skip the sandbox altogether");
-  expect(text).toContain("unless a topic or agent sets otherwise");
-  expect(text).toContain("For turns using that fallback, Landlock still restricts shell and Python writes");
-  expect(text).toContain("as far as this machine's kernel supports it");
+  expect(text).toContain("attended sandboxed turns ask before running without the sandbox");
+  expect(text).toContain("allowing once covers later attended turns in that session");
+  expect(text).toContain("Unattended and delegated sandboxed turns fail without asking");
+  expect(text).toContain("Sessions using No limits skip the sandbox");
+  expect(text).toContain("unless a topic or agent overrides this");
+  expect(text).toContain("During fallback, Landlock still restricts shell and Python writes");
+  expect(text).toContain("where the kernel supports it");
   // The yes is asked for here, so what stays open to such a turn is named.
-  expect(text).toContain("blocks them from this gateway and from most of your local sockets");
+  expect(text).toContain("blocks access to this gateway and most local sockets");
   expect(text).toContain(
-    "The sockets left open to them are your SSH agent's, those in the folders the turn was given, the system's lookups of names, and any you have listed under Settings → Security.",
+    "Remaining open sockets: your SSH agent, sockets inside the turn's folders, system name resolution, and any listed in Settings → Security.",
   );
 });
 
@@ -153,7 +153,7 @@ it.each([true, false])("says what the kernel cannot refuse some turn's commands,
   show({ ...limited, sandbox_enabled });
   await settle();
   const text = (limits()?.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain("cannot fully keep sandboxed commands from acting as you");
+  expect(text).toContain("cannot fully isolate sandboxed commands");
   expect(text).toContain("A command can call this gateway as you do.");
   expect(text).toContain("open for the topic Orchard");
 });

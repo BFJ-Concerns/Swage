@@ -39,12 +39,12 @@ it("names a secret Swage cannot read and takes its value again", async () => {
   input.value = "correct horse";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
-  expect(document.body.textContent).toContain("The new value is not saved");
+  expect(document.body.textContent).toContain("Unsaved until you save.");
   button("Save")!.click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: "correct horse" });
   expect(changed).toHaveBeenCalledOnce();
-  expect(document.querySelector("[role=status]")!.textContent).toBe("Mail password has its new value.");
+  expect(document.querySelector("[role=status]")!.textContent).toBe("Updated Mail password.");
 });
 
 it("keeps the lines of a key that is given again", async () => {
@@ -66,7 +66,7 @@ it("says who can restore a revoked login", async () => {
   await open([unreadable]);
   button("Revoke Mail password")!.click();
   await settle();
-  expect(document.querySelector("[role=status]")!.textContent).toContain("You or an agent allowed to use the secret tool can restore it.");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Nothing can use it until you or an agent with the secret tool restores it.");
 });
 
 it("offers no new value for a secret read from elsewhere, and says why a change failed", async () => {

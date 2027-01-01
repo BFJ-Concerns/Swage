@@ -16,11 +16,12 @@
     /** What the topic or the install starts a session with; null until known. */
     given: PermissionChoice | null;
     sandboxEnabled: boolean;
+    questionsSkipped?: boolean;
     chosen: ChosenPermissions | null;
     onChoose: (chosen: ChosenPermissions) => void;
   }
 
-  let { given, sandboxEnabled, chosen, onChoose }: Props = $props();
+  let { given, sandboxEnabled, questionsSkipped = false, chosen, onChoose }: Props = $props();
 
   const current = $derived<PermissionChoice | null>(chosen ?? given);
   // What waits to be confirmed, or null.
@@ -53,6 +54,7 @@
 <PermissionSelect
   choice={current}
   {sandboxEnabled}
+  {questionsSkipped}
   disabled={confirming !== null}
   onChoose={(next) => void choose(next)}
 />

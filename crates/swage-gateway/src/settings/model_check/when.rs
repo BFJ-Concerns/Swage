@@ -855,13 +855,13 @@ pub async fn check_model(
         .ok_or_else(|| ApiError::not_found_str("provider", provider_id))?;
     if model_id.trim().is_empty() {
         return Err(ApiError::validation(
-            "name the model to check by its provider's own id".to_owned(),
+            "Enter the model's provider ID to check.".to_owned(),
         ));
     }
     if !can_be_asked(&endpoint.protocol) {
         return Err(ApiError::validation(
-            "there is nothing to check: this provider's models are reached through a program or \
-             a plugin, which decides what they are sent"
+            "This provider runs through an installed program or plugin, which controls model \
+             requests directly."
                 .to_owned(),
         ));
     }
@@ -916,7 +916,7 @@ pub async fn check_model(
             };
             tokio::select! {
                 () = stopping.cancelled() => {
-                    Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
+                    Err(ApiError::conflict("Swage is stopping, so the model check did not run.".to_owned()))
                 }
                 checked = checked => checked,
             }

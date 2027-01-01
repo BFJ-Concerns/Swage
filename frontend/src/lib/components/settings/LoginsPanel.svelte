@@ -16,7 +16,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
   import {
     addSeparateLogin, answer, draftBeside, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
-    LOGIN_KINDS, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
+    LOGIN_KINDS, LOGIN_VALUE_MASKING, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
     type LoginAgent, type LoginDraft,
   } from "../../logins";
   import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../../login-drafts.svelte";
@@ -134,7 +134,7 @@
       waiting = [...requests, ...overtaken];
       loadError = null;
     } catch (err) {
-      if (turn === asked) loadError = err instanceof Error ? err.message : "Your logins could not be read.";
+      if (turn === asked) loadError = err instanceof Error ? err.message : "Could not load logins.";
     }
   }
 
@@ -249,7 +249,7 @@
     // Reopening after a conflict must show the details we compared against.
     kept = kept?.map((login) => login.id === id ? current : login) ?? null;
     const edit = loginChange(initial, draft, current);
-    await saved(changeLogin(current, edit), `${edit.name} is changed.`, () => close(id));
+    await saved(changeLogin(current, edit), `Saved changes to ${edit.name}.`, () => close(id));
   }
 
   function putAwayAnswer(id: string): void {
@@ -272,7 +272,7 @@
 {#snippet restore(secret: SecretResponse)}
   <button
     type="button" class="btn small" aria-label={`Restore ${secret.name}`} disabled={busy}
-    onclick={() => change(() => generated.restoreSecret(secret.id), `${secret.name} can be used again.`, "Nothing was changed. Try again.")}
+    onclick={() => change(() => generated.restoreSecret(secret.id), `Restored ${secret.name}.`, "Could not restore this login. Try again.")}
   >Restore</button>
 {/snippet}
 
@@ -283,13 +283,13 @@
 <StoredSecretProblems {problems} secrets={kept ?? []} changed={load} {onEdited} />
 
 {#if scheduleError}
-  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={loadSchedules}>Try again</button></p>
+  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={loadSchedules}>Reload</button></p>
 {/if}
 
 {#if waiting.length}
   <section class="settings-group" aria-label="Logins agents are waiting for">
     <div class="settings-group-head"><h2>Waiting for you</h2></div>
-    <p class="settings-group-lead">An agent asked for these. Your answer lets it carry on if the work is still waiting.</p>
+    <p class="settings-group-lead">Agents requested these logins. Answering lets waiting work continue.</p>
     <ul class="ruled-list">
       {#each waiting as request (request.id)}
         <li>
@@ -305,16 +305,16 @@
                 {login} agent={agentName(request.agent_id)} {agents}
                 allow={() => saved(generated.allowStoredLogin(request.id, { secret_id: login.id }), `${agentName(request.agent_id)} can use ${login.name}.`)}
                 another={() => (answering[request.id] = "another")}
-                decline={() => saved(generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that you said no.`)}
+                decline={() => saved(generated.declineLoginRequest(request.id), `Declined request from ${agentName(request.agent_id)}.`)}
               />
             </div>
           {:else if !answering[request.id]}
             <div class="actions">
-              <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering[request.id] = "asked")}>Enter it</button>
+              <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering[request.id] = "asked")}>Enter login</button>
               <button
-                type="button" class="btn small" aria-label={`Don’t store ${request.name}`} disabled={busy}
-                onclick={() => change(() => generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that ${request.name} will not be stored.`, "That did not reach Swage. Try again.")}
-              >Don’t store it</button>
+                type="button" class="btn small" aria-label={`Decline ${request.name}`} disabled={busy}
+                onclick={() => change(() => generated.declineLoginRequest(request.id), `Declined ${request.name} for ${agentName(request.agent_id)}.`, "Could not reach Swage. Try again.")}
+              >Decline</button>
             </div>
           {:else}
             <div class="below">
@@ -326,7 +326,7 @@
               <LoginForm
                 resumed={loginDrafts[request.id]?.draft} onDraft={(draft) => keepLoginDraft(request.id, request, draft)}
                 start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} {onEdited} askedBy={request.agent_id} saveLabel="Store login"
-                save={(draft) => saved(settledSince[request.id] ? addSeparateLogin(draft) : generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`, () => putAwayAnswer(request.id))}
+                save={(draft) => saved(settledSince[request.id] ? addSeparateLogin(draft) : generated.storeRequestedLogin(request.id, answer(draft)), `Stored ${draftName(draft)}.`, () => putAwayAnswer(request.id))}
                 leave={() => putAwayAnswer(request.id)}
               />
             </div>
@@ -343,19 +343,18 @@
     {#if !adding}<button type="button" class="btn small" onclick={() => { adding = true; notice = ""; }}>Add a login</button>{/if}
   </div>
   <p class="settings-group-lead">
-    An agent uses these to sign in to websites, and a program it runs can fetch
-    one by name. The model never sees a value. One that a program prints is
-    blanked, unless it has fewer than four characters.
+    Agents use these to sign in to websites, and programs they run can fetch
+    them by name. {LOGIN_VALUE_MASKING}
   </p>
   {#if adding}
     <LoginForm
       start={emptyDraft()} {agents} {schedules} {onEdited} saveLabel="Store login"
-      save={(draft: LoginDraft) => saved(addSeparateLogin(draft), `${draftName(draft)} is stored.`, () => { adding = false; })}
+      save={(draft: LoginDraft) => saved(addSeparateLogin(draft), `Stored ${draftName(draft)}.`, () => { adding = false; })}
       leave={() => { adding = false; }}
     />
   {/if}
   {#if loadError}
-    <p class="notice error" role="alert"><span>{loadError}</span> <button type="button" class="btn small" onclick={load}>Try again</button></p>
+    <p class="notice error" role="alert"><span>{loadError}</span> <button type="button" class="btn small" onclick={load}>Reload</button></p>
   {/if}
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
   {#if notice}<p class="notice success" role="status"><span>{notice}</span></p>{/if}
@@ -369,7 +368,7 @@
         {@const here = open[login.id] ?? null}
         <li>
           <div class="login">
-            <strong>{login.name}{active ? "" : " (revoked: nothing can use it)"}</strong>
+            <strong>{login.name}{active ? "" : " (revoked)"}</strong>
             {#if !active}<small>{RESTORATION}</small>{/if}
             {#if login.details.purpose}<span>{login.details.purpose}</span>{/if}
             <small>
@@ -380,7 +379,7 @@
             {#if login.owner_kind === "agent"}<small>Stored by an agent</small>{/if}
             {#if where}<small>{where}</small>{/if}
             {#if command}<small>In a program: <code>{command}</code></small>{/if}
-            {#if active && login.scope_kind === "site"}<small>For an agent that cannot look up your logins itself: <code>{login.reference}</code></small>{/if}
+            {#if active && login.scope_kind === "site"}<small>Reference for agents without login lookup: <code>{login.reference}</code></small>{/if}
           </div>
           {#if here === null}
             <div class="actions">
@@ -391,7 +390,7 @@
               {#if active}
                 <button
                   type="button" class="btn small" aria-label={`Revoke ${login.name}`} disabled={busy}
-                  onclick={() => change(() => generated.revokeSecret(login.id), revocationWords(login.name), "Nothing was changed. Try again.")}
+                  onclick={() => change(() => generated.revokeSecret(login.id), revocationWords(login.name), "Could not revoke this login. Try again.")}
                 >Revoke</button>
               {:else}
                 {@render restore(login)}
@@ -409,7 +408,7 @@
           {:else if here === "replace"}
             <form class="below replace" inert={busy} onsubmit={(event) => {
               event.preventDefault();
-              void change(() => generated.rotateSecret(login.id, { value: replacements[login.id] }), `${login.name} has its new value.`, "The value was not replaced. Try again.", () => close(login.id));
+              void change(() => generated.rotateSecret(login.id, { value: replacements[login.id] }), `Updated ${login.name}.`, "Could not update the value. Try again.", () => close(login.id));
             }}>
               {#if login.material_kind === "ssh_key"}
                 <textarea class="input mono" rows="4" autocomplete="off" spellcheck="false" aria-label={`New value for ${login.name}`} bind:value={replacements[login.id]} {@attach (field) => field.focus()}></textarea>
@@ -418,47 +417,47 @@
               {/if}
               <button type="submit" class="btn small primary" disabled={busy || !replacements[login.id]}>Save</button>
               <button type="button" class="btn small" disabled={busy} onclick={() => close(login.id)}>Cancel</button>
-              {#if replacements[login.id]}<small>The new value is not saved until you choose “Save”.</small>{/if}
+              {#if replacements[login.id]}<small>Unsaved until you save.</small>{/if}
             </form>
           {:else}
             <div class="below">
               <p class="question">
                 {#if login.in_own_store}
-                  Remove {login.name} from Swage and ask your password store to delete its value? If the store cannot confirm deletion, Swage will show you which entry to check.
+                  Remove {login.name} from Swage and ask your password store to delete its value? If deletion cannot be confirmed, Swage will show you which entry to check.
                 {:else if login.backend_kind === "managed"}
-                  Remove {login.name}? Its value is deleted, and whatever uses it can no longer sign in. This cannot be undone.
+                  Remove {login.name}? Its value will be permanently deleted, and anything using it will stop working.
                 {:else}
-                  Remove {login.name} from Swage? Its value stays where it is kept.
+                  Remove {login.name} from Swage? Its value stays in its external source.
                 {/if}
               </p>
               <div class="actions">
                 <button
                   type="button" class="btn small danger" disabled={busy}
-                  onclick={() => change(() => generated.removeSecret(login.id), removalWords, `${login.name} was not removed. Try again.`, () => close(login.id))}
+                  onclick={() => change(() => generated.removeSecret(login.id), removalWords, `Could not remove ${login.name}. Try again.`, () => close(login.id))}
                 >Remove login</button>
-                <button type="button" class="btn small" disabled={busy} onclick={() => close(login.id)}>Keep it</button>
+                <button type="button" class="btn small" disabled={busy} onclick={() => close(login.id)}>Cancel</button>
               </div>
             </div>
           {/if}
         </li>
       {:else}
-        <li class="none">You have no logins stored.</li>
+        <li class="none">No logins stored yet.</li>
       {/each}
     </ul>
   {:else if !loadError}<p class="settings-empty" role="status">Loading…</p>{/if}
 </section>
 
 {#if swagesOwn.length}
-  <section class="settings-group" aria-label="What Swage signs in with itself">
-    <div class="settings-group-head"><h2>What Swage signs in with itself</h2></div>
-    <p class="settings-group-lead">No agent is given these. Change one on the page of the provider, channel, device or plugin that uses it.</p>
+  <section class="settings-group" aria-label="Swage credentials">
+    <div class="settings-group-head"><h2>Swage credentials</h2></div>
+    <p class="settings-group-lead">Not available to agents. Manage each one on its provider, channel, device, or plugin page.</p>
     <ul class="ruled-list">
       {#each swagesOwn as secret (secret.id)}
         <li>
           <div class="login">
             <strong>{secret.name}{secret.status === "active" ? "" : " (revoked)"}</strong>
             {#if secret.status === "revoked"}<small>{RESTORATION}</small>{/if}
-            <small>This is {secret.presented_by_swage}. {@render lastUse(secret)}.</small>
+            <small>Used as {secret.presented_by_swage}. {@render lastUse(secret)}.</small>
           </div>
           {#if secret.status === "revoked"}<div class="actions">{@render restore(secret)}</div>{/if}
         </li>
@@ -468,17 +467,17 @@
 {/if}
 
 <section class="settings-group">
-  <h2>Keep logins in your own password store</h2>
-  <p class="settings-group-lead">These commands are saved automatically. Use the save button on each login to save its changes.</p>
+  <h2>External password store</h2>
+  <p class="settings-group-lead">These commands save automatically. Individual logins still use their own Save button.</p>
   <p class="settings-group-lead">
-    {ownStore ? "Logins you add are kept in your own store, and read from it each time one is used." : "Swage keeps logins itself, encrypted. A password manager with a command of its own can keep them instead."}
+    {ownStore ? "New logins are stored in your password store and read on demand." : "Swage encrypts and stores logins itself. Configure commands below to use an external password manager instead."}
   </p>
   {#if mayGoByName}
     <p class="settings-group-lead">
-      Do your commands file a login under its name? Then Swage can read and remove it but not replace it, because the new one would be written over the one in use.
-      Change such a login in your password store itself, and Swage reads what is there. To replace logins here, have all three commands go by <code>SWAGE_LOGIN_ID</code>.
-      A new login is saved only where the command that reads one succeeds and prints nothing for a login that is not there. If it fails, Swage cannot tell an empty place from a locked store, and saves nothing.
-      Logins you have already stored go on being read as they were.
+      If your commands look up logins by name rather than <code>SWAGE_LOGIN_ID</code>, Swage can read and remove them but cannot replace them in place.
+      To change a login already saved that way, update it directly in your password store.
+      Switching all three commands to <code>SWAGE_LOGIN_ID</code> lets Swage replace logins saved afterwards here, while logins saved under the old commands keep working but no longer offer New value.
+      Without <code>SWAGE_LOGIN_ID</code>, your read command must succeed with empty output when an entry does not exist; otherwise Swage cannot tell a missing entry from a locked store and will refuse to save.
     </p>
   {/if}
   <RuntimeSettingsFields panel="automation" sections={["logins"]} bind:settings {refusals} />

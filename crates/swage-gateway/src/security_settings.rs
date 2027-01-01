@@ -584,12 +584,13 @@ fn gated_tools(
     checks: &EffectiveSecurityChecks,
     install: &swage_config::ToolPermissionConfig,
 ) -> Vec<RequireApprovalEntry> {
+    let skip_questions = checks.questions_skipped && !checks.ask_before_changes;
     let session = swage_tool::session_policy::SessionPolicy {
         preset: PermissionPreset::Workspace,
         ask_before_changes: false,
         sandbox_enabled: checks.sandbox_enabled,
-        skip_questions: checks.questions_skipped,
-        allow_unanswered_unattended: checks.questions_skipped,
+        skip_questions,
+        allow_unanswered_unattended: skip_questions,
     };
     let policy = swage_tool::session_policy::TurnCallPolicy {
         session,
@@ -1110,7 +1111,9 @@ impl ResolvedScope {
             // The install's alone, as the access gate is.
             environment_passthrough: base.environment_passthrough.clone(),
         };
-        let (gated_tools, tools_asked_about) = if !local_approval {
+        let ask_changes_skip =
+            effective.questions_skipped && effective.ask_before_changes != base.ask_before_changes;
+        let (gated_tools, tools_asked_about) = if !local_approval && !ask_changes_skip {
             (enclosing.gated_tools, enclosing.response.tools_asked_about)
         } else if let Some(prompts) = prompts {
             (prompts, response.tools_asked_about)
@@ -1233,8 +1236,7 @@ fn relaxations(
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::Sandbox,
             relaxed_by: relaxed_by(|overrides| overrides.sandbox_enabled.is_some()),
-            detail: "The per-turn sandbox is off: shell, Python and file tools run without it."
-                .into(),
+            detail: "The sandbox is off: shell, Python, and file tools run without it.".into(),
         });
     }
     let missing: Vec<&str> = defaults
@@ -1258,7 +1260,12 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "This scope skips approval, location and site questions. Tools you denied stay denied."
+                "Approval, folder, site, and keep-change prompts are skipped in this scope. Denied \
+                 tools stay denied, and acting or posting in your place still asks each time \
+                 (reading for you does not unless Ask before changes is on and it is listed for \
+                 approval). Sessions with Ask before changes on skip no prompts from this \
+                 setting: they still ask before each change, for keep-change confirmations, and \
+                 for any tool, folder, or site prompt their preset requires (including reads)."
                     .into(),
         });
     } else if !missing.is_empty() {
@@ -1266,7 +1273,8 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
             detail: format!(
-                "The approval policy does not ask before these tools: {}.",
+                "Approval prompts are off for: {}. Sessions with Ask before changes on still ask \
+                 before each change.",
                 missing.join(", ")
             ),
         });
@@ -1291,7 +1299,8 @@ fn relaxations(
             check: SecurityCheck::WaitsForYes,
             relaxed_by: relaxed_by(|overrides| overrides.waits_for_yes.is_some()),
             detail: format!(
-                "Agents that take what they need have these without your yes: {}.",
+                "Agents using Gets what it needs or No limits, but asks about the short list can \
+                 access these without asking: {}.",
                 no_longer_waits.join(", ")
             ),
         });
@@ -1306,8 +1315,8 @@ fn relaxations(
             check: SecurityCheck::LocalSockets,
             relaxed_by: relaxed_by(|overrides| overrides.local_sockets.is_some()),
             detail: format!(
-                "Sandboxed commands may connect to these local sockets, and what listens on \
-                 one runs outside the sandbox: {}.",
+                "Sandboxed commands can connect to these local sockets (services listening on \
+                 them run outside the sandbox): {}.",
                 effective.local_sockets.join(", ")
             ),
         });
@@ -1318,8 +1327,7 @@ fn relaxations(
             // The install's alone, set in its configuration file.
             relaxed_by: SettingsScope::Install,
             detail: format!(
-                "Every command started for an agent is given these variables of the gateway's \
-                 environment: {}.",
+                "Commands started for agents receive these gateway environment variables: {}.",
                 effective.environment_passthrough.join(", ")
             ),
         });
@@ -1333,10 +1341,9 @@ fn relaxations(
             relaxed_by: SettingsScope::Install,
             detail: match effective.access_gate {
                 AccessGateMode::Warn => {
-                    "A request from beyond loopback without the token is admitted and logged."
-                        .into()
+                    "Non-local requests without a token are allowed and logged.".into()
                 }
-                _ => "Requests from beyond loopback are admitted without a token.".into(),
+                _ => "Non-local requests are allowed without a token.".into(),
             },
         });
     }
@@ -1716,7 +1723,7 @@ fn security_edits(
                     // A reset removes the override the person saw. The
                     // running list can legitimately differ from that one.
                     return Err(ApiError::conflict(
-                        "The list changed elsewhere. Check it before returning to inherited settings.".into(),
+                        "The list changed elsewhere. Reload and review it before resetting to inherited settings.".into(),
                     ));
                 }
             }
@@ -1763,7 +1770,7 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
             (None, None) => {}
             _ => {
                 return Err(ApiError::conflict(format!(
-                    "The rule for '{}' changed elsewhere. Check the list before saving.",
+                    "The rule for '{}' changed elsewhere. Reload and review the list before saving.",
                     key(old)
                 )));
             }
@@ -1777,7 +1784,7 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
                     continue;
                 }
                 return Err(ApiError::conflict(format!(
-                    "A different rule for '{}' was added elsewhere.",
+                    "A different rule for '{}' was added elsewhere. Reload before saving.",
                     key(added)
                 )));
             }
@@ -1901,12 +1908,13 @@ fn validate_overrides(
 ) -> Result<(), ApiError> {
     if let SettingsScope::Agent { .. } = scope {
         return Err(ApiError::validation(
-            "an agent's security settings are written in its own configuration file; settings save the install's and a topic's".into(),
+            "Agent security settings must be edited in the agent's config file; Settings only saves installation and topic settings.".into(),
         ));
     }
     if overrides.access_gate.is_some() && *scope != SettingsScope::Install {
         return Err(ApiError::validation(
-            "the access gate admits a client before any topic is chosen, so it is relaxed for the whole install only".into(),
+            "The access gate applies to the whole installation and cannot be changed per topic."
+                .into(),
         ));
     }
     if let Some(Some(entries)) = &overrides.require_approval
@@ -1915,7 +1923,7 @@ fn validate_overrides(
             .find(|entry| entry.tool_name().trim().is_empty())
     {
         return Err(ApiError::validation(format!(
-            "an approval entry names no tool: {blank:?}"
+            "An approval entry is missing a tool name: {blank:?}"
         )));
     }
     for socket in overrides.local_sockets.iter().flatten().flatten() {
@@ -1935,7 +1943,7 @@ fn validate_overrides(
 fn check_local_socket(entry: &str) -> Result<(), ApiError> {
     if entry.trim() != entry || !(entry.starts_with('/') || entry.starts_with("~/")) {
         return Err(ApiError::validation(format!(
-            "a local socket is named by its absolute path, or from ~/, not {entry:?}"
+            "Local socket paths must be absolute or start with ~/: {entry:?}"
         )));
     }
     Ok(())
@@ -1950,7 +1958,7 @@ fn check_egress_host(entry: &str) -> Result<(), ApiError> {
         || (!address && name.contains(|c: char| c.is_whitespace() || "/:*@".contains(c)))
     {
         return Err(ApiError::validation(format!(
-            "a reachable host is a host name such as github.com, or *.github.com for it and every name beneath it, with no scheme, port or path, not {entry:?}"
+            "Enter a hostname such as github.com or *.github.com without a scheme, port, or path: {entry:?}"
         )));
     }
     Ok(())
@@ -1964,7 +1972,7 @@ fn check_browser_host(entry: &str) -> Result<(), ApiError> {
         || !as_an_address_holds_it.is_ok_and(|host| host.eq_ignore_ascii_case(entry))
     {
         return Err(ApiError::validation(format!(
-            "a site the browser opens is one whole host, such as wiki.example.com or 192.168.1.20, with no scheme, port, path or *, not {entry:?}"
+            "Enter a full hostname such as wiki.example.com or 192.168.1.20 without a scheme, port, path, or *: {entry:?}"
         )));
     }
     Ok(())
@@ -3993,6 +4001,131 @@ mod tests {
         assert!(!reading.after_restart.unwrap().checks.questions_skipped);
     }
 
+    /// With Ask before changes on, removing `dangerously_skip_permissions`
+    /// from `config.toml` does not change which `require_approval` tools
+    /// (including read-only tools like `file_read`) ask. With Ask before
+    /// changes off, those tools are skipped now and will ask after restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_question_bypass_keeps_read_tool_approvals_unchanged_under_ask_before_changes()
+    {
+        let (mut state, _storage, root) = fixture().await;
+        let path = root.path().join("config.toml");
+
+        // 1. Ask before changes on: file_read already asks now and after restart.
+        let mut started = state.active_config();
+        started.dangerously_skip_permissions = true;
+        started.ask_before_changes = true;
+        started.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(
+                "file_read".into(),
+            )];
+        *state.runtime_config.write().unwrap() = started.clone();
+        state.config = started;
+        std::fs::write(
+            &path,
+            "ask_before_changes = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading
+            .after_restart
+            .as_ref()
+            .expect("removing dangerously_skip_permissions waits for restart");
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "file_read already asks while ask_before_changes overrides dangerously_skip_permissions: {now_tools:?}"
+        );
+        assert_eq!(
+            now_tools, after_tools,
+            "removing dangerously_skip_permissions does not change which tools ask when ask_before_changes is on"
+        );
+
+        // 2. Ask before changes on, adding bypass: file_read still asks now and after restart.
+        let mut started_no_bypass = state.active_config();
+        started_no_bypass.dangerously_skip_permissions = false;
+        started_no_bypass.ask_before_changes = true;
+        *state.runtime_config.write().unwrap() = started_no_bypass.clone();
+        state.config = started_no_bypass;
+        std::fs::write(
+            &path,
+            "dangerously_skip_permissions = true\nask_before_changes = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading
+            .after_restart
+            .as_ref()
+            .expect("adding dangerously_skip_permissions waits for restart");
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "file_read asks before restart: {now_tools:?}"
+        );
+        assert_eq!(
+            now_tools, after_tools,
+            "adding dangerously_skip_permissions does not change which tools ask when ask_before_changes is on"
+        );
+
+        // 3. Ask before changes off, removing bypass: file_read is skipped now and asks after restart.
+        let mut without_ask = state.active_config();
+        without_ask.dangerously_skip_permissions = true;
+        without_ask.ask_before_changes = false;
+        *state.runtime_config.write().unwrap() = without_ask.clone();
+        state.config = without_ask;
+        std::fs::write(&path, "[tools]\nrequire_approval = [\"file_read\"]\n").unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading.after_restart.as_ref().unwrap();
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.is_empty(),
+            "without ask_before_changes, dangerously_skip_permissions skips file_read: {now_tools:?}"
+        );
+        assert!(
+            after_tools.iter().any(|name| name == "file_read"),
+            "after restart without dangerously_skip_permissions, file_read will ask: {after_tools:?}"
+        );
+
+        // 4. Ask before changes off, adding bypass: file_read asks now and is skipped after restart.
+        let mut without_ask_no_bypass = state.active_config();
+        without_ask_no_bypass.dangerously_skip_permissions = false;
+        without_ask_no_bypass.ask_before_changes = false;
+        *state.runtime_config.write().unwrap() = without_ask_no_bypass.clone();
+        state.config = without_ask_no_bypass;
+        std::fs::write(
+            &path,
+            "dangerously_skip_permissions = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading.after_restart.as_ref().unwrap();
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "before restart without dangerously_skip_permissions, file_read asks: {now_tools:?}"
+        );
+        assert!(
+            after_tools.is_empty(),
+            "after restart with dangerously_skip_permissions and ask_before_changes=false, file_read is skipped: {after_tools:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_topic_question_bypass_is_attributed_and_recorded_once() {
         let (state, storage, root) = fixture().await;
@@ -4802,7 +4935,7 @@ mod tests {
         )
         .await
         .expect_err("blank entry refused");
-        assert!(error.to_string().contains("names no tool"));
+        assert!(error.to_string().contains("missing a tool name"));
         assert!(
             !root.path().join("config.toml").exists(),
             "nothing was written"
@@ -4831,7 +4964,7 @@ mod tests {
         )
         .await
         .expect_err("a topic cannot relax the gate");
-        assert!(refused.to_string().contains("whole install only"));
+        assert!(refused.to_string().contains("cannot be changed per topic"));
 
         let relaxed = save_security_settings(
             &state,

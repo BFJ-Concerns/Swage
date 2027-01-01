@@ -487,6 +487,99 @@ async fn a_change_is_not_asked_about_where_questions_are_switched_off() {
     assert!(gateway.waiting().await.is_empty());
 }
 
+/// Ask before changes overrides `dangerously_skip_permissions` for keep-change
+/// confirmations too, honouring the conversation's actual choice (including
+/// under No limits, and when the conversation differs from the scope default).
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_before_changes_keeps_confirmations_when_questions_are_switched_off() {
+    use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
+    use swage_storage::store::SessionStore;
+
+    // 1. Scope default has ask_before_changes=false, conversation itself has
+    //    ask_before_changes=true (under No limits): both conversation model
+    //    changes and settings edits still ask for confirmation.
+    let mut gateway = started().await;
+    let mut started_with = gateway.state.config.clone();
+    started_with.dangerously_skip_permissions = true;
+    started_with.ask_before_changes = false;
+    gateway.state.config = started_with;
+    let mut active = gateway.state.active_config();
+    active.dangerously_skip_permissions = true;
+    active.ask_before_changes = false;
+    *gateway.state.runtime_config.write().unwrap() = active;
+    gateway
+        .storage
+        .set_session_permission_preset(
+            gateway.session_id,
+            PermissionChoice {
+                preset: PermissionPreset::Unrestricted,
+                ask_before_changes: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    assert_eq!(
+        gateway.waiting().await.len(),
+        1,
+        "conversation model change must still ask when conversation has ask_before_changes=true"
+    );
+    change_settings(
+        &gateway,
+        gateway.agent("settings"),
+        json!({"default_model": "local:second"}),
+    )
+    .await;
+    assert_eq!(
+        gateway.waiting().await.len(),
+        2,
+        "settings model change must still ask when conversation has ask_before_changes=true"
+    );
+    drop(gateway);
+
+    // 2. Scope default has ask_before_changes=true, conversation itself has
+    //    ask_before_changes=false: confirmations are skipped for that
+    //    conversation.
+    let mut gateway_off = started().await;
+    let mut default_ask = gateway_off.state.config.clone();
+    default_ask.dangerously_skip_permissions = true;
+    default_ask.ask_before_changes = true;
+    gateway_off.state.config = default_ask;
+    let mut active_off = gateway_off.state.active_config();
+    active_off.dangerously_skip_permissions = true;
+    active_off.ask_before_changes = true;
+    *gateway_off.state.runtime_config.write().unwrap() = active_off;
+    gateway_off
+        .storage
+        .set_session_permission_preset(
+            gateway_off.session_id,
+            PermissionChoice {
+                preset: PermissionPreset::Workspace,
+                ask_before_changes: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    choose(
+        &gateway_off,
+        gateway_off.agent("conversation"),
+        "local:second",
+    )
+    .await;
+    change_settings(
+        &gateway_off,
+        gateway_off.agent("settings"),
+        json!({"default_model": "local:second"}),
+    )
+    .await;
+    assert!(
+        gateway_off.waiting().await.is_empty(),
+        "conversation with ask_before_changes=false still skips confirmations even when scope default is true"
+    );
+}
+
 /// A linked chat runs on a model of its own. The people in it are the ones a
 /// change of it cuts off, so they are asked, about their own chat.
 #[tokio::test(flavor = "multi_thread")]

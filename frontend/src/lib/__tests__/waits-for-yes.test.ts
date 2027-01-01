@@ -14,7 +14,7 @@ afterEach(() => {
 describe("what waits for a yes, in words", () => {
   it.each([
     ["administrator", "Run commands as an administrator"],
-    ["private", "Open private keys, stored logins or Swage’s own data"],
+    ["private", "Open protected files on disk (private keys, login store files, or Swage’s own data)"],
     ["unconfined", "Run something outside Swage's limits"],
     ["folder:/srv/a::b", "Read and write /srv/a::b"],
     ["something:else", "something:else"],
@@ -47,7 +47,9 @@ describe("the list in Settings", () => {
 
   it("takes an entry off, and says what can never be", () => {
     const onChange = open(["administrator", "private"]);
-    expect(document.querySelector("li")?.textContent).toContain("No limits");
+    const first = document.querySelector("li")!;
+    expect(first.textContent).toContain("Always on this list");
+    expect(first.querySelector("button")).toBeNull();
     button("Remove").click();
     expect(onChange).toHaveBeenCalledWith(["private"]);
   });

@@ -157,20 +157,20 @@ export function rememberedForWords(
   switch (rememberedFor.scope) {
     case "session": {
       const name = sessionName(rememberedFor.session_id);
-      return name ? `in the session “${name}”` : `in session ${rememberedFor.session_id}`;
+      return name ? `in session “${name}”` : `in session ${rememberedFor.session_id}`;
     }
     case "topic": {
       const name = topicName(rememberedFor.topic_id);
-      return name ? `in the topic ${name}` : `in topic ${rememberedFor.topic_id}`;
+      return name ? `in topic ${name}` : `in topic ${rememberedFor.topic_id}`;
     }
     case "schedule": {
       const name = scheduleName(rememberedFor.schedule_id);
-      return name ? `every time the schedule “${name}” runs` : "in the runs of one schedule";
+      return name ? `every time schedule “${name}” runs` : "for a schedule";
     }
     case "task":
-      return `in the task ${rememberedFor.task_id}`;
+      return `for task ${rememberedFor.task_id}`;
     case "agent":
-      return `for the agent ${rememberedFor.agent_id}`;
+      return `for agent ${rememberedFor.agent_id}`;
     case "everywhere":
       return "everywhere";
   }

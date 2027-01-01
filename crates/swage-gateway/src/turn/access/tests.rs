@@ -2660,3 +2660,152 @@ async fn a_refused_login_is_told_to_the_command_that_asked_for_it() {
     }
     turn.end().await;
 }
+
+/// Switching off questions (`dangerously_skip_permissions`) skips folder and
+/// site read prompts in a session without Ask before changes. In a session
+/// with Ask before changes on, already-allowed reads still run unasked, while
+/// otherwise required folder and site read questions are not skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_off_questions_skips_read_prompts_unless_ask_before_changes_is_on() {
+    use axum::routing::get;
+    let site = axum::Router::new().route("/", get(|| async { "local read" }));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
+    let fetch = json!({ "url": format!("http://127.0.0.1:{port}/") });
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+
+    // 1. Session without Ask before changes: switching off questions skips
+    //    folder and site read prompts.
+    let without_ask = PermissionChoice {
+        preset: PermissionPreset::Workspace,
+        ask_before_changes: false,
+    };
+    let Some(skipped) = turn_with(without_ask, Some(once), None, |config| {
+        config.dangerously_skip_permissions = true;
+    })
+    .await
+    else {
+        server.abort();
+        return;
+    };
+    let allowed_file = skipped.own.join("allowed.txt");
+    let outside_file = skipped.notes.join("outside.txt");
+    std::fs::write(&allowed_file, "inside").unwrap();
+    std::fs::write(&outside_file, "outside").unwrap();
+
+    let read_allowed = skipped
+        .call("file_read", json!({ "path": allowed_file }))
+        .await
+        .unwrap();
+    assert!(
+        read_allowed.to_string().contains("inside"),
+        "{read_allowed}"
+    );
+    let read_outside = skipped
+        .call("file_read", json!({ "path": outside_file }))
+        .await
+        .unwrap();
+    assert!(
+        read_outside.to_string().contains("outside"),
+        "{read_outside}"
+    );
+    let read_site = skipped.call("url_fetch", fetch.clone()).await.unwrap();
+    assert!(read_site.to_string().contains("local read"), "{read_site}");
+    assert_eq!(
+        skipped
+            .ctx
+            .person
+            .as_ref()
+            .unwrap()
+            .asked
+            .lock()
+            .unwrap()
+            .len(),
+        0,
+        "without Ask before changes, switching off questions skips folder and site read prompts"
+    );
+    skipped.end().await;
+
+    // 2. Session with Ask before changes: already-allowed reads still run
+    //    unasked, while otherwise required folder and site read prompts are
+    //    not skipped.
+    let with_ask = PermissionChoice {
+        preset: PermissionPreset::Workspace,
+        ask_before_changes: true,
+    };
+    let asking = turn_with(with_ask, Some(once), None, |config| {
+        config.dangerously_skip_permissions = true;
+    })
+    .await
+    .unwrap();
+    let allowed_file = asking.own.join("allowed.txt");
+    let outside_file = asking.notes.join("outside.txt");
+    std::fs::write(&allowed_file, "inside").unwrap();
+    std::fs::write(&outside_file, "outside").unwrap();
+
+    let read_allowed = asking
+        .call("file_read", json!({ "path": allowed_file }))
+        .await
+        .unwrap();
+    assert!(
+        read_allowed.to_string().contains("inside"),
+        "{read_allowed}"
+    );
+    assert_eq!(
+        asking
+            .ctx
+            .person
+            .as_ref()
+            .unwrap()
+            .asked
+            .lock()
+            .unwrap()
+            .len(),
+        0,
+        "an already-allowed read does not ask"
+    );
+
+    let read_outside = asking
+        .call("file_read", json!({ "path": outside_file }))
+        .await
+        .unwrap();
+    assert!(
+        read_outside.to_string().contains("outside"),
+        "{read_outside}"
+    );
+    assert_eq!(
+        asking
+            .ctx
+            .person
+            .as_ref()
+            .unwrap()
+            .asked
+            .lock()
+            .unwrap()
+            .len(),
+        1,
+        "an outside folder read still asks when Ask before changes is on"
+    );
+
+    let read_site = asking.call("url_fetch", fetch.clone()).await.unwrap();
+    assert!(read_site.to_string().contains("local read"), "{read_site}");
+    assert_eq!(
+        asking
+            .ctx
+            .person
+            .as_ref()
+            .unwrap()
+            .asked
+            .lock()
+            .unwrap()
+            .len(),
+        2,
+        "an outside site read still asks when Ask before changes is on"
+    );
+    asking.end().await;
+
+    server.abort();
+}

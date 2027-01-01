@@ -537,9 +537,9 @@ impl super::Tool for ModelProviderTool {
                             let answer = supports_tools.into_option();
                             entry.capabilities.supports_tools = answer;
                             summary.push(match answer {
-                                Some(true) => format!("Takes tools of model {model} set to yes"),
-                                Some(false) => format!("Takes tools of model {model} set to no"),
-                                None => format!("Takes tools of model {model} returned to its listing or protocol default"),
+                                Some(true) => format!("Supports tools of model {model} set to yes"),
+                                Some(false) => format!("Supports tools of model {model} set to no"),
+                                None => format!("Supports tools of model {model} returned to its listing or protocol default"),
                             });
                             actions.push("set_model_supports_tools");
                         }

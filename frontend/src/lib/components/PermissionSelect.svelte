@@ -17,13 +17,15 @@
     /** What is in force; null until it is known. */
     choice: PermissionChoice | null;
     sandboxEnabled: boolean;
+    /** Whether `dangerously_skip_permissions` skips prompts in this scope. */
+    questionsSkipped?: boolean;
     /** The program the session's model runs in, where it confines its own commands. */
     program?: SelfConfiningProgram | null;
     disabled?: boolean;
     onChoose: (choice: PermissionChoice) => void;
   }
 
-  let { choice, sandboxEnabled, program = null, disabled = false, onChoose }: Props = $props();
+  let { choice, sandboxEnabled, questionsSkipped = false, program = null, disabled = false, onChoose }: Props = $props();
 
   const uid = $props.id();
   let open = $state(false);
@@ -100,7 +102,7 @@
     <div class="popover float" id={`${uid}-meaning`} hidden={!open} role="region" aria-label={WAYS_OF_RUNNING[preset].name}>
       {#if open}
         <h2>{WAYS_OF_RUNNING[preset].name}</h2>
-        <WayMeaning {choice} {sandboxEnabled} {program} />
+        <WayMeaning {choice} {sandboxEnabled} {questionsSkipped} {program} />
         <AskBeforeChanges
           checked={choice.ask_before_changes}
           {disabled}

@@ -1515,7 +1515,7 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
                 let record = &left_out[0].metadata;
                 assert_eq!(record["model"], "house-model", "{case}");
                 assert_eq!(record["messages"], serde_json::json!([position]), "{case}");
-                assert_eq!(record["why"], "This model's settings say so.", "{case}");
+                assert_eq!(record["why"], "Set on this model.", "{case}");
                 assert!(record["turn_id"].is_string(), "{case}: {record}");
             }
         }

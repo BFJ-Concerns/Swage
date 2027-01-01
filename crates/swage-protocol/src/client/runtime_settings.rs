@@ -709,26 +709,26 @@ runtime_settings! {
     /// `SWAGE_LOGIN_ID` and the login's name in `SWAGE_LOGIN_NAME`. A login
     /// that is replaced gets a new entry, with an id of its own.
     section logins in "automation" as LoginsConfig / PartialLoginsConfig {
-        /// A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there, and saves a new one only where it can tell that nothing would be written over. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
+        /// Shell command that saves a login in your password store. Runs on the machine Swage runs on, outside the sandbox, receiving the login value on stdin with SWAGE_LOGIN_ID (entry ID) and SWAGE_LOGIN_NAME (login name) in the environment. Use SWAGE_LOGIN_ID in all three commands so replacements write a new entry before removing the old one. If your commands file logins by name instead, Swage cannot replace them in place and only saves new logins when it can confirm nothing will be overwritten. Leave all three commands empty to let Swage store logins itself; existing logins stay where they are.
         #[schemars(extend("x-settings-host-reach" = true))]
         save_command: String = String::new() => {
-            label: "Command that saves a login",
+            label: "Save login command",
             levels: [Global],
-            input_label: "Save a login with",
+            input_label: "Save command",
         },
-        /// A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.
+        /// Shell command that prints the login for SWAGE_LOGIN_ID from your password store. Runs whenever a login is used, and before saving to check nothing will be overwritten. Unless all three commands use SWAGE_LOGIN_ID, it must succeed with empty output when an entry is missing (a non-zero exit looks the same as a locked store).
         #[schemars(extend("x-settings-host-reach" = true))]
         read_command: String = String::new() => {
-            label: "Command that reads a login",
+            label: "Read login command",
             levels: [Global],
-            input_label: "Read a login with",
+            input_label: "Read command",
         },
-        /// A shell command that removes the entry SWAGE_LOGIN_ID identifies from your own password store.
+        /// Shell command that removes the entry identified by SWAGE_LOGIN_ID from your password store.
         #[schemars(extend("x-settings-host-reach" = true))]
         remove_command: String = String::new() => {
-            label: "Command that removes a login",
+            label: "Remove login command",
             levels: [Global],
-            input_label: "Remove a login with",
+            input_label: "Remove command",
         },
     }
     problems(section) {
@@ -745,7 +745,7 @@ runtime_settings! {
             .filter(|(_, command)| command.trim().is_empty())
             .map(|(field, _)| SettingsProblem {
                 field: field.into(),
-                message: "your own password store needs all three commands, to save, read and remove a login; leave all three empty to have Swage keep logins".into(),
+                message: "External password store requires all three commands (save, read, and remove). Leave all three empty to let Swage store logins.".into(),
             })
             .collect()
     }

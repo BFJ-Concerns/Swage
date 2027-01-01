@@ -1091,6 +1091,9 @@ pub struct SessionStart {
     /// Whether its commands are to run in the sandbox. A preset holds
     /// commands to no limit where they do not.
     pub sandbox_enabled: bool,
+    /// Whether `dangerously_skip_permissions` is set for the scope or the
+    /// gateway.
+    pub questions_skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

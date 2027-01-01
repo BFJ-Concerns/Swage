@@ -34,7 +34,7 @@
     try {
       await allow(login);
     } catch (err) {
-      error = err instanceof Error ? err.message : "That did not reach Swage. Try again.";
+      error = err instanceof Error ? err.message : "Could not reach Swage. Try again.";
     } finally {
       busy = false;
     }
@@ -42,19 +42,18 @@
 </script>
 
 {#if settledSince}
-  <p class="notice" role="status">This request has been answered since. What you typed here has not been stored. You can store it as a login of its own.</p>
+  <p class="notice" role="status">This request was already answered. What you typed has not been saved, but you can still store it as a separate login.</p>
 {:else}
   {#if loginDrafts[request.id]?.askedAnew}
-    <p class="notice" role="status">{agent} has changed what it asks for since you began. What you typed is still here. Check the kind, user name and website before you store it.</p>
+    <p class="notice" role="status">{agent} updated its request while you were typing. Check the kind, username, and website before storing.</p>
   {/if}
   {#if stored && !request.already_stored_fits}
     <p class="notice" role="status">
-      You already have a login called {stored.name} ({kindWords(stored.material_kind)}{stored.scope_kind === "site" ? `, for ${stored.scope_id} only` : ""}).
-      It is not the one {agent} asks for, so give the one you enter here another name.
+      You already have a login named {stored.name} ({kindWords(stored.material_kind)}{stored.scope_kind === "site" ? `, for ${stored.scope_id} only` : ""}), which does not match what {agent} asked for. Give this login a different name.
     </p>
   {:else if stored && !offerDeclined}
     <p class="notice" role="status">
-      <span>You now have a login called {stored.name}, which {agent} may not use. To store this one too, give it another name.</span>
+      <span>You already have a login named {stored.name}, which {agent} is not allowed to use. Give this one a different name, or let {agent} use it.</span>
       <button type="button" class="btn small" disabled={busy} onclick={() => letIn(stored)}>Let {agent} use {stored.name}</button>
     </p>
   {/if}

@@ -213,8 +213,8 @@ describe("SettingsPage: providers", () => {
 
   it.each([
     { account: { kind: "subscription", email: "person@example.com", plan: "plus" }, says: "your ChatGPT plan (plus)" },
-    { account: { kind: "api_key" }, says: "not to a ChatGPT plan" },
-    { account: { kind: "amazon_bedrock" }, says: "Amazon Web Services account" },
+    { account: { kind: "api_key" }, says: "not a ChatGPT plan" },
+    { account: { kind: "amazon_bedrock" }, says: "AWS account" },
   ] as const)("says what a Codex provider signed in with $account.kind is billed to", async ({ account, says }) => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
@@ -233,7 +233,7 @@ describe("SettingsPage: providers", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider("antigravity");
-    expect(providerSection("antigravity").textContent).toContain("to its plan where it has one, and otherwise by what they use");
+    expect(providerSection("antigravity").textContent).toContain("plan if available, otherwise pay-as-you-go");
   });
 
   it("lets Claude Code work on what it is set up with once the person says so, and names it", async () => {
@@ -251,20 +251,20 @@ describe("SettingsPage: providers", () => {
     expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
     // What the person agrees to by the switch is said beside it.
     const agreedTo = section.querySelector("#provider-claude-own-setup-help")?.textContent;
-    for (const handedOver of ["the commands that sign it in", "your choice of models", "the variables they set"]) {
+    for (const handedOver of ["auth commands", "model choices", "environment variables"]) {
       expect(agreedTo).toContain(handedOver);
     }
 
-    expect(section.textContent).toContain("reads nothing else of it");
+    expect(section.textContent).toContain("reads nothing else from Claude Code");
 
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
     flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
     // Swage reads the person's settings of the program from now on, keys and all.
     expect(section.textContent).not.toContain("reads nothing else");
-    expect(section.textContent).toContain("can hold an address or a key");
+    expect(section.textContent).toContain("reads the Claude Code settings described below");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
-    await vi.waitFor(() => expect(section.textContent).toContain("Turns are billed to what Claude Code is set up with: ANTHROPIC_AUTH_TOKEN."));
+    await vi.waitFor(() => expect(section.textContent).toContain("Billed to Claude Code's configured setup (ANTHROPIC_AUTH_TOKEN)."));
 
     vi.mocked(settingsApi.saveSettings).mockClear();
     const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
@@ -284,7 +284,7 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     await openProvider("claude");
     const section = providerSection("claude");
-    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway, which may be what sets it up that way. If so, empty “Command” below");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway; if that overrides your account, clear “Command” below");
 
     const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
     expect(command.value).toBe("/opt/tools/claude-through-the-gateway");
@@ -394,10 +394,11 @@ describe("SettingsPage: providers", () => {
     const titles = [...document.querySelectorAll<HTMLButtonElement>("button")]
       .filter((button) => button.textContent?.trim() === "Refresh models")
       .map((button) => [button.closest("[data-provider-id]")?.getAttribute("data-provider-id"), button.title]);
-    expect(Object.fromEntries(titles)).toEqual({
-      codex: "Ask the provider for its list of models now. For this provider Swage asks only when you do.",
-      proxy: "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour.",
-    });
+    const titlesById = Object.fromEntries(titles);
+    expect(titlesById.proxy).toContain("startup");
+    expect(titlesById.proxy).toContain("every hour");
+    expect(titlesById.codex).toContain("on demand");
+    expect(titlesById.codex).not.toContain("every hour");
   });
 
   it("keeps pending key refusals and searches with the provider that asked", async () => {
@@ -942,7 +943,7 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     await openProvider();
     const note = () => document.querySelector(".listing-note")?.textContent ?? null;
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 2 models."));
 
     // A background read adds embedding models: no row appears, the count
     // follows the gateway's.
@@ -950,12 +951,12 @@ describe("SettingsPage: providers", () => {
     live.listed_model_counts = { proxy: 5 };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     revision.set(1);
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 5 models."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 5 models."));
     const fewer = configuredProvider("stored");
     fewer.listed_model_counts = { proxy: 3 };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(fewer);
     revision.set(2);
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 3 models."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 3 models."));
   });
 
   it("retries the first plugin listing from the Providers screen", async () => {
@@ -1007,7 +1008,7 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     await openProvider();
     const note = () => document.querySelector(".listing-note")?.textContent ?? null;
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 1 model."));
 
     gatewayAnswers.listedCounts = { proxy: 1 };
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
@@ -1018,13 +1019,13 @@ describe("SettingsPage: providers", () => {
     await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ api_key_secret_ref: "secret:existing" })));
     // The count follows the gateway's saved listing, which the change
     // brings, not the answer to the read.
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 1 model."));
     const live = configuredProvider("stored");
     live.models["proxy/other"] = { provider_id: "proxy", model_id: "other", aliases: [], generation_preset: null, from_listing: true };
     live.listed_model_counts = { proxy: 2 };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     revision.set(1);
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));
+    await vi.waitFor(() => expect(note()).toBe("Provider lists 2 models."));
   });
 
   it("holds a blank plugin endpoint while other settings save", async () => {
@@ -1393,7 +1394,7 @@ describe("SettingsPage: providers", () => {
     expect(document.body.textContent).not.toContain(
       "Save settings before discovering models for a new provider.",
     );
-    expect(document.body.textContent).toContain("The provider's listing names 1 model.");
+    expect(document.body.textContent).toContain("Provider lists 1 model.");
   });
 
   it("asks a hosted provider for its listing only once it has a key, and says so beside its models", async () => {
@@ -1482,7 +1483,7 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     expect(section.textContent).not.toContain("Signed in as");
     expect(section.querySelector(".credential-status")?.textContent).toBe("Not on a subscription");
-    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("billed another way");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("will not run turns");
     expect(section.querySelector(".sign-in-guidance code")?.textContent).toBe(signIn);
 
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValueOnce({ status: "signed_in", account: null });

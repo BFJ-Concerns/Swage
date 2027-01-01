@@ -12,7 +12,7 @@
   import { untrack } from "svelte";
   import * as generated from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
+  import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, LOGIN_VALUE_MASKING, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
   import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../login-drafts.svelte";
   import type { Schedule } from "../protocol/Schedule";
   import type { SecretResponse } from "../protocol/SecretResponse";
@@ -186,9 +186,9 @@
 
 {#snippet privacy()}
   <p class="lead">
-    The password, key or code goes straight to your logins, kept in Settings under Logins.
-    No model sees it, and it is not part of this conversation. An agent you let use the
-    login sees its name, user name, website and what it is for.
+    Saved directly to Settings → Logins, never added to this conversation.
+    Allowed agents see only the name, username, website, and purpose.
+    {LOGIN_VALUE_MASKING}
   </p>
 {/snippet}
 
@@ -196,12 +196,12 @@
   <div class="login-card float">
     <p class="notice error" role="alert">
       <span>Could not check whether an agent is waiting for a login.</span>
-      <button type="button" class="btn small" disabled={rereading} onclick={() => reread(sessionId)}>Try again</button>
+      <button type="button" class="btn small" disabled={rereading} onclick={() => reread(sessionId)}>Reload</button>
     </p>
   </div>
 {/if}
 {#if visible && scheduleError}
-  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={() => schedulesRevision++}>Try again</button></p>
+  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={() => schedulesRevision++}>Reload</button></p>
 {/if}
 {#if adding}
   <div class="login-card float" role="dialog" aria-label="Add a login">
@@ -221,7 +221,7 @@
     <div hidden={adding} class="login-card float" role="dialog" aria-label="An agent asks for a login">
       <header>
         <h2>{nameOf(request.agent_id)} asks for a login: {request.name}</h2>
-        <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
+        <button type="button" class="btn small quiet" title="Hide for now. The request stays in Settings → Logins until you answer." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
       </header>
       <p class="purpose">{request.purpose}</p>
       {#if request.already_stored && request.already_stored_fits && another !== request.id && !typing && !(request.id in loginDrafts)}
@@ -240,11 +240,11 @@
           {onEdited} resumed={loginDrafts[request.id]?.draft} onDraft={(draft) => keepLoginDraft(request.id, request, draft)}
           start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} compact
           saveLabel="Store login" save={(draft) => store(request, draft)}
-          leaveLabel={settledSince === request.id ? "Close" : "Don’t store it"} leave={() => decline(request)}
+          leaveLabel={settledSince === request.id ? "Close" : "Decline"} leave={() => decline(request)}
           takesFocus={another === request.id}
         />
       {/if}
-      {#if more > 0}<p class="lead">{more === 1 ? "One more login is" : `${more} more logins are`} asked for after this.</p>{/if}
+      {#if more > 0}<p class="lead">{more === 1 ? "1 more login request" : `${more} more login requests`} waiting.</p>{/if}
     </div>
   {/key}
 {/if}

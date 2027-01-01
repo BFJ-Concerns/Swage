@@ -228,7 +228,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     revision.set(1);
     await vi.waitFor(() => {
       expect(document.querySelector(".listing-note")?.textContent).toBe(
-        "The provider's listing names 3 models.",
+        "Provider lists 3 models.",
       );
     }, { timeout: 4_000 });
   });

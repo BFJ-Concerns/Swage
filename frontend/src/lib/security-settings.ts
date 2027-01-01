@@ -7,14 +7,14 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
   approval_prompts: "Approval prompts",
   access_gate: "Access gate",
   session_preset: "How agents run",
-  waits_for_yes: "What waits for your yes",
+  waits_for_yes: "Actions that always ask",
   local_sockets: "Local sockets",
   command_environment: "Command environment",
 };
 export function relaxedBy(entry: Pick<RelaxedCheck, "relaxed_by">): string {
   switch (entry.relaxed_by.kind) {
     case "install":
-      return "relaxed by the install";
+      return "relaxed by this installation";
     case "topic":
       return "relaxed by this topic";
     case "agent":

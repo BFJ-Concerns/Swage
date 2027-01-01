@@ -1382,7 +1382,7 @@ async fn list_words(
     list_changes(&before, &after)
 }
 
-const LIST_STAYS: &str = "- what waits for your yes stays as it is";
+const LIST_STAYS: &str = "- actions that always ask stay as they are";
 
 fn entry_words(entry: &WaitsForYes) -> String {
     match entry {
