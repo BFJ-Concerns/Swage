@@ -136,6 +136,9 @@ pub(crate) struct Conversation {
     readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
+    /// Inputs already shown to the writer beside the work now restored.
+    /// They can still be visible, but are never part of a later stretch.
+    restored_inputs: HashSet<Uuid>,
     /// Which visible request or correction each stretch of work follows.
     steps: HashMap<usize, Uuid>,
     /// Local joins after the account, keyed by first summary number.
@@ -222,6 +225,7 @@ impl Conversation {
         // Recover that relationship before removing any covered rounds.
         // A user-role result belongs to its call, never to a new request.
         let mut on = None;
+        let mut through = 0;
         for range in rounds(messages) {
             let first = &messages[range.start];
             let user = first.role() == Role::User && !first.carries_tool_result();
@@ -229,9 +233,10 @@ impl Conversation {
                 && !self.pinned.contains(&first.id())
                 && let Some(&number) = covered.get(&first.id())
             {
-                if user {
-                    on = None;
-                } else if let Some(id) = on {
+                // A covered message, even a later request, no longer
+                // separates this work from the last *visible* input.
+                through = kept.len();
+                if let Some(id) = on {
                     self.steps.insert(number, id);
                 }
                 continue;
@@ -241,6 +246,19 @@ impl Conversation {
             }
             kept.extend_from_slice(&messages[range]);
         }
+        // Include the entire batch, even when several inputs came
+        // before the first round of work. Messages after the last
+        // covered round still belong to the next stretch.
+        self.restored_inputs.extend(
+            kept[..through]
+                .iter()
+                .filter(|m| {
+                    m.role() == Role::User
+                        && !m.carries_tool_result()
+                        && !self.pinned.contains(&m.id())
+                })
+                .map(ChatMessage::id),
+        );
         self.readable_thread = readable(agent, thread_id);
         // What was saved can be shown whether or not more could be written.
         if let Err(error) = self.wording(agent).await {
@@ -652,14 +670,41 @@ impl Conversation {
                     |req| first.scaled(estimate(req), whole),
                 )
                 .await?;
-            let shortened = estimate(request);
-            let counted = count(request).await?;
-            // A count can be had for one request and not for the next. The
-            // first then says how far the estimate is out.
-            let after = if first.confirmed && !counted.confirmed {
-                first.scaled(shortened, whole)
-            } else {
-                counted.tokens
+            let mut used_saved = false;
+            let (shortened, counted, after) = loop {
+                let shortened = estimate(request);
+                let counted = count(request).await?;
+                // A count can be had for one request and not for the next.
+                // The first then says how far the estimate is out.
+                let after = if first.confirmed && !counted.confirmed {
+                    first.scaled(shortened, whole)
+                } else {
+                    counted.tokens
+                };
+                if rebuild
+                    || held_latest
+                    || self.restored_inputs.is_empty()
+                    || (!refused && !exceeds_window(after))
+                {
+                    break (shortened, counted, after);
+                }
+
+                // A long paste or many older turns can fill the window
+                // even after cutting the tail. The saved summaries already
+                // cover what those inputs asked for. Let those summaries
+                // or their account stand alone, keeping live inputs whole.
+                let before = request.messages.len();
+                request.messages.retain(|m| {
+                    !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
+                });
+                self.restored_inputs.clear();
+                used_saved = true;
+                work.record.messages_removed += before - request.messages.len();
+                work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
+                self.place_opening(&mut request.messages, None);
+                if let Some(dispatcher) = &agent.tool_dispatcher {
+                    dispatcher.conversation_compacted(&request.messages);
+                }
             };
             work.record.tokens_after = after as usize;
             work.record.failure_reason.clone_from(&failure);
@@ -670,7 +715,9 @@ impl Conversation {
             } else {
                 shortened < whole
             };
-            if rebuild && (exceeds_window(after) || !shorter) {
+            if (rebuild && (exceeds_window(after) || !shorter))
+                || (used_saved && exceeds_window(after))
+            {
                 rebuild = false;
                 before = after;
                 continue;
@@ -925,6 +972,9 @@ impl Conversation {
         if updated || synthesised {
             self.place_opening(&mut request.messages, None);
         } else if !pending
+            // Try the saved texts without their old inputs before
+            // paying for another version of the same material.
+            && self.restored_inputs.is_empty()
             && failure.is_none()
             && self.opening.is_some()
             && (!self.stretches.is_empty() || passing_place.is_some())
@@ -1037,6 +1087,11 @@ impl Conversation {
                     on = Some(first.id());
                     cut.kept.extend(range);
                 }
+            } else if self.restored_inputs.contains(&first.id()) {
+                // Its steps already have summaries. Keep this place for
+                // the tail without telling the writer the request came
+                // again after those steps.
+                on = Some(first.id());
             } else if cut.held_latest
                 || (range.start >= last_request && Some(range.start) == latest && !include_latest)
             {
