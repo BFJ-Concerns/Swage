@@ -179,6 +179,7 @@ async fn list_operator_sessions(
                     run_id,
                     state.storage.list_workflow_journal(run_id).await?,
                     false,
+                    crate::workflow::RunReader::Person,
                 )
                 .await
                 .map_err(GatewayError::ConfigError)?;

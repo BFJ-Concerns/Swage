@@ -1097,6 +1097,41 @@ pub(super) fn worker(
     .optional()
 }
 
+/// Judge by when a message was sent, not by its receipt: a receipt can come
+/// late or never, and the message may have been read all the same. An agent is
+/// a correspondent only while the run can go on: a run that was interrupted
+/// for good keeps its unfinished calls open, and one of those is no turn.
+pub(super) fn private_replies(
+    conn: &Connection,
+    run_ids: &str,
+    reader: Option<Uuid>,
+) -> rusqlite::Result<HashSet<Uuid>> {
+    conn.prepare_cached(&format!(
+        "SELECT reply.id FROM workflow_journal reply
+         JOIN workflow_board_members author ON author.run_id=reply.run_id
+           AND author.worker_id=json_extract(reply.request_json,'$.worker')
+         WHERE reply.run_id IN (SELECT value FROM json_each(?1))
+           AND reply.kind='agent_call' AND reply.status='completed'
+           AND EXISTS (
+             SELECT 1 FROM workflow_board_posts p
+             JOIN workflow_board_deliveries d ON d.run_id=p.run_id AND d.post_id=p.id
+             WHERE p.run_id=reply.run_id AND p.discussion_id IS NULL
+               AND p.posted_at<=reply.completed_at
+               AND author.id IN (p.author_id, d.member_id)
+               AND NOT EXISTS (
+                 SELECT 1 FROM workflow_board_members r
+                 WHERE r.run_id=p.run_id AND r.id IN (p.author_id, d.member_id)
+                   AND CASE WHEN ?2 IS NULL THEN r.role='operator'
+                       ELSE r.id=(SELECT m.id {WORKER_CALL} AND s.id=?2
+                         AND NOT EXISTS (SELECT 1 FROM workflow_runs r
+                                         WHERE r.id=m.run_id AND {NEVER_GOES_ON})) END))"
+    ))?
+    .query_map(params![run_ids, reader.map(|id| id.to_string())], |row| {
+        uuid(row.get(0)?)
+    })?
+    .collect()
+}
+
 pub(super) fn worker_settings(
     conn: &Connection,
     run_id: Uuid,

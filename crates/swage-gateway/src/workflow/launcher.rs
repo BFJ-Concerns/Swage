@@ -9,6 +9,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
 use uuid::Uuid;
 
+use super::private_replies::{RunReader, keep_from_runs};
 use super::resolution::{InlineWorkflowIdentity, ScriptHold, resolve_workflow_by_name};
 use super::run_projection::run_wire;
 use super::start::{SessionRunBounds, start_run};
@@ -298,7 +299,13 @@ impl GatewayWorkflowLauncher {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "workflow run disappeared".to_string())?;
         let status_as_of = chrono::Utc::now();
-        let run = run_wire(record).map_err(|error| error.message().to_owned())?;
+        let mut run = run_wire(record).map_err(|error| error.message().to_owned())?;
+        keep_from_runs(
+            &self.state,
+            RunReader::Session(session.id),
+            std::slice::from_mut(&mut run),
+        )
+        .await;
         let workers_dispatched = run.terminal_account.as_ref().map(|account| {
             let workers = &account.workers;
             (workers.done.len()

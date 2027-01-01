@@ -505,6 +505,19 @@ async fn run_admitted(
         }
     }
 
+    // Step 8b2: Mask the context reports that run did not finish. A password
+    // store can still be locked, so the rest is done as its logins are read.
+    let unfinished = crate::turn::UnfinishedReports::left_by_the_last_run(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.secret_manager),
+    )
+    .await;
+    tokio::spawn(
+        background_shutdown
+            .clone()
+            .run_until_cancelled_owned(unfinished.finish()),
+    );
+
     let outstanding_replies = crate::channel_gateway::OutstandingReplies::read(&state)
         .await
         .map_err(|error| format!("Could not read outstanding chat replies: {error}"))?;

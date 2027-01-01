@@ -488,10 +488,30 @@ on is the same whoever opened the discussion:
   them until that member answers it, and the asker is shown who has been
   sent it and who has answered, so nobody has to ask twice. The answer goes
   where the question was asked and is sent to the asker, follower or not. A
-  worker or the person can also write to one other member in private, where
-  those two alone see it: no other worker does, and the person does not
-  unless they are one of the two. The script is sent nothing, so it cannot
-  be named, asked or written to.
+  worker or the person can also write to one other member in private. The
+  board shows such a message only to those two, and to an agent the person
+  lets read the board for them where the person is one of the two: no other
+  worker is shown it, and the person is not unless they are one of the two.
+  The script is sent nothing, so it cannot be named, asked or written to.
+- **What is written in private can come back in a reply.** A worker can
+  repeat a private message in its reply to `send()`, whatever its prompt
+  asks, and the script is given every reply whole. So from the first private
+  message a worker sends or is sent, each reply it gives is treated as one
+  that may repeat it. Nothing changes for the script. An agent reading the
+  run, the one that started it included, is shown that the worker replied
+  and that the reply is withheld, in place of what it said: in the journal,
+  in the worker's record and in the `partial_results` of a run that ended
+  without returning. A worker on the board is still shown such a reply only
+  where it was one of the two in every private exchange the replying worker
+  had had by then, with the person as with another worker. Whom each member
+  writes to is its own choice as the run goes, so count on no agent reading
+  a worker's reply from the run's record. The person can open the reply on
+  the run's page. What the script does with a reply, the script publishes:
+  whatever it returns, logs, throws or puts in another worker's prompt is
+  read as it stands by everyone who can read the run. So carry a reply no
+  further than the work needs, and return from the script whatever an agent
+  is to read of the result, since the replies themselves may be closed to
+  it.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive once, as its next `send()`
   begins, ahead of the prompt. So a discussion moves, and a question is read
@@ -595,8 +615,9 @@ for (;;) {
 
 The worker's reply to that turn comes back to the script and stays in the
 run's journal, off the board. So the prompt asks for the answer on the board,
-where it settles the question and reaches its asker, and keeps what was sent
-in private out of the reply.
+where it settles the question and reaches its asker, and asks that what was
+sent in private stay out of the reply. A worker may repeat it all the same,
+so that reply is still one to carry no further than the work needs.
 
 One event covers everything that waits for a worker. It is withdrawn where a
 turn the script had already planned carries those posts first, so the loop

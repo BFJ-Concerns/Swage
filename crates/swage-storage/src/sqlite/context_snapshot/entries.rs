@@ -2,7 +2,7 @@
 //! row of its own (`crate::report_update`).
 
 use chrono::Utc;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -117,11 +117,12 @@ fn shortened_history(record: &Value) -> bool {
 }
 
 /// Write the report without the entries that have rows of their own.
-fn write_base(tx: &Transaction<'_>, id: &str, text: &str, now: &str) -> rusqlite::Result<()> {
+fn write_base(tx: &Connection, id: &str, text: &str, now: &str) -> rusqlite::Result<()> {
     let shared = text.len() >= record_content::MIN_BYTES;
     tx.execute(
-        "INSERT INTO context_snapshots (turn_id, report_json, created_at, shared_bytes)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO context_snapshots
+             (turn_id, report_json, created_at, shared_bytes, unfinished)
+         VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT (turn_id) DO UPDATE SET report_json = excluded.report_json,
              created_at = excluded.created_at, shared_bytes = excluded.shared_bytes",
         params![
@@ -144,7 +145,7 @@ fn write_base(tx: &Transaction<'_>, id: &str, text: &str, now: &str) -> rusqlite
 }
 
 fn write_entry(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     turn_id: &str,
     entry: &ReportEntry,
     text: &str,
@@ -175,6 +176,76 @@ fn write_entry(
     } else {
         Record::ReportEntry(id).remove(tx)
     }
+}
+
+/// Note that the report of `turn_id` has had its last write. A turn that has
+/// yet to end still has a write to come, its ending's, and a crash before it
+/// would leave the report as it is now.
+pub(super) fn finish(tx: &Connection, turn_id: Uuid) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE context_snapshots SET unfinished = 0
+         WHERE turn_id = ?1 AND unfinished AND (
+             SELECT state NOT IN ('pending', 'processing', 'awaiting_approval', 'delegating')
+             FROM turns WHERE id = ?1)",
+        [turn_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Mask what is stored of the report of `turn_id`, and write what held one of
+/// `secrets`. Each row is read by itself: together they can be far larger
+/// than any one request.
+pub(super) fn mask_stored(
+    tx: &Connection,
+    turn_id: Uuid,
+    secrets: &[String],
+) -> rusqlite::Result<()> {
+    let id = turn_id.to_string();
+    let base = tx
+        .query_row(
+            "SELECT report_json, shared_bytes, created_at FROM context_snapshots
+             WHERE turn_id = ?1",
+            [&id],
+            |row| {
+                let text = match row.get(1)? {
+                    Some(size) => Record::Snapshot(&id).read(tx, size)?,
+                    None => row.get(0)?,
+                };
+                Ok((text, row.get::<_, String>(2)?))
+            },
+        )
+        .optional()?;
+    let Some((base, written)) = base else {
+        return Ok(());
+    };
+    let mut masked = base.clone();
+    redaction::prepare_for_store(&mut masked, secrets);
+    if masked != base {
+        write_base(tx, &id, &masked, &written)?;
+    }
+    let rows: Vec<i64> = tx
+        .prepare_cached("SELECT id FROM context_report_entries WHERE turn_id = ?1")?
+        .query_map([&id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut read = tx.prepare_cached(
+        "SELECT id, entry_json, shared_bytes, list, position FROM context_report_entries
+         WHERE id = ?1",
+    )?;
+    for row in rows {
+        let mut entry = read.query_row([row], |row| {
+            Ok(ReportEntry {
+                list: ReportList::from_field(row.get_ref(3)?.as_str()?)
+                    .ok_or_else(record_content::incomplete)?,
+                position: row.get::<_, i64>(4)? as usize,
+                value: serde_json::from_str(&read_entry(tx, row)?).map_err(json_error)?,
+            })
+        })?;
+        if crate::mask_report_entry(entry.list, &mut entry.value, secrets) {
+            let text = entry.value.to_string();
+            write_entry(tx, &id, &entry, &text)?;
+        }
+    }
+    Ok(())
 }
 
 /// Text of the entry in a row of `id, entry_json, shared_bytes`.

@@ -34,6 +34,7 @@
   import { describeRedispatchCause } from "../run-attempts";
   import { formatRunTime } from "../run-times";
   import { conversationPath } from "../router";
+  import type { WorkflowPrivateExchange } from "../protocol/WorkflowPrivateExchange";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import type { WorkflowRunEnding } from "../protocol/WorkflowRunEnding";
   import type { WorkflowRunHandover } from "../protocol/WorkflowRunHandover";
@@ -482,7 +483,8 @@
                   <h4>{standing} ({placedWorkers.length})</h4>
                   <ul>
                     {#each placedWorkers as worker (worker.journal_entry_id)}
-                      {@const result = journalEntry(worker.journal_entry_id)?.result}
+                      {@const entry = journalEntry(worker.journal_entry_id)}
+                      {@const result = entry?.result}
                       {@const sessionId = workerSession(worker.journal_entry_id)}
                       <li>
                         <span class="worker">
@@ -496,7 +498,7 @@
                           <span class="detail">Model: {result.served_model}</span>
                         {/if}
                         <span class="detail">{describeTermination(worker)}</span>
-                        {#if result?.kind === "agent_call"}{@render workerOutput(result.output)}{/if}
+                        {#if result?.kind === "agent_call"}{@render workerReply(result.output, entry?.private_exchange)}{/if}
                         {#each worker.redispatch_causes as cause}
                           {@const reason = describeRedispatchCause(cause)}
                           {#if reason}
@@ -524,7 +526,7 @@
             {#each account.partial_results.results as result (result.journal_entry_id)}
               <li>
                 <span class="worker">{result.label ?? `worker ${result.seq}`}</span>
-                {@render workerOutput(result.output)}
+                {@render workerReply(result.output, result.private_exchange)}
                 {#if result.placement && !placements.includes(result.placement)}
                   <span class="placement">{result.placement}</span>
                 {/if}
@@ -557,7 +559,7 @@
                 {/if}
                 {#if entry.result?.kind === "agent_call"}
                   <span class="detail">finished</span>
-                  {@render workerOutput(entry.result.output)}
+                  {@render workerReply(entry.result.output, entry.private_exchange)}
                 {:else if entry.status === "failed"}
                   <span class="detail">{entry.error_message ?? "failed"}</span>
                 {:else if run.state === "interrupted" && !entry.agent_call?.waiting_for_permission}
@@ -775,6 +777,15 @@
         {left.note || left.findings.length > 0 ? "Discard what you wrote" : "Dismiss"}
       </button>
     </div>
+  {/if}
+{/snippet}
+
+{#snippet workerReply(output: unknown, privateExchange: WorkflowPrivateExchange | null | undefined)}
+  {#if privateExchange}
+    <p class="detail">This worker exchanged private messages you weren’t part of, and its reply may repeat them.</p>
+    <details><summary>Show the reply</summary>{@render workerOutput(output)}</details>
+  {:else}
+    {@render workerOutput(output)}
   {/if}
 {/snippet}
 

@@ -1036,10 +1036,9 @@ async fn persist_delegated_snapshot(
     report: &serde_json::Value,
 ) -> Result<super::TurnReport, AgentError> {
     let mut held = super::TurnReport::new(report.clone());
-    let masked_of = storage.registered_secret_values().current();
     let stored = storage.store_snapshot(turn_id, &report.to_string()).await;
     if stored.is_ok() {
-        held.stored_whole(masked_of);
+        held.stored_whole();
     }
     if let Err(reason) = record_snapshot_gap(storage, session_id, turn_id, stored).await {
         fail_unrecorded_turn(storage, turn_id, &reason).await;
@@ -1184,6 +1183,7 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
     async fn child_settled(&self, session_id: Uuid, turn_id: Uuid) {
         if let Some((held, report)) = &mut *self.report.lock().await
             && *held == turn_id
+            && report.has_unwritten()
         {
             // A failure is kept in `lost`.
             let _ = self.store(session_id, turn_id, report).await;
@@ -1356,12 +1356,14 @@ pub(crate) async fn track_delegated_session(
                     };
                     state.child_turn_ends.watch(turn_id);
                     let costs = crate::completion_record::turn_cost::TurnCosts::watch(state, turn_id);
-                    let mut registration = RegisteredChild { work: LiveWork::current().unwrap_or_default(), state: state.clone(), session_id, turn_id, owner, cause, costs };
+                    let mut registration = RegisteredChild { work: LiveWork::current().unwrap_or_default(), state: state.clone(), session_id, turn_id, owner, cause, costs, _recording: state.record_writes.token() };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }
                     // From here a Stop reaches the child, which may begin.
                     let _ = registered.send(());
                     let result = execution.await;
+                    // What the recorder held of the report is stored by now.
+                    super::finish_report(state.storage.as_ref(), turn_id, Default::default()).await;
                     // The guard stays armed until the child has handed its
                     // session on: a stop can drop this future while it settles.
                     deliver_after_delegated_turn(state, session_id, turn_id).await;
@@ -1452,6 +1454,8 @@ struct RegisteredChild {
     owner: Option<super::ownership::OwnedTurn>,
     /// Keeps the child's cost open until its end hooks have been told.
     costs: crate::completion_record::turn_cost::TurnCosts,
+    /// Has a shutdown wait for the last of what is recorded of the child.
+    _recording: tokio_util::task::task_tracker::TaskTrackerToken,
 }
 
 /// Which registered delegated children have had their `turn_end` hooks told.
@@ -1524,6 +1528,7 @@ impl Drop for RegisteredChild {
                             false
                         }
                     };
+                    super::finish_report(state.storage.as_ref(), turn_id, Default::default()).await;
                     if settled && !told {
                         super::tell_turn_end(&state, session_id, turn_id, None, None).await;
                     }
