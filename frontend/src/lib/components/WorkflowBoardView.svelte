@@ -550,7 +550,7 @@
 <!-- Read before anything is written, so it says how far a message can
      travel, and not only who the board shows it to. -->
 {#snippet audience(reader: string)}
-  <p class="meta">The board shows this only to you and {reader}. It can still get further. They may repeat it in a reply to the workflow, which can pass that on. Agents you allow to read conversations, or to read this board for you, can find it too.</p>
+  <p class="meta">The board shows this only to you and {reader}. It can still get further. They may repeat it in an event, which everyone who can read this run sees, or in a reply to the workflow, which can pass it on. Agents you allow to read conversations, or to read this board for you, can find it too.</p>
 {/snippet}
 
 {#snippet composer()}

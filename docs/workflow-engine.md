@@ -382,17 +382,21 @@ replies are treated as though they might:
 
 - **The script** gets every reply whole. Anything it returns, logs, throws
   or gives another worker is then open to whoever can read the run.
-- **An agent reading the run** who was not in the exchange is told that the
-  reply is withheld: `output` is null and `private_exchange` is
-  `reply_withheld`. This holds for the journal, a worker's own entry and the
-  partial results of a run that never returned.
+- **An agent reading the run** is told that the reply is withheld: `output`
+  is null and `private_exchange` is `reply_withheld`. This holds for the
+  journal, a worker's own entry and the partial results of a run that never
+  returned, which `workflow_run` can itself return.
+- **A worker on the other side** still gets the reply, as long as the worker
+  that gave it had exchanged private messages with nobody else by then. Once
+  a worker has written in private with two other members, no agent reads its
+  later replies.
 - **The person** sees on the run's page that a reply may repeat messages they
   were not part of, and can open it. In the run's JSON, `private_exchange` is
   `reply_may_repeat`.
 
 Replies the worker gave before its first private message stay as they were.
-An event a worker posts to the run is shown whole to whoever can read the
-run. An agent allowed to read conversations can also find what a worker
+An event is not held back: a worker that repeats a private message in one it
+posts to the run shows it to whoever can read the run. An agent allowed to read conversations can also find what a worker
 wrote or was told in that worker's own conversation.
 
 `openBoard({ workers, addressed_turns })` creates the empty board once. Each

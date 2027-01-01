@@ -253,6 +253,7 @@ it("asks a member in private when the person needs an answer", async () => {
 it.each(["private", "private/press"])("says before anything is written how far a private message can travel (%s)", async place => {
   await visit(place);
   const told = all("p").map(item => item.textContent ?? "").join(" ");
+  expect(told).toMatch(/\bevent\b/);
   expect(told).toMatch(/workflow/);
   expect(told).toMatch(/agents/i);
 });
