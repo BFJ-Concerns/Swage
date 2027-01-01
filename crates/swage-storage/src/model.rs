@@ -4582,6 +4582,8 @@ pub struct NewWorkflowRunEvent {
 /// it is claimed one at a time by the loop that serves the specialists.
 pub const BOARD_SPECIALIST_REQUESTED_EVENT: &str = "board.specialist_requested";
 
+pub const DUPLICATE_SPECIALIST: &str = "One post can ask a specialist for one piece of work.";
+
 /// A participant can distinguish a closed board from an id outside it
 /// without learning whether another run has that id.
 #[derive(Debug, PartialEq, Eq)]

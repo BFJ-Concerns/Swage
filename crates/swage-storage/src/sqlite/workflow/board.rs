@@ -939,7 +939,7 @@ fn publish(
                 } else if task.trim().is_empty() {
                     "Say what the specialist should do."
                 } else if work.iter().any(|(asked, _)| asked == member_id) {
-                    "One post can ask a specialist for one piece of work."
+                    crate::model::DUPLICATE_SPECIALIST
                 } else {
                     work.push((*member_id, task.as_str()));
                     continue;

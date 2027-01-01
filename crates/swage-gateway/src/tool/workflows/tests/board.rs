@@ -409,7 +409,8 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .unwrap()
         .unwrap()
         .topic_id;
-    let (run, writer) = team(&state, topic).await;
+    let (run, writers) = team_with(&state, topic, &["writer"], &["research"]).await;
+    let writer = writers[0];
     let target = |mut p: Value| {
         p["run_id"] = json!(run);
         p["for_person"] = json!(true);
@@ -445,6 +446,17 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .unwrap()
         .with_execution_strategy(Arc::new(strategy));
     let asker = context(&state, session, &d).with_call_admission(Default::default());
+    let mut duplicate = send.clone();
+    duplicate["request_work"] = json!([
+        {"to":"@research","task":"Look at print prices"},
+        {"to":"RESEARCH","task":"Look at postage"}
+    ]);
+    assert!(matches!(
+        reviewed
+            .dispatch(WORKFLOW_CONTROL, duplicate, &asker, "gateway")
+            .await,
+        Err(ToolError::InvalidParameters { .. })
+    ));
     assert!(matches!(
         reviewed
             .dispatch(WORKFLOW_CONTROL, send.clone(), &asker, "gateway")

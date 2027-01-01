@@ -564,6 +564,19 @@ pub(super) async fn preflight(
     if tool(usage) == WORKFLOW_INSPECT {
         return Ok(());
     }
+    // Check before even a retry can ask the person to approve a
+    // post the store cannot accept. Match the directory's address rules.
+    if let Request::Send { named, .. } = &call.request {
+        let mut unique = std::collections::HashSet::new();
+        for (address, _) in &named.work {
+            if !unique.insert(member_address(address).to_ascii_lowercase()) {
+                return Err(invalid(
+                    WORKFLOW_CONTROL,
+                    swage_storage::model::DUPLICATE_SPECIALIST,
+                ));
+            }
+        }
+    }
     let board = access
         .snapshot(state)
         .await
