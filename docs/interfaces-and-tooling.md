@@ -4041,7 +4041,8 @@ it was given or, where it has none, the id of its task.
 
 Each branch of a conversation has its own helpers. A result goes to the branch
 that sent the helper, and an agent on another branch neither waits for that
-helper nor stops it.
+helper nor stops it. Two branches can give their helpers the same name, and each
+goes on with its own.
 
 A scheduled run or a workflow's worker gives one answer, so it waits for the
 helpers it sent before it ends.
@@ -4051,7 +4052,9 @@ link to its own conversation and a **Stop** of its own. **Stop all** ends every
 helper there, and the agent's reply goes on. The conversation's own
 **Stop** ends its helpers too, even when only they are running, and the agent is
 not started again until you write, also where Swage has been closed and opened
-since. **Interrupt and send** ends the helpers that
+since. A message that was waiting when you pressed it waits for your next one.
+If Swage cannot save that you stopped the work, it says so and keeps trying.
+**Interrupt and send** ends the helpers that
 the interrupted turn sent; any sent earlier work on. Giving the conversation
 narrower permissions ends them all. A turn that ended because a question of its
 went unanswered takes its helpers with it, and they do not start it again. If

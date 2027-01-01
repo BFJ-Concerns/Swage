@@ -205,6 +205,13 @@ async fn failures_in_a_row_end_with_a_success_or_the_persons_next_message() {
     helper_of(parent().await, json!({"response": "done"})).await;
     assert_eq!(count().await, HelperFailures::default());
 
+    // One that fails after another sent with it got something done is part of
+    // what was done, not a first failure.
+    let mixed = parent().await;
+    helper_of(mixed, json!({"response": "done"})).await;
+    helper_of(mixed, failed()).await;
+    assert_eq!(count().await, HelperFailures::default());
+
     // Two sent together, then one more; one that was stopped is no failure.
     let both = parent().await;
     helper_of(both, failed()).await;
@@ -559,7 +566,7 @@ async fn a_stopped_conversation_is_not_set_going_by_a_helper_it_had_sent() {
         .await
         .unwrap();
     storage
-        .record_conversation_stopped(session, "stopped by the person")
+        .record_conversation_stopped(session, "stopped by the person", chrono::Utc::now())
         .await
         .unwrap();
     drop(storage);
@@ -587,7 +594,16 @@ async fn a_stopped_conversation_is_not_set_going_by_a_helper_it_had_sent() {
     assert_eq!(rows[0].content, "the result");
     assert!(rows[0].delivered);
 
-    // The person's own message waited, and runs with their next.
+    // The person's own message waited: it does not drain on its own, and runs
+    // with their next.
+    assert!(
+        storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .is_none(),
+        "a message queued before Stop waits until the person sends another"
+    );
     let next = queued(session, thread, "Go on, then");
     storage.enqueue_turn_input(next).await.unwrap();
     assert_eq!(
@@ -718,4 +734,109 @@ async fn a_result_kept_from_the_agent_is_taken_out_with_the_notice_that_says_so(
     }
     let told = storage.list_messages_by_thread(thread).await.unwrap();
     assert_eq!(told.len(), 2, "{told:?}");
+}
+
+/// Swage can close after a helper's result has left the queue and before the
+/// agent has taken it in. The result goes back, for the next start to begin
+/// with. Where the work was stopped it starts nothing, and the conversation
+/// has it for when the person writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_no_turn_took_in_goes_back_in_the_queue() {
+    for stopped in [false, true] {
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+        let sent_by = turn(&storage, thread, TurnState::Completed, None).await;
+        let id = result(&storage, json!({"response": "one"})).await;
+        storage
+            .enqueue_helper_result(id, None, going_on(session, thread, sent_by))
+            .await
+            .unwrap();
+        let begun = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .expect("a turn begins with the result");
+        if stopped {
+            storage
+                .record_conversation_stopped(session, "stopped by the person", Utc::now())
+                .await
+                .unwrap();
+        }
+        storage
+            .update_turn_state(begun.turn.id, TurnState::Interrupted)
+            .await
+            .unwrap();
+        storage
+            .settle_queued_input(begun.turn.id, crate::model::QueuedInputAdmission::Unreached)
+            .await
+            .unwrap();
+
+        let rows = storage.list_messages_by_thread(thread).await.unwrap();
+        let to_run = storage.sessions_with_queue_to_run().await.unwrap();
+        if stopped {
+            assert!(to_run.is_empty());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].history, crate::model::MessageHistory::Replay);
+            continue;
+        }
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(to_run, [session]);
+        let again = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .expect("the next turn begins with it");
+        assert_eq!(again.messages.len(), 1);
+        assert_eq!(again.messages[0].content, "the result");
+        assert!(again.messages[0].delivered);
+    }
+}
+
+/// A turn that Swage closed on ends as stopped where the person had stopped
+/// it, or the work it was done for. An earlier Stop is no Stop of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_swage_closed_on_ends_as_stopped_with_the_work_it_was_for() {
+    let (storage, session, thread) =
+        session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+    let sent_by = turn(&storage, thread, TurnState::Completed, None).await;
+    let elsewhere = storage
+        .get_session(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let helpers = storage
+        .create_session(new_session(elsewhere))
+        .await
+        .unwrap()
+        .id;
+    let helpers_thread = ThreadStore::create(
+        &storage,
+        NewThread {
+            session_id: helpers,
+            agent_id: "helper".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let helper = turn(
+        &storage,
+        helpers_thread,
+        TurnState::Processing,
+        Some(sent_by),
+    )
+    .await;
+    let stop = async |at| {
+        storage
+            .record_conversation_stopped(session, "stopped by the person", at)
+            .await
+            .unwrap();
+        let stopped = storage.end_stopped_turn(helpers_thread, helper).await;
+        let helper = storage.get_turn(helper).await.unwrap().unwrap();
+        (stopped.unwrap(), helper.state)
+    };
+    let earlier = Utc::now() - chrono::Duration::hours(1);
+    assert_eq!(stop(earlier).await, (false, TurnState::Processing));
+    assert_eq!(stop(Utc::now()).await, (true, TurnState::Cancelled));
 }

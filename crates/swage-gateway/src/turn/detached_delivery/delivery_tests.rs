@@ -684,7 +684,7 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     // turn rather than standing orphaned without waking the agent. On a
     // person-stopped session, it records a passive notice without waking.
     storage
-        .record_conversation_stopped(parent_session, "The person stopped it.")
+        .record_conversation_stopped(parent_session, "The person stopped it.", chrono::Utc::now())
         .await
         .unwrap();
     end(after_turn).await;

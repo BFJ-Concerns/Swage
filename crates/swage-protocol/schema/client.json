@@ -2356,6 +2356,20 @@
       ],
       "type": "string"
     },
+    "CancelTurnQuery": {
+      "description": "Which of a conversation's work a Stop is for.",
+      "properties": {
+        "turn_id": {
+          "description": "Stop only this turn. Without it, everything the conversation is doing\nis stopped.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "CapabilitySource": {
       "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
       "oneOf": [
@@ -24124,6 +24138,9 @@
     "browser_pages": {
       "$ref": "#/$defs/BrowserPageListResponse"
     },
+    "cancel_turn_query": {
+      "$ref": "#/$defs/CancelTurnQuery"
+    },
     "change_secret_request": {
       "$ref": "#/$defs/ChangeSecretRequest"
     },
@@ -24777,6 +24794,7 @@
     "conversation_model",
     "conversation",
     "recent_sessions_query",
+    "cancel_turn_query",
     "turn_list_query",
     "turn_list",
     "translated_request",

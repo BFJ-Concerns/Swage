@@ -27,7 +27,7 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
-  import type { ChosenPermissions, ConversationBranch, Topic } from "../types";
+  import type { ActiveHelperView, ChosenPermissions, ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { takeSessionPage } from "../browser-page";
   import { momentWords } from "../schedule-words";
@@ -238,23 +238,32 @@
   // there is to stop, and the conversation's own Stop also holds back an
   // answer that is just coming in.
   function stopEveryHelper(): Promise<void> {
-    const helpers = activeHelpers.map((helper) => helper.child_session_id);
-    return stopHelpers(helpers, activeConversation && !activeStream?.isStreaming ? [activeConversation.id] : helpers);
+    const conversation = activeConversation && !activeStream?.isStreaming ? activeConversation.id : null;
+    return stopHelpers(activeHelpers, conversation);
   }
 
-  // Stop the helpers `childSessionIds` by stopping the conversations `through`.
-  async function stopHelpers(childSessionIds: string[], through = childSessionIds): Promise<void> {
+  // Stop each of `helpers` at its own task, or all of them through the
+  // `conversation` they work beside. A helper's conversation may be on to its
+  // next task by now, which goes on.
+  async function stopHelpers(helpers: ActiveHelperView[], conversation: string | null = null): Promise<void> {
     helperStopError = null;
-    stoppingHelpers = { ...stoppingHelpers, ...Object.fromEntries(childSessionIds.map((id) => [id, true])) };
-    const outcomes = await Promise.allSettled(through.map(async (id) => {
+    const tasks = helpers.map((helper) => helper.child_turn_id);
+    stoppingHelpers = { ...stoppingHelpers, ...Object.fromEntries(tasks.map((task) => [task, true])) };
+    const stops = conversation
+      ? [{ tasks, stop: () => stopConversationTurn(conversation) }]
+      : helpers.map((helper) => ({
+          tasks: [helper.child_turn_id],
+          stop: () => stopConversationTurn(helper.child_session_id, helper.child_turn_id),
+        }));
+    const outcomes = await Promise.allSettled(stops.map(async ({ tasks, stop }) => {
       try {
-        await stopConversationTurn(id);
+        await stop();
       } catch (error) {
         // One that has just finished has nothing left to stop.
         if (!(error instanceof ApiError && error.status === 409)) throw error;
       } finally {
         const next = { ...stoppingHelpers };
-        for (const stopped of through === childSessionIds ? [id] : childSessionIds) delete next[stopped];
+        for (const stopped of tasks) delete next[stopped];
         stoppingHelpers = next;
       }
     }));
@@ -654,7 +663,7 @@
             label={activeHelpers.length === 1 ? "1 helper running" : `${activeHelpers.length} helpers running`}
           />
           {#if activeHelpers.length > 1}
-            {@const stoppingAll = activeHelpers.every((helper) => stoppingHelpers[helper.child_session_id])}
+            {@const stoppingAll = activeHelpers.every((helper) => stoppingHelpers[helper.child_turn_id])}
             <button
               type="button"
               class="btn small quiet"
@@ -684,11 +693,11 @@
               <button
                 type="button"
                 class="btn small quiet"
-                disabled={Boolean(stoppingHelpers[helper.child_session_id])}
-                onclick={() => stopHelpers([helper.child_session_id])}
+                disabled={Boolean(stoppingHelpers[helper.child_turn_id])}
+                onclick={() => stopHelpers([helper])}
                 aria-label={`Stop ${helperLabel}`}
               >
-                <Icon name="stop" /><span>{stoppingHelpers[helper.child_session_id] ? "Stopping…" : "Stop"}</span>
+                <Icon name="stop" /><span>{stoppingHelpers[helper.child_turn_id] ? "Stopping…" : "Stop"}</span>
               </button>
             </li>
           {/each}

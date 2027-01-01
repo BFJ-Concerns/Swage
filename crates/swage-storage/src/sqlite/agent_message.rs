@@ -567,7 +567,7 @@ impl AgentMessageStore for SqliteStorage {
                        AND json_extract(a.payload, '$.stopped') IS NOT 1
                  )
                  SELECT COUNT(*), COUNT(DISTINCT sent_by) FROM results
-                 WHERE failed
+                 WHERE sent_by NOT IN (SELECT sent_by FROM results WHERE NOT failed)
                    AND created_at > COALESCE(
                        (SELECT MAX(created_at) FROM results WHERE NOT failed), '')
                    AND created_at > COALESCE(

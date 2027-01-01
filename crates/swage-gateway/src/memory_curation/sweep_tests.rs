@@ -940,6 +940,7 @@ async fn stop_during_preparation(
     let turn_id =
         crate::turn::cancel_turn_for(state, curator, crate::turn::STOPPED_BY_PERSON.into())
             .await
+            .unwrap()
             .expect("Stop reaches the curator during preparation")
             .turn
             .expect("the curator's turn was running");

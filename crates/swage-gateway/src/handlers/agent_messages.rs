@@ -537,6 +537,7 @@ async fn run_external_delegate(
         child_events_rx,
         started_rx,
         None,
+        None,
         Box::pin(execution),
     )
     .await;

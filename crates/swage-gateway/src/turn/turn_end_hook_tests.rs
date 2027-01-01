@@ -478,6 +478,7 @@ async fn drop_registered_child(
                 tokio::sync::mpsc::unbounded_channel().1,
                 started_rx,
                 None,
+                None,
                 execution,
             )
             .await

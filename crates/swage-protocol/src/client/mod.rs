@@ -120,6 +120,7 @@ pub struct ClientSurface {
     conversation_model: conversation::ConversationModelResponse,
     conversation: conversation::ConversationResponse,
     recent_sessions_query: conversation::RecentSessionsQuery,
+    cancel_turn_query: turn::CancelTurnQuery,
     turn_list_query: turn::TurnListQuery,
     turn_list: turn::TurnListResponse,
     translated_request: provider_account::TranslatedRequestEnvelope,

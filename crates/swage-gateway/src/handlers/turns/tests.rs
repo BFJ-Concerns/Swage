@@ -1310,3 +1310,53 @@ async fn polling_does_not_expose_a_success_while_its_audit_is_pending() {
     assert_eq!(outcome.state, TurnStateView::Failed);
     assert_eq!(outcome.failure_message.as_deref(), Some("audit failed"));
 }
+
+/// A Stop that the store refuses still stops the work. The person is told that
+/// it was not saved, and it is once the store takes it, as of when they
+/// pressed it.
+#[tokio::test]
+async fn a_stop_that_cannot_be_saved_says_so_and_is_saved_later() {
+    use swage_storage::store::AuditStore;
+    let storage = Arc::new(MockStorage::new());
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let session_id = Uuid::new_v4();
+    let token = tokio_util::sync::CancellationToken::new();
+    state.occupy_session(session_id, token.clone()).await;
+    storage.fail_audit_writes_of(swage_storage::TURN_STOP_REQUESTED);
+
+    let pressed = chrono::Utc::now();
+    let resp = build_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{session_id}/cancel"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(token.is_cancelled(), "the work is stopped all the same");
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let told = body_json(resp).await["message"].to_string();
+    assert!(told.contains("could not save"), "{told}");
+
+    let mended = chrono::Utc::now();
+    storage.allow_audit_writes_of_every_kind();
+    let saved = crate::test_support::observe_until(async || {
+        let events = storage.list_audit_events().await.unwrap();
+        events.into_iter().find(|event| {
+            event.entity_kind == "session" && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+        })
+    })
+    .await
+    .expect("the Stop is saved in the end");
+    assert_eq!(saved.entity_id, session_id.to_string());
+    assert!(pressed <= saved.created_at && saved.created_at < mended);
+}

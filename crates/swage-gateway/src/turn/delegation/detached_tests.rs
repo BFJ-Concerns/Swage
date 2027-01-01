@@ -1985,6 +1985,8 @@ async fn concurrency_limit_queues_excess_helpers_without_refusing() {
         in_flight: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
         completed: Arc<AtomicUsize>,
+        /// Holds each helper until another is at work beside it.
+        beside: Arc<tokio::sync::Barrier>,
     }
 
     #[async_trait]
@@ -2012,10 +2014,13 @@ async fn concurrency_limit_queues_excess_helpers_without_refusing() {
                 let in_flight = self.in_flight.clone();
                 let peak = self.peak.clone();
                 let completed = self.completed.clone();
+                let beside = self.beside.clone();
                 return Box::pin(
                     stream::once(async move {
                         let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
+                        beside.wait().await;
+                        // Time for one too many to begin.
                         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                         in_flight.fetch_sub(1, Ordering::SeqCst);
                         completed.fetch_add(1, Ordering::SeqCst);
@@ -2080,6 +2085,7 @@ async fn concurrency_limit_queues_excess_helpers_without_refusing() {
         in_flight: in_flight.clone(),
         peak: peak.clone(),
         completed: completed.clone(),
+        beside: Arc::new(tokio::sync::Barrier::new(2)),
     };
     let state = AppState::for_test(
         storage.clone(),
@@ -2122,11 +2128,14 @@ async fn concurrency_limit_queues_excess_helpers_without_refusing() {
 }
 
 /// Sends one helper off in each turn until it has sent `sends`, then rests.
-/// A helper answers "pong", or fails where `fails`.
+/// A helper answers "pong", or fails where `fails`, once the agent has been
+/// asked for the reply that ends its turn: what came sooner would be given to
+/// that turn and start none.
 struct ChainProvider {
     sends: usize,
     fails: bool,
     launches: Arc<AtomicUsize>,
+    may_end: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait]
@@ -2158,18 +2167,30 @@ impl LlmProvider for ChainProvider {
             ]))
         };
         if was_given(&request, "Ping parent") {
-            if self.fails {
-                return Box::pin(stream::iter(vec![StreamChunk::Error {
+            let answer = if self.fails {
+                Box::pin(stream::iter(vec![StreamChunk::Error {
                     message: "no such model".into(),
-                }]));
-            }
-            return says("pong");
+                }]))
+            } else {
+                says("pong")
+            };
+            let may_end = self.may_end.clone();
+            return Box::pin(
+                stream::once(async move {
+                    may_end.acquire().await.unwrap().forget();
+                    answer
+                })
+                .flatten(),
+            );
         }
         let after_a_call = request
             .messages
             .last()
             .is_some_and(|message| message.tool_replay().is_some());
         let sent = self.launches.load(Ordering::SeqCst);
+        if after_a_call {
+            self.may_end.add_permits(1);
+        }
         if after_a_call || sent == self.sends {
             return says("Resting.");
         }
@@ -2213,6 +2234,7 @@ async fn chain_of_helpers(sends: usize, fails: bool) -> (AppState, Uuid, Uuid, A
             sends,
             fails,
             launches: launches.clone(),
+            may_end: Arc::new(tokio::sync::Semaphore::new(0)),
         }),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![

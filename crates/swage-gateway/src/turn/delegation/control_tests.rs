@@ -247,6 +247,43 @@ impl Sent {
         tokio::spawn(async move { crate::schedule::trigger_schedule(&state, schedule).await });
     }
 
+    /// The work that the turn `asked_in` left at a question goes on, now that
+    /// the question is answered.
+    async fn goes_on_after_a_question(&self, asked_in: Uuid) {
+        crate::resumption::take_up(
+            &self.state,
+            self.session,
+            crate::resumption::Answered {
+                kind: "login",
+                id: Uuid::new_v4(),
+                asked_in: Some(asked_in),
+                schedules: &[],
+                schedule_routing: None,
+                asked_at: Vec::new(),
+                word: "You are signed in now.",
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The person stops a conversation, or the one task named in `only`, as
+    /// the web page does.
+    async fn presses_stop(&self, session: Uuid, only: Option<Uuid>) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let only = only.map_or_else(String::new, |turn| format!("?turn_id={turn}"));
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/conversations/{session}/cancel{only}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        crate::server::build_router(self.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+    }
+
     /// What the conversation says became of its helpers, once there is
     /// something of it.
     async fn is_told(&self) -> Vec<String> {
@@ -615,7 +652,9 @@ async fn waiting_with_one_answer_in(before_the_wait: bool) -> Sent {
         sent.waits().await;
         sent.finishes(0).await;
     }
-    assert_eq!(sent.at_work(), ["gauge"]);
+    observe_until(async || (sent.at_work() == ["gauge"]).then_some(()))
+        .await
+        .expect("only the other is at work");
     assert!(sent.call().await.status.is_none(), "it waits for the other");
     sent
 }
@@ -788,35 +827,59 @@ async fn a_call_finds_the_helpers_sent_off_before_it_in_the_same_reply() {
 }
 
 /// The list of helpers at work shows the start of each task, and no part of a
-/// stored secret where the start ends within one.
+/// stored secret where the start ends within one, whether it was stored before
+/// the helper was sent or while it works.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_of_helpers_shows_no_part_of_a_secret_in_a_task() {
     let (call, mut arguments) = sends(0);
     let task = HELPERS[0].1;
-    for (secret, told) in [
-        ("hidden\nphrase", format!("{task} hidden\nphrase")),
-        (
-            "private-ending",
-            format!("{task} {} private-ending", "x".repeat(110 - task.len())),
-        ),
-    ] {
-        arguments["task"] = told.into();
-        let replies = vec![vec![(call, arguments.clone())]];
-        let sent = Sent::before_it_starts(None, None, replies).await;
-        swage_storage::store::SecretStore::registered_secret_values(sent.storage.as_ref())
-            .keep_given(secret);
-        sent.starts("How much room is there?");
-        let shown = observe_until(async || {
-            let mut helpers = sent.state.active_helpers.views_for_session(sent.session);
-            helpers.pop().map(|helper| helper.task_preview)
-        })
-        .await
-        .expect("the helper is at work");
-        assert!(shown.starts_with(task), "{shown}");
-        assert!(
-            !shown.contains("hidden") && !shown.contains("priv"),
-            "{shown}"
-        );
+    for stored_before in [true, false] {
+        for (secret, told) in [
+            ("hidden\nphrase", format!("{task} hidden\nphrase")),
+            (
+                "private-ending",
+                format!("{task} {} private-ending", "x".repeat(110 - task.len())),
+            ),
+        ] {
+            arguments["task"] = told.into();
+            let replies = vec![vec![(call, arguments.clone())]];
+            let sent = Sent::before_it_starts(None, None, replies).await;
+            let store = || {
+                swage_storage::store::SecretStore::registered_secret_values(sent.storage.as_ref())
+                    .keep_given(secret);
+            };
+            if stored_before {
+                store();
+            }
+            sent.starts("How much room is there?");
+            observe_until(async || {
+                (!sent
+                    .state
+                    .active_helpers
+                    .list_for_session(sent.session)
+                    .is_empty())
+                .then_some(())
+            })
+            .await
+            .expect("the helper is at work");
+            if !stored_before {
+                store();
+            }
+            let mut announced = sent.state.broadcast.subscribe();
+            crate::turn::announce_active_helpers(&sent.state, sent.session);
+            let shown = loop {
+                if let ServerEvent::ActiveHelpersUpdated { mut helpers, .. } =
+                    announced.recv().await.unwrap()
+                {
+                    break helpers.pop().expect("the helper is listed").task_preview;
+                }
+            };
+            assert!(shown.starts_with(task), "{shown}");
+            assert!(
+                !shown.contains("hidden") && !shown.contains("priv"),
+                "{shown}"
+            );
+        }
     }
 }
 
@@ -985,6 +1048,10 @@ async fn a_wait_beside_other_work_outlives_swage_closing() {
         if !asks {
             assert!(given.contains(HELPERS[1 - cut_off].2), "{given}");
         }
+        let name = HELPERS[cut_off].0;
+        let known =
+            resolve_named_child(&sent.state, sent.session, sent.thread, name, "agent-b").await;
+        assert!(known.unwrap().is_some(), "{name} is still known");
     }
 }
 
@@ -1153,13 +1220,18 @@ async fn helpers_go_by_the_name_an_agent_can_call_them_by() {
 /// A helper that is given its next task as it lets go of the last one is
 /// reached by a Stop as any other is: once it is at work, in its own
 /// conversation, and while it has yet to begin, with the agent that sent it.
+/// Whichever it was, the helper can be given work again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_reaches_a_named_helper_given_another_task_at_once() {
-    for begins in [true, false] {
+    for (begins, is_waited_for) in [(true, false), (false, false), (false, true)] {
         let replies = vec![
             vec![waits_for(0)],
             vec![("delegate_wait", json!({"timeout_ms": 1_000}))],
-            vec![sends(0)],
+            vec![if is_waited_for {
+                waits_for(0)
+            } else {
+                sends(0)
+            }],
         ];
         let sent = Sent::new(None, false, replies).await;
         sent.finishes(0).await;
@@ -1208,6 +1280,10 @@ async fn a_stop_reaches_a_named_helper_given_another_task_at_once() {
         sent.model.may_finish[0].add_permits(1);
         sent.rests_after(1).await;
         assert_eq!(sent.given(0).await, 0, "it did none of the second task");
+        resolve_named_child(&sent.state, sent.session, sent.thread, "scout", "agent-b")
+            .await
+            .expect("it can be given work again")
+            .expect("it is known by its name");
     }
 }
 
@@ -1268,21 +1344,7 @@ async fn a_schedules_work_that_goes_on_after_a_question_answers_with_what_its_he
         sent.model
             .cut_short
             .store(cut_short, std::sync::atomic::Ordering::SeqCst);
-        crate::resumption::take_up(
-            &sent.state,
-            sent.session,
-            crate::resumption::Answered {
-                kind: "login",
-                id: Uuid::new_v4(),
-                asked_in: Some(asked_in),
-                schedules: &[],
-                schedule_routing: None,
-                asked_at: Vec::new(),
-                word: "You are signed in now.",
-            },
-        )
-        .await
-        .unwrap();
+        sent.goes_on_after_a_question(asked_in).await;
         if cut_short {
             sent.ended(2).await;
             observe_until(async || sent.at_work().is_empty().then_some(()))
@@ -1299,10 +1361,190 @@ async fn a_schedules_work_that_goes_on_after_a_question_answers_with_what_its_he
             observe_until(async || (sent.given(0).await == 1).then_some(()))
                 .await
                 .expect("the agent is given the answer");
+            let given = sent.model.given.lock().unwrap().clone();
+            assert!(given.contains(HELPERS[0].2), "{given}");
+
+            // The next turn is sent it all in the order it happened: what the
+            // agent said as it waited, the answer, and what it made of that.
+            let history = crate::turn::history::rebuild_thread_history_messages(
+                sent.storage.as_ref(),
+                sent.thread,
+            )
+            .await
+            .unwrap();
+            let said: Vec<_> = history
+                .iter()
+                .map(|message| message.text_content())
+                .filter(|text| !text.is_empty())
+                .collect();
+            let last = &said[said.len() - 3..];
+            assert_eq!((last[0].as_str(), last[2].as_str()), ("Noted.", "Noted."));
+            assert!(last[1].contains(HELPERS[0].2), "{said:?}");
         }
         sent.rests_after(2).await;
         assert_eq!(sent.given(0).await, usize::from(!cut_short));
     }
+}
+
+/// Swage can close while the helper of such a turn is at work. The schedule's
+/// work goes on when it opens again, and the agent is told what became of the
+/// helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_work_after_a_question_goes_on_when_swage_opens_again() {
+    for in_good_order in [false, true] {
+        let sent = Sent::before_it_starts(None, None, Vec::new()).await;
+        sent.is_asked_by_a_schedule().await;
+        let asked_in = sent.ended(1).await[0].id;
+        sent.is_let_go().await;
+        sent.model.replies.lock().unwrap().push_back(vec![sends(0)]);
+        sent.goes_on_after_a_question(asked_in).await;
+        observe_until(async || (sent.at_work() == ["scout"]).then_some(()))
+            .await
+            .expect("the helper is at work");
+
+        let sent = sent.reopened(in_good_order).await;
+        let turns = sent.ended(3).await;
+        assert_eq!(turns[2].state, TurnState::Completed);
+        let result = sent.result_of(0).await.expect("it is answered for");
+        let why = result.payload["error"].as_str().expect("it did not finish");
+        let given = sent.model.given.lock().unwrap().clone();
+        assert!(given.contains(why), "{given}");
+        assert!(
+            crate::resumption::goes_on_for_a_schedule(&sent.state, turns[2].id)
+                .await
+                .unwrap(),
+            "it is the schedule's work that goes on"
+        );
+    }
+}
+
+/// An agent that was waiting for a helper when the person stopped it stays
+/// stopped, though Swage closed before the reply had ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_the_person_stopped_does_not_go_on_when_swage_opens_again() {
+    for was_closing in [false, true] {
+        let sent = Sent::new(None, false, vec![vec![waits_for(0)]]).await;
+        sent.waits_for_helpers(1).await;
+        if was_closing {
+            crate::shutdown::shutdown_active_turns(&sent.state).await;
+        }
+        sent.storage
+            .record_conversation_stopped(
+                sent.session,
+                crate::turn::STOPPED_BY_PERSON,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        let sent = sent.reopened(false).await;
+        sent.rests_after(1).await;
+        assert!(sent.model.given.lock().unwrap().is_empty());
+    }
+}
+
+/// A helper's result that had left the queue when Swage closed, and had not
+/// reached the agent, starts the agent when Swage opens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_on_its_way_when_swage_closed_reaches_the_agent() {
+    let sent = Sent::new(None, false, Vec::new()).await;
+    let sent_by = sent.ended(1).await[0].id;
+    sent.is_let_go().await;
+    let result = crate::resumption::with_helper_result(
+        &sent.state,
+        sent.session,
+        sent_by,
+        HELPERS[0].2.into(),
+    )
+    .await
+    .unwrap()
+    .expect("the conversation can go on with it");
+    sent.storage.enqueue_turn_input(result).await.unwrap();
+    sent.storage
+        .drain_queued_turn_inputs(sent.session, "gateway")
+        .await
+        .unwrap()
+        .expect("a turn begins with it");
+
+    let sent = sent.reopened(false).await;
+    let turns = sent.ended(3).await;
+    assert_eq!(turns[2].state, TurnState::Completed);
+    assert_eq!(sent.given(0).await, 1);
+    let given = sent.model.given.lock().unwrap().clone();
+    assert!(given.contains(HELPERS[0].2), "{given}");
+}
+
+/// The Stop beside a helper in the list is of the task shown there. Where the
+/// helper has gone on to its next by the time it is pressed, that one works on.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_task_leaves_the_helpers_next_one_at_work() {
+    let sent = Sent::new(None, false, vec![vec![waits_for(0)], vec![sends(0)]]).await;
+    sent.finishes(0).await;
+    sent.ended(1).await;
+    let sender = sent.turns().await[0].id;
+    let tasks = sent.storage.list_child_turns(sender).await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    let listed = sent.state.active_helpers.list_for_session(sent.session);
+    let helper = listed[0].child_session_id;
+
+    let pressed = sent.presses_stop(helper, Some(tasks[0].id)).await;
+    assert_eq!(pressed, axum::http::StatusCode::CONFLICT);
+    assert_eq!(sent.at_work(), ["scout"]);
+    let pressed = sent.presses_stop(helper, Some(tasks[1].id)).await;
+    assert_eq!(pressed, axum::http::StatusCode::NO_CONTENT);
+    observe_until(async || {
+        let task = sent.storage.get_turn(tasks[1].id).await.unwrap().unwrap();
+        (task.state == TurnState::Cancelled && sent.at_work().is_empty()).then_some(())
+    })
+    .await
+    .expect("the task shown is stopped");
+    sent.rests_after(1).await;
+}
+
+/// An agent that a program asks over the API gives one answer. Where that runs
+/// out of room, the helpers it sent stop with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_program_that_is_cut_short_leaves_no_helper_at_work() {
+    use tower::ServiceExt;
+    let sent = Sent::before_it_starts(None, None, vec![vec![sends(0)]]).await;
+    sent.model
+        .cut_short
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = axum::http::Request::post("/api/messages")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "sender_agent_id": "agent-a",
+                "recipient_agent_id": "gateway",
+                "kind": "delegate",
+                "topic_id": sent.storage.general_scope().await.unwrap().id,
+                "payload": { "task": "How much room is there?" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let answer = crate::server::build_router(sent.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), axum::http::StatusCode::CREATED);
+    let helpers = async |state: TurnState| {
+        let mut turns = Vec::new();
+        let scope = sent.storage.general_scope().await.unwrap().id;
+        for session in SessionStore::list_by_topic(sent.storage.as_ref(), scope)
+            .await
+            .unwrap()
+        {
+            for thread in sent.storage.list_by_session(session.id).await.unwrap() {
+                turns.extend(sent.storage.list_turns_by_thread(thread.id).await.unwrap());
+            }
+        }
+        turns.retain(|turn| turn.agent_id == "agent-b" && turn.state == state);
+        turns.len()
+    };
+    observe_until(async || (helpers(TurnState::Cancelled).await == 1).then_some(()))
+        .await
+        .expect("the helper does not work on");
+    assert_eq!(helpers(TurnState::Processing).await, 0);
 }
 
 /// A branch the person has closed keeps what its helper found. It is no

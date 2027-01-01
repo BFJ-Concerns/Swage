@@ -2966,11 +2966,15 @@ async fn finish_ended_turn(
 
 /// Cancel the active turn for a session, as the person's Stop.
 ///
-/// Returns an error if there is no active turn to cancel.
+/// Returns an error if there is no active turn to cancel, or the Stop could
+/// not be saved.
 pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
-    cancel_turn_for(state, session_id, STOPPED_BY_PERSON.into())
-        .await
-        .map(|_| ())
+    match cancel_turn_for(state, session_id, STOPPED_BY_PERSON.into()).await? {
+        Some(stopped) => stopped.saved(),
+        None => Err(GatewayError::WebSocketError(format!(
+            "no active turn for session {session_id}"
+        ))),
+    }
 }
 
 /// What a Stop of a conversation reached.
@@ -2979,30 +2983,51 @@ pub(crate) struct Stopped {
     pub(crate) turn: Option<Uuid>,
     /// The conversations of the helpers working beside it.
     pub(crate) helpers: Vec<Uuid>,
+    /// Whether the Stop was saved, so that it also stands after a restart.
+    saved: bool,
+}
+
+impl Stopped {
+    /// A Stop of `turn` alone, which its own record keeps.
+    pub(crate) fn one_task(turn: Uuid) -> Self {
+        Self {
+            turn: Some(turn),
+            helpers: Vec::new(),
+            saved: true,
+        }
+    }
+
+    /// What the person is told of a Stop that reached the work and could not
+    /// be saved.
+    pub(crate) fn saved(&self) -> Result<(), GatewayError> {
+        if self.saved {
+            return Ok(());
+        }
+        Err(GatewayError::RuntimeError(
+            "The work was stopped, but Swage could not save that it was. It keeps trying. If \
+             Swage closes before then, some of the work may start again when it opens."
+                .into(),
+        ))
+    }
 }
 
 /// Cancel the active turn for a session, and the helpers working beside it,
 /// and name them. `reason` says who stopped them, and is what each question
 /// they were waiting on is settled with. The Stop is kept with the
 /// conversation, so none of that work starts it again, after a restart
-/// neither.
+/// neither, and what waits in its queue goes on waiting.
 ///
-/// Returns an error if there is nothing running to cancel.
+/// `None` where there is nothing running or waiting to stop.
 pub(crate) async fn cancel_turn_for(
     state: &AppState,
     session_id: Uuid,
     reason: std::borrow::Cow<'static, str>,
-) -> Result<Stopped, GatewayError> {
+) -> Result<Option<Stopped>, GatewayError> {
     let state = state.clone();
-    let stopped = tokio::spawn(async move {
+    tokio::spawn(async move {
+        let at = chrono::Utc::now();
         // Kept first, so a result that comes from here on starts nothing.
-        if let Err(error) = state
-            .storage
-            .record_conversation_stopped(session_id, &reason)
-            .await
-        {
-            tracing::warn!(%error, %session_id, "could not record that the conversation was stopped");
-        }
+        let first = record_conversation_stopped(&state, session_id, &reason, at, 1).await;
         // The turn can make no further request by the time its helpers end,
         // or it would be asked again for what the Stop did to them.
         let mut helpers = Vec::new();
@@ -3023,29 +3048,118 @@ pub(crate) async fn cancel_turn_for(
         if !helpers.is_empty() {
             announce_active_helpers(&state, session_id);
         }
+        if turn.is_none()
+            && helpers.is_empty()
+            && !crate::turn_queue::has_queued_input(&state, session_id).await?
+        {
+            return Ok(None);
+        }
+        let saved = first || record_conversation_stopped(&state, session_id, &reason, at, 4).await;
+        if !saved {
+            keep_recording_stop(&state, session_id, reason, at);
+        }
         match turn {
             Some(turn_id) => crate::resumption::stop_what_follows(&state, turn_id, None).await,
-            None => {
-                if let Err(error) = crate::turn_queue::drop_stopped_continuations(&state).await {
-                    // The queue leaves it out when it is next taken from.
-                    tracing::warn!(%error, %session_id, "what waited to go on from stopped work could not be taken from the queue");
-                }
-            }
+            None => take_out_stopped_work(&state, session_id).await,
         }
         let helpers = helpers
             .into_iter()
             .map(|helper| helper.child_session_id)
             .collect();
-        Stopped { turn, helpers }
+        Ok(Some(Stopped {
+            turn,
+            helpers,
+            saved,
+        }))
     })
     .await
-    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    if stopped.turn.is_none() && stopped.helpers.is_empty() {
-        return Err(GatewayError::WebSocketError(format!(
-            "no active turn for session {session_id}"
-        )));
+    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
+}
+
+/// Save that a conversation was stopped `at` a time, in so many `attempts`,
+/// and say whether it was.
+async fn record_conversation_stopped(
+    state: &AppState,
+    session_id: Uuid,
+    reason: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    attempts: u32,
+) -> bool {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(25 << attempt)).await;
+        }
+        match state
+            .storage
+            .record_conversation_stopped(session_id, reason, at)
+            .await
+        {
+            Ok(()) => return true,
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "could not record that the conversation was stopped");
+            }
+        }
     }
-    Ok(stopped)
+    false
+}
+
+/// Go on trying to save a Stop that could not be saved as it was made, until
+/// Swage goes down.
+fn keep_recording_stop(
+    state: &AppState,
+    session_id: Uuid,
+    reason: std::borrow::Cow<'static, str>,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            let last = tokio::select! {
+                biased;
+                () = state.turn_endings_sealed.cancelled() => true,
+                () = tokio::time::sleep(delay) => false,
+            };
+            if record_conversation_stopped(&state, session_id, &reason, at, 1).await {
+                take_out_stopped_work(&state, session_id).await;
+                return;
+            }
+            if last {
+                return;
+            }
+            delay = (delay * 2).min(std::time::Duration::from_secs(5));
+        }
+    });
+}
+
+/// Take what waited to go on from stopped work out of the queues.
+async fn take_out_stopped_work(state: &AppState, session_id: Uuid) {
+    if let Err(error) = crate::turn_queue::drop_stopped_continuations(state).await {
+        // The queue leaves it out when it is next taken from.
+        tracing::warn!(%error, %session_id, "what waited to go on from stopped work could not be taken from the queue");
+    }
+}
+
+/// Stop the task that `turn` is, where the conversation `session_id` is at
+/// work on it or a helper waits to begin it, and say whether it was. Nothing
+/// else the conversation does is touched.
+pub(crate) async fn cancel_task(
+    state: &AppState,
+    session_id: Uuid,
+    turn: Uuid,
+    reason: std::borrow::Cow<'static, str>,
+) -> Result<bool, GatewayError> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let helper = state.active_helpers.stop_task(session_id, turn);
+        let stopped = stop_turn(&state, session_id, Some(turn), reason).await;
+        if let Some(stopped) = stopped {
+            crate::resumption::stop_what_follows(&state, stopped, None).await;
+        }
+        helper || stopped.is_some()
+    })
+    .await
+    .map_err(|error| GatewayError::RuntimeError(error.to_string()))
 }
 
 /// Stop the task `helper` was sent, and what goes on from it. Nothing else its

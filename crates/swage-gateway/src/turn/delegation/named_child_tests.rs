@@ -712,7 +712,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         .metadata
         .as_ref()
         .and_then(|metadata| metadata.get(DELEGATED_CHILDREN_METADATA_KEY))
-        .and_then(|children| children.get("scout"))
+        .and_then(|children| children["scout"].get(0))
         .expect("the parent records the child it named");
     assert_eq!(registered["agent_id"], "agent-b");
     assert_eq!(registered["session_id"], child_session_id.to_string());

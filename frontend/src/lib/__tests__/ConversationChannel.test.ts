@@ -1114,7 +1114,7 @@ describe("ConversationChannel active helpers", () => {
     const stopOne = strip?.querySelector<HTMLButtonElement>('button[aria-label="Stop scout (Researcher)"]');
     expect(stopOne).not.toBeNull();
     flushSync(() => stopOne!.click());
-    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledExactlyOnceWith("child-session-1"));
+    await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledExactlyOnceWith("child-session-1", "child-turn-1"));
   });
 
   it("stops every helper and leaves the agent's own reply going", async () => {
@@ -1125,7 +1125,7 @@ describe("ConversationChannel active helpers", () => {
     component = mountChannel(store, streaming);
 
     flushSync(() => buttonWithText("Stop all")!.click());
-    await vi.waitFor(() => expect(stopSpy.mock.calls.flat().sort()).toEqual(["child-session-1", "child-session-2"]));
+    await vi.waitFor(() => expect(stopSpy.mock.calls).toEqual([["child-session-1", "child-turn-1"], ["child-session-2", "child-turn-2"]]));
   });
 
   it("stops the conversation's work as one where no reply is running", async () => {

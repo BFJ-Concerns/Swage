@@ -123,6 +123,23 @@ impl Beside {
         &self,
         name: Option<&str>,
     ) -> Result<swage_agent::DetachedDelegation, AgentError> {
+        self.sends_from(self.turns().await[0].id, name).await
+    }
+
+    /// Sends off another helper beside those of the agent's last reply.
+    async fn sends_later(
+        &self,
+        name: Option<&str>,
+    ) -> Result<swage_agent::DetachedDelegation, AgentError> {
+        self.sends_from(self.turns().await.last().unwrap().id, name)
+            .await
+    }
+
+    async fn sends_from(
+        &self,
+        turn: Uuid,
+        name: Option<&str>,
+    ) -> Result<swage_agent::DetachedDelegation, AgentError> {
         let sent = GatewayDelegationHandler::unlimited_for_tests(self.state.clone())
             .handle_delegation(
                 "agent-b",
@@ -137,7 +154,7 @@ impl Beside {
                 name.unwrap_or("unnamed"),
                 None,
                 "gateway",
-                self.turns().await[0].id,
+                turn,
                 self.storage.general_scope().await.unwrap().id,
                 CancellationToken::new(),
                 DelegateCompletionMode::Detach,
@@ -148,6 +165,21 @@ impl Beside {
             panic!("the helper works beside the agent");
         };
         Ok(helper)
+    }
+
+    /// The helper this thread can reach again by `name`.
+    async fn knows(&self, name: &str) -> Option<ResolvedNamedChild> {
+        resolve_named_child(&self.state, self.session, self.thread, name, "agent-b")
+            .await
+            .expect("the name can be looked up")
+    }
+
+    /// The same, once that helper has let go of its last task.
+    async fn knows_at_rest(&self, name: &str) -> Option<ResolvedNamedChild> {
+        resolve_named_child(&self.state, self.session, self.thread, name, "agent-b")
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Lets every helper at work finish.
@@ -432,7 +464,9 @@ async fn what_a_person_stopped_stays_stopped_when_swage_opens_again() {
         .store(true, std::sync::atomic::Ordering::Release);
     conversation.model.helper_may_finish.notify_one();
     conversation.keeps_a_result().await;
-    assert_eq!(conversation.at_work().len(), 1);
+    observe_until(async || (conversation.at_work().len() == 1).then_some(()))
+        .await
+        .expect("the helper that answered is done");
     crate::turn::cancel_turn(&conversation.state, conversation.session)
         .await
         .unwrap();
@@ -693,9 +727,9 @@ async fn helpers_sent_off_together_keep_their_names() {
     conversation.work_ends().await;
 
     for (name, helper) in names.into_iter().zip(&sent) {
-        let known = resolve_named_child(&conversation.state, conversation.session, name, "agent-b")
+        let known = conversation
+            .knows(name)
             .await
-            .unwrap()
             .unwrap_or_else(|| panic!("{name} is known"));
         assert_eq!(known.session.id, helper.child_session_id, "{name}");
         assert_eq!(known.thread_id, helper.child_thread_id, "{name}");
@@ -1127,4 +1161,198 @@ async fn narrower_permissions_stop_a_helper_that_works_on_after_the_reply() {
         .unwrap();
     assert_eq!(turn.state, TurnState::Cancelled);
     assert_eq!(conversation.ended(1).await.len(), 1);
+}
+
+/// Each branch of a conversation has its own helpers. A name given in two of
+/// them goes back to the one that each of them sent, and both still reach one
+/// that was sent before they parted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_stands_for_the_helper_of_the_branch_that_gave_it() {
+    let main = Beside::new().await;
+    let shared = main.sends(Some("early")).await.unwrap();
+    main.work_ends().await;
+    observe_until(async || {
+        let told = main.told().await.len();
+        let over = main
+            .turns()
+            .await
+            .iter()
+            .all(|turn| turn.state.is_terminal());
+        let free = !main.state.session_is_occupied(main.session).await;
+        (told == 2 && over && free).then_some(())
+    })
+    .await
+    .expect("the agent has what both found");
+    let last = main
+        .storage
+        .list_messages_by_thread(main.thread)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let branch = Beside {
+        storage: main.storage.clone(),
+        state: main.state.clone(),
+        model: main.model.clone(),
+        session: main.session,
+        thread: main
+            .storage
+            .create_branch(main.thread, last.id, false)
+            .await
+            .unwrap()
+            .child_thread_id,
+    };
+    branch.says("And the other one?").await;
+    main.says("And this one?").await;
+
+    let own = branch.sends_later(Some("scout")).await.unwrap();
+    let mains = main.sends_later(Some("scout")).await.unwrap();
+    assert_ne!(own.child_session_id, mains.child_session_id);
+    main.work_ends().await;
+    for (thread, name, helper) in [
+        (&branch, "scout", &own),
+        (&main, "scout", &mains),
+        (&branch, "early", &shared),
+        (&main, "early", &shared),
+    ] {
+        let known = observe_until(async || thread.knows_at_rest(name).await)
+            .await
+            .unwrap_or_else(|| panic!("{name} is known"));
+        assert_eq!(known.session.id, helper.child_session_id, "{name}");
+    }
+}
+
+/// A name is good from the moment its helper is sent: Swage closing on the
+/// helper's work leaves it known by it. So is a name that 0.5.0 recorded, which
+/// kept one helper under each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_outlives_swage_closing_and_an_upgrade() {
+    let conversation = Beside::new().await;
+    let helper = conversation.sends(Some("left")).await.unwrap();
+    let conversation = conversation.restarted().await;
+    let known = conversation.knows("left").await.expect("it is known");
+    assert_eq!(known.session.id, helper.child_session_id);
+
+    let as_recorded_before = serde_json::json!({
+        "left": {
+            "agent_id": "agent-b",
+            "session_id": helper.child_session_id,
+            "thread_id": helper.child_thread_id,
+        }
+    });
+    conversation
+        .storage
+        .set_session_metadata_key(
+            conversation.session,
+            DELEGATED_CHILDREN_METADATA_KEY,
+            as_recorded_before,
+        )
+        .await
+        .unwrap();
+    let known = conversation.knows("left").await.expect("it is known");
+    assert_eq!(known.session.id, helper.child_session_id);
+}
+
+/// A helper that is waiting for its turn to work when Swage closes is told of
+/// as one at work is: nobody stopped it, and its work can be sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_yet_to_begin_when_swage_closes_is_told_of_as_one_at_work() {
+    let conversation = Beside::new().await;
+    conversation.state.active_helpers.set_limit(1);
+    let at_work = conversation.sends(Some("left")).await.unwrap();
+    let waiting = conversation.sends(Some("right")).await.unwrap();
+    crate::shutdown::shutdown_active_turns(&conversation.state).await;
+    let why = async |helper: &swage_agent::DetachedDelegation| {
+        let outcome = conversation.outcome(helper.delegate_message_id).await;
+        assert_ne!(outcome["stopped"], true, "{outcome}");
+        outcome["error"].as_str().map(str::to_owned)
+    };
+    let told = why(&waiting).await;
+    assert!(told.is_some());
+    assert_eq!(told, why(&at_work).await);
+}
+
+/// A Stop that Swage closed on before the work had ended still stands: the
+/// helper is answered for as stopped, and nothing goes on from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_swage_closes_on_still_stands() {
+    let conversation = Beside::new().await;
+    let helper = conversation.at_work()[0];
+    conversation
+        .storage
+        .record_conversation_stopped(
+            conversation.session,
+            crate::turn::STOPPED_BY_PERSON,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
+    let conversation = conversation.restarted().await;
+    assert_eq!(conversation.outcome(helper).await["stopped"], true);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(conversation.turns().await.len(), 1, "nothing goes on");
+}
+
+/// A Stop pressed as a reply ends, or just after, holds the message that waits
+/// behind it, as one pressed a moment sooner does. What the person sends next
+/// is answered, and the message that waited with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_as_a_reply_ends_holds_the_message_behind_it() {
+    for just_after in [false, true] {
+        let conversation = Beside::new().await;
+        conversation.work_ends().await;
+        conversation.ended(2).await;
+        let (state, session) = (&conversation.state, conversation.session);
+        let queue = async |message: &str| {
+            crate::turn_queue::queue_input(
+                state,
+                session,
+                conversation.thread,
+                message.to_string().into(),
+                None,
+            )
+            .await
+            .unwrap();
+        };
+        let held = state.turn_ownership.session(session);
+        let owner = held
+            .claim_when_free(&CancellationToken::new())
+            .await
+            .unwrap()
+            .start(Uuid::new_v4(), CancellationToken::new());
+        queue("And in inches?").await;
+        assert_eq!(
+            owner.conclude(TurnState::Completed).await,
+            TurnState::Completed
+        );
+        if just_after {
+            let drain = owner.release(TurnState::Completed).await;
+            crate::turn::cancel_turn(state, session).await.unwrap();
+            crate::turn_queue::spawn_drain_after(
+                state.clone(),
+                drain.expect("the reply hands on to the queue"),
+            );
+        } else {
+            crate::turn::cancel_turn(state, session).await.unwrap();
+            if let Some(drain) = owner.release(TurnState::Completed).await {
+                crate::turn_queue::spawn_drain_after(state.clone(), drain);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(conversation.turns().await.len(), 2, "the message waits");
+
+        queue("Go on then.").await;
+        observe_until(async || {
+            let asked: String = conversation
+                .turns()
+                .await
+                .into_iter()
+                .filter_map(|turn| turn.user_input)
+                .collect();
+            (asked.contains("And in inches?") && asked.contains("Go on then.")).then_some(())
+        })
+        .await
+        .expect("both are answered once the person writes");
+    }
 }

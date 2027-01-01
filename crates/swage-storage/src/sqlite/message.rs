@@ -478,7 +478,9 @@ impl MessageStore for SqliteStorage {
                         params![turn_id],
                     )?;
                 }
-                QueuedInputAdmission::Unreached => {}
+                QueuedInputAdmission::Unreached => {
+                    super::turn_queue::put_back_unreached_results(&tx, &turn_id)?;
+                }
             }
             if refused {
                 tx.execute(

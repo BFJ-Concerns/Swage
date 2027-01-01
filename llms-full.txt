@@ -7202,6 +7202,10 @@ thread. Its heading tells helpers of one agent apart by `child` name, or by
 delegation id where there is none. `last_helper_result` finds a finished helper
 by name, session id or delegation id, which is how both tools answer for it:
 one whose result was for the thread, or was in the history it was branched with.
+A name goes back to its child in the same way (`resolve_named_child`): the
+session's `delegated_children` keeps every child a name was given to, recorded
+before the child begins, and a thread's is the latest that one of its own turns
+gave work.
 A result has no deadline, and leaves the mailbox in the write that uses it:
 
 - **A turn is running on the thread.** `HelperResults` (`turn/steering.rs`)
@@ -7209,7 +7213,7 @@ A result has no deadline, and leaves the mailbox in the write that uses it:
   installed program, as `installed_program/inputs.rs` polls. The receipt that
   settles a person's correction settles it (`delegation_offers`,
   `settle_delegation`). A provider served by a plugin reports nothing to settle
-  it by, so there it counts as sent once offered.
+  it by, so there it counts as sent once the request has left for the plugin.
 - **A `delegate_wait` is waiting.** It gives the results as its answer. They
   stay in the mailbox while it waits, so a wait that is stopped, or that Swage
   closes on, has taken none. As it ends, `delegation_answers` keeps them for
@@ -7230,7 +7234,8 @@ A result has no deadline, and leaves the mailbox in the write that uses it:
 - **Swage was closed.** Startup writes the result of each helper that has none
   (`shutdown.rs`, `answer_for_helpers`), from the child turn its delegation
   names (`_turn_id`), and then delivers all that wait
-  (`deliver_waiting_at_startup`).
+  (`deliver_waiting_at_startup`). A result that had left the queue for a turn
+  that never admitted it goes back there (`put_back_unreached_results`).
 
 A result that a `MessageReceive` hook blocks travels the same way: the agent is
 given why it was kept from it instead (`as_given`), and the write that records
@@ -7242,7 +7247,14 @@ over a restart. What the queue holds from before it does not run by itself
 (`sessions_with_queue_to_run`): work that would go on from what was stopped is
 taken out, a helper's result among it recorded in its thread
 (`take_stopped_continuations`), and the person's own messages wait for their
-next one.
+next one. Startup ends a turn that was stopped, or whose work was, as cancelled
+and never resumes it (`end_stopped_turn`). Where the event cannot be written the
+work is stopped all the same, the caller is answered with an error that says so,
+and the write is tried again until it holds (`keep_recording_stop`).
+
+`POST /api/conversations/{id}/cancel` stops a conversation and its helpers. With
+`turn_id` it stops that turn alone, as the **Stop** beside a helper's task does,
+and answers 409 where the conversation has gone on to another.
 
 ### External
 

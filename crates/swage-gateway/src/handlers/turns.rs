@@ -23,8 +23,8 @@ use crate::{
 };
 
 pub use swage_protocol::client::turn::{
-    SubmitTurnRequest, SubmitTurnResponse, TurnIsolationView, TurnListQuery, TurnListResponse,
-    TurnPollResponse, TurnStateView,
+    CancelTurnQuery, SubmitTurnRequest, SubmitTurnResponse, TurnIsolationView, TurnListQuery,
+    TurnListResponse, TurnPollResponse, TurnStateView,
 };
 
 /// `POST /api/conversations/:id/cancel` — stop the conversation's running
@@ -35,11 +35,14 @@ pub use swage_protocol::client::turn::{
 /// the gateway may need to stop the work. Returns 204 once cancellation is
 /// signalled — the turn settles and records its ending on its own — or 409
 /// when nothing is running there, or where an agent asks to stop the
-/// conversation it is running in: its turn ends when it replies.
+/// conversation it is running in: its turn ends when it replies. With a
+/// `turn_id` only that turn is stopped, and 409 says it is no longer running.
+/// A Stop that reached the work and could not be saved returns 500.
 pub async fn cancel_conversation_turn(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(id): Path<Uuid>,
+    Query(query): Query<CancelTurnQuery>,
 ) -> Result<StatusCode, ApiError> {
     if caller.is_session(id) {
         return Err(ApiError::conflict(
@@ -51,13 +54,22 @@ pub async fn cancel_conversation_turn(
         None => crate::turn::STOPPED_BY_PERSON.into(),
     };
     crate::stand_in::to_its_end(async move {
-        let stopped = crate::turn::cancel_turn_for(&state, id, reason)
-            .await
-            .map_err(|_| {
-                ApiError::conflict("Nothing is running in this conversation to stop.".into())
-            })?;
+        let nothing_runs =
+            || ApiError::conflict("Nothing is running in this conversation to stop.".into());
+        let stopped = match query.turn_id {
+            Some(turn) => {
+                if !crate::turn::cancel_task(&state, id, turn, reason).await? {
+                    return Err(nothing_runs());
+                }
+                crate::turn::Stopped::one_task(turn)
+            }
+            None => crate::turn::cancel_turn_for(&state, id, reason)
+                .await?
+                .ok_or_else(nothing_runs)?,
+        };
         let (entity_kind, entity_id, what) = match stopped.turn {
             Some(turn) => ("turn", turn, "turn"),
+            None if stopped.helpers.is_empty() => ("session", id, "queued messages"),
             None => ("session", id, "helpers"),
         };
         crate::stand_in::record(
@@ -74,6 +86,7 @@ pub async fn cancel_conversation_turn(
             },
         )
         .await?;
+        stopped.saved()?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

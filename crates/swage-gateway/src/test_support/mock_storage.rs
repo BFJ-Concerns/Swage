@@ -1312,6 +1312,10 @@ impl MockStorage {
         *self.fail_audit_writes_of_kind.lock().unwrap() = Some(event_kind);
     }
 
+    pub(crate) fn allow_audit_writes_of_every_kind(&self) {
+        *self.fail_audit_writes_of_kind.lock().unwrap() = None;
+    }
+
     pub(crate) fn fail_workflow_attempt_writes(&self) {
         self.fail_workflow_attempt_writes
             .store(true, Ordering::SeqCst);
@@ -6577,22 +6581,46 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         session_id: Uuid,
         reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError> {
-        self.db
-            .lock()
-            .await
-            .audit_events
-            .push(swage_storage::AuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Some(session_id),
-                entity_kind: "session".into(),
-                entity_id: session_id.to_string(),
-                event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
-                summary: reason.to_owned(),
-                metadata: serde_json::json!({}),
-                created_at: chrono::Utc::now(),
-            });
+        let stop = swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "session".into(),
+            entity_id: session_id.to_string(),
+            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
+            summary: reason.to_owned(),
+            metadata: serde_json::json!({}),
+        };
+        let stop = self.prepare_audit_event(stop, at)?;
+        self.db.lock().await.audit_events.push(stop);
         Ok(())
+    }
+
+    async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError> {
+        let stopped = {
+            let db = self.db.lock().await;
+            let chain = std::iter::successors(db.turns.get(&turn_id), |turn| {
+                turn.parent_turn_id.and_then(|parent| db.turns.get(&parent))
+            });
+            chain.into_iter().any(|turn| {
+                let conversation = db.threads.get(&turn.thread_id);
+                conversation
+                    .is_some_and(|thread| db.stopped_since(thread.session_id, turn.created_at))
+                    || db.audit_events.iter().any(|event| {
+                        event.entity_kind == "turn"
+                            && event.entity_id == turn.id.to_string()
+                            && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                            && event.created_at >= turn.created_at
+                    })
+            })
+        };
+        if stopped {
+            let ending = swage_storage::model::TurnEnding::Cancelled;
+            self.end_turn(thread_id, turn_id, None, Vec::new(), ending)
+                .await?;
+        }
+        Ok(stopped)
     }
 
     async fn take_stopped_continuations(
@@ -6669,9 +6697,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             ));
         }
         let mut queued = self.list_queued_turn_inputs(session_id).await?;
-        let Some(first) = queued.first() else {
+        if queued.is_empty() {
             return Ok(None);
-        };
+        }
+        {
+            let db = self.db.lock().await;
+            if !queued
+                .iter()
+                .any(|item| !db.stopped_since(item.session_id, item.created_at))
+            {
+                return Ok(None);
+            }
+        }
+        let first = &queued[0];
         let thread_id = first.thread_id;
         let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
         let group_len = swage_storage::QueuedTurnInput::group_len(&queued);
@@ -7676,22 +7714,33 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             })
             .map(|message| message.created_at)
             .max();
+        let sent_by = |result: &AgentMessage| {
+            result.payload["child_turn_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|child| db.turns.get(&child)?.parent_turn_id)
+                .unwrap_or(result.id)
+        };
+        let failed = |result: &AgentMessage| result.payload.get("error").is_some();
+        let got_something_done: std::collections::HashSet<_> = results
+            .iter()
+            .filter(|result| !failed(result))
+            .map(|result| sent_by(result))
+            .collect();
         let mut turns = std::collections::HashSet::new();
         let mut helpers = 0;
         for result in results {
-            if result.payload.get("error").is_none()
-                || written.is_some_and(|written| result.created_at <= written)
-            {
+            let sender = sent_by(result);
+            if written.is_some_and(|written| result.created_at <= written) {
                 break;
             }
-            let child = result.payload["child_turn_id"]
-                .as_str()
-                .and_then(|id| Uuid::parse_str(id).ok());
-            turns.insert(
-                child
-                    .and_then(|child| db.turns.get(&child)?.parent_turn_id)
-                    .unwrap_or(result.id),
-            );
+            if got_something_done.contains(&sender) {
+                if failed(result) {
+                    continue;
+                }
+                break;
+            }
+            turns.insert(sender);
             helpers += 1;
         }
         Ok(swage_storage::model::HelperFailures {

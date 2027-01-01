@@ -135,7 +135,9 @@ pub async fn get_conversation(
     // begins is met in at least one of the three.
     let view = state.view_holds.view_of(id);
     let arriving = state.arrivals.of(id);
-    let active_helpers = state.active_helpers.views_for_session(id);
+    let active_helpers = state
+        .active_helpers
+        .views_for_session(id, &state.storage.registered_secret_values().current());
     let (detail, provenance) = svc.conversation_with_provenance(id).await?;
     let mut detail = ConversationDetail {
         view,

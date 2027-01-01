@@ -2369,6 +2369,20 @@
         ],
         "type": "string"
       },
+      "CancelTurnQuery": {
+        "description": "Which of a conversation's work a Stop is for.",
+        "properties": {
+          "turn_id": {
+            "description": "Stop only this turn. Without it, everything the conversation is doing\nis stopped.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CapabilitySource": {
         "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
@@ -24712,6 +24726,15 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "turn_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -24722,7 +24745,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Stop the conversation's running turn, whichever client holds its connection."
+        "summary": "Stop what the conversation is doing, or only the turn named, whichever client holds its connection."
       }
     },
     "/api/conversations/{id}/effort": {

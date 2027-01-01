@@ -376,24 +376,27 @@ pub(super) fn resumption_stopped(
     Ok(false)
 }
 
-/// Whether `item` would go on with work that has been stopped. What Swage
-/// itself queued to carry work on goes with a Stop of the conversation, where
-/// a message somebody sent waits for the next.
+/// Whether an input queued at `queued_at` would go on with work that has been
+/// stopped. What Swage itself queued to carry work on goes with a Stop of the
+/// conversation, where a message somebody sent waits for the next.
 fn goes_on_with_stopped_work(
     conn: &rusqlite::Connection,
-    item: &QueuedTurnInput,
+    options: Option<&crate::model::QueuedTurnOptions>,
+    origin: crate::model::MessageOrigin,
+    session_id: Uuid,
+    queued_at: DateTime<Utc>,
 ) -> rusqlite::Result<bool> {
-    if let Some(options) = &item.turn_options
+    if let Some(options) = options
         && resumption_stopped(conn, options)?
     {
         return Ok(true);
     }
-    if item.origin != crate::model::MessageOrigin::Delegation {
+    if origin != crate::model::MessageOrigin::Delegation {
         return Ok(false);
     }
     conn.query_row(
         &format!("SELECT {}", conversation_stopped_since("?1", "?2")),
-        params![item.session_id.to_string(), item.created_at.to_rfc3339()],
+        params![session_id.to_string(), queued_at.to_rfc3339()],
         |row| row.get(0),
     )
 }
@@ -402,6 +405,178 @@ fn goes_on_with_stopped_work(
 /// where nothing is to go on from it.
 fn holds_helper_result(options: Option<&crate::model::QueuedTurnOptions>) -> bool {
     options.is_some_and(|options| options.delivered)
+}
+
+/// An input that a turn took from the queue and has not admitted.
+struct UnadmittedInput {
+    seq: i64,
+    source: crate::turn_input_account::QueuedInputSource,
+    message_id: String,
+    thread_id: String,
+    content: String,
+    attachments: String,
+}
+
+fn unadmitted_inputs(
+    conn: &rusqlite::Connection,
+    turn_id: &str,
+) -> rusqlite::Result<Vec<UnadmittedInput>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.seq, a.source, m.id, m.thread_id, m.content, m.attachments
+         FROM turn_input_accounts a JOIN messages m ON m.id = a.message_id
+         WHERE a.batch_turn_id = ?1 AND a.outcome = 'awaiting'
+         ORDER BY a.seq",
+    )?;
+    stmt.query_map(params![turn_id], |row| {
+        let source: String = row.get(1)?;
+        Ok(UnadmittedInput {
+            seq: row.get(0)?,
+            source: serde_json::from_str(&source).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+            message_id: row.get(2)?,
+            thread_id: row.get(3)?,
+            content: row.get(4)?,
+            attachments: row.get(5)?,
+        })
+    })?
+    .collect()
+}
+
+impl UnadmittedInput {
+    /// Keep it in the conversation, for the agent to read when it next answers.
+    fn keep(&self, tx: &rusqlite::Connection) -> rusqlite::Result<()> {
+        tx.execute(
+            "UPDATE messages SET transcript_only = 0 WHERE id = ?1",
+            params![self.message_id],
+        )?;
+        tx.execute(
+            "UPDATE turn_input_accounts SET outcome = 'admitted' WHERE message_id = ?1",
+            params![self.message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Put it back in the queue where it was before `turn_id` took it.
+    fn put_back(
+        self,
+        tx: &rusqlite::Connection,
+        session_id: Uuid,
+        turn_id: &str,
+    ) -> rusqlite::Result<QueuedTurnInput> {
+        let source = self.source;
+        let queue = source.queue.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let queued_id = source.queued_id.to_string();
+        tx.execute(
+            &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+            params![
+                queued_id, session_id.to_string(), self.thread_id, self.seq, source.origin.as_str(), self.content,
+                self.attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
+                source.attended, source.client_id.map(|id| id.to_string()),
+                serde_json::to_string(&source.delivery_targets).map_err(json_write_error)?,
+                queue.requested_model, queue.own_turn,
+                queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
+                serde_json::to_string(&source.skill_names).map_err(json_write_error)?,
+                crate::sqlite::json_text(queue.limits_handed_on.as_ref()),
+            ],
+        )?;
+        if let Some(run_id) = source.schedule_run_id {
+            tx.execute(
+                "UPDATE schedule_runs SET state = 'pending', turn_id = NULL, started_at = NULL
+                 WHERE id = ?1 AND turn_id = ?2 AND state = 'running'",
+                params![run_id.to_string(), turn_id],
+            )?;
+        }
+        for channel in &source.channel_message_ids {
+            tx.execute(
+                "UPDATE channel_inbound_messages SET state = 'pending', turn_id = NULL, presented_at = NULL
+                 WHERE id = ?1 AND turn_id = ?2 AND state = 'presented'",
+                params![channel.to_string(), turn_id],
+            )?;
+            tx.execute(
+                "INSERT INTO turn_queue_channel_messages (queued_id, message_id) VALUES (?1, ?2)",
+                params![queued_id, channel.to_string()],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            params![self.message_id],
+        )?;
+        tx.execute(
+            "UPDATE turn_input_accounts SET outcome = 'requeued' WHERE message_id = ?1",
+            params![self.message_id],
+        )?;
+        let mut input = tx.query_row(
+            &format!("SELECT {COLUMNS} FROM turn_queue WHERE id = ?1"),
+            params![queued_id],
+            row_to_queued,
+        )?;
+        input.channel_message_ids = source.channel_message_ids;
+        Ok(input)
+    }
+}
+
+/// The text of the inputs that a turn still has, for its own record.
+const INPUTS_LEFT: &str = "(SELECT GROUP_CONCAT(content, char(10) || char(10)) FROM
+     (SELECT content FROM messages WHERE turn_id = ?1 AND role = 'user' ORDER BY position))";
+
+/// Put each helper's result that `turn_id` ended without admitting back in
+/// the queue: nothing else tells the agent what its helper came to, and the
+/// person, who sends their own message again, cannot send that. The result of
+/// work since stopped stays in the conversation instead, and starts nothing.
+pub(super) fn put_back_unreached_results(
+    tx: &rusqlite::Connection,
+    turn_id: &str,
+) -> rusqlite::Result<()> {
+    let results: Vec<_> = unadmitted_inputs(tx, turn_id)?
+        .into_iter()
+        .filter(|input| {
+            let queue = input.source.queue.as_ref();
+            holds_helper_result(queue.and_then(|queue| queue.turn_options.as_ref()))
+        })
+        .collect();
+    if results.is_empty() {
+        return Ok(());
+    }
+    let (session_id, turn_stopped): (String, bool) = tx.query_row(
+        "SELECT h.session_id, EXISTS (SELECT 1 FROM audit_events e
+             WHERE e.entity_kind = 'turn' AND e.entity_id = t.id AND e.event_kind = ?2)
+         FROM turns t JOIN threads h ON h.id = t.thread_id WHERE t.id = ?1",
+        params![turn_id, TURN_STOP_REQUESTED],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let session_id = parse_uuid(&session_id)?;
+    let mut put_back = false;
+    for input in results {
+        let Some(queue) = &input.source.queue else {
+            continue;
+        };
+        let stopped = turn_stopped
+            || goes_on_with_stopped_work(
+                tx,
+                queue.turn_options.as_ref(),
+                input.source.origin,
+                session_id,
+                queue.created_at,
+            )?;
+        if stopped {
+            input.keep(tx)?;
+        } else {
+            input.put_back(tx, session_id, turn_id)?;
+            put_back = true;
+        }
+    }
+    if put_back {
+        tx.execute(
+            &format!("UPDATE turns SET user_input = {INPUTS_LEFT} WHERE id = ?1"),
+            params![turn_id],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn session_queue(
@@ -827,15 +1002,34 @@ impl TurnQueueStore for SqliteStorage {
             // views that show it.
             let mut waiting = Vec::with_capacity(queued.len());
             for item in queued {
-                if !goes_on_with_stopped_work(&tx, &item)? {
+                if !goes_on_with_stopped_work(&tx, item.turn_options.as_ref(), item.origin, item.session_id, item.created_at)? {
                     waiting.push(item);
                 }
             }
             let mut queued = waiting;
-            let Some(first) = queued.first() else {
+            if queued.is_empty() {
                 tx.commit()?;
                 return Ok(None);
-            };
+            }
+            // Messages queued before a Stop wait for the person's next one,
+            // live as after a restart: drain only once something came after.
+            let mut has_after_stop = false;
+            for item in &queued {
+                let stopped: bool = tx.query_row(
+                    &format!("SELECT {}", conversation_stopped_since("?1", "?2")),
+                    params![item.session_id.to_string(), item.created_at.to_rfc3339()],
+                    |row| row.get(0),
+                )?;
+                if !stopped {
+                    has_after_stop = true;
+                    break;
+                }
+            }
+            if !has_after_stop {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let first = &queued[0];
             let thread_id = first.thread_id;
             // A session runs one turn at a time, whichever thread it is on.
             let live: bool = tx.query_row(
@@ -1034,10 +1228,11 @@ impl TurnQueueStore for SqliteStorage {
         &self,
         session_id: Uuid,
         reason: &str,
+        at: DateTime<Utc>,
     ) -> Result<(), StorageError> {
         let reason = reason.to_owned();
         self.with_conn(move |conn| {
-            super::audit::insert_audit_event(
+            super::audit::insert_audit_event_at(
                 conn,
                 NewAuditEvent {
                     id: Uuid::new_v4().to_string(),
@@ -1048,10 +1243,49 @@ impl TurnQueueStore for SqliteStorage {
                     summary: reason,
                     metadata: serde_json::json!({}),
                 },
+                at,
             )
             .map(|_| ())
         })
         .await
+    }
+
+    async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError> {
+        let stopped = self
+            .with_conn(move |conn| {
+                let id = turn_id.to_string();
+                let stopped: bool = conn.query_row(
+                    &format!(
+                        "WITH RECURSIVE work(id) AS (
+                             SELECT id FROM turns WHERE id = ?1
+                             UNION SELECT t.parent_turn_id FROM work
+                                 JOIN turns t ON t.id = work.id WHERE t.parent_turn_id IS NOT NULL)
+                         SELECT EXISTS (
+                             SELECT 1 FROM work JOIN turns t ON t.id = work.id
+                                 JOIN threads h ON h.id = t.thread_id
+                             WHERE {} OR EXISTS (SELECT 1 FROM audit_events e
+                                 WHERE e.entity_kind = 'turn' AND e.entity_id = t.id
+                                   AND e.event_kind = ?2 AND e.created_at >= t.created_at))",
+                        conversation_stopped_since("h.session_id", "t.created_at")
+                    ),
+                    params![id, TURN_STOP_REQUESTED],
+                    |row| row.get(0),
+                )?;
+                if stopped {
+                    conn.execute(
+                        "UPDATE turns SET resume_delegation = 0 WHERE id = ?1",
+                        params![id],
+                    )?;
+                }
+                Ok(stopped)
+            })
+            .await?;
+        if stopped {
+            let ending = crate::model::TurnEnding::Cancelled;
+            crate::store::TurnStore::end_turn(self, thread_id, turn_id, None, Vec::new(), ending)
+                .await?;
+        }
+        Ok(stopped)
     }
 
     async fn take_stopped_continuations(
@@ -1069,7 +1303,13 @@ impl TurnQueueStore for SqliteStorage {
             };
             let mut taken = Vec::new();
             for item in waiting {
-                if !goes_on_with_stopped_work(&tx, &item)? {
+                if !goes_on_with_stopped_work(
+                    &tx,
+                    item.turn_options.as_ref(),
+                    item.origin,
+                    item.session_id,
+                    item.created_at,
+                )? {
                     continue;
                 }
                 // The chat's message was part of the stopped work, and is not
@@ -1134,70 +1374,18 @@ impl TurnQueueStore for SqliteStorage {
                  WHERE t.id = ?1 AND t.state = 'pending'",
                 params![id], |row| parse_uuid(&row.get::<_, String>(0)?),
             ).optional()? else { return Ok(None) };
-            let inputs = {
-                let mut stmt = tx.prepare(
-                    "SELECT a.seq, a.source, m.id, m.thread_id, m.content, m.attachments
-                     FROM turn_input_accounts a JOIN messages m ON m.id = a.message_id
-                     WHERE a.batch_turn_id = ?1 AND a.outcome = 'awaiting'
-                     ORDER BY a.seq",
-                )?;
-                stmt.query_map(params![id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?
-            };
             let mut restored = Vec::new();
             let mut removed_messages = Vec::new();
-            for (seq, source, message_id, thread, content, attachments) in inputs {
-                let source: crate::turn_input_account::QueuedInputSource = serde_json::from_str(&source)
-                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error)))?;
-                let Some(queue) = source.queue else { continue };
+            for input in unadmitted_inputs(&tx, &id)? {
+                let Some(queue) = &input.source.queue else { continue };
                 if holds_helper_result(queue.turn_options.as_ref()) {
                     // Back in the queue it would start the work again. The
                     // turn that was stopped keeps it instead.
-                    tx.execute("UPDATE messages SET transcript_only = 0 WHERE id = ?1", params![message_id])?;
-                    tx.execute("UPDATE turn_input_accounts SET outcome = 'admitted' WHERE message_id = ?1", params![message_id])?;
+                    input.keep(&tx)?;
                     continue;
                 }
-                let queued_id = source.queued_id.to_string();
-                tx.execute(
-                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
-                    params![
-                        queued_id, session_id.to_string(), thread, seq, source.origin.as_str(), content,
-                        attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
-                        source.attended, source.client_id.map(|id| id.to_string()),
-                        serde_json::to_string(&source.delivery_targets).map_err(json_write_error)?,
-                        queue.requested_model, queue.own_turn,
-                        queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
-                        serde_json::to_string(&source.skill_names).map_err(json_write_error)?,
-                        crate::sqlite::json_text(queue.limits_handed_on.as_ref()),
-                    ],
-                )?;
-                if let Some(run_id) = source.schedule_run_id {
-                    tx.execute(
-                        "UPDATE schedule_runs SET state = 'pending', turn_id = NULL, started_at = NULL
-                         WHERE id = ?1 AND turn_id = ?2 AND state = 'running'",
-                        params![run_id.to_string(), id],
-                    )?;
-                }
-                for channel in &source.channel_message_ids {
-                    tx.execute(
-                        "UPDATE channel_inbound_messages SET state = 'pending', turn_id = NULL, presented_at = NULL
-                         WHERE id = ?1 AND turn_id = ?2 AND state = 'presented'",
-                        params![channel.to_string(), id],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO turn_queue_channel_messages (queued_id, message_id) VALUES (?1, ?2)",
-                        params![queued_id, channel.to_string()],
-                    )?;
-                }
-                tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-                tx.execute("UPDATE turn_input_accounts SET outcome = 'requeued' WHERE message_id = ?1", params![message_id])?;
-                let mut input = tx.query_row(&format!("SELECT {COLUMNS} FROM turn_queue WHERE id = ?1"),
-                    params![queued_id], row_to_queued)?;
-                input.channel_message_ids = source.channel_message_ids;
-                restored.push(input);
-                removed_messages.push(parse_uuid(&message_id)?);
+                removed_messages.push(parse_uuid(&input.message_id)?);
+                restored.push(input.put_back(&tx, session_id, &id)?);
             }
             if restored.is_empty() {
                 // A direct request has no queue row. Its initial turn field
@@ -1214,10 +1402,9 @@ impl TurnQueueStore for SqliteStorage {
                 tx.execute("DELETE FROM turns WHERE id = ?1", params![id])?;
             } else {
                 tx.execute(
-                    "UPDATE turns SET state = 'cancelled', completed_at = ?2,
-                     inbound_audit = NULL, user_input = (SELECT GROUP_CONCAT(content, char(10) || char(10)) FROM
-                        (SELECT content FROM messages WHERE turn_id = ?1 AND role = 'user' ORDER BY position))
-                     WHERE id = ?1",
+                    &format!("UPDATE turns SET state = 'cancelled', completed_at = ?2,
+                     inbound_audit = NULL, user_input = {INPUTS_LEFT}
+                     WHERE id = ?1"),
                     params![id, Utc::now().to_rfc3339()],
                 )?;
             }

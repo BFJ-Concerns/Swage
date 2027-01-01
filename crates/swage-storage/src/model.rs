@@ -2271,7 +2271,9 @@ pub enum QueuedInputAdmission {
     Discarded,
     /// The turn ended before its admission decided, as a turn cut off by a
     /// gateway that stopped does: the rows stay in the transcript only, as
-    /// they were recorded, and their accounts say they were not admitted.
+    /// they were recorded, and their accounts say they were not admitted. A
+    /// helper's result, which nobody can send again, goes back in the queue,
+    /// or is kept in the conversation where its work was stopped.
     Unreached,
 }
 

@@ -40,7 +40,8 @@ pub(crate) struct ActiveHelper {
     pub(crate) target_agent_id: String,
     pub(crate) target_agent_display_name: String,
     pub(crate) child_name: Option<String>,
-    pub(crate) task_preview: String,
+    /// The whole task, so that what is shown of it can be cut afresh.
+    pub(crate) task: Arc<str>,
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) stopped_token: CancellationToken,
@@ -62,7 +63,7 @@ pub(crate) struct ActiveHelperSnapshot {
     pub(crate) target_agent_id: String,
     pub(crate) target_agent_display_name: String,
     pub(crate) child_name: Option<String>,
-    pub(crate) task_preview: String,
+    pub(crate) task: Arc<str>,
     pub(crate) started_at: DateTime<Utc>,
 }
 
@@ -79,25 +80,47 @@ impl From<&ActiveHelper> for ActiveHelperSnapshot {
             target_agent_id: helper.target_agent_id.clone(),
             target_agent_display_name: helper.target_agent_display_name.clone(),
             child_name: helper.child_name.clone(),
-            task_preview: helper.task_preview.clone(),
+            task: Arc::clone(&helper.task),
             started_at: helper.started_at,
         }
     }
 }
 
-impl From<ActiveHelperSnapshot> for swage_protocol::client::conversation::ActiveHelperView {
-    fn from(helper: ActiveHelperSnapshot) -> Self {
-        Self {
-            delegate_message_id: helper.delegate_message_id,
-            child_session_id: helper.child_session_id,
-            child_thread_id: helper.child_thread_id,
-            child_turn_id: helper.child_turn_id,
-            target_agent_id: helper.target_agent_id,
-            target_agent_display_name: helper.target_agent_display_name,
-            child_name: helper.child_name,
-            task_preview: helper.task_preview,
-            started_at: helper.started_at,
+impl ActiveHelperSnapshot {
+    /// What a view of the conversation is shown of the helper, with no part of
+    /// `secrets` in the start of its task.
+    fn view(self, secrets: &[String]) -> swage_protocol::client::conversation::ActiveHelperView {
+        swage_protocol::client::conversation::ActiveHelperView {
+            delegate_message_id: self.delegate_message_id,
+            child_session_id: self.child_session_id,
+            child_thread_id: self.child_thread_id,
+            child_turn_id: self.child_turn_id,
+            target_agent_id: self.target_agent_id,
+            target_agent_display_name: self.target_agent_display_name,
+            child_name: self.child_name,
+            task_preview: preview_task(&self.task, secrets),
+            started_at: self.started_at,
         }
+    }
+}
+
+/// The first line of a helper's task, cut short. A secret is masked in the
+/// whole task, and each time it is shown: one that is cut is no longer known
+/// for one, and one can be saved while the helper works.
+fn preview_task(task: &str, secrets: &[String]) -> String {
+    let mut masked = task.to_owned();
+    swage_core::secret_masking::mask_record_text(&mut masked, secrets);
+    let line = masked
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
     }
 }
 
@@ -105,7 +128,10 @@ impl From<ActiveHelperSnapshot> for swage_protocol::client::conversation::Active
 /// view of that conversation, alongside `SessionUpdated` for Activity/session
 /// lists.
 pub(crate) fn announce_active_helpers(state: &crate::state::AppState, parent_session_id: Uuid) {
-    let helpers = state.active_helpers.views_for_session(parent_session_id);
+    let helpers = state.active_helpers.views_for_session(
+        parent_session_id,
+        &state.storage.registered_secret_values().current(),
+    );
     let _ = state.broadcast.send(
         swage_protocol::client::websocket::ServerEvent::ActiveHelpersUpdated {
             session_id: parent_session_id,
@@ -263,14 +289,16 @@ impl ActiveHelpers {
         list
     }
 
-    /// Wire views of currently running helpers belonging to `parent_session_id`.
+    /// Wire views of currently running helpers belonging to `parent_session_id`,
+    /// with `secrets` masked.
     pub(crate) fn views_for_session(
         &self,
         parent_session_id: Uuid,
+        secrets: &[String],
     ) -> Vec<swage_protocol::client::conversation::ActiveHelperView> {
         self.list_for_session(parent_session_id)
             .into_iter()
-            .map(Into::into)
+            .map(|helper| helper.view(secrets))
             .collect()
     }
 
@@ -286,6 +314,16 @@ impl ActiveHelpers {
     /// stopped, and return them.
     pub(crate) fn stop_for_session(&self, parent_session_id: Uuid) -> Vec<ActiveHelperSnapshot> {
         self.stop_each(|helper| helper.parent_session_id == parent_session_id)
+    }
+
+    /// Stop the helper at work on `child_turn_id` in `child_session_id`, or
+    /// waiting to begin it, and say whether there was one.
+    pub(crate) fn stop_task(&self, child_session_id: Uuid, child_turn_id: Uuid) -> bool {
+        !self
+            .stop_each(|helper| {
+                helper.child_session_id == child_session_id && helper.child_turn_id == child_turn_id
+            })
+            .is_empty()
     }
 
     /// Stop the helpers that the turn `parent_turn_id` sent, as the person
@@ -478,25 +516,6 @@ impl ActiveHelpers {
         })
         .await?;
         Ok(true)
-    }
-
-    /// Short one-line preview of a helper's task for UI display. A secret is
-    /// masked in the whole task: one that is cut is no longer known for one.
-    pub(crate) fn preview_task(task: &str, secrets: &[String]) -> String {
-        let mut masked = task.to_owned();
-        swage_core::secret_masking::mask_record_text(&mut masked, secrets);
-        let line = masked
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("");
-        let trimmed = line.trim();
-        let mut chars = trimmed.chars();
-        let preview: String = chars.by_ref().take(120).collect();
-        if chars.next().is_some() {
-            format!("{preview}…")
-        } else {
-            preview
-        }
     }
 }
 

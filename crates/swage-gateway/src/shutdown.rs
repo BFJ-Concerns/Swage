@@ -406,16 +406,18 @@ async fn recover_orphaned_turns_with_lifetime(
                         // A turn still open was cut off: it ends interrupted
                         // in one write with its reason, its calls and its
                         // thread, so a failure leaves all of it for the next
-                        // start-up.
-                        storage
-                            .end_turn(
-                                thread.id,
-                                turn.id,
-                                None,
-                                Vec::new(),
-                                TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
-                            )
-                            .await?;
+                        // start-up. One that had been stopped ends as stopped.
+                        if !storage.end_stopped_turn(thread.id, turn.id).await? {
+                            storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
+                                )
+                                .await?;
+                        }
                     }
                     // A drain cut off before its turn admitted the queued
                     // messages leaves them unadmitted — whether the turn is
@@ -564,6 +566,14 @@ async fn resume_delegating_parent(
             lifetime,
         )
         .await?;
+    }
+
+    // What the person stopped does not go on once Swage opens again.
+    if storage
+        .end_stopped_turn(parent.thread_id, parent.id)
+        .await?
+    {
+        return Ok(());
     }
 
     if parent.attribution.automation_owned {

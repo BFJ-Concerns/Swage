@@ -93,7 +93,8 @@ use super::{
         WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
     },
     turn::{
-        SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse, TurnPollResponse,
+        CancelTurnQuery, SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse,
+        TurnPollResponse,
     },
     turn_graph::{
         ActivateTurnGraphRequest, ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse,
@@ -1032,8 +1033,8 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::Uuid,
             }],
-            query_parameters: vec![],
-            summary: "Stop the conversation's running turn, whichever client holds its connection.",
+            query_parameters: ordered_query_parameters::<CancelTurnQuery>(&["turn_id"]),
+            summary: "Stop what the conversation is doing, or only the turn named, whichever client holds its connection.",
             request_optional: false,
 
             request: None,

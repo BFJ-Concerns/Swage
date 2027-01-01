@@ -872,15 +872,21 @@ pub trait TurnQueueStore: Send + Sync {
         options: &crate::model::QueuedTurnOptions,
     ) -> Result<bool, StorageError>;
 
-    /// Record that the person stopped a conversation, whether or not a turn
-    /// was running in it. No helper sent off before this starts it again, and
+    /// Record that the person stopped a conversation `at` a time, whether or
+    /// not a turn was running in it. No helper sent off before this starts it again, and
     /// what waits in its queue waits for the next message, also after a
     /// restart.
     async fn record_conversation_stopped(
         &self,
         session_id: Uuid,
         reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), StorageError>;
+
+    /// End `turn_id`, which Swage closed on, as stopped where the person had
+    /// stopped it or the work it was done for, so that nothing goes on from
+    /// it, and say whether they had.
+    async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError>;
 
     /// Take out of every queue the inputs that would go on with work since
     /// stopped. A helper's result among them is kept in its conversation, in
@@ -2918,8 +2924,9 @@ pub trait AgentMessageStore: Send + Sync {
     async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError>;
 
     /// How the helpers of `thread_id` have failed since the last one that got
-    /// something done, or the person's last message there. A helper that was
-    /// stopped counts neither way.
+    /// something done, or the person's last message there. One sent together
+    /// with a helper that got something done is no failure, whichever of them
+    /// ended first, and a helper that was stopped counts neither way.
     async fn helper_failures_in_a_row(
         &self,
         thread_id: Uuid,
@@ -4545,7 +4552,15 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn record_conversation_stopped(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+        async fn end_stopped_turn(&self, _: Uuid, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_conversation_stopped(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn take_stopped_continuations(
