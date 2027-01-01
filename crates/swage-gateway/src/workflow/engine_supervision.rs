@@ -6,7 +6,7 @@
 //! generation up and a resumed one starts another, so a generation removes
 //! only its own entry from the active runs.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -60,9 +60,19 @@ pub(crate) struct ActiveWorkflowRun {
     // script's own children can keep running. A wake can launch either
     // independently, so keep their journal positions on the generation.
     specialist_children: CancellationToken,
-    specialist_calls: Arc<StdMutex<HashSet<u64>>>,
+    specialist_calls: Arc<StdMutex<HashMap<u64, Option<CancellationToken>>>>,
+    parent_call: Option<ParentCall>,
     result_taken: Arc<AtomicBool>,
     requester: Arc<StdMutex<Option<StopRequester>>>,
+}
+
+/// A child can wake before or after its parent. Once both are active the
+/// parent can halt it without waiting for the active-run lock or audit I/O.
+#[derive(Clone, Debug)]
+struct ParentCall {
+    run_id: Uuid,
+    seq: u64,
+    finished: CancellationToken,
 }
 
 /// Who stopped a generation, and whether that request is already recorded.
@@ -125,31 +135,44 @@ pub(super) async fn claim_run(
     {
         return Ok(None);
     }
-    Ok(Some(install_generation(state, &mut active, run.id)))
+    Ok(Some(install_generation(state, &mut active, run)))
 }
 
 fn install_generation(
     state: &AppState,
     active: &mut std::collections::HashMap<Uuid, ActiveWorkflowRun>,
-    run_id: Uuid,
+    run: &WorkflowRunRecord,
 ) -> ActiveWorkflowRun {
     // The engine's halt is a child of the gateway's shutdown, so the gateway
     // stopping halts each engine at once (see `AppState::workflow_shutdown`);
     // a person's Stop halts it through the generation. Parking halts it too,
     // without marking a Stop: the park guard admits no in-flight work or
     // armed timers, so a park halts nothing else alive.
-    let generation = ActiveWorkflowRun::new(state.workflow_shutdown.child_token());
-    active.insert(run_id, generation.clone());
+    let generation = if let Some((run_id, seq)) = run.parent_run_id.zip(run.parent_seq) {
+        let call = ParentCall {
+            run_id,
+            seq,
+            finished: state.workflow_shutdown.child_token(),
+        };
+        if let Some(parent) = active.get(&run_id) {
+            parent.attach_child(&call);
+        }
+        ActiveWorkflowRun::new(call.finished.child_token(), Some(call))
+    } else {
+        ActiveWorkflowRun::new(state.workflow_shutdown.child_token(), None)
+    };
+    active.insert(run.id, generation.clone());
     generation
 }
 
 impl ActiveWorkflowRun {
-    fn new(halt: CancellationToken) -> Self {
+    fn new(halt: CancellationToken, parent_call: Option<ParentCall>) -> Self {
         Self {
             stop: CancellationToken::new(),
             closed: halt.child_token(),
             specialist_children: halt.child_token(),
             specialist_calls: Default::default(),
+            parent_call,
             halt,
             result_taken: Arc::new(AtomicBool::new(false)),
             requester: Arc::new(StdMutex::new(None)),
@@ -176,6 +199,18 @@ impl ActiveWorkflowRun {
     /// still draining. A park or gateway shutdown has no ending to take.
     async fn take_result(&self, state: &AppState, ended: bool) -> bool {
         let _active = state.active_workflow_runs.lock().await;
+        // The engine may already have halted before the parent's ordinary
+        // cancellation task could record the request. In that case include
+        // it with the child's ending. A shutdown leaves both to resume.
+        if self
+            .parent_call
+            .as_ref()
+            .is_some_and(|call| call.finished.is_cancelled())
+            && !state.workflow_shutdown.is_cancelled()
+            && !self.is_stopped()
+        {
+            self.request_stop(super::child_run::parent_stop(chrono::Utc::now()), false);
+        }
         self.result_taken.store(ended, Ordering::SeqCst);
         self.is_stopped()
     }
@@ -188,7 +223,26 @@ impl ActiveWorkflowRun {
         self.specialist_calls
             .lock()
             .expect("specialist calls")
-            .insert(seq);
+            .entry(seq)
+            .or_default();
+    }
+
+    fn attach_child(&self, call: &ParentCall) {
+        let mut calls = self.specialist_calls.lock().expect("specialist calls");
+        if let Some(child) = calls.get_mut(&call.seq) {
+            *child = Some(call.finished.clone());
+            if self.specialist_children.is_cancelled() {
+                call.finished.cancel();
+            }
+        }
+    }
+
+    fn finish_specialist_children(&self) {
+        self.specialist_children.cancel();
+        let calls = self.specialist_calls.lock().expect("specialist calls");
+        for child in calls.values().flatten() {
+            child.cancel();
+        }
     }
 
     fn stop_for_child(&self, seq: Option<u64>) -> CancellationToken {
@@ -196,7 +250,7 @@ impl ActiveWorkflowRun {
             self.specialist_calls
                 .lock()
                 .expect("specialist calls")
-                .contains(&seq)
+                .contains_key(&seq)
         }) {
             self.specialist_children.clone()
         } else {
@@ -221,7 +275,7 @@ impl ActiveWorkflowRun {
 
     #[cfg(test)]
     pub(super) fn new_for_test() -> Self {
-        Self::new(CancellationToken::new())
+        Self::new(CancellationToken::new(), None)
     }
 }
 
@@ -265,7 +319,7 @@ pub(super) async fn launch_existing_run_for_start(
     tokio::spawn(async move {
         let generation = {
             let mut active = state.active_workflow_runs.lock().await;
-            install_generation(&state, &mut active, record.id)
+            install_generation(&state, &mut active, &record)
         };
         match prepare_generation(&state, &record, &generation, false).await {
             Ok(prepared) => Ok(start_generation(
@@ -363,6 +417,17 @@ async fn prepare_generation(
     for entry in &journal {
         if entry.kind == "workflow_call" && !entry.request["specialist_request"].is_null() {
             generation.note_specialist_child(entry.seq);
+        }
+    }
+    if resuming && record.parent_run_id.is_none() {
+        let active = state.active_workflow_runs.lock().await;
+        for call in active
+            .values()
+            .filter_map(|child| child.parent_call.as_ref())
+        {
+            if call.run_id == record.id {
+                generation.attach_child(call);
+            }
         }
     }
     // A composed child whose parent was stopped before this never starts.
@@ -724,11 +789,10 @@ async fn start_generation(
     // Specialists cannot publish once the script returns. A slow inline
     // delivery must not delay their cancellation until the queue drains.
     let specialists = closed.child_token();
-    let specialist_children = generation.specialist_children.clone();
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
         closed: closed.clone(),
         specialists: specialists.clone(),
-        specialist_children: specialist_children.clone(),
+        specialist_children: generation.specialist_children.clone(),
         script_idle: Some(script_idle),
         legacy_worker_options_through: record.legacy_worker_options_through,
         ..Default::default()
@@ -834,6 +898,8 @@ async fn start_generation(
         None
     };
     let launching = generation.clone();
+    let returning = generation.clone();
+    let parking = park.clone();
     let shutdown = state.workflow_shutdown.clone();
     let engine_halt = halt.clone();
     let spawned = std::thread::Builder::new()
@@ -887,7 +953,9 @@ async fn start_generation(
                 closed.cancel();
             } else {
                 specialists.cancel();
-                specialist_children.cancel();
+                if !parking.is_cancelled() {
+                    returning.finish_specialist_children();
+                }
             }
             // A script that has ended does no more. The channel does not
             // close to say so while an unsent reply keeps the runtime.
@@ -981,6 +1049,9 @@ async fn supervise_generation(
     // except a specialist's, which ends with the script.
     if !matches!(&engine_result, Ok(Ok(_))) {
         generation.halt.cancel();
+        if !park.is_cancelled() {
+            generation.finish_specialist_children();
+        }
     }
     // The engine drops its host sender before producing the result. Drain the
     // command loop so fire-and-forget log/phase records are durable before the
