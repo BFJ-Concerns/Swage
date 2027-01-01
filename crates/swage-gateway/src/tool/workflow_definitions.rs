@@ -870,7 +870,8 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          private messages that member sent or was sent, in the order they were made and \
          whole, read on with `after_post_seq` as a discussion is. A private message has \
          `to`, the address it was sent to, and `needs_answer`, whether it is a question. \
-         The board shows a private message to its two correspondents alone: no view shows \
+         The board shows a private message only to its two correspondents, and to an agent \
+         reading in the person's place where the person is one of the two: no view shows \
          one between two other members, and the person is shown none that they neither \
          sent nor were sent.\n\n\
          `post_id` reads one post whole, in `post`, under either view: with the \
@@ -929,24 +930,25 @@ fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
         _ => places.concat(),
     };
     let mut text = format!(
-        "A worker's reply can be withheld from you. A worker that has sent or been sent a \
-         private message on its run's board can repeat that message in any reply it gives \
-         afterwards, so each reply it gives from then on is kept from the agents that had no \
-         part in the message. Where you are one of them, the reply has `output` null and is \
-         marked `private_exchange` `reply_withheld`. You can meet one {places}. Read it as a \
-         reply you are not shown, never as a worker that returned nothing or failed. The \
-         worker did reply, and the run's script was given the reply whole. The rest of its \
-         record is \
-         as it would be, with how its call ended, what it cost, the model that answered and \
-         the directory it worked in, wherever the record has them. What the script did with \
-         the reply is not withheld: what the run returned or failed with, and what it went \
-         on to ask of other workers, read as they stand. The person can open the reply on \
-         the run's page"
+        "A worker's reply that has `output` null and `private_exchange` `reply_withheld` is \
+         a reply you are not shown, never a worker that returned nothing or failed. The \
+         worker did reply, and the run's script was given the reply whole. You can meet one \
+         {places}. It is withheld because the worker had sent or been sent a private \
+         message on the run's board before it replied, and a reply can repeat one: each \
+         reply that worker gives from then on is kept from every agent except a worker on \
+         the other side of the message. Starting the run, or reading or writing on its \
+         board in the person's place, makes no exception. The rest of the record is as it \
+         would be, with how the call ended, what it cost, the model that answered and the \
+         directory the worker worked in, wherever the record has them. What the script did \
+         with the reply is not withheld: what the run returned or failed with, and what it \
+         went on to ask of other workers, are shown as they stand. The person can open the \
+         reply on the run's page"
     );
     text.push_str(if reads {
-        ", at `view_url`, so where they need what it said, tell them it is there."
+        ", at `view_url`, so where you or they need what it said, tell them it is there to \
+         open."
     } else {
-        ", so where they need what it said, tell them it is there."
+        ", so where you or they need what it said, tell them it is there to open."
     });
     text
 }
@@ -1440,25 +1442,31 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          anyone: an address or an `@` written in the words of a post sends it to \
          nobody.\n\n\
          `message_member` sends `body` to the one member `to` names, in private. Only its \
-         sender and that member are shown it on the board. No other member is. The person \
-         is only where they are one of the two, and an agent they let read the board in \
-         their place then reads it too. `needs_answer` true makes it a question. \
+         sender and that member are shown it on the board: no other member is, and the \
+         person is shown it only where they are one of the two. An agent they let read the \
+         board in their place then reads it too. `needs_answer` true makes it a question. \
          `reply_to` names an earlier private message between the same two that it replies \
          to, or a post in a discussion that it is about, and the message is private either \
          way.\n\n\
          That is all that private means here, so before sending one, know where its words \
-         can still turn up. The member it is sent to can repeat it in the reply it gives to \
-         its turn, whatever it was asked. That reply goes whole to the run's script, and \
-         whatever the script then returns, logs or gives another worker is open to \
-         everyone who can read the run. The person can open the reply on the run's page, \
-         and any worker's conversation. An agent the person allows to read conversations \
-         can find the message in the conversation it was sent from and in the one it \
-         reached. So write in private what the rest of the team has no need of, never \
-         what must be kept secret, and promise the member you write to no more than this. \
+         can still turn up. The member it is sent to can repeat it, whatever it was asked, \
+         in the reply it gives to its turn or in an event it posts to the run. An event is \
+         shown whole to everyone who can read the run. A reply goes whole to the run's \
+         script, and whatever the script then returns, throws, logs or gives another \
+         worker is open to everyone who can read the run. The person can open the reply on \
+         the run's page, and any worker's conversation. An agent the person allows to read \
+         conversations can find the message in the conversation it was sent from and in \
+         the one it reached.\n\n\
          A private message also has a cost. Once a worker has sent or been sent one, each \
-         reply it gives to a turn is withheld from the agents reading the run that had no \
-         part in the message, since the reply may repeat it. The script still gets every \
-         reply.\n\n\
+         reply it gives to a turn is withheld from every agent reading the run, the one \
+         that started the run included, since the reply may repeat the message. Only a \
+         worker on the other side of the message is still shown those replies: an agent \
+         that wrote the message in the person's place is not. The script still gets every \
+         reply, and the person can open each on the run's page. A post in a discussion \
+         that names the member reaches them too, and withholds nothing.\n\n\
+         So a private message spares the team words it has no need of and keeps no secret. \
+         Put nothing in one that must stay secret, and promise the member you write to no \
+         more than this.\n\n\
          A post that asks for an answer, by `ask` or by `needs_answer`, is a question to \
          each member it asks. It stays open for each of them until that member answers it \
          with `answer_member`: reading it closes nothing, and neither does an ordinary \
