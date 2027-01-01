@@ -1565,6 +1565,11 @@ const HOST_SHIM: &str = r#"
                             const board = await createBoard({ ...options, specialists });
                             if (runs.size > 0) {
                                 serving = true;
+                                // A function can resume its own calculation
+                                // while an agent still waits for a place.
+                                servedRequest.onResume(served => {
+                                    if (served.waiting) localWork();
+                                });
                                 serveSpecialists(runs).catch(error => {
                                     if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${error?.message}`);
                                 }).finally(() => {

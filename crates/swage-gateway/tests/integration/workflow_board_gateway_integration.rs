@@ -1729,6 +1729,67 @@ async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
     .await;
 }
 
+/// Resuming a calculation does not need a second host call. Simply
+/// returning a pending promise still leaves the work waiting for a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_can_compute_after_yielding_while_its_agent_is_queued() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let requests = Arc::default();
+        let gateway = Gateway::with_provider(
+            root.path(),
+            storage,
+            Arc::new(NeverAnswers(Arc::clone(&requests))),
+            requests,
+            Default::default(),
+        ).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: async ({task}) => {
+                    const call = agentStart(task, {agent:"editor"});
+                    if (task === "Delegate") return call.result;
+                    if (task === "Compare") await Promise.resolve().then(() => 42);
+                    if (task === "Estimate") {
+                        await Promise.resolve();
+                        for (;;) {}
+                    }
+                    return {summary: await call.result};
+                }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway.request(
+            &format!("/api/topics/{topic}/workflow-runs"),
+            Some(json!({"source": source, "args": {}, "budget": {"max_concurrent_agent_calls": 1}})),
+        ).await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        let busy = gateway.ask_research(run, discussion, "Print").await;
+        gateway.wait_working(run, busy).await;
+        while gateway.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let queued = gateway.ask_research(run, discussion, "Delegate").await;
+        for task in ["Compare", "Estimate"] {
+            let calculating = gateway.ask_research(run, discussion, task).await;
+            gateway.wait_working(run, calculating).await;
+        }
+        assert!(matches!(
+            asked_of_research(&gateway.board(run).await, queued).delivery,
+            BoardDeliveryState::Waiting
+        ));
+        assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        gateway.request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({}))).await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
 /// When the requested worker or child cannot start, the function
 /// itself can still take over the work.
 #[tokio::test(flavor = "multi_thread")]
