@@ -1729,6 +1729,53 @@ async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
     .await;
 }
 
+/// When the requested worker or child cannot start, the function
+/// itself can still take over the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_that_continues_after_a_refusal_is_working() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        let gateway = Gateway::start(root.path(), storage, vec![]).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: async ({task}) => {
+                    try {
+                        if (task === "Estimate") await workflow("missing");
+                        else await agent("Compare", {agent: "missing"});
+                    } catch {
+                        if (task === "Estimate") await wait({timerMs: 120000});
+                        else for (;;) {}
+                    }
+                    return {summary:"Done"};
+                }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": source, "args": {}})),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        for task in ["Estimate", "Compare"] {
+            let asked = gateway.ask_research(run, discussion, task).await;
+            gateway.wait_working(run, asked).await;
+        }
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({})))
+            .await;
+        assert!(gateway.requests.lock().unwrap().is_empty());
+        gateway.server.abort();
+    })
+    .await;
+}
+
 /// Someone watching a calculation that never returns can see it has
 /// begun and stop the run before the engine has to end it at its limit.
 #[tokio::test(flavor = "multi_thread")]

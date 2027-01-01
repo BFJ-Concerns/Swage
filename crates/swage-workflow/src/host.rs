@@ -349,12 +349,12 @@ pub struct EffectReceipt {
 pub trait WorkflowHost: Send + Sync {
     fn record(&self, _kind: &str, _message: String) {}
 
-    /// A specialist entered its function. Its first synchronous step
-    /// reports whether an agent or child will signal the actual start.
+    /// On entry the function can still defer its start to an agent or
+    /// child. Later local work starts unconditionally.
     fn starting(
         &self,
         _request: SpecialistRequest,
-        _delegated: tokio::sync::oneshot::Receiver<bool>,
+        _delegated: Option<tokio::sync::oneshot::Receiver<bool>>,
     ) {
     }
 

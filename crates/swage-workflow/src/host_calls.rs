@@ -375,13 +375,16 @@ impl HostCalls for WorkflowHostCalls {
                 self.host.record(name, string_argument(&arguments, 0));
                 ok(Value::Null)
             }
-            "starting" => {
+            "starting" | "working" => {
                 let request = match parse_argument(&arguments, 0, "BoardError") {
                     Ok(request) => request,
                     Err(refusal) => return refusal,
                 };
-                let (opening, delegated) = tokio::sync::oneshot::channel();
-                *self.opening.lock().expect("specialist opening") = Some(opening);
+                let delegated = (name == "starting").then(|| {
+                    let (opening, delegated) = tokio::sync::oneshot::channel();
+                    *self.opening.lock().expect("specialist opening") = Some(opening);
+                    delegated
+                });
                 self.host.starting(request, delegated);
                 ok(Value::Null)
             }

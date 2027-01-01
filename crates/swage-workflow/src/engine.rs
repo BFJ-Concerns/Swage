@@ -665,9 +665,21 @@ const HOST_SHIM: &str = r#"
                         // holds it.
                         const __roles = globalThis.__swageRoleWork;
                         delete globalThis.__swageRoleWork;
+                        // A function waiting only for agents or children
+                        // has no work of its own yet. It may start some
+                        // alongside them, or recover from a refusal.
+                        const localWork = () => {
+                            const served = servedRequest.get();
+                            if (!served || served.local) return;
+                            served.local = true;
+                            if (served.waiting) __callSync("working", JSON.stringify(served.request));
+                        };
                         const __call = (name, ...args) => {
                             const served = servedRequest.get();
-                            if (served !== undefined) served.first ??= name;
+                            if (served) {
+                                if (name === "agent" || name === "workflow") served.delegated = true;
+                                else localWork();
+                            }
                             return __host.call(name, JSON.stringify({args, request: served?.request}));
                         };
                         const __unwrapSync = (json) => {
@@ -696,8 +708,8 @@ const HOST_SHIM: &str = r#"
                         const __gate = (requestJson) => __call("gate", requestJson);
                         const __deliverEvents = (selectionJson) => __call("deliverEvents", selectionJson);
                         const __budgetSnapshot = () => __call("budgetSnapshot");
-                        const __log = (message) => { __callSync("log", message); };
-                        const __phase = (title) => { __callSync("phase", title); };
+                        const __log = (message) => { localWork(); __callSync("log", message); };
+                        const __phase = (title) => { localWork(); __callSync("phase", title); };
                         const __abandonTimer = (timerId) => { __callSync("abandonTimer", timerId); };
                         // The cursor advances past the release's last command
                         // once per replay. From then on all calls are current.
@@ -714,8 +726,9 @@ const HOST_SHIM: &str = r#"
                             }
                             return JSON.parse(json);
                         };
-                        const __budgetSpent = () => __callSync("budgetSpent");
+                        const __budgetSpent = () => { localWork(); return __callSync("budgetSpent"); };
                         const __budgetRemaining = () => {
+                            localWork();
                             const remaining = __callSync("budgetRemaining");
                             return remaining === null ? undefined : remaining;
                         };
@@ -1310,6 +1323,9 @@ const HOST_SHIM: &str = r#"
                                     rememberWorker(response.session, {held: state, options: request, role});
                                     answered(response.answeredBy);
                                     return response.value;
+                                } catch (error) {
+                                    if (!stopped(error)) localWork();
+                                    throw error;
                                 } finally {
                                     // A release handle stayed unfinished if
                                     // the reply itself reported an error.
@@ -1420,8 +1436,14 @@ const HOST_SHIM: &str = r#"
                                 }
                                 return JSON.stringify(value);
                             };
-                            globalThis.workflow = async (name, args = null) =>
-                                unwrapHostResponse(await __workflow(String(name), workflowArgumentsJson(args)));
+                            globalThis.workflow = async (name, args = null) => {
+                                try {
+                                    return unwrapHostResponse(await __workflow(String(name), workflowArgumentsJson(args)));
+                                } catch (error) {
+                                    if (!stopped(error)) localWork();
+                                    throw error;
+                                }
+                            };
                         }
                         if (typeof __deliver !== "undefined") {
                             globalThis.deliver = async (payload, options = {}) => unwrapHostResponse(
@@ -1491,7 +1513,8 @@ const HOST_SHIM: &str = r#"
                                 try {
                                     answer = servedRequest.run(served, () => run(request));
                                 } finally {
-                                    __callSync("delegated", served.first === "agent" || served.first === "workflow");
+                                    served.waiting = !!served.delegated && !served.local;
+                                    __callSync("delegated", served.waiting);
                                 }
                                 result = specialistResult(await answer);
                             } catch (error) {

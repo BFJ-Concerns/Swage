@@ -41,7 +41,7 @@ pub(super) enum HostCommand {
     },
     Starting {
         request: SpecialistRequest,
-        delegated: oneshot::Receiver<bool>,
+        delegated: Option<oneshot::Receiver<bool>>,
     },
     Record {
         kind: String,
@@ -296,7 +296,7 @@ impl ChannelWorkflowHost {
 
 #[async_trait::async_trait]
 impl WorkflowHost for ChannelWorkflowHost {
-    fn starting(&self, request: SpecialistRequest, delegated: oneshot::Receiver<bool>) {
+    fn starting(&self, request: SpecialistRequest, delegated: Option<oneshot::Receiver<bool>>) {
         let _ = self.send(HostCommand::Starting { request, delegated });
     }
 

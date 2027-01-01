@@ -3270,11 +3270,15 @@ async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queu
                 description: String::new(),
                 source: r#"
                 const writer = await session({agent:"worker", label:"writer"});
+                let first = true;
                 await openBoard({workers: [], specialists: [{
                     address: "research", responsibility: "Research",
                     run: async () => {
+                        if (first) {
+                            first = false;
+                            return {summary: await agent("first", {agent:"worker"})};
+                        }
                         await Promise.all([
-                            agent("first", {agent:"worker"}),
                             agent("queued", {agent:"worker"}),
                             gate({criteria:"Check publication"}),
                             deliver({content:"first"}),
@@ -3322,13 +3326,26 @@ async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queu
         .unwrap();
         provider.entered.notified().await;
         crate::workflow::test_support::ask_specialist(&state, run.id).await;
-        provider.entered.notified().await;
-        assert_eq!(received.recv().await.unwrap()["content"], "first");
         crate::test_support::observe_until(async || {
             (provider.workers.load(Ordering::SeqCst) == 1).then_some(())
         })
         .await
         .expect("one worker started");
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+        provider.entered.notified().await;
+        assert_eq!(received.recv().await.unwrap()["content"], "first");
+        // The second specialist's agent has no place, but its gate is
+        // already asking a model. Both requests are under way.
+        use swage_protocol::client::workflow::board::BoardDeliveryState;
+        let board = storage.board_snapshot(run.id).await.unwrap();
+        assert_eq!(
+            board
+                .deliveries
+                .iter()
+                .filter(|d| matches!(d.delivery, BoardDeliveryState::Working { .. }))
+                .count(),
+            2
+        );
         // The ordinary gate arrived first. The second gate, the agent
         // and the webhook have no way to finish of their own accord.
         provider.release.notify_one();

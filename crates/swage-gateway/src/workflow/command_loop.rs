@@ -729,12 +729,15 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 // A direct hand-off waits for its worker's place. If the
                 // function is still computing at the next watch interval,
                 // it is already doing work itself. Never wait for a promise.
-                if !matches!(
-                    tokio::time::timeout(driver.watch.period(), delegated).await,
-                    Ok(Ok(true))
-                ) {
-                    board::work_started(&run.state, run.run_id, Some(request)).await;
+                if let Some(delegated) = delegated
+                    && matches!(
+                        tokio::time::timeout(driver.watch.period(), delegated).await,
+                        Ok(Ok(true))
+                    )
+                {
+                    continue;
                 }
+                board::work_started(&run.state, run.run_id, Some(request)).await;
             }
             HostCommand::Record { kind, message } => record::write(&run, kind, message).await,
         }
