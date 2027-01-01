@@ -943,6 +943,9 @@ pub enum WorkflowJournalResult {
         discussion_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         post_id: Option<Uuid>,
+        /// Present when the script checks for outstanding specialist work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requests: Option<Vec<board::SpecialistRequest>>,
     },
     AgentCall {
         #[ts(type = "unknown")]

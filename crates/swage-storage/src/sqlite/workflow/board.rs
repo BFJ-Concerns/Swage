@@ -820,7 +820,7 @@ pub(super) fn outstanding(
         &tx,
         &run,
         entry,
-        serde_json::json!({ "requests": requests }),
+        serde_json::json!({ "run_id": &run, "requests": requests }),
     )?;
     tx.commit()?;
     Ok(entry)

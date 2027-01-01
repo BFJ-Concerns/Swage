@@ -17328,6 +17328,25 @@
         ],
         "type": "string"
       },
+      "SpecialistRequest": {
+        "additionalProperties": false,
+        "description": "One request on the board to one specialist, by the ids its event gives.",
+        "properties": {
+          "member_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "post_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "post_id",
+          "member_id"
+        ],
+        "type": "object"
+      },
       "Standing": {
         "description": "How a run stands towards one resource, freest first.",
         "oneOf": [
@@ -21499,6 +21518,16 @@
                 "format": "uuid",
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "requests": {
+                "description": "Present when the script checks for outstanding specialist work.",
+                "items": {
+                  "$ref": "#/components/schemas/SpecialistRequest"
+                },
+                "type": [
+                  "array",
                   "null"
                 ]
               },

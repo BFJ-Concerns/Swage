@@ -31,6 +31,14 @@ pub struct BoardWorker {
     pub responsibility: String,
 }
 
+/// One request on the board to one specialist, by the ids its event gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialistRequest {
+    pub post_id: Uuid,
+    pub member_id: Uuid,
+}
+
 /// Work the script starts when somebody on the board asks for it. What it
 /// is briefed with, its model, tools and limits stay in the script.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

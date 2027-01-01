@@ -1494,6 +1494,22 @@ async fn a_wait_for_specialists_survives_a_restart() {
         let gateway = Gateway::start(root.path(), storage.clone(), asks_for_research()).await;
         let run = gateway.start_last_answer(topic, true).await;
         gateway.wait(run, "stage.research").await;
+        let board = gateway.board(run).await;
+        let research = member(&board, "research");
+        let request = board.posts[0].id;
+        let detail = gateway
+            .request(&format!("/api/workflow-runs/{run}"), None)
+            .await;
+        assert!(
+            detail["journal"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["result"]["run_id"] == json!(run)
+                    && entry["result"]["requests"]
+                        == json!([{"post_id":request, "member_id":research}])),
+            "the journal identifies the request still waiting for a reply"
+        );
         assert_eq!(gateway.requests.lock().unwrap().len(), 2);
         gateway.server.abort();
         let _ = gateway.server.await;

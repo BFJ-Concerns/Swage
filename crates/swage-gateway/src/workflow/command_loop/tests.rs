@@ -88,6 +88,7 @@ async fn script_discussions_keep_their_links_and_a_follower_who_left_stays_out_o
                 run_id: run.id,
                 discussion_id: Some(post.id),
                 post_id: Some(post.id),
+                requests: None,
             })
         );
     }

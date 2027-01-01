@@ -94,13 +94,7 @@ pub struct DiscussionOpen {
     pub followers: Vec<String>,
 }
 
-/// One request on the board to one specialist, by the ids its event gives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecialistRequest {
-    pub post_id: Uuid,
-    pub member_id: Uuid,
-}
+pub use swage_protocol::client::workflow::board::SpecialistRequest;
 
 /// What a specialist's function came to, to be posted under the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
