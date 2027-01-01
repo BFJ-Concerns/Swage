@@ -2989,11 +2989,11 @@ pub(crate) struct Stopped {
 
 impl Stopped {
     /// A Stop of `turn` alone, which its own record keeps.
-    pub(crate) fn one_task(turn: Uuid) -> Self {
+    pub(crate) fn one_task(turn: Uuid, saved: bool) -> Self {
         Self {
             turn: Some(turn),
             helpers: Vec::new(),
-            saved: true,
+            saved,
         }
     }
 
@@ -3031,14 +3031,20 @@ pub(crate) async fn cancel_turn_for(
         // The turn can make no further request by the time its helpers end,
         // or it would be asked again for what the Stop did to them.
         let mut helpers = Vec::new();
+        let mut turn_saved = true;
         let turn = state
             .turn_ownership
             .session(session_id)
-            .stop_only(None, reason.clone(), async |turn_id| {
-                record_questions_stopped(&state, turn_id, &reason).await;
+            .stop_only_at(None, reason.clone(), at, async |turn_id| {
+                turn_saved = record_questions_stopped(&state, turn_id, &reason).await;
                 helpers = state.active_helpers.stop_for_session(session_id);
             })
             .await;
+        if let Some(turn_id) = turn
+            && !turn_saved
+        {
+            keep_recording_turn_stop(&state, turn_id, reason.clone());
+        }
         if turn.is_none() {
             helpers = state.active_helpers.stop_for_session(session_id);
         }
@@ -3141,25 +3147,43 @@ async fn take_out_stopped_work(state: &AppState, session_id: Uuid) {
 }
 
 /// Stop the task that `turn` is, where the conversation `session_id` is at
-/// work on it or a helper waits to begin it, and say whether it was. Nothing
-/// else the conversation does is touched.
+/// work on it or a helper waits to begin it, and say what was reached and
+/// whether the Stop was saved. Nothing else the conversation does is touched.
 pub(crate) async fn cancel_task(
     state: &AppState,
     session_id: Uuid,
     turn: Uuid,
     reason: std::borrow::Cow<'static, str>,
-) -> Result<bool, GatewayError> {
+) -> Result<Option<Stopped>, GatewayError> {
     let state = state.clone();
     tokio::spawn(async move {
         let helper = state.active_helpers.stop_task(session_id, turn);
-        let stopped = stop_turn(&state, session_id, Some(turn), reason).await;
-        if let Some(stopped) = stopped {
-            crate::resumption::stop_what_follows(&state, stopped, None).await;
+        let stopped = stop_turn_recording(&state, session_id, Some(turn), reason.clone()).await;
+        if !helper && stopped.is_none() {
+            return Ok(None);
         }
-        helper || stopped.is_some()
+        let saved = match stopped {
+            Some((_, true)) => true,
+            Some((_, false)) => record_turn_stopped(&state, turn, &reason, 4).await,
+            None => {
+                // A helper still waiting to begin has not claimed its
+                // conversation yet; save the Stop unless its turn already
+                // ended on its own.
+                let already_ended = matches!(
+                    state.storage.get_turn(turn).await,
+                    Ok(Some(recorded)) if recorded.state.is_terminal()
+                );
+                already_ended || record_turn_stopped(&state, turn, &reason, 4).await
+            }
+        };
+        if !saved {
+            keep_recording_turn_stop(&state, turn, reason);
+        }
+        crate::resumption::stop_what_follows(&state, turn, None).await;
+        Ok(Some(Stopped::one_task(turn, saved)))
     })
     .await
-    .map_err(|error| GatewayError::RuntimeError(error.to_string()))
+    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
 }
 
 /// Stop the task `helper` was sent, and what goes on from it. Nothing else its
@@ -3176,21 +3200,39 @@ pub(crate) async fn stop_helper_turn(
 }
 
 /// Stop the turn running in a session, where it is `only` or no turn is
-/// named, and name it.
+/// named, and name it. If the turn's Stop record could not be saved right
+/// away, keep trying until it is or Swage goes down.
 pub(crate) async fn stop_turn(
     state: &AppState,
     session_id: Uuid,
     only: Option<Uuid>,
     reason: std::borrow::Cow<'static, str>,
 ) -> Option<Uuid> {
+    let (turn_id, saved) = stop_turn_recording(state, session_id, only, reason.clone()).await?;
+    if !saved {
+        keep_recording_turn_stop(state, turn_id, reason);
+    }
+    Some(turn_id)
+}
+
+/// Stop the turn running in a session, where it is `only` or no turn is
+/// named, and say whether its Stop record was saved on the first attempt.
+async fn stop_turn_recording(
+    state: &AppState,
+    session_id: Uuid,
+    only: Option<Uuid>,
+    reason: std::borrow::Cow<'static, str>,
+) -> Option<(Uuid, bool)> {
     let recorded = reason.clone();
-    state
+    let mut saved = false;
+    let turn_id = state
         .turn_ownership
         .session(session_id)
         .stop_only(only, reason, async |turn_id| {
-            record_questions_stopped(state, turn_id, &recorded).await;
+            saved = record_questions_stopped(state, turn_id, &recorded).await;
         })
-        .await
+        .await?;
+    Some((turn_id, saved))
 }
 
 /// Why a question was left unanswered when the person stopped its turn.
@@ -3198,17 +3240,67 @@ pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 
 /// Settle the questions `turn_id` is waiting on as stopped for `reason`,
 /// before the turn is cancelled, so the turn's own settlement finds them
-/// decided and keeps the reason. A question the write misses is
-/// settled by the turn's cancellation as stopped before it was answered;
-/// the Stop goes ahead either way.
-pub(crate) async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
-    if let Err(error) = state
+/// decided and keeps the reason. Returns whether the Stop record was saved.
+/// A question the write misses is settled by the turn's cancellation as
+/// stopped before it was answered; the Stop goes ahead either way.
+pub(crate) async fn record_questions_stopped(
+    state: &AppState,
+    turn_id: Uuid,
+    reason: &str,
+) -> bool {
+    match state
         .storage
         .record_turn_questions_stopped(turn_id, reason)
         .await
     {
-        tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");
+            false
+        }
     }
+}
+
+/// Save that `turn_id` was stopped, in so many `attempts`, and say whether it
+/// was.
+async fn record_turn_stopped(state: &AppState, turn_id: Uuid, reason: &str, attempts: u32) -> bool {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(25 << attempt)).await;
+        }
+        if record_questions_stopped(state, turn_id, reason).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Go on trying to save a single-task Stop that could not be saved as it was
+/// made, until Swage goes down.
+pub(crate) fn keep_recording_turn_stop(
+    state: &AppState,
+    turn_id: Uuid,
+    reason: std::borrow::Cow<'static, str>,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            let last = tokio::select! {
+                biased;
+                () = state.turn_endings_sealed.cancelled() => true,
+                () = tokio::time::sleep(delay) => false,
+            };
+            if record_questions_stopped(&state, turn_id, &reason).await {
+                crate::resumption::stop_what_follows(&state, turn_id, None).await;
+                return;
+            }
+            if last {
+                return;
+            }
+            delay = (delay * 2).min(std::time::Duration::from_secs(5));
+        }
+    });
 }
 
 /// What a person is told, and the turn keeps, when the agent task running a

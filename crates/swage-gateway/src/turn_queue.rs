@@ -227,7 +227,15 @@ async fn interrupt_and_send(
         .turn_ownership
         .session(session_id)
         .interrupt(target, reserve, async |id| {
-            crate::turn::record_questions_stopped(state, id, crate::turn::STOPPED_BY_PERSON).await;
+            if !crate::turn::record_questions_stopped(state, id, crate::turn::STOPPED_BY_PERSON)
+                .await
+            {
+                crate::turn::keep_recording_turn_stop(
+                    state,
+                    id,
+                    crate::turn::STOPPED_BY_PERSON.into(),
+                );
+            }
             // Before the turn ends, which would record them as cut off.
             helpers = state.active_helpers.stop_with_turn(id);
         })
@@ -255,12 +263,17 @@ pub(crate) async fn queue_arrival(
     if queued.is_empty() {
         return Ok(Vec::new());
     }
+    let wakes_after_stop = queued
+        .iter()
+        .filter(|item| item.origin != MessageOrigin::Delegation)
+        .map(|item| item.created_at)
+        .max();
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
     if let Some(claim) = state
         .turn_ownership
         .session(session_id)
-        .claim_arrival(found_holding)
+        .claim_arrival_at(found_holding, wakes_after_stop)
         .await
     {
         spawn_drain_claimed(state.clone(), session_id, claim);

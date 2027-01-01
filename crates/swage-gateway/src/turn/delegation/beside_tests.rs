@@ -1356,3 +1356,250 @@ async fn a_stop_as_a_reply_ends_holds_the_message_behind_it() {
         .expect("both are answered once the person writes");
     }
 }
+
+/// A message sent after Stop while the stopped or ending reply still holds the
+/// conversation runs as soon as that reply lets go — or at once if it let go
+/// while the message was being queued — and carries any message held before
+/// the Stop. A second Stop pressed after it holds both until another message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_after_stop_while_the_reply_still_lets_go_is_answered() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        EndingThenRelease,
+        RunningConcludeThenRelease,
+        RunningReleaseDirectly,
+        ReleasedBeforeCommit,
+        StoppedAgainBeforeRelease,
+    }
+    for case in [
+        Case::EndingThenRelease,
+        Case::RunningConcludeThenRelease,
+        Case::RunningReleaseDirectly,
+        Case::ReleasedBeforeCommit,
+        Case::StoppedAgainBeforeRelease,
+    ] {
+        let conversation = Beside::new().await;
+        conversation.work_ends().await;
+        conversation.ended(2).await;
+        let (state, session) = (&conversation.state, conversation.session);
+        let held = state.turn_ownership.session(session);
+        let owner = held
+            .claim_when_free(&CancellationToken::new())
+            .await
+            .unwrap()
+            .start(Uuid::new_v4(), CancellationToken::new());
+        let holder = owner.id();
+        crate::turn_queue::queue_input(
+            state,
+            session,
+            conversation.thread,
+            "Held before Stop.".to_string().into(),
+            Some(holder),
+        )
+        .await
+        .unwrap();
+        if matches!(case, Case::EndingThenRelease) {
+            assert_eq!(
+                owner.conclude(TurnState::Completed).await,
+                TurnState::Completed
+            );
+        }
+        crate::turn::cancel_turn(state, session).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let release_state = if matches!(case, Case::EndingThenRelease) {
+            TurnState::Completed
+        } else {
+            TurnState::Cancelled
+        };
+        if matches!(case, Case::ReleasedBeforeCommit) {
+            assert_eq!(
+                owner.conclude(TurnState::Cancelled).await,
+                TurnState::Cancelled
+            );
+            assert!(owner.release(TurnState::Cancelled).await.is_none());
+            crate::turn_queue::queue_input(
+                state,
+                session,
+                conversation.thread,
+                "Do this instead.".to_string().into(),
+                Some(holder),
+            )
+            .await
+            .unwrap();
+        } else {
+            crate::turn_queue::queue_input(
+                state,
+                session,
+                conversation.thread,
+                "Do this instead.".to_string().into(),
+                Some(holder),
+            )
+            .await
+            .unwrap();
+            if matches!(case, Case::StoppedAgainBeforeRelease) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                crate::turn::cancel_turn(state, session).await.unwrap();
+            }
+            if matches!(
+                case,
+                Case::RunningConcludeThenRelease | Case::StoppedAgainBeforeRelease
+            ) {
+                assert_eq!(
+                    owner.conclude(TurnState::Cancelled).await,
+                    TurnState::Cancelled
+                );
+            }
+            if let Some(drain) = owner.release(release_state).await {
+                crate::turn_queue::spawn_drain_after(state.clone(), drain);
+            }
+        }
+
+        if matches!(case, Case::StoppedAgainBeforeRelease) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            assert_eq!(
+                conversation.turns().await.len(),
+                2,
+                "a second Stop holds the message sent before it"
+            );
+            crate::turn_queue::queue_input(
+                state,
+                session,
+                conversation.thread,
+                "Third try.".to_string().into(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        observe_until(async || {
+            let asked: String = conversation
+                .turns()
+                .await
+                .into_iter()
+                .filter_map(|turn| turn.user_input)
+                .collect();
+            (asked.contains("Held before Stop.") && asked.contains("Do this instead."))
+                .then_some(())
+        })
+        .await
+        .expect("the post-Stop message runs and carries what waited ahead of it");
+    }
+}
+
+/// Stopping one helper by its task still stops it when the store refuses to
+/// save the Stop, warns the person with 500, and keeps trying so that once the
+/// store takes it, a restart leaves the helper stopped and starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_stop_that_cannot_be_saved_says_so_and_stands_after_recovery() {
+    use tower::ServiceExt;
+    for waiting_to_begin in [false, true] {
+        let conversation = Beside::new().await;
+        let (target_session, target_turn, target_msg) = if waiting_to_begin {
+            conversation.state.active_helpers.set_limit(1);
+            let queued = conversation.sends(Some("queued")).await.unwrap();
+            (
+                queued.child_session_id,
+                queued.child_turn_id,
+                queued.delegate_message_id,
+            )
+        } else {
+            let listed = conversation
+                .state
+                .active_helpers
+                .list_for_session(conversation.session);
+            assert_eq!(listed.len(), 1);
+            (
+                listed[0].child_session_id,
+                listed[0].child_turn_id,
+                listed[0].delegate_message_id,
+            )
+        };
+
+        let deny_writes = [
+            "CREATE TEMP TRIGGER block_audit BEFORE INSERT ON audit_events \
+             BEGIN SELECT RAISE(ABORT, 'store read-only'); END;",
+            "CREATE TEMP TRIGGER block_turns BEFORE UPDATE ON turns \
+             BEGIN SELECT RAISE(ABORT, 'store read-only'); END;",
+            "CREATE TEMP TRIGGER block_messages BEFORE INSERT ON agent_messages \
+             BEGIN SELECT RAISE(ABORT, 'store read-only'); END;",
+        ];
+        conversation
+            .storage
+            .with_conn(|conn| {
+                for sql in deny_writes {
+                    conn.execute_batch(sql)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let response = crate::server::build_router(conversation.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/conversations/{target_session}/cancel?turn_id={target_turn}"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let told = String::from_utf8_lossy(&body);
+        assert!(told.contains("could not save"), "{told}");
+
+        // Restore writeability; the background retry saves the Stop.
+        conversation
+            .storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "DROP TRIGGER block_audit; \
+                     DROP TRIGGER block_turns; \
+                     DROP TRIGGER block_messages;",
+                )
+            })
+            .await
+            .unwrap();
+
+        observe_until(async || {
+            let events = swage_storage::store::AuditStore::list_audit_events_filtered(
+                conversation.storage.as_ref(),
+                swage_storage::AuditEventFilter {
+                    entity_kind: Some("turn".into()),
+                    entity_id: Some(target_turn.to_string()),
+                    event_kind: Some(swage_storage::TURN_STOP_REQUESTED.into()),
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            (!events.is_empty()).then_some(())
+        })
+        .await
+        .expect("the task Stop is saved once the store accepts writes");
+
+        // Reopen Swage: the stopped helper is recorded as stopped and does not
+        // start the parent agent again.
+        let conversation = conversation.restarted().await;
+        assert_eq!(conversation.outcome(target_msg).await["stopped"], true);
+        if !waiting_to_begin {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            assert_eq!(
+                conversation.turns().await.len(),
+                1,
+                "the stopped helper does not start its agent again"
+            );
+        }
+    }
+}

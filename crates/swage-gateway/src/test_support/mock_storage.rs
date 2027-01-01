@@ -5476,6 +5476,21 @@ impl ApprovalStore for MockStorage {
         reason: &str,
     ) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
+        let session_id = db
+            .turns
+            .get(&turn_id)
+            .and_then(|turn| db.threads.get(&turn.thread_id))
+            .map(|thread| thread.session_id);
+        let stop = swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
+            summary: reason.to_owned(),
+            metadata: serde_json::json!({}),
+        };
+        let stop = self.prepare_audit_event(stop, chrono::Utc::now())?;
         let mut recorded = 0;
         for approval in db.approvals.values_mut().filter(|approval| {
             approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
@@ -5486,21 +5501,7 @@ impl ApprovalStore for MockStorage {
             approval.decision_reason = Some(reason.to_owned());
             recorded += 1;
         }
-        let session_id = db
-            .turns
-            .get(&turn_id)
-            .and_then(|turn| db.threads.get(&turn.thread_id))
-            .map(|thread| thread.session_id);
-        db.audit_events.push(swage_storage::AuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id,
-            entity_kind: "turn".into(),
-            entity_id: turn_id.to_string(),
-            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
-            summary: reason.to_owned(),
-            metadata: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-        });
+        db.audit_events.push(stop);
         Ok(recorded)
     }
 

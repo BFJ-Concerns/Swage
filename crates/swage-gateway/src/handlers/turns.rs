@@ -57,12 +57,9 @@ pub async fn cancel_conversation_turn(
         let nothing_runs =
             || ApiError::conflict("Nothing is running in this conversation to stop.".into());
         let stopped = match query.turn_id {
-            Some(turn) => {
-                if !crate::turn::cancel_task(&state, id, turn, reason).await? {
-                    return Err(nothing_runs());
-                }
-                crate::turn::Stopped::one_task(turn)
-            }
+            Some(turn) => crate::turn::cancel_task(&state, id, turn, reason)
+                .await?
+                .ok_or_else(nothing_runs)?,
             None => crate::turn::cancel_turn_for(&state, id, reason)
                 .await?
                 .ok_or_else(nothing_runs)?,
