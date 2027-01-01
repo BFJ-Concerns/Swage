@@ -44,9 +44,9 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   takes_what_it_needs: {
     name: "Gets what it needs",
     meaning:
-      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list, permanent setup changes (such as attaching a topic folder, installing a plugin, or changing the default agent), and acting or posting in your place (reading for you does not ask).",
+      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list, permanent setup changes (such as attaching a topic folder, installing a plugin, or changing the default agent), keeping an agent's model, voice, or provider change, and acting or posting in your place (reading for you asks only if listed for approval).",
     meaningWhereChangesWait:
-      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change, before items on the short list, and before acting or posting in your place (reading for you does not ask).",
+      "Has its own folders and can read this machine except private keys, login store files, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change, before items on the short list, and before acting or posting in your place (reading for you waits only if listed for approval).",
     meaningWhenQuestionsSkipped:
       "Questions are skipped in this scope, so it can use folders, local services, sites, ordinary non-denied tools, and items on the short list without asking. Acting or posting in your place still asks each time (reading for you does not).",
     asksAboutTheShortList: true,
@@ -54,9 +54,9 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   unrestricted_but_asks: {
     name: "No limits, but asks about the short list",
     meaning:
-      "Can do anything you can do on this machine. Asks only about items on the short list, permanent setup changes (such as attaching a topic folder, installing a plugin, or changing the default agent), and acting or posting in your place (reading for you does not ask).",
+      "Can do anything you can do on this machine. Asks only about items on the short list, permanent setup changes (such as attaching a topic folder, installing a plugin, or changing the default agent), keeping an agent's model, voice, or provider change, and acting or posting in your place (reading for you asks only if listed for approval).",
     meaningWhereChangesWait:
-      "Can do anything you can do on this machine, asking before each change, before items on the short list, and before acting or posting in your place (reading for you does not ask).",
+      "Can do anything you can do on this machine, asking before each change, before items on the short list, and before acting or posting in your place (reading for you waits only if listed for approval).",
     meaningWhenQuestionsSkipped:
       "Can do anything you can do on this machine. Questions are skipped in this scope, so ordinary tools and items on the short list run without asking. Acting or posting in your place still asks each time (reading for you does not).",
     asksAboutTheShortList: true,
@@ -64,9 +64,11 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   unrestricted: {
     name: "No limits",
     meaning:
-      "Runs as you and can change anything your account can, including Swage's own files, without asking (acting or posting in your place still asks each time; reading for you does not). Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
+      "Runs as you and can change anything your account can, including Swage's own files, without asking (acting or posting in your place still asks each time, and keeping an agent's model, voice, or provider change still asks unless questions are skipped; reading for you does not). Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
     meaningWhereChangesWait:
-      "Runs as you and can change anything your account can, including Swage's own files, asking before each change and before acting or posting in your place (reading for you does not ask).",
+      "Runs as you and can change anything your account can, including Swage's own files, asking before each change and before acting or posting in your place (reading for you does not).",
+    meaningWhenQuestionsSkipped:
+      "Runs as you and can change anything your account can, including Swage's own files, without asking (acting or posting in your place still asks each time; reading for you does not). Swage notifies you if it changes permission settings through Swage's tools, but not if it edits config.toml directly.",
     asksAboutTheShortList: false,
   },
 };

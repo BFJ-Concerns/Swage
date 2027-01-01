@@ -1262,10 +1262,10 @@ fn relaxations(
             detail:
                 "Approval, folder, site, and keep-change prompts are skipped in this scope. Denied \
                  tools stay denied, and acting or posting in your place still asks each time \
-                 (reading for you does not). Sessions with Ask before changes on skip no prompts \
-                 from this setting: they still ask before each change, for keep-change \
-                 confirmations, and for any tool, folder, or site prompt their preset requires \
-                 (including reads)."
+                 (reading for you does not unless Ask before changes is on and it is listed for \
+                 approval). Sessions with Ask before changes on skip no prompts from this \
+                 setting: they still ask before each change, for keep-change confirmations, and \
+                 for any tool, folder, or site prompt their preset requires (including reads)."
                     .into(),
         });
     } else if !missing.is_empty() {

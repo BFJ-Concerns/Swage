@@ -372,9 +372,9 @@
       <p>{labels.browser_hosts}: {security.effective.browser_hosts.join(", ") || "none"}</p>
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.ask_before_changes}
-        <p>Approval prompts for new sessions: before each change (and acting or posting in your place; reading for you does not ask)</p>
+        <p>Approval prompts for new sessions: before each change (and acting or posting in your place; reading for you asks only if listed for approval under presets that review calls)</p>
       {:else if effectivePreset !== "unrestricted" && !security.effective.questions_skipped}
-        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"} (acting or posting in your place always asks; reading for you does not)</p>
+        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"} (acting or posting in your place always asks; reading for you asks only if listed above)</p>
       {:else}
         <p>Tools new sessions ask about: none (acting or posting in your place still asks each time; reading for you does not)</p>
       {/if}
