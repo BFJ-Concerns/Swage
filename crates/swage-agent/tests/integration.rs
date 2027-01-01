@@ -8351,13 +8351,14 @@ mod conversation_compaction {
     }
 
     // Replay the original request, one stored call per round, the input
-    // offered after the second round, and the completed reply. Preserve
+    // offered between rounds, and the completed reply. Preserve
     // the record IDs used by the gateway when rebuilding a thread.
     async fn replay_with_correction(
         storage: &SqliteStorage,
         turn_id: Uuid,
         mut history: Vec<ChatMessage>,
         correction: &ChatMessage,
+        after_round: usize,
         reply: ChatMessage,
     ) -> Vec<ChatMessage> {
         let calls = storage
@@ -8365,7 +8366,7 @@ mod conversation_compaction {
             .await
             .expect("stored calls");
         for (index, call) in calls.into_iter().enumerate() {
-            if index == 2 {
+            if index == after_round {
                 history.push(correction.clone());
             }
             let mut messages = swage_core::build_tool_round_messages(
@@ -8736,6 +8737,7 @@ mod conversation_compaction {
             result.turn_id,
             opening,
             offered,
+            2,
             ChatMessage::new(Role::Assistant, result.response),
         )
         .await;
@@ -8981,6 +8983,7 @@ mod conversation_compaction {
         EmptyAccount,
         CompleteAccount,
         LongReply,
+        SplitResult,
     }
 
     const JUNE_DELIVERIES: &str =
@@ -8992,6 +8995,7 @@ mod conversation_compaction {
     struct CountHistory {
         wording: &'static CompactionWording,
         follow_up: FollowUp,
+        new_inputs: Vec<&'static str>,
         requests: Mutex<Vec<String>>,
     }
 
@@ -9021,10 +9025,16 @@ mod conversation_compaction {
                 String::new()
             } else {
                 let mut details = vec!["Finished.", "Check July.", "depot"];
+                details.extend_from_slice(&self.new_inputs);
                 if body.contains(JUNE_DELIVERIES) || !body.contains("dispatch_code") {
                     details.push(DISPATCH);
                 }
-                counts_in_order(&body, &details).join(" ")
+                let facts = counts_in_order(&body, &details);
+                if facts.is_empty() {
+                    "Details: Depot data.".into()
+                } else {
+                    facts.join(" ")
+                }
             };
             Ok(SummaryAnswer {
                 summary: Ok(summary),
@@ -9034,17 +9044,113 @@ mod conversation_compaction {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_split_reply_has_only_its_own_instructions_even_across_a_temporary_note() {
+        for (size, with_note) in [(0, false), (2500, false), (0, true), (2500, true)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let mut history = Vec::new();
+            let mut stored = Vec::new();
+            for (question, detail) in [
+                ("List the boxes.", " carton"),
+                ("List the letters.", " envelope"),
+            ] {
+                for (role, text) in [
+                    (
+                        Role::User,
+                        format!("{question}{} Keep the reference.", " list".repeat(size)),
+                    ),
+                    (Role::Assistant, detail.repeat(5000)),
+                ] {
+                    if with_note && role == Role::Assistant {
+                        history.push(ChatMessage::new(Role::User, "A temporary instruction."));
+                    }
+                    let row = storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id, role, text,
+                        ))
+                        .await
+                        .expect("stored message");
+                    stored.push(row.id);
+                    history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+                }
+            }
+            let mut request = test_request(topic.id, session.id, thread.id, "What arrived?", None);
+            history.append(&mut request.assembled_context);
+            request.assembled_context = history;
+            let mut config = resolved_config("agent-a");
+            config.context_window = Some(4096);
+            let notes = Arc::new(Notes::default());
+            AgentBuilder::new()
+                .config(config)
+                .provider(Arc::new(StreamingProvider::new(vec![done()])))
+                .storage(storage.clone())
+                .compaction_summariser(notes.clone())
+                .build()
+                .expect("agent")
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .expect("follow-up");
+            let stretches = storage
+                .conversation_stretches(thread.id)
+                .await
+                .expect("stretches");
+            let covered: Vec<_> = stretches
+                .iter()
+                .flat_map(|s| s.covered.iter().copied())
+                .collect();
+            assert_eq!(covered, stored);
+            let requests = notes.0.lock().expect("writing requests");
+            for (question, other, detail) in [
+                ("List the boxes.", "List the letters.", "carton carton"),
+                ("List the letters.", "List the boxes.", "envelope envelope"),
+            ] {
+                let portions = requests
+                    .iter()
+                    .filter(|body| body.contains(detail))
+                    .collect::<Vec<_>>();
+                assert!(portions.len() > 1);
+                for body in portions {
+                    assert_eq!(
+                        body.matches(question).count(),
+                        1,
+                        "missing {question} after {size} with_note={with_note}"
+                    );
+                    assert!(
+                        !body.contains(other),
+                        "unexpected {other} with_note={with_note}"
+                    );
+                    assert!(body.contains("Keep the reference."));
+                    assert!(!body.contains("A temporary instruction."));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn corrections_stay_between_the_steps_done_before_and_after_them() {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
         for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
-            resume_counting(wording, 5, true, FollowUp::LongReply).await;
+            resume_counting(wording, 5, true, 2, FollowUp::LongReply).await;
             for (threshold, board) in [(5, false), (9, false), (5, true), (9, true)] {
                 for follow_up in [
                     FollowUp::Restore,
                     FollowUp::EmptyAccount,
                     FollowUp::CompleteAccount,
                 ] {
-                    resume_counting(wording, threshold, board, follow_up).await;
+                    resume_counting(wording, threshold, board, 2, follow_up).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_correction_guides_each_part_of_the_restored_exchange() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            for threshold in [9, 99] {
+                for board in [false, true] {
+                    for follow_up in [FollowUp::SplitResult, FollowUp::LongReply] {
+                        resume_counting(wording, threshold, board, 4, follow_up).await;
+                    }
                 }
             }
         }
@@ -9054,6 +9160,7 @@ mod conversation_compaction {
         wording: &'static CompactionWording,
         threshold: u32,
         board: bool,
+        after_round: usize,
         follow_up: FollowUp,
     ) {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -9084,7 +9191,7 @@ mod conversation_compaction {
                     turn_id: None,
                 },
             }),
-            after_round: 2,
+            after_round,
             text: Some(JUNE_DELIVERIES),
             ..Default::default()
         });
@@ -9094,9 +9201,17 @@ mod conversation_compaction {
             .storage(storage.clone())
             .request_inputs(amendment.clone())
             .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
-                result: |call| match call {
-                    5 => json!({ "call": call, "dispatch_code": DISPATCH }),
-                    _ => json!({ "call": call }),
+                result: if follow_up == FollowUp::SplitResult {
+                    // Dense enough to split, short enough to survive the stored preview.
+                    |call| match call {
+                        5 => json!({ "call": call, "data": "aB3!".repeat(420), "dispatch_code": DISPATCH }),
+                        _ => json!({ "call": call }),
+                    }
+                } else {
+                    |call| match call {
+                        5 => json!({ "call": call, "dispatch_code": DISPATCH }),
+                        _ => json!({ "call": call }),
+                    }
                 },
                 ..CountingTool::new()
             }) as Arc<dyn Tool>]))
@@ -9129,7 +9244,7 @@ mod conversation_compaction {
         let sent = provider.requests();
         let offers = amendment.offers.lock().expect("offers").clone();
         assert_eq!(offers.len(), 1);
-        let offered = &sent[2].messages[offers[0].position];
+        let offered = &sent[after_round].messages[offers[0].position];
         assert_eq!(offered.text_content(), JUNE_DELIVERIES);
         assert_eq!(offered.is_delivered(), board);
         let reply = storage
@@ -9144,6 +9259,7 @@ mod conversation_compaction {
             result.turn_id,
             opening,
             &offered.clone().with_record_id(change.id),
+            after_round,
             ChatMessage::new(Role::Assistant, reply.content).with_record_id(reply.id),
         )
         .await;
@@ -9164,13 +9280,23 @@ mod conversation_compaction {
         history.append(&mut next.assembled_context);
         next.assembled_context = history.clone();
         let mut config = resolved_config("agent-a");
-        if follow_up == FollowUp::LongReply {
+        if matches!(follow_up, FollowUp::LongReply | FollowUp::SplitResult) {
             config.context_window = Some(4096);
         }
         if follow_up != FollowUp::Restore {
             config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(3);
         }
+        let first_cut = threshold == 99;
+        let late = after_round == 4;
+        let mut new_inputs = Vec::new();
+        if first_cut {
+            new_inputs.push(task);
+        }
+        if late {
+            new_inputs.push(JUNE_DELIVERIES);
+        }
         let writer = Arc::new(CountHistory {
+            new_inputs,
             wording,
             follow_up,
             requests: Mutex::default(),
@@ -9196,14 +9322,20 @@ mod conversation_compaction {
             let requests = writer.requests.lock().expect("writing requests");
             let last = saved.last().expect("new stretch");
             assert!(last.covered.contains(&reply.id));
-            assert_eq!(last.account.is_some(), follow_up != FollowUp::EmptyAccount);
-            assert!(last.summary.contains(DISPATCH));
+            assert_eq!(
+                last.account.is_some(),
+                !first_cut && follow_up != FollowUp::EmptyAccount
+            );
             if let Some(account) = &last.account {
                 assert!(account.contains(DISPATCH));
             }
             let portions = requests
                 .iter()
-                .filter(|body| body.contains("dispatch_code") || body.contains("depot depot"))
+                .filter(|body| {
+                    body.contains("dispatch_code")
+                        || body.contains("depot depot")
+                        || body.contains("aB3!")
+                })
                 .collect::<Vec<_>>();
             assert!(portions.iter().any(|body| body.contains(DISPATCH)));
             if follow_up == FollowUp::LongReply {
@@ -9219,16 +9351,38 @@ mod conversation_compaction {
                 }
                 let rest = tail.split_once(task).expect("original task").1;
                 let rest = rest.split_once(JUNE_DELIVERIES).expect("correction").1;
-                assert!(rest.contains(DISPATCH) || rest.contains("depot depot"));
-                assert!(!tail.contains("count-1") && !tail.contains("What is left?"));
+                assert!(
+                    rest.contains(DISPATCH)
+                        || rest.contains("depot depot")
+                        || rest.contains("aB3!")
+                );
+                assert!(!tail.contains("What is left?"));
+                if late {
+                    for count in ["count-1", "count-2", "count-3", "count-4"] {
+                        assert!(!rest.contains(count), "correction before {count}");
+                    }
+                } else {
+                    assert!(!tail.contains("count-1"));
+                }
             }
-            assert!(!last.covered.contains(&ask.id) && !last.covered.contains(&change.id));
-            let account = requests
-                .iter()
-                .find(|body| body.contains("Finished.") && body.contains("count-1"))
-                .expect("updated account");
-            assert!(!account.contains(task) && !account.contains(JUNE_DELIVERIES));
-            let mut rest = account.as_str();
+            assert!(last.summary.contains(DISPATCH));
+            assert_eq!(last.covered.contains(&ask.id), first_cut);
+            assert_eq!(last.covered.contains(&change.id), late);
+            for id in [ask.id, change.id, reply.id] {
+                assert!(saved.iter().filter(|s| s.covered.contains(&id)).count() <= 1);
+            }
+            let mut rest = if first_cut {
+                assert_eq!(saved.len(), 1);
+                last.summary.as_str()
+            } else {
+                let account = requests
+                    .iter()
+                    .find(|body| body.contains("Finished.") && body.contains("count-1"))
+                    .expect("updated account");
+                assert!(!account.contains(task));
+                assert_eq!(account.contains(JUNE_DELIVERIES), late);
+                account.as_str()
+            };
             for fact in [
                 "count-1",
                 "count-2",
@@ -9247,7 +9401,7 @@ mod conversation_compaction {
             .expect("reopen the thread after the follow-up cut");
         for (round, messages) in (1..)
             .zip(sent.iter().map(|r| &r.messages).chain([&replay]))
-            .skip(2)
+            .skip(after_round)
         {
             let text = swage_core::transcript_for_model_context(messages);
             assert_eq!(text.matches(task).count(), 1);
@@ -9266,10 +9420,10 @@ mod conversation_compaction {
                     .split_once(&fact)
                     .unwrap_or_else(|| panic!("round {round}: {fact} missing or out of order"))
                     .1;
-                if i == 2 {
+                if i == after_round {
                     rest = rest
                         .split_once(JUNE_DELIVERIES)
-                        .expect("correction after the second count")
+                        .expect("correction between counts")
                         .1;
                 }
             }

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use swage_context::succession::SuccessionError;
 use swage_context::succession::compacting::{Beside, CompactionWording, Piece, PieceKind};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
-use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, resolve_effort};
+use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, Role, resolve_effort};
 use swage_protocol::client::context::SuccessionStage;
 use swage_storage::model::ConversationStretch;
 
@@ -19,6 +19,44 @@ const FRAMING: usize = 16;
 
 pub(super) fn text_allowance(window: u64) -> u64 {
     (window / 12).clamp(1, 4096)
+}
+
+// Only the last fragment of a historical question or completed answer
+// changes the context for the following portion. Keep its source so a
+// question spanning several requests can be repeated from the original.
+#[derive(Clone, Copy)]
+pub(super) enum Boundary<'m> {
+    None,
+    Input {
+        original: &'m ChatMessage,
+        split: bool,
+    },
+    Reply,
+}
+
+impl<'m> Boundary<'m> {
+    pub(super) fn of(message: &'m ChatMessage, kept: bool) -> Self {
+        if kept || message.carries_tool_result() {
+            return Self::None;
+        }
+        match message.role() {
+            Role::User => Self::Input {
+                original: message,
+                split: false,
+            },
+            Role::Assistant if message.raised_call_ids().next().is_none() => Self::Reply,
+            _ => Self::None,
+        }
+    }
+}
+
+type Pending<'m> = (Piece, Boundary<'m>);
+
+fn summaries<'m>(pieces: impl IntoIterator<Item = Piece>) -> Vec<Pending<'m>> {
+    pieces
+        .into_iter()
+        .map(|piece| (piece, Boundary::None))
+        .collect()
 }
 
 pub(super) struct Writer<'a> {
@@ -86,14 +124,14 @@ impl<'a> Writer<'a> {
     /// The caller may keep the original text alongside a later summary.
     pub async fn summary(
         &mut self,
-        source: Vec<Piece>,
+        source: Vec<Pending<'_>>,
         carried: &[ChatMessage],
     ) -> Result<Option<String>, AgentError> {
         // The request and corrections are already in the source, at the
         // points from which they apply. Count and carry them only once.
         let standing = carried
             .iter()
-            .filter(|m| m.role() == swage_core::Role::System)
+            .filter(|m| m.role() == Role::System)
             .cloned()
             .collect::<Vec<_>>();
         self.write(source, &standing, None).await
@@ -115,13 +153,13 @@ impl<'a> Writer<'a> {
     /// is too long.
     pub async fn joined(
         &mut self,
-        summaries: impl Iterator<Item = &str>,
+        texts: impl Iterator<Item = &str>,
     ) -> Result<String, AgentError> {
-        let source = summaries.map(|text| Piece {
+        let source = texts.map(|text| Piece {
             text: text.to_owned(),
             kind: PieceKind::PartSummary,
         });
-        self.write(source.collect(), &[], None)
+        self.write(summaries(source), &[], None)
             .await?
             .ok_or_else(|| AgentError::CompactionFailed(NO_SHORTER.into()))
     }
@@ -139,7 +177,7 @@ impl<'a> Writer<'a> {
                 number: stretch.sequence,
             },
         });
-        self.write(source.collect(), carried, previous)
+        self.write(summaries(source), carried, previous)
             .await?
             .ok_or_else(|| AgentError::CompactionFailed(NO_SHORTER.into()))
     }
@@ -195,8 +233,8 @@ impl<'a> Writer<'a> {
     }
 
     /// What has to be told in fewer words. A kept message stays as it is.
-    fn size(&self, pieces: &[Piece]) -> usize {
-        let told = pieces.iter().filter(|piece| !piece.is_kept());
+    fn size<'p>(&self, pieces: impl Iterator<Item = &'p Piece>) -> usize {
+        let told = pieces.filter(|piece| !piece.is_kept());
         told.map(|piece| self.codec.count_text(&piece.text)).sum()
     }
 
@@ -204,7 +242,7 @@ impl<'a> Writer<'a> {
         &self,
         kind: PieceKind,
         beside: &mut Beside<'_>,
-        pieces: &mut VecDeque<Piece>,
+        pieces: &mut VecDeque<Pending<'_>>,
     ) -> Result<usize, AgentError> {
         // Standing material is an aid to avoiding repetition. It must
         // never crowd out the transcript itself.
@@ -212,7 +250,10 @@ impl<'a> Writer<'a> {
             beside.carried = &[];
         }
         let budget = self.room(kind, *beside);
-        let questions = pieces.iter().filter(|p| p.is_kept());
+        let questions = pieces
+            .iter()
+            .map(|(piece, _)| piece)
+            .filter(|p| p.is_kept());
         let count = questions.clone().count();
         let available = budget + self.counting_margin().saturating_sub(32);
         if budget < 32 || (count > 0 && available < 64) {
@@ -238,13 +279,13 @@ impl<'a> Writer<'a> {
 
     /// Give short corrections their full text before sharing the rest
     /// between longer messages.
-    fn fit_questions(&self, pieces: &mut VecDeque<Piece>, count: usize, mut room: usize) {
+    fn fit_questions(&self, pieces: &mut VecDeque<Pending<'_>>, count: usize, mut room: usize) {
         // At the smallest sizes prefer the original request and the most
         // recent corrections to a fragment of every message.
         let capacity = room / 32;
         if count > capacity {
             let mut index = 0;
-            pieces.retain(|p| {
+            pieces.retain(|(p, _)| {
                 if !p.is_kept() {
                     return true;
                 }
@@ -254,6 +295,7 @@ impl<'a> Writer<'a> {
         }
         let mut questions = pieces
             .iter_mut()
+            .map(|(piece, _)| piece)
             .filter(|p| p.is_kept())
             .collect::<Vec<_>>();
         questions.sort_by_cached_key(|p| self.cost(p));
@@ -294,12 +336,13 @@ impl<'a> Writer<'a> {
 
     async fn write(
         &mut self,
-        source: Vec<Piece>,
+        source: Vec<Pending<'_>>,
         carried: &[ChatMessage],
         mut previous: Option<&str>,
     ) -> Result<Option<String>, AgentError> {
         let Some(kind) = source
             .iter()
+            .map(|(piece, _)| piece)
             .find(|piece| !piece.is_kept() && !piece.text.trim().is_empty())
             .map(|piece| piece.kind)
         else {
@@ -312,28 +355,21 @@ impl<'a> Writer<'a> {
             previous_account: None,
             focus: self.focus,
         };
-        let whole = self.size(&source);
+        let whole = self.size(source.iter().map(|(piece, _)| piece));
+        let mut before = whole;
         let mut pieces = source;
         loop {
-            let before = self.size(&pieces);
             let mut remaining = VecDeque::from(pieces);
             let mut budget = self.budget(kind, &mut beside, &mut remaining)?;
             let mut parts = Vec::new();
-            // A later portion of a tool result still needs the question
-            // the tool was answering. Repeat only messages already reached.
-            let mut kept = Vec::new();
-            let mut repeat = 0;
             while !remaining.is_empty() {
-                let mut portion = self.portion(&mut remaining, budget - repeat)?;
-                let earlier = kept.len();
-                for message in portion.iter().filter(|piece| piece.is_kept()) {
-                    kept.push(message.clone());
-                    repeat += self.cost(message);
-                }
+                let (portion, boundaries): (Vec<_>, Vec<_>) = self
+                    .portion(&mut remaining, budget, !parts.is_empty())?
+                    .into_iter()
+                    .unzip();
                 if portion.iter().all(Piece::is_kept) {
-                    continue;
+                    return Err(AgentError::CompactionFailed(NO_SHORTER.into()));
                 }
-                portion.splice(..0, kept[..earlier].iter().cloned());
                 // The account before says nothing of a part of the summaries
                 // that it wouldn't take for the whole.
                 let with_previous = Beside {
@@ -360,12 +396,10 @@ impl<'a> Writer<'a> {
                         // still apply. Refit them to the smaller budget along
                         // with the remaining work, including later corrections.
                         self.window = (self.window - self.window / 4).min(input);
-                        for piece in portion.into_iter().rev() {
+                        for piece in portion.into_iter().zip(boundaries).rev() {
                             remaining.push_front(piece);
                         }
                         budget = self.budget(kind, &mut beside, &mut remaining)?;
-                        kept.clear();
-                        repeat = 0;
                         continue;
                     }
                     outcome => outcome?,
@@ -376,44 +410,81 @@ impl<'a> Writer<'a> {
                     ));
                 }
                 parts.push(Piece::standing_for(&portion, answer));
+                if remaining.is_empty() {
+                    break;
+                }
+                // A historical request is material once, in its own place.
+                // After that it guides further portions just like a live
+                // request, until its answer is complete.
+                let mut refit = false;
+                for (piece, boundary) in portion.into_iter().zip(boundaries).rev() {
+                    match boundary {
+                        Boundary::Reply => break,
+                        Boundary::Input { original, .. } => {
+                            remaining.push_front((Piece::message(original, true), Boundary::None));
+                            refit = true;
+                        }
+                        Boundary::None if piece.is_kept() => {
+                            remaining.push_front((piece, boundary))
+                        }
+                        Boundary::None => {}
+                    }
+                }
+                if refit {
+                    budget = self.budget(kind, &mut beside, &mut remaining)?;
+                }
             }
             previous = None;
             // The last text only has to be shorter than all it stands for.
             // Each step before it has to get nearer to one.
-            let size = self.size(&parts);
+            let size = self.size(parts.iter());
             if parts.len() == 1 {
                 return Ok((size < whole).then(|| parts.remove(0).text));
             }
             if size >= before {
                 return Ok(None);
             }
-            pieces = parts;
+            before = size;
+            pieces = summaries(parts);
         }
     }
 
     /// As many whole pieces as `budget` holds. One that is too large by
     /// itself can span requests.
-    fn portion(
+    fn portion<'m>(
         &self,
-        remaining: &mut VecDeque<Piece>,
+        remaining: &mut VecDeque<Pending<'m>>,
         budget: usize,
-    ) -> Result<Vec<Piece>, AgentError> {
+        continuing: bool,
+    ) -> Result<Vec<Pending<'m>>, AgentError> {
+        let repeats_question = continuing && remaining.front().is_some_and(|(p, _)| p.is_kept());
         let mut portion = Vec::new();
         let mut left = budget;
-        while let Some(piece) = remaining.pop_front() {
+        let mut only_context = true;
+        let mut answered = 0;
+        while let Some((piece, boundary)) = remaining.pop_front() {
             // Bound the text tokenised here, for a very large old message.
             let cost = (piece.is_kept() || piece.text.len() <= budget.saturating_mul(8))
                 .then(|| self.cost(&piece));
             // One that needs several requests anyway can start in this one.
             let starts_here =
-                portion.is_empty() || (cost.is_none_or(|cost| cost > budget) && left > budget / 2);
+                only_context || (cost.is_none_or(|cost| cost > budget) && left > budget / 2);
             match cost {
                 Some(cost) if cost <= left => {
                     left -= cost;
-                    portion.push(piece);
+                    only_context &= piece.is_kept();
+                    portion.push((piece, boundary));
+                    match boundary {
+                        // The end of a long paste can lack the question.
+                        // Start the work with the fitted copy of both ends.
+                        Boundary::Input { split: true, .. } => break,
+                        Boundary::Reply if repeats_question => break,
+                        Boundary::Reply => answered = portion.len(),
+                        _ => {}
+                    }
                 }
-                _ if !starts_here || piece.is_kept() => {
-                    remaining.push_front(piece);
+                _ if answered > 0 || !starts_here || piece.is_kept() => {
+                    remaining.push_front((piece, boundary));
                     break;
                 }
                 _ => {
@@ -441,17 +512,39 @@ impl<'a> Writer<'a> {
                             }
                             _ => tail.to_owned(),
                         };
-                        remaining.push_front(Piece {
-                            text: tail,
-                            kind: piece.kind,
-                        });
+                        let boundary = match boundary {
+                            Boundary::Input { original, .. } => Boundary::Input {
+                                original,
+                                split: true,
+                            },
+                            other => other,
+                        };
+                        remaining.push_front((
+                            Piece {
+                                text: tail,
+                                kind: piece.kind,
+                            },
+                            boundary,
+                        ));
+                        portion.push((
+                            Piece {
+                                text: head.to_owned(),
+                                kind: piece.kind,
+                            },
+                            Boundary::None,
+                        ));
+                    } else {
+                        portion.push((piece, boundary));
                     }
-                    portion.push(Piece {
-                        text: head.to_owned(),
-                        kind: piece.kind,
-                    });
                     break;
                 }
+            }
+        }
+        // Prefer the end of a complete exchange when the rest needs
+        // another portion. Start the next one with its own question.
+        if !remaining.is_empty() && answered > 0 {
+            for piece in portion.drain(answered..).rev() {
+                remaining.push_front(piece);
             }
         }
         Ok(portion)

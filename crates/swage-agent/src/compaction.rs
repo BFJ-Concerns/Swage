@@ -6,6 +6,7 @@ mod descriptions;
 mod size;
 mod writing;
 
+use self::writing::Boundary;
 use crate::{Agent, AgentError, AgentEvent, CompactionThreshold, context::TurnExecutionContext};
 pub use size::{SuppliedReasoning, ThresholdEvaluation, exceeds_threshold_with_model};
 use std::collections::{HashMap, HashSet};
@@ -758,7 +759,7 @@ impl Conversation {
             parts,
             carried,
             live_inputs,
-            tail_inputs,
+            mut tail_inputs,
             ..
         } = cut;
         let before = self.stretches.len();
@@ -773,11 +774,8 @@ impl Conversation {
             let last = run.last();
             // The tail of an earlier exchange needs its own question and
             // corrections. Never repeat them with work on the live request.
-            let kept = if run.on.is_some_and(|id| self.restored_inputs.contains(&id)) {
-                &tail_inputs
-            } else {
-                &live_inputs
-            };
+            let history = run.on.is_none_or(|id| self.restored_inputs.contains(&id));
+            let kept = if history { &tail_inputs } else { &live_inputs };
             let mut source = part
                 .iter()
                 .map(|&at| (at, false))
@@ -788,6 +786,16 @@ impl Conversation {
             let mut pieces = Vec::new();
             for (at, kept) in source {
                 let message = &request.messages[at];
+                let boundary = Boundary::of(message, kept);
+                // A temporary note can divide a stored exchange into
+                // separate runs. Only stored inputs cross that gap.
+                if saved && history {
+                    match boundary {
+                        Boundary::Input { .. } => tail_inputs.push(at),
+                        Boundary::Reply => tail_inputs.clear(),
+                        Boundary::None => {}
+                    }
+                }
                 // A provider can carry a batch in one message. Give the
                 // writer each replay entry as a separate piece so it can
                 // break between results before splitting any one of them.
@@ -801,12 +809,17 @@ impl Conversation {
                     && (!message.carries_tool_result()
                         || replay.iter().all(|part| matches!(part, swage_core::ToolReplayPart::ToolResult { .. })))
                 {
-                    for part in replay {
+                    for (index, part) in replay.iter().enumerate() {
                         let one = ChatMessage::with_tool_replay(message.role(), vec![part.clone()]);
-                        pieces.push(Piece::message(&one, false));
+                        let end = if index + 1 == replay.len() {
+                            boundary
+                        } else {
+                            Boundary::None
+                        };
+                        pieces.push((Piece::message(&one, false), end));
                     }
                 } else {
-                    pieces.push(Piece::message(message, kept));
+                    pieces.push((Piece::message(message, kept), boundary));
                 }
             }
             let summary = match work.writer.summary(pieces, &carried).await {
