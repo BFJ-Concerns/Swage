@@ -503,18 +503,15 @@ on is the same whoever opened the discussion:
   in the worker's record and in the `partial_results` of a run that ended
   without returning. A worker on the board is still shown such a reply only
   where it was one of the two in every private exchange the replying worker
-  had had by then. So the worker on the other side of a message reads the
-  later replies only while the one replying has written in private with
-  nobody else, the person included, and once a worker has written in private
-  with two different members no other agent reads its later replies. Who
-  writes to whom is the members' to choose as the run goes, so count on no
-  agent reading a worker's reply from the run's record. The person can open
-  the reply on the run's page. What the script does with a reply, the script
-  publishes: whatever it returns, logs, throws or puts in another worker's
-  prompt is read as it stands by everyone who can read the run. So carry a
-  reply no further than the work needs, and return from the script whatever
-  an agent is to read of the result, since the replies themselves may be
-  closed to it.
+  had had by then, with the person as with another worker. Whom each member
+  writes to is its own choice as the run goes, so count on no agent reading
+  a worker's reply from the run's record. The person can open the reply on
+  the run's page. What the script does with a reply, the script publishes:
+  whatever it returns, logs, throws or puts in another worker's prompt is
+  read as it stands by everyone who can read the run. So carry a reply no
+  further than the work needs, and return from the script whatever an agent
+  is to read of the result, since the replies themselves may be closed to
+  it.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive once, as its next `send()`
   begins, ahead of the prompt. So a discussion moves, and a question is read
@@ -618,8 +615,9 @@ for (;;) {
 
 The worker's reply to that turn comes back to the script and stays in the
 run's journal, off the board. So the prompt asks for the answer on the board,
-where it settles the question and reaches its asker, and keeps what was sent
-in private out of the reply.
+where it settles the question and reaches its asker, and asks that what was
+sent in private stay out of the reply. A worker may repeat it all the same,
+so that reply is still one to carry no further than the work needs.
 
 One event covers everything that waits for a worker. It is withdrawn where a
 turn the script had already planned carries those posts first, so the loop
