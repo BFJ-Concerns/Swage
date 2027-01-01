@@ -327,7 +327,9 @@ impl<'a> Writer<'a> {
         loop {
             let head = &text[..text.floor_char_boundary(bytes)];
             let tail = &text[text.ceil_char_boundary(text.len() - bytes)..];
-            let excerpt = format!("{head}\n…\n{tail}");
+            // On the mark's own line, so that the rest of a pasted line
+            // never opens as a message would.
+            let excerpt = format!("{head}\n… {tail}");
             let tokens = self.codec.count_text(&excerpt);
             if tokens <= budget {
                 *text = excerpt;
@@ -501,10 +503,7 @@ impl<'a> Writer<'a> {
                     let (head, tail) =
                         split(&piece.text, left.saturating_sub(FRAMING), &self.codec)?;
                     if !tail.is_empty() {
-                        let tail = self
-                            .wording
-                            .continued(&piece, head, tail)
-                            .ok_or_else(no_headway)?;
+                        let tail = self.wording.continued(head, tail).ok_or_else(no_headway)?;
                         let boundary = match boundary {
                             Boundary::Input { original, .. } => Boundary::Input {
                                 original,

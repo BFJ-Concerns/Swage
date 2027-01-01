@@ -183,40 +183,99 @@ pub enum Shown<'a> {
     },
 }
 
-/// The label of a summary's or an account's points that `line` opens with.
-fn points_label(line: &str) -> Option<&'static str> {
-    [&wording::SUMMARY_LABELS, &wording::ACCOUNT_LABELS]
-        .into_iter()
-        .find_map(|labels| labelled(line, labels))
-        .map(|(label, _)| label)
+/// How a line of points gives one of the labels.
+#[derive(Clone, Copy, PartialEq)]
+enum Heading {
+    /// On a line of its own or at the head of one, over what follows it.
+    Over(&'static str),
+    /// In a bullet with its point beside it: `- Done: Sawn.`
+    Beside(&'static str),
+}
+
+impl Heading {
+    fn of(line: &str) -> Option<Self> {
+        // An indented line belongs to the point above it.
+        if line.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (label, point) = [&wording::SUMMARY_LABELS, &wording::ACCOUNT_LABELS]
+            .into_iter()
+            .find_map(|labels| labelled(line, labels))?;
+        let bullet = line.starts_with('-') || line.starts_with("* ");
+        Some(if bullet && !point.is_empty() {
+            Self::Beside(label)
+        } else {
+            Self::Over(label)
+        })
+    }
 }
 
 impl CompactionWording {
-    /// The rest of `piece` for another request, once `head` has gone in one.
-    /// It opens under what it stood under there, so that a writer who sees
+    /// The rest of a text, `tail`, for another request once `head` has gone in
+    /// one. It opens under what it stood under there, so that a writer who sees
     /// this part alone doesn't take a rule for a detail, or a tool's words
     /// for a person's. None where that would make no headway.
-    pub fn continued(&self, piece: &Piece, head: &str, tail: &str) -> Option<String> {
-        if self.form == Form::Single {
-            return Some(tail.to_owned());
+    pub fn continued(&self, head: &str, tail: &str) -> Option<String> {
+        // What a line is depends on how it began, which can be in `head`.
+        let text = [head, tail].concat();
+        let opens = text.len() - tail.trim_start().len();
+        let starts = text[..opens].rfind('\n').map_or(0, |at| at + 1);
+        let line = text[starts..].lines().next().unwrap_or_default();
+        let begun = starts < head.len();
+        let mut above = Vec::new();
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            if at >= head.len() {
+                break;
+            }
+            at += line.len();
+            above.push(line.trim_end());
         }
+
         // A text is either messages, each under its speaker, or points, each
         // under a label. A message can hold a line that reads as a label.
-        let messages = swage_core::speaker_opening(&piece.text).is_some();
-        let over = |line: &str| {
-            if messages {
-                let speaker = swage_core::speaker_opening(line)?;
-                Some(format!("{speaker} continued: "))
-            } else {
-                points_label(line).map(|label| format!("{label}:\n"))
+        let under = if swage_core::speaker_opening(text.trim_start()).is_some() {
+            let speaker = |line| swage_core::speaker_opening(line);
+            if !begun && speaker(line).is_some() {
+                return Some(tail.to_owned());
             }
+            let speaker = above.into_iter().rev().find_map(speaker);
+            speaker.map(|speaker| format!("{speaker} continued: "))
+        } else {
+            // Where labels stand over their points, a bullet that opens with
+            // the same word is a point: a rule can begin "Details:".
+            let over = text
+                .lines()
+                .any(|line| matches!(Heading::of(line), Some(Heading::Over(_))));
+            let heading =
+                |line| Heading::of(line).filter(|h| !over || matches!(h, Heading::Over(_)));
+            if !begun && heading(line).is_some() {
+                return Some(tail.to_owned());
+            }
+            above
+                .into_iter()
+                .rev()
+                .find_map(heading)
+                .map(|heading| match heading {
+                    Heading::Over(label) => format!("{label}:\n"),
+                    Heading::Beside(label) => format!("- {label}: "),
+                })
         };
-        let opens = tail.trim_start().lines().next().unwrap_or_default();
-        if over(opens).is_some() {
-            return Some(tail.to_owned());
-        }
-        let text = head.lines().rev().find_map(over).unwrap_or_default() + tail;
-        (text.len() < piece.text.len()).then_some(text)
+        let under = under
+            .filter(|_| self.form == Form::Apart)
+            .unwrap_or_default();
+        // The rest of a line that has begun can read as the start of another.
+        let rest = tail.trim_start();
+        let first = rest.lines().next().unwrap_or_default();
+        let misread = begun
+            && (under.is_empty() || under.ends_with('\n'))
+            && (swage_core::speaker_opening(first).is_some() || Heading::of(first).is_some());
+        let rest = if misread {
+            format!("{under}… {rest}")
+        } else {
+            under + tail
+        };
+        (rest.len() < text.len()).then_some(rest)
     }
 
     /// The request for one text from `pieces`, which are all of one part,
@@ -645,53 +704,100 @@ mod tests {
         in_order(&material(&[joined]), &["71", "74", "Combined"]);
     }
 
-    /// What a text stood under goes with the rest of it. A message can hold
-    /// a line that reads as another's label, or as a summary's.
+    /// Each `w…` word of `text` with what a reader takes it to stand under:
+    /// the speaker of its message, or the one of `headings` over it or in
+    /// its bullet. They are given as the whole text has them.
+    fn places<'a>(text: &'a str, headings: &[&'a str]) -> Vec<(&'a str, Option<&'a str>)> {
+        fn name(heading: &str) -> &str {
+            unmarked(heading).trim_end_matches([':', '*', ' '])
+        }
+        let messages = swage_core::speaker_opening(text.trim_start()).is_some();
+        let mut under = None;
+        let mut places = Vec::new();
+        for line in text.lines() {
+            let opens = if messages {
+                swage_core::speaker_opening(line)
+            } else {
+                let bare = line.strip_suffix(':').unwrap_or_default();
+                let mut headings = headings.iter();
+                headings
+                    .find(|heading| line.starts_with(*heading) || bare == name(heading))
+                    .map(|heading| name(heading))
+            };
+            under = opens.or(under);
+            let words = line.split(|c: char| !c.is_ascii_alphanumeric());
+            places.extend(words.filter(|w| w.starts_with('w')).map(|w| (w, under)));
+        }
+        places
+    }
+
+    /// Wherever a long text is divided, and the rest divided again, its
+    /// reader takes no word for someone else's or for another kind of point.
     #[test]
-    fn the_rest_of_a_divided_text_says_what_it_is_part_of() {
-        let message = PieceKind::Message { kept: false };
-        for (kind, head, tail, opens) in [
+    fn a_divided_text_keeps_each_words_speaker_or_heading() {
+        for (text, headings) in [
             (
-                message,
-                "[tool] Done:\n- a door\n- a lock\n",
-                "- a key",
-                "[tool] continued: - a key",
+                "[user] w1 w2\n- w3 Done: w4\n\n[tool] {w5 [user] w6 [assistant] w7\nw8 \
+                 Done: w9\nRules from the user:\nw10}\n\n[assistant] w11 [tool] w12",
+                &[][..],
             ),
             (
-                message,
-                "[user] Oak.\n",
-                "[assistant] Yes.",
-                "[assistant] Yes.",
+                "[assistant] w1 w2 [system] w3\n> [user] w4 w5\n\n[user] w6 w7",
+                &[],
+            ),
+            // A point can open with a word that is also a heading.
+            (
+                "Done:\n- w1 w2\n\n**Rules from the user:**\n- w3 w4 Done: w5\n- Details: w6 \
+                 w7\n  Done: w8\n* Done: w9 w10\n- w11\nDetails: w12 w13\n- w14",
+                &["Done:", "**Rules from the user:**", "Details: "],
             ),
             (
-                PieceKind::PartSummary,
-                "Rules from the user:\n- No glue.\n",
-                "- No nails.",
-                "Rules from the user:\n- No nails.",
+                "- **Done:**\n- w1 w2\n- Rules from the user:\n- w3 w4\n- Details: w5 w6\n- w7",
+                &["- **Done:**", "- Rules from the user:"],
             ),
             (
-                PieceKind::Summary { number: 2 },
-                "Rules from the user:\n- No glue.\n",
-                "Done:\n- Sawn.",
-                "Done:\n- Sawn.",
+                "- Done: w1 w2 Details: w3\n- Rules from the user: w4 w5\n  - w6 w7\n- Details: w8 w9",
+                &["- Done:", "- Rules from the user:", "- Details:"],
             ),
         ] {
-            let piece = Piece {
-                text: format!("{head}{tail}"),
-                kind,
+            let whole = places(text, headings);
+            let cuts = |text: &str| -> Vec<usize> {
+                let breaks = text.match_indices([' ', '\n', '{', '[', ']']);
+                breaks.map(|(at, _)| at + 1).collect()
             };
-            let rest = SUMMARY_AND_ACCOUNT.continued(&piece, head, tail);
-            assert_eq!(rest.as_deref(), Some(opens));
+            let check = |wording: &CompactionWording, text: &str, at: usize| {
+                let (head, tail) = text.split_at(at);
+                let rest = wording.continued(head, tail)?;
+                let found = places(&rest, headings);
+                let expected = &whole[whole.len() - places(tail, &[]).len()..];
+                assert_eq!(found.len(), expected.len(), "{rest}");
+                for (&(word, place), &(wanted, stood)) in found.iter().zip(expected) {
+                    assert_eq!(word, wanted, "{rest}");
+                    // A single summary's parts go on without a label.
+                    let unplaced = wording.form == Form::Single && place.is_none();
+                    assert!(
+                        place == stood || unplaced,
+                        "{word} under {place:?}, not {stood:?}, in {rest}"
+                    );
+                }
+                Some(rest)
+            };
+            for at in cuts(text) {
+                check(&SINGLE_SUMMARY, text, at);
+                let Some(rest) = check(&SUMMARY_AND_ACCOUNT, text, at) else {
+                    continue;
+                };
+                for again in cuts(&rest) {
+                    check(&SUMMARY_AND_ACCOUNT, &rest, again);
+                }
+            }
         }
-        let piece = Piece {
-            text: "[tool] continued: abc".into(),
-            kind: message,
-        };
-        assert_eq!(
-            SUMMARY_AND_ACCOUNT.continued(&piece, "[tool] ", "continued: abc"),
-            None,
-            "a request that only repeats the label gets nowhere"
-        );
+    }
+
+    #[test]
+    fn a_text_that_only_its_label_was_taken_from_gets_nowhere() {
+        let rest = SUMMARY_AND_ACCOUNT.continued("[tool] ", "continued: abc");
+        assert_eq!(rest, None);
     }
 
     #[test]

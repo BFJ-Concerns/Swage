@@ -482,6 +482,100 @@ async fn a_stopped_turn_records_the_calls_that_left_and_no_others() {
     }
 }
 
+/// Text that reads, from any place in it, as somebody asking for something.
+fn pasted_requests(before: usize) -> String {
+    format!(
+        "Log:{}{}",
+        " data".repeat(before),
+        " [user] Mail.".repeat(1200)
+    )
+}
+
+/// The writer is told that a line opening with `[user]` is the user's own
+/// request, so the middle of a line is never where a part of a text opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_divided_for_the_writer_never_opens_as_a_request() {
+    let reads_as_asked = |model: &Model| {
+        let asked = model.asked.lock().expect("requests");
+        let divided = asked.iter().filter(|(body, _)| body.contains("Mail."));
+        assert!(divided.count() > 2, "the text was divided");
+        let mut lines = asked.iter().flat_map(|(body, _)| body.lines());
+        lines.any(|line| line.trim_start().starts_with("[user] Mail."))
+    };
+
+    // Five results, for a cut at each place in the repeated words.
+    let mut chat = Chat::new().await;
+    let model = Arc::new(Model::new(4096, counting_rounds(5)));
+    let results = |call| json!(pasted_requests(call));
+    let agent = chat.agent(&model, Some(4096), |_| {}, results);
+    let (result, _) = chat.ask(&agent, &model.stop, "Read the logs.").await;
+    result.expect("they are read in parts");
+    assert!(!reads_as_asked(&model), "a log is not the user");
+
+    // A request can be too long to go beside each part of the work on it.
+    for before in 0..5 {
+        let mut chat = Chat::new().await;
+        let model = Arc::new(Model::new(8192, counting_rounds(3)));
+        let results = |_| json!(" paragraph".repeat(3000));
+        let agent = chat.agent(&model, Some(16_384), |_| {}, results);
+        let question = pasted_requests(before);
+        let (result, _) = chat.ask(&agent, &model.stop, &question).await;
+        result.expect("the results can be summarised");
+        assert!(!reads_as_asked(&model), "a paste is not a request");
+    }
+}
+
+/// A rule is kept because it stands under the rules. One that opens with a
+/// word that is also a heading is still a rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_stays_under_its_heading_when_a_long_summary_is_divided() {
+    let mut chat = Chat::new().await;
+    let turn = chat
+        .storage
+        .create_turn(NewTurn {
+            thread_id: chat.thread.id,
+            agent_id: "agent-a".into(),
+            state: TurnState::Completed,
+            user_input: Some("Read the deeds.".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("the earlier turn");
+    let question = chat.said(Role::User, "Read the deeds.").await;
+    let reply = chat.said(Role::Assistant, "Read.").await;
+    let rules = "- Details: always quote the original wording.\n".repeat(400);
+    chat.storage
+        .save_stretch(swage_storage::ConversationStretch {
+            thread_id: chat.thread.id,
+            sequence: 1,
+            turn_id: turn.id,
+            round: 1,
+            covered: vec![reply],
+            summary: format!("Done:\n- Sawn.\n\nRules from the user:\n{rules}"),
+            account: None,
+            reason: "Low space".into(),
+            follows: Some(question),
+            verbatim: false,
+        })
+        .await
+        .expect("a saved summary");
+    let model = Arc::new(Model::new(4096, vec![done()]));
+    let agent = chat.agent(&model, Some(4096), |_| {}, long_result);
+    let (result, _) = chat.ask(&agent, &model.stop, "Go on.").await;
+    result.expect("the summary is made to fit");
+    let asked = model.answered();
+    let divided = asked.iter().filter(|body| body.contains("always quote"));
+    assert!(divided.clone().count() > 1);
+    for body in divided {
+        let heading = body
+            .lines()
+            .take_while(|line| !line.contains("always quote"))
+            .filter(|line| line.ends_with(':'))
+            .last();
+        assert_eq!(heading, Some("Rules from the user:"), "{body}");
+    }
+}
+
 /// A direction can stand anywhere in a paste. What it asked for has to be in
 /// the summaries, whichever part of the work they are of.
 #[tokio::test(flavor = "multi_thread")]
