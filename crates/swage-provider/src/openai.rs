@@ -18,11 +18,12 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::argument_reader::ArgumentReader;
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
-    ArgumentReader, CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness,
-    ProviderConfig, complete_object, settled_arguments, spawn_stream_forwarder,
+    CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
+    complete_object, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -2070,7 +2071,7 @@ impl ToolCallAccumulator {
         let fragment = func.arguments.as_deref().unwrap_or_default();
         entry.arguments.push_str(fragment);
         if !entry.sent {
-            self.unreadable |= entry.reader.read(fragment, &entry.arguments).is_some();
+            self.unreadable |= entry.reader.read(&entry.arguments).is_some();
         }
         let name = func
             .name
@@ -2097,10 +2098,6 @@ impl ToolCallAccumulator {
     /// so it can decide whether running it now preserves effect order.
     /// Once one call is unreadable none is sent.
     fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
-        self.unreadable |= self
-            .calls
-            .iter()
-            .any(|call| !call.sent && matches!(settled_arguments(&call.arguments), Some(Err(_))));
         if self.unreadable {
             return;
         }

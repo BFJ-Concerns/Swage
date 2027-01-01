@@ -16,10 +16,11 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::argument_reader::ArgumentReader;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
-    ArgumentReader, CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
-    settled_arguments, spawn_stream_forwarder, stream_ended_early,
+    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
+    spawn_stream_forwarder, stream_ended_early,
 };
 use swage_config::effort_control::{
     anthropic_effort_capability as model_effort_capability, matches_anthropic_model_id,
@@ -1226,8 +1227,7 @@ impl ToolUseAccumulator {
                             .readers
                             .entry(index)
                             .or_default()
-                            .read(&fragment, &pending.arguments)
-                            .or_else(|| settled_arguments(&pending.arguments)?.err());
+                            .read(&pending.arguments);
                         if let Some(error) = wrong {
                             self.unparsed = Some(unreadable_arguments(&error));
                         }

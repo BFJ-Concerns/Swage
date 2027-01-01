@@ -7,6 +7,7 @@
 
 // Concrete providers
 pub mod anthropic;
+mod argument_reader;
 pub mod attribution;
 pub mod call_wrapper;
 pub mod credential_transport;

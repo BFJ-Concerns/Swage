@@ -2615,6 +2615,8 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
         let given = if lost { 1 } else { 2 };
         assert_eq!(delivered_calls(&chunks).len(), given, "{chunks:?}");
     }
+    // Deeper than the finished arguments are read.
+    let nested = format!("{{\"page\":{}1{}}}", "[".repeat(200), "]".repeat(200));
     // The arguments as they have come when the reply goes on to something
     // else, and what would finish them, had they not gone wrong.
     for (arrived, rest) in [
@@ -2624,10 +2626,19 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
         ("page", None),
         (r#"{"page":1]"#, None),
         (r#"{"page":"\x"#, None),
+        (r#"{"page":"\uZ"#, None),
+        (r#"{"page":"\udc"#, None),
+        (r#"{"page":"\udc00"}"#, None),
+        (r#"{"page":"\ud83dx"}"#, None),
+        (r#"{"page":1e9999"#, None),
+        (r#"{"page":1e9999}"#, None),
+        (&nested, None),
         (r#"{"page":"#, Some("1}")),
         (r#"{"page":"]"#, Some(r#""}"#)),
         (r#"{"page":"a}"#, Some(r#""}"#)),
         (r#"{"page":"\u00"#, Some(r#"e9"}"#)),
+        (r#"{"page":"\ud83d"#, Some(r#"\ude00"}"#)),
+        (r#"{"page":1e"#, Some("5}")),
         (r#"{"page":tr"#, Some("ue}")),
         (r#"{"page":-"#, Some("1}")),
         (r#"{"page":[1,{"a":2}"#, Some("]}")),

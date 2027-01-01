@@ -6934,7 +6934,7 @@ mod concurrent_calls {
             }]}}]});
             format!("data: {frame}\n\n")
         };
-        for (fragment, readable) in [("]", false), ("1", true)] {
+        for (fragment, readable) in [("]", false), ("\"\\uZ", false), ("1", true)] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
             let (config, reply) = chat_completions_server();
             let (opened, mut pages) = mpsc::unbounded_channel();

@@ -862,13 +862,14 @@ impl SeenOutput {
         self.refused || self.incomplete || self.unreadable.is_some()
     }
 
-    /// Note finished arguments that are not JSON. Nothing can follow them:
+    /// Note finished arguments that cannot be read, by the parser the call's
+    /// item is read with. Nothing can follow them:
     /// their fragments are only progress, which this event replaces, so those
     /// are not judged. Some servers leave the event empty and give the
     /// arguments with the item.
     fn note_finished(&mut self, arguments: &str) {
         if !arguments.trim().is_empty()
-            && let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(arguments)
+            && let Err(error) = serde_json::from_str::<Value>(arguments)
         {
             self.unreadable
                 .get_or_insert_with(|| format!("invalid Responses tool arguments: {error}"));
