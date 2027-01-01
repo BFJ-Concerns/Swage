@@ -26,6 +26,10 @@
   let absent = $state(false);
   let readError = $state("");
   const view = $derived(board && readBoard(board));
+  const checks = $derived(detail.journal.flatMap(({ id, result, started_at, completed_at }) =>
+    result?.kind === "board" && result.requests
+      ? [{ id, at: completed_at ?? started_at, requests: result.requests }] : []));
+  let journalOpen = $state(false);
   const ended = $derived(board?.ended || !runTakesAnswers(detail.run));
   let disposed = false;
   let revision = 0;
@@ -504,6 +508,27 @@
           </div>
         {/if}
       </div>
+      {#if checks.length}
+        <details bind:open={journalOpen}>
+          <summary>Specialist requests in the run journal</summary>
+          {#if journalOpen}
+            {#each checks as check (check.id)}
+              <p class="meta">
+                {formatRunTime(check.at)} · {check.requests.length ? "Waiting for" : "No outstanding requests"}
+                {#each check.requests as request, index}
+                  {@const post = view.posts.get(request.post_id)}
+                  {#if index > 0}, {/if}
+                  {#if post}
+                    <a href={postLink(post)}>@{view.name(request.member_id)} on #{post.seq}</a>
+                  {:else}
+                    @{view.name(request.member_id)}
+                  {/if}
+                {/each}
+              </p>
+            {/each}
+          {/if}
+        </details>
+      {/if}
     {:else if !readError}
       <p role="status">Loading discussions…</p>
     {/if}
@@ -604,7 +629,7 @@
 
 {#snippet composer()}
   {#if closed}
-    {#if draft?.title || draft?.body}
+    {#if draft && (draft.title || draft.body || starting.length)}
       <div class="notice warning" role="status">
         <div>
           {#if draft.requestId && !board?.ended && partner?.available !== false}
@@ -614,6 +639,11 @@
           {/if}
           {#if draft.title}<strong>{draft.title}</strong>{/if}
           <p class="body">{draft.body}</p>
+          {#each addressed as item (item.member_id)}
+            {#if item.kind === "specialist"}
+              <p class="body"><strong>For @{view?.name(item.member_id)}</strong>{item.task ? ` · ${item.task}` : " · As written in the post"}</p>
+            {/if}
+          {/each}
         </div>
       </div>
     {/if}
@@ -674,7 +704,7 @@
         {#each onlyNamed as member (member.id)}
           <div class="shortcuts">
             {#if view.isSpecialist(member.id)}
-              <span class="meta">The text names @{member.address}, but posting this won’t start any work.</span>
+              <span class="meta">Posting this won’t start work for @{member.address}.</span>
               <button type="button" class="btn" onclick={() => address(member)}>Ask @{member.address} to start work</button>
             {:else}
               <span class="meta">The text names @{member.address}, but this isn’t addressed to them.</span>

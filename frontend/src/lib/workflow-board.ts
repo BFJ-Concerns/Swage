@@ -159,7 +159,7 @@ export function readBoard(board: WorkflowBoard) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
       if (own.reason === "question") return own.answer_post_id ? "You answered" : "Asks you";
-      if (isSpecialist(post.author_id)) return "Answers your request";
+      if (isSpecialist(post.author_id)) return post.post.answers ? "Answers your request" : "Your request failed";
       return post.post.answers ? "Answers your question" : "Mentions you";
     },
     latest: [...discussions.values()].sort((a, b) => b.latest.seq - a.latest.seq),

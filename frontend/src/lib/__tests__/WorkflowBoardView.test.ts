@@ -60,7 +60,8 @@ const team: WorkflowBoard = {
   ],
 };
 
-const detail = () => ({ run: { id: "run", state: "running" } } as WorkflowRunDetailResponse);
+const detail = (journal: WorkflowRunDetailResponse["journal"] = []) =>
+  ({ journal, run: { id: "run", state: "running" } } as WorkflowRunDetailResponse);
 let page: ReturnType<typeof show> | undefined;
 function show() {
   return createClassComponent({ component: WorkflowBoardView, target: document.body, props: { detail: detail() } });
@@ -455,6 +456,23 @@ const asked: WorkflowBoard = {
     { run_id: "run", post_id: "found", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:03:00Z" } },
   ],
 };
+
+it("links each journal check to what was outstanding then, even after an answer", async () => {
+  await visit("asked", asked);
+  const updated = detail([["done", "going"], ["going"], []].map((ids, index) => ({
+    kind: "board", id: String(index), seq: BigInt(index), status: "completed", request: {},
+    started_at: "2026-12-30T00:01:00Z",
+    result: { kind: "board", run_id: "run", requests: ids.map(post_id => ({ post_id, member_id: "research" })) },
+  })));
+  flushSync(() => page!.$set({ detail: updated }));
+  document.querySelector<HTMLElement>("details summary")!.click();
+  await vi.waitFor(() => expect(all("details a").map(link => link.getAttribute("href"))).toEqual([
+    "/workflow-runs/run#board/proof/done",
+    "/workflow-runs/run#board/proof/going",
+    "/workflow-runs/run#board/proof/going",
+  ]));
+  expect(document.querySelector("details")?.textContent).toContain("No outstanding requests");
+});
 
 it("shows how each piece of work stands and links to the answer", async () => {
   await visit("asked", asked);
