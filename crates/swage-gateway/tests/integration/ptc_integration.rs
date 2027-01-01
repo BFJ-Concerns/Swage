@@ -1010,7 +1010,7 @@ async fn ptc_nested_question_keeps_its_tools_approval_timer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ptc_nested_question_interrupt_settles_the_parent_and_child_records() {
     use swage_protocol::client::conversation::ToolExecution;
-    use swage_storage::store::{INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS};
+    use swage_storage::store::{INTERRUPTED_BEFORE_RUN_RESULT, INTERRUPTED_TOOL_STATUS};
 
     let (events, storage) = run_program_answering_its_nested_question(
         swage_config::model::RequireApprovalEntry::WithOptions(
@@ -1044,7 +1044,9 @@ async fn ptc_nested_question_interrupt_settles_the_parent_and_child_records() {
         Some(parent.call_id.as_str())
     );
     assert_eq!(child.status.as_deref(), Some(INTERRUPTED_TOOL_STATUS));
-    assert_eq!(child.result.as_deref(), Some(INTERRUPTED_TOOL_RESULT));
+    // It was still waiting for its yes, so its record says it never ran.
+    assert_eq!(child.execution, Some(ToolExecution::cancelled(false)));
+    assert_eq!(child.result.as_deref(), Some(INTERRUPTED_BEFORE_RUN_RESULT));
     assert!(child.model_result.is_some());
     let reason = "approval timed out during tool execution; turn interrupted";
     assert_eq!(events.last().unwrap()["message"], reason);
