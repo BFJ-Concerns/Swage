@@ -6,13 +6,13 @@ use crate::{
         ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, channel_origin,
         deliver_question_to_chat, origin_of_link,
     },
-    question::in_words,
+    question::chats::Written,
     resumption::schedule_routing_of_turn,
     schedule,
     state::AppState,
     telegram::ChatQuestion,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use swage_core::GatewayError;
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, RespondToQuestion};
 use swage_storage::{
@@ -162,10 +162,10 @@ async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             pending: None,
             chat: address(&chat),
             revision: view.revision,
+            started_at: Utc::now(),
             delivered_at: None,
             message_ids: Vec::new(),
         };
-        // A bare yes during the send is already ambiguous.
         let Ok(rows) = state
             .storage
             .change_agent_questions(Change::Chat { id: view.id, copy })
@@ -177,7 +177,7 @@ async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
         let label = reference(view.id, view.revision);
         let prior = rows[0].chats[..copy]
             .iter()
-            .filter(|c| c.chat == link.chat && c.revision == view.revision)
+            .filter(|c| c.chat == link.chat && c.revision == view.revision && c.begun())
             .count();
         // Distinguish repeated sends of identical wording, even the first
         // part of a long question, if a native reply supplies the receipt.
@@ -217,7 +217,11 @@ async fn tell(state: &AppState, row: &Record) -> Result<(), GatewayError> {
                 }
             }
             QuestionChatDelivery::Failed(error) => {
-                tracing::warn!(%error, question = %view.id, "question delivery failed")
+                tracing::warn!(%error, question = %view.id, "question delivery failed");
+                let _ = state
+                    .storage
+                    .change_agent_questions(Change::NotSent { id: view.id, copy })
+                    .await?;
             }
             QuestionChatDelivery::Uncertain => {
                 tracing::warn!(question = %view.id, "question delivery uncertain")
@@ -367,6 +371,91 @@ pub(crate) fn marked_question(body: &str) -> bool {
     label.starts_with("Question · ") || code_and_answer(label).is_some()
 }
 
+/// An agent's question as the person had it in a chat when they wrote there.
+pub(crate) struct Shown {
+    last_message: Option<i64>,
+    at: DateTime<Utc>,
+    pub(crate) open: bool,
+    /// Whether it was open as they wrote, rather than closed just before.
+    pub(crate) open_then: bool,
+    /// Whether their words may still be meant for it.
+    pub(crate) current: bool,
+    /// Whether this chat may still answer it.
+    pub(crate) for_chat: bool,
+    pub(crate) answered_here: bool,
+    /// How many numbered answers it offered.
+    pub(crate) choices: u64,
+}
+
+impl Shown {
+    fn of(copy: &ChatCopy, closed_at: Option<DateTime<Utc>>, written: Written) -> Self {
+        Self {
+            last_message: copy.message_ids.last().copied(),
+            at: copy.delivered_at.unwrap_or(copy.started_at),
+            open: closed_at.is_none(),
+            open_then: closed_at.is_none_or(|at| at.timestamp() >= written.at().timestamp()),
+            current: closed_at.is_none_or(|at| written.just_after(at)),
+            for_chat: true,
+            answered_here: false,
+            choices: 0,
+        }
+    }
+
+    /// Whether the chat shows it below a message sent at `at`.
+    pub(crate) fn below(&self, message: Option<i64>, at: DateTime<Utc>) -> bool {
+        match (self.last_message, message) {
+            (Some(own), Some(other)) => own > other,
+            _ => self.at > at,
+        }
+    }
+}
+
+/// The agents' questions a chat had been shown when a message was written.
+/// A closed one is still on show there, and so is one whose conversation has
+/// been deleted.
+pub(crate) async fn shown_to(
+    state: &AppState,
+    origin: &ChannelOrigin,
+    written: Written,
+) -> Result<Vec<Shown>, GatewayError> {
+    let chat = address(origin);
+    let seen = |copy: &ChatCopy| {
+        copy.chat == chat
+            && copy.begun()
+            && written.may_have_seen(copy.started_at, &copy.message_ids)
+    };
+    let mut shown = Vec::new();
+    for row in state
+        .storage
+        .agent_questions(Scope::Chat(chat.clone()))
+        .await?
+    {
+        let Some(copy) = row.chats.iter().rfind(|copy| seen(copy)) else {
+            continue;
+        };
+        let mut question = Shown::of(copy, row.closed_at, written);
+        question.for_chat = question.current && entitled(state, &row, &chat).await?;
+        question.answered_here = row.answered_from.as_ref() == Some(&chat);
+        question.choices = row
+            .wording_at(copy.revision)
+            .map_or(0, |wording| wording.suggestions.len() as u64);
+        shown.push(question);
+    }
+    for removed in state.storage.removed_question_copies(&chat).await? {
+        if seen(&removed.copy) {
+            shown.push(Shown {
+                // Its answers went with it, so any number may be one.
+                choices: u64::MAX,
+                ..Shown::of(&removed.copy, Some(removed.closed_at), written)
+            });
+        }
+    }
+    Ok(shown)
+}
+
+/// Take a reply that names a question of an agent's, by quoting it or by its
+/// code. Words that name none are weighed with the requests for permission in
+/// [`crate::question::chats`].
 pub(crate) async fn answer(
     state: &AppState,
     origin: &ChannelOrigin,
@@ -377,18 +466,15 @@ pub(crate) async fn answer(
     let native = kept.and_then(|m| m.reply_to_message_id);
     let reference_and_answer = code_and_answer(text);
     let named = reference_and_answer.is_some();
-    let bare = in_words::read(text).is_some_and(|said| said.is_bare());
-    if !named && native.is_none() && !bare {
+    if !named && native.is_none() {
         return Ok(None);
     }
     let chat = address(origin);
     let mut candidates = Vec::new();
-    let scope = if named || native.is_some() {
-        Scope::Chat(chat.clone())
-    } else {
-        Scope::Open
-    };
-    let rows = state.storage.agent_questions(scope).await?;
+    let rows = state
+        .storage
+        .agent_questions(Scope::Chat(chat.clone()))
+        .await?;
     for row in &rows {
         for copy in row.chats.iter().filter(|copy| copy.chat == chat) {
             if native.is_some_and(|id| !copy.message_ids.contains(&id)) {
@@ -407,9 +493,6 @@ pub(crate) async fn answer(
             return Ok(Some("That question is no longer available. Send a new message without replying to the question to start work.".into()));
         }
         return Ok(None);
-    }
-    if !named && native.is_none() {
-        return Ok(Some("Reply to the agent’s question directly or put its #q code first. For permission use “allow” or “don’t allow”.".into()));
     }
     // A wait-only edit sends the same wording again. Its code can name
     // several messages, but must still identify a single question and wording.

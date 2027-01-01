@@ -2307,3 +2307,25 @@ CREATE TABLE agent_questions (
 CREATE INDEX agent_questions_by_turn ON agent_questions(turn_id);
 CREATE INDEX agent_questions_open ON agent_questions(open) WHERE open;
 CREATE INDEX agent_questions_due ON agent_questions(due) WHERE due;
+
+-- A linked chat still shows a question after its conversation is deleted. Keep
+-- when it was shown and closed, and none of its words, so that a "yes" meant
+-- for it is never taken for permission. A question the chat answered itself
+-- needs no such record.
+CREATE TABLE removed_question_copies (
+    chat TEXT NOT NULL,
+    copy TEXT NOT NULL CHECK (json_valid(copy)),
+    closed_at TEXT NOT NULL
+);
+CREATE INDEX removed_question_copies_by_chat ON removed_question_copies(chat);
+
+CREATE TRIGGER trg_agent_question_removed AFTER DELETE ON agent_questions
+BEGIN
+    INSERT INTO removed_question_copies (chat, copy, closed_at)
+    SELECT json_extract(c.value, '$.chat'), c.value,
+           COALESCE(json_extract(OLD.record, '$.closed_at'),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    FROM json_each(OLD.record, '$.chats') c
+    WHERE json_extract(c.value, '$.chat')
+          IS NOT json_extract(OLD.record, '$.answered_from');
+END;

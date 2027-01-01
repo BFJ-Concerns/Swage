@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::SqliteStorage;
 use crate::agent_questions::{
-    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, Scope,
+    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, RemovedCopy, Scope,
 };
 
 fn invalid(error: impl std::fmt::Display) -> rusqlite::Error {
@@ -42,6 +42,10 @@ fn read(conn: &Connection, scope: Scope, now: DateTime<Utc>) -> rusqlite::Result
             Some(serde_json::to_string(chat).map_err(invalid)?),
         ),
         Scope::Open => ("q.open", None),
+        Scope::Session(id) => (
+            "t.thread_id IN (SELECT id FROM threads WHERE session_id = ?1)",
+            Some(id.to_string()),
+        ),
         Scope::Thread(id) => ("t.thread_id = ?1", Some(id.to_string())),
         Scope::Turn(id) => ("q.turn_id = ?1", Some(id.to_string())),
         Scope::One(id) => ("q.id = ?1", Some(id.to_string())),
@@ -140,6 +144,26 @@ impl AgentQuestionStore for SqliteStorage {
             // A refused write still observes an expiry or a closed turn.
             tx.commit()?;
             Ok(result)
+        })
+        .await
+    }
+
+    async fn removed_question_copies(
+        &self,
+        chat: &crate::PendingChannelOrigin,
+    ) -> Result<Vec<RemovedCopy>, StorageError> {
+        self.with_conn(|conn| {
+            let chat = serde_json::to_string(chat).map_err(invalid)?;
+            conn.prepare_cached(
+                "SELECT copy, closed_at FROM removed_question_copies WHERE chat = ?1 ORDER BY rowid",
+            )?
+            .query_map([chat], |row| {
+                Ok(RemovedCopy {
+                    copy: serde_json::from_str(&row.get::<_, String>(0)?).map_err(invalid)?,
+                    closed_at: row.get::<_, String>(1)?.parse().map_err(invalid)?,
+                })
+            })?
+            .collect()
         })
         .await
     }

@@ -1,6 +1,6 @@
 use super::*;
 use swage_storage::agent_questions::{
-    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, Scope,
+    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, RemovedCopy, Scope,
 };
 
 impl InMemoryDb {
@@ -26,6 +26,7 @@ impl AgentQuestionStore for MockStorage {
             .filter(|row| match &scope {
                 Scope::Chat(chat) => row.chats.iter().any(|copy| &copy.chat == chat),
                 Scope::Open => row.open(),
+                Scope::Session(id) => row.view.session_id == *id,
                 Scope::Thread(id) => row.view.thread_id == *id,
                 Scope::Turn(id) => row.view.turn_id == *id,
                 Scope::One(id) => row.view.id == *id,
@@ -90,5 +91,12 @@ impl AgentQuestionStore for MockStorage {
             }
         }
         Ok(result)
+    }
+
+    async fn removed_question_copies(
+        &self,
+        _: &swage_storage::PendingChannelOrigin,
+    ) -> Result<Vec<RemovedCopy>, StorageError> {
+        Ok(Vec::new())
     }
 }

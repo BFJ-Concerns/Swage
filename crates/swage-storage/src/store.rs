@@ -3841,6 +3841,12 @@ mod tests {
         ) -> Result<crate::agent_questions::Changed, StorageError> {
             unreachable!()
         }
+        async fn removed_question_copies(
+            &self,
+            _: &crate::model::PendingChannelOrigin,
+        ) -> Result<Vec<crate::agent_questions::RemovedCopy>, StorageError> {
+            unreachable!()
+        }
     }
 
     #[async_trait]

@@ -90,7 +90,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         // holds only positions, a digest and a media type.
         ("audit_payloads" | "audit_payload_refs", _) => None,
         // Typed state. The writer masks the wording and answers before validation.
-        ("agent_questions", "record") => None,
+        ("agent_questions", "record") | ("removed_question_copies", _) => None,
         // The writer masks an entry in the transaction that writes it, as
         // what it is: its field names and outcomes are the report's own.
         ("context_report_entries", _) => None,

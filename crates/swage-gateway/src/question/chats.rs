@@ -593,6 +593,38 @@ fn wrong_words(question: &ApprovalRequest, reference: &str) -> String {
     )
 }
 
+/// When a message was written in a chat, as far as the chat tells.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    received_at: DateTime<Utc>,
+    sent_at: Option<DateTime<Utc>>,
+    message_id: Option<i64>,
+}
+
+impl Written {
+    pub(crate) fn at(self) -> DateTime<Utc> {
+        self.sent_at.unwrap_or(self.received_at)
+    }
+
+    /// Whether a question had begun to appear in the chat by then, be it only
+    /// its first part or a send that was never confirmed.
+    pub(crate) fn may_have_seen(self, started_at: DateTime<Utc>, message_ids: &[i64]) -> bool {
+        if let (Some(first), Some(written)) = (message_ids.first(), self.message_id) {
+            return written > *first;
+        }
+        match self.sent_at {
+            Some(at) => at.timestamp() >= started_at.timestamp(),
+            None => started_at <= self.received_at,
+        }
+    }
+
+    /// Whether words written then may be meant for a question that closed at
+    /// `closed_at`.
+    pub(crate) fn just_after(self, closed_at: DateTime<Utc>) -> bool {
+        closed_at >= self.at() - in_words::JUST_NOW
+    }
+}
+
 fn delivery_order(a: &ChatQuestionDelivery, b: &ChatQuestionDelivery) -> std::cmp::Ordering {
     if let (Some(a_id), Some(b_id)) = (a.external_message_ids.last(), b.external_message_ids.last())
         && a_id != b_id
@@ -606,15 +638,12 @@ fn delivery_order(a: &ChatQuestionDelivery, b: &ChatQuestionDelivery) -> std::cm
     ))
 }
 
-fn closed_just_now(question: &ApprovalRequest, received_at: DateTime<Utc>) -> bool {
-    if question.state == ApprovalState::Pending {
-        return false;
-    }
-    let window_start = received_at - in_words::JUST_NOW;
-    question.decided_at.is_some_and(|at| at >= window_start)
-        || question
-            .timeout_at
-            .is_some_and(|at| at <= Utc::now() && at >= window_start)
+fn closed_just_now(question: &ApprovalRequest, written: Written) -> bool {
+    question.state != ApprovalState::Pending
+        && (question.decided_at.is_some_and(|at| written.just_after(at))
+            || question
+                .timeout_at
+                .is_some_and(|at| at <= Utc::now() && written.just_after(at)))
 }
 
 /// What a person is told when they reply to a question whose chat delivery
@@ -647,42 +676,6 @@ fn reply_after_complete_delivery(
         // delivery completed cannot pass.
         Some(platform_sent_at) => platform_sent_at.timestamp() > delivery.sent_at.timestamp(),
         None => delivery.sent_at <= received_at,
-    }
-}
-
-/// Whether an inbound message arrived after `delivery` started appearing in
-/// the chat (including between parts of a multipart send that later finished,
-/// or during an in-flight/uncertain send), so it must block unqualified
-/// replies from silently landing on another question.
-fn reply_may_have_seen_delivery(
-    delivery: &ChatQuestionDelivery,
-    received_at: DateTime<Utc>,
-    sent_at: Option<DateTime<Utc>>,
-    external_message_id: Option<i64>,
-) -> bool {
-    if reply_after_complete_delivery(delivery, received_at, sent_at, external_message_id) {
-        return true;
-    }
-    if delivery.status == ChatDeliveryStatus::Uncertain {
-        return match sent_at {
-            Some(platform_sent_at) => {
-                platform_sent_at.timestamp() >= delivery.started_at.timestamp()
-            }
-            None => delivery.started_at <= received_at,
-        };
-    }
-    // Confirmed delivery whose final chunk had not finished yet when the reply
-    // was sent: check whether the reply came after the first chunk (message ID
-    // order) or after sending started (timestamp order).
-    if let (Some(first_id), Some(inbound_id)) = (
-        delivery.external_message_ids.first().copied(),
-        external_message_id,
-    ) {
-        return inbound_id > first_id;
-    }
-    match sent_at {
-        Some(platform_sent_at) => platform_sent_at.timestamp() >= delivery.started_at.timestamp(),
-        None => delivery.started_at <= received_at,
     }
 }
 
@@ -741,6 +734,11 @@ pub(crate) async fn answer_with_origin_meta(
     let Some(said) = in_words::read(words) else {
         return Ok(None);
     };
+    let written = Written {
+        received_at,
+        sent_at,
+        message_id: external_message_id,
+    };
 
     let deliveries = state
         .storage
@@ -776,7 +774,7 @@ pub(crate) async fn answer_with_origin_meta(
             continue;
         }
         if reply_to_message_id.is_none()
-            && !reply_may_have_seen_delivery(&delivery, received_at, sent_at, external_message_id)
+            && !written.may_have_seen(delivery.started_at, &delivery.external_message_ids)
         {
             continue;
         }
@@ -816,7 +814,20 @@ pub(crate) async fn answer_with_origin_meta(
         }
     }
 
-    let effective_time = sent_at.unwrap_or(received_at);
+    // A plain yes or no could as well answer an agent's question. The chat
+    // goes on showing one that has closed, so weigh what it showed the person
+    // as they wrote. Only a # or a native reply names the permission.
+    let named = reply_to_message_id.is_some()
+        || reference.is_some()
+            && message
+                .split_whitespace()
+                .last()
+                .is_some_and(|word| word.starts_with('#'));
+    let asked = if said.is_bare() && !named {
+        crate::agent_questions::chats::shown_to(state, chat, written).await?
+    } else {
+        Vec::new()
+    };
 
     if reference.is_some() || reply_to_message_id.is_some() {
         let matching: Vec<_> = delivered
@@ -868,6 +879,26 @@ pub(crate) async fn answer_with_origin_meta(
             .chat_code
             .map(|n| n.to_string())
             .unwrap_or_else(|| hex_code(&question));
+        if let Some(ChatRef::Number(number)) = reference
+            && asked.iter().any(|q| {
+                number <= q.choices
+                    && ((q.current && (!q.answered_here || q.open_then))
+                        || (!q.answered_here
+                            && q.below(
+                                delivery.external_message_ids.last().copied(),
+                                delivery.sent_at,
+                            )))
+            })
+        {
+            let words = if said.allows() {
+                "allow"
+            } else {
+                "don’t allow"
+            };
+            return Ok(Some(Reply::Notice(format!(
+                "That could answer the agent’s question as well, so nothing has changed. For permission use “{words} #{label}”."
+            ))));
+        }
         return match said.addressed().to(&question) {
             Some(decision) => Ok(Some(Reply::answer(question, decision, chat))),
             None => Ok(Some(Reply::Notice(wrong_words(&question, &label)))),
@@ -900,7 +931,7 @@ pub(crate) async fn answer_with_origin_meta(
         .filter(|(d, _, _)| {
             d.question.subject != QuestionSubject::Unrestricted
                 && (d.question.state == ApprovalState::Pending
-                    || closed_just_now(&d.question, effective_time)
+                    || closed_just_now(&d.question, written)
                     || latest_closed_elsewhere == Some(d.question.id))
         })
         .map(|(d, still_for_chat, completely_delivered)| {
@@ -918,6 +949,52 @@ pub(crate) async fn answer_with_origin_meta(
         .into_iter()
         .filter(|(d, _, _, _)| fits_said(d))
         .collect();
+    let permission_waits = applicable.iter().any(|(d, still_for_chat, _, _)| {
+        *still_for_chat && d.question.state == ApprovalState::Pending
+    });
+    // One that is no longer for this chat still keeps the words from a
+    // request for permission beside it.
+    if let Some(question) = asked
+        .iter()
+        .filter(|q| {
+            q.current && (!q.answered_here || q.open_then) && (q.for_chat || permission_waits)
+        })
+        .max_by_key(|q| q.open && q.for_chat)
+    {
+        if !permission_waits
+            && !question.open_then
+            && in_words::waiting_agent(state, session_id, None)
+                .await?
+                .is_some()
+        {
+            // The agent has since asked something in its reply.
+            return Ok(None);
+        }
+        let question = if question.open && question.for_chat {
+            "Reply to the agent’s question directly or put its #q code first."
+        } else if question.open {
+            "That question is no longer for this chat, so nothing has changed."
+        } else {
+            "The agent’s question has closed, so nothing has changed."
+        };
+        let permission = if permission_waits {
+            "For permission use “allow” or “don’t allow”."
+        } else {
+            "You can still send a message."
+        };
+        return Ok(Some(Reply::Notice(format!("{question} {permission}"))));
+    }
+    // However long ago it closed, nothing in the chat says so. Never pass
+    // over one shown since to a request for permission above it.
+    let passes_over = |delivery: &ChatQuestionDelivery| {
+        asked.iter().any(|q| {
+            !q.answered_here
+                && q.below(
+                    delivery.external_message_ids.last().copied(),
+                    delivery.sent_at,
+                )
+        })
+    };
     // If nothing applicable is still meant for this chat (for instance after
     // relinking to a fresh conversation with no open questions), treat the
     // message as ordinary conversation input rather than answering old work.
@@ -950,7 +1027,7 @@ pub(crate) async fn answer_with_origin_meta(
         if turn_waiting.is_empty() {
             return Ok(None);
         }
-        if turn_waiting.len() == 1 && applicable.len() == 1 {
+        if turn_waiting.len() == 1 && applicable.len() == 1 && !passes_over(&applicable[0].0) {
             let (q, _) = turn_waiting.into_iter().next().expect("single");
             let decision = said.to(&q).expect("checked applicable");
             return Ok(Some(Reply::answer(q, decision, chat)));
@@ -961,7 +1038,8 @@ pub(crate) async fn answer_with_origin_meta(
     }
 
     if applicable.len() == 1 {
-        let (delivery, _, completely_delivered, _) = applicable.into_iter().next().expect("single");
+        let (delivery, _, completely_delivered, label) =
+            applicable.into_iter().next().expect("single");
         if !completely_delivered {
             if delivery.status == ChatDeliveryStatus::Uncertain
                 || reply_between_multipart_chunks(&delivery, external_message_id)
@@ -971,7 +1049,7 @@ pub(crate) async fn answer_with_origin_meta(
             return Ok(None);
         }
         if delivery.question.state != ApprovalState::Pending {
-            if said.is_bare() && !closed_just_now(&delivery.question, effective_time) {
+            if said.is_bare() && !closed_just_now(&delivery.question, written) {
                 return Ok(None);
             }
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
@@ -979,6 +1057,9 @@ pub(crate) async fn answer_with_origin_meta(
         let Some(decision) = said.to(&delivery.question) else {
             return Ok(Some(Reply::Notice(in_words::TOO_LATE.into())));
         };
+        if passes_over(&delivery) {
+            return Ok(Some(which(&[(delivery.question, label)], said, false)));
+        }
         return Ok(Some(Reply::answer(delivery.question, decision, chat)));
     }
 

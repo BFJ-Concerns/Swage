@@ -19,6 +19,7 @@
 
 use chrono::{Duration, Utc};
 use swage_core::GatewayError;
+use swage_protocol::client::agent_question::QuestionProgress;
 use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::question::{AnswerScope, QuestionSubject};
@@ -509,19 +510,24 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
-    if said.bare
-        && !open.is_empty()
-        && state
+    if said.bare && !open.is_empty() {
+        let asked = state
             .storage
-            .agent_questions(swage_storage::agent_questions::Scope::Open)
-            .await?
+            .agent_questions(swage_storage::agent_questions::Scope::Session(session_id))
+            .await?;
+        let mut here = asked
             .iter()
-            .any(|q| {
-                q.view.session_id == session_id
-                    && thread_id.is_none_or(|thread| thread == q.view.thread_id)
-            })
-    {
-        return Err(GatewayError::ValidationError("There is also a question from the agent. Answer on the question, or say “allow” or “don’t allow” for permission.".into()));
+            .filter(|q| thread_id.is_none_or(|thread| thread == q.view.thread_id));
+        if here.clone().any(|q| q.open()) {
+            return Err(GatewayError::ValidationError("There is also a question from the agent. Answer on the question, or say “allow” or “don’t allow” for permission.".into()));
+        }
+        // It can close unanswered while they say it.
+        if here.any(|q| {
+            q.view.progress == QuestionProgress::Unanswered
+                && q.closed_at.is_some_and(|at| at > Utc::now() - JUST_NOW)
+        }) {
+            return Err(GatewayError::ValidationError("The agent’s question has just closed, so nothing has changed. For permission say “allow” or “don’t allow”.".into()));
+        }
     }
     let front = if let Some(target_id) = shown_approval_id {
         if let Some(target) = open.into_iter().find(|question| question.id == target_id) {

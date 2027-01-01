@@ -666,3 +666,75 @@ async fn a_chat_answer_and_its_inbox_entry_commit_together_across_restart() {
         Some(PersonAnswer::Choices { indices: vec![0] })
     );
 }
+
+/// The chat goes on showing the question, so what it showed and when outlives
+/// the conversation. What was asked and answered does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_question_leaves_only_when_a_chat_was_shown_it() {
+    use crate::{PendingChannelOrigin, agent_questions::ChatCopy, model::ChatAnswerSource};
+    let chat = |conversation: &str| PendingChannelOrigin {
+        integration: "telegram".into(),
+        account: "bot".into(),
+        conversation: conversation.into(),
+    };
+    let db = SqliteStorage::in_memory().unwrap();
+    let turn = run(&db).await;
+    let q = ask(&db, turn, true).await;
+    for conversation in ["777", "888"] {
+        let copy = ChatCopy {
+            chat: chat(conversation),
+            revision: 1,
+            started_at: Utc::now(),
+            delivered_at: None,
+            message_ids: vec![2],
+            pending: None,
+        };
+        let id = q.view.id;
+        let kept = db.change_agent_questions(Change::Chat { id, copy }).await;
+        assert!(kept.unwrap().is_ok());
+    }
+    let answer = Change::Respond {
+        id: q.view.id,
+        response: RespondToQuestion::Send {
+            revision: 1,
+            answer: PersonAnswer::Text {
+                text: "Somewhere private".into(),
+            },
+        },
+        source: Some(ChatAnswerSource {
+            inbox_id: None,
+            chat: chat("888"),
+        }),
+    };
+    let answered = db.change_agent_questions(answer).await.unwrap().unwrap();
+    assert!(
+        db.removed_question_copies(&chat("777"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.delete_session(q.view.session_id).await.unwrap());
+    let kept = db.removed_question_copies(&chat("777")).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].copy.message_ids, [2]);
+    assert_eq!(Some(kept[0].closed_at), answered[0].closed_at);
+    // The chat that answered knows that it is closed.
+    assert!(
+        db.removed_question_copies(&chat("888"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let text: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT group_concat(chat || copy || closed_at) FROM removed_question_copies",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(!text.contains(&q.view.wording.question));
+    assert!(!text.contains("Somewhere private"));
+}

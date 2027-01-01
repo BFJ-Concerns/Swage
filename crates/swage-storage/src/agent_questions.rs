@@ -30,6 +30,10 @@ pub struct Record {
     /// Whether the agent took the work up again after it was shown it.
     worked_on: bool,
     withdrawn: bool,
+    /// When Swage closed it. Nothing tells a chat that was shown it.
+    pub closed_at: Option<DateTime<Utc>>,
+    /// The chat whose reply closed it.
+    pub answered_from: Option<crate::PendingChannelOrigin>,
     /// Unsent notifications. Their ids are also the idempotency keys when
     /// queueing work. A timeout and a later answer are separate arrivals.
     pub arrivals: Vec<Notice>,
@@ -70,6 +74,8 @@ impl QuestionLink {
 pub struct ChatCopy {
     pub chat: crate::model::PendingChannelOrigin,
     pub revision: u32,
+    /// The person can have read some of it from here on.
+    pub started_at: DateTime<Utc>,
     pub delivered_at: Option<DateTime<Utc>>,
     pub message_ids: Vec<i64>,
     /// A send may have reached Telegram before the gateway stopped.
@@ -81,6 +87,21 @@ pub struct PendingPart {
     pub digest: Vec<u8>,
     pub last: bool,
     pub started_at: DateTime<Utc>,
+}
+
+impl ChatCopy {
+    /// Whether any of it may have gone out.
+    pub fn begun(&self) -> bool {
+        self.delivered_at.is_some() || self.pending.is_some() || !self.message_ids.is_empty()
+    }
+}
+
+/// What is kept of a question whose conversation is gone: that this chat was
+/// shown it, and when it closed. None of its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedCopy {
+    pub copy: ChatCopy,
+    pub closed_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +167,11 @@ pub enum Change {
         /// A native reply can supply a lost receipt for the pending part.
         receipt: Option<(Vec<u8>, i64)>,
     },
+    /// The chat took none of this copy.
+    NotSent {
+        id: Uuid,
+        copy: usize,
+    },
     /// Reserve the optional questions to be returned at the end of work.
     Review {
         turn: Uuid,
@@ -183,6 +209,7 @@ pub enum ChangedIn {
 #[derive(Clone, Debug)]
 pub enum Scope {
     Open,
+    Session(Uuid),
     Thread(Uuid),
     Turn(Uuid),
     One(Uuid),
@@ -223,6 +250,12 @@ pub trait AgentQuestionStore: Send + Sync {
     /// Read at the same deadline boundary as a write.
     async fn agent_questions(&self, scope: Scope) -> Result<Vec<Record>, StorageError>;
     async fn change_agent_questions(&self, change: Change) -> Result<Changed, StorageError>;
+    /// The copies `chat` was sent of questions that no longer exist, apart
+    /// from those it answered.
+    async fn removed_question_copies(
+        &self,
+        chat: &crate::model::PendingChannelOrigin,
+    ) -> Result<Vec<RemovedCopy>, StorageError>;
 }
 
 pub struct AskingTurn {
@@ -283,8 +316,9 @@ impl Record {
         self.paused_ms = None;
     }
 
-    fn close(&mut self, progress: QuestionProgress) {
+    fn close(&mut self, progress: QuestionProgress, now: DateTime<Utc>) {
         self.leave_wait();
+        self.closed_at = Some(now);
         self.view.drafting = false;
         self.view.progress = progress;
     }
@@ -318,7 +352,7 @@ impl Record {
         if state.is_terminal() && !finished {
             let changed = self.open() || !self.arrivals.is_empty();
             if self.open() {
-                self.close(QuestionProgress::Unanswered);
+                self.close(QuestionProgress::Unanswered, now);
             }
             self.arrivals.clear();
             return changed;
@@ -347,7 +381,7 @@ impl Record {
             });
         }
         if finished && !self.view.waiting && !self.view.drafting {
-            self.close(QuestionProgress::Unanswered);
+            self.close(QuestionProgress::Unanswered, now);
             return true;
         }
         expired || settled
@@ -396,12 +430,14 @@ impl Record {
                     _ => {}
                 }
                 let waiting = self.holds_call();
-                self.close(QuestionProgress::Answered {
+                let progress = QuestionProgress::Answered {
                     revision,
                     wording: wording.clone(),
                     answer: answer.clone(),
                     answered_at: now,
-                });
+                };
+                self.close(progress, now);
+                self.answered_from.clone_from(&answered_from);
                 self.arrivals.push(Notice {
                     id: Uuid::new_v4(),
                     revision,
@@ -562,6 +598,14 @@ impl AskingTurn {
                 }
                 changed.push(row);
             }
+            Change::NotSent { id, copy } => {
+                let mut row = find(id).cloned().ok_or(Refused::Closed)?;
+                let chat = row.chats.get_mut(copy).ok_or(Refused::Invalid)?;
+                if chat.message_ids.is_empty() {
+                    chat.pending = None;
+                }
+                changed.push(row);
+            }
             Change::Queued { id, notice } => {
                 let mut row = find(id).cloned().ok_or(Refused::Closed)?;
                 row.arrivals.retain(|item| item.id != notice);
@@ -631,6 +675,8 @@ impl AskingTurn {
                     reviewed_at: None,
                     worked_on: false,
                     withdrawn: false,
+                    closed_at: None,
+                    answered_from: None,
                     arrivals: Vec::new(),
                 };
                 row.wait(wait, hold, minutes, now);
@@ -672,7 +718,7 @@ impl AskingTurn {
             }
             Edit::Withdraw { number } => {
                 let mut row = open(number)?;
-                row.close(QuestionProgress::Unanswered);
+                row.close(QuestionProgress::Unanswered, now);
                 row.withdrawn = true;
                 Ok(row)
             }
@@ -691,6 +737,7 @@ impl Change {
             | Self::Chat { id, .. }
             | Self::Sending { id, .. }
             | Self::Received { id, .. }
+            | Self::NotSent { id, .. }
             | Self::Queued { id, .. }
             | Self::Taken { id, .. } => ChangedIn::TurnOf(*id),
         }
