@@ -584,12 +584,13 @@ fn gated_tools(
     checks: &EffectiveSecurityChecks,
     install: &swage_config::ToolPermissionConfig,
 ) -> Vec<RequireApprovalEntry> {
+    let skip_questions = checks.questions_skipped && !checks.ask_before_changes;
     let session = swage_tool::session_policy::SessionPolicy {
         preset: PermissionPreset::Workspace,
         ask_before_changes: false,
         sandbox_enabled: checks.sandbox_enabled,
-        skip_questions: checks.questions_skipped,
-        allow_unanswered_unattended: checks.questions_skipped,
+        skip_questions,
+        allow_unanswered_unattended: skip_questions,
     };
     let policy = swage_tool::session_policy::TurnCallPolicy {
         session,
@@ -1110,7 +1111,9 @@ impl ResolvedScope {
             // The install's alone, as the access gate is.
             environment_passthrough: base.environment_passthrough.clone(),
         };
-        let (gated_tools, tools_asked_about) = if !local_approval {
+        let ask_changes_skip =
+            effective.questions_skipped && effective.ask_before_changes != base.ask_before_changes;
+        let (gated_tools, tools_asked_about) = if !local_approval && !ask_changes_skip {
             (enclosing.gated_tools, enclosing.response.tools_asked_about)
         } else if let Some(prompts) = prompts {
             (prompts, response.tools_asked_about)
@@ -3994,6 +3997,73 @@ mod tests {
             .unwrap();
         assert!(reading.effective.questions_skipped);
         assert!(!reading.after_restart.unwrap().checks.questions_skipped);
+    }
+
+    /// With Ask before changes on, removing `dangerously_skip_permissions`
+    /// from `config.toml` does not change which `require_approval` tools
+    /// (including read-only tools like `file_read`) ask. With Ask before
+    /// changes off, those tools are skipped now and will ask after restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_question_bypass_keeps_read_tool_approvals_unchanged_under_ask_before_changes()
+    {
+        let (mut state, _storage, root) = fixture().await;
+        let path = root.path().join("config.toml");
+
+        // 1. Ask before changes on: file_read already asks now and after restart.
+        let mut started = state.active_config();
+        started.dangerously_skip_permissions = true;
+        started.ask_before_changes = true;
+        started.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple(
+                "file_read".into(),
+            )];
+        *state.runtime_config.write().unwrap() = started.clone();
+        state.config = started;
+        std::fs::write(
+            &path,
+            "ask_before_changes = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading
+            .after_restart
+            .as_ref()
+            .expect("removing dangerously_skip_permissions waits for restart");
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "file_read already asks while ask_before_changes overrides dangerously_skip_permissions: {now_tools:?}"
+        );
+        assert_eq!(
+            now_tools, after_tools,
+            "removing dangerously_skip_permissions does not change which tools ask when ask_before_changes is on"
+        );
+
+        // 2. Ask before changes off: file_read is skipped now and asks after restart.
+        let mut without_ask = state.active_config();
+        without_ask.ask_before_changes = false;
+        *state.runtime_config.write().unwrap() = without_ask.clone();
+        state.config = without_ask;
+        std::fs::write(&path, "[tools]\nrequire_approval = [\"file_read\"]\n").unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading.after_restart.as_ref().unwrap();
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.is_empty(),
+            "without ask_before_changes, dangerously_skip_permissions skips file_read: {now_tools:?}"
+        );
+        assert!(
+            after_tools.iter().any(|name| name == "file_read"),
+            "after restart without dangerously_skip_permissions, file_read will ask: {after_tools:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

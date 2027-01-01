@@ -780,18 +780,34 @@ it("keeps Actions that always ask and Questions accurate when Ask before changes
   const skippedOnly = installReading(true);
   skippedOnly.effective.questions_skipped = true;
   skippedOnly.effective.ask_before_changes = false;
+  skippedOnly.effective.require_approval = ["file_read"];
+  skippedOnly.tools_asked_about = [];
+  skippedOnly.after_restart = {
+    ...skippedOnly.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(skippedOnly);
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   const skippedText = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
   expect(skippedText).toContain("Actions that always ask in new sessions: nothing");
   expect(skippedText).toContain("Questions: skipped (dangerously_skip_permissions)");
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toContain(
+    "file_read (now none)"
+  );
   unmount(component);
 
   const asking = installReading(true);
   asking.effective.questions_skipped = true;
   asking.effective.ask_before_changes = true;
-  asking.after_restart = { ...asking.effective, questions_skipped: false, tools_asked_about: [] };
+  asking.effective.require_approval = ["file_read"];
+  asking.tools_asked_about = ["file_read"];
+  asking.after_restart = {
+    ...asking.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(asking);
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
@@ -802,6 +818,7 @@ it("keeps Actions that always ask and Questions accurate when Ask before changes
   expect(text).toContain(
     "Questions: asked in new sessions (Ask me before it changes anything overrides dangerously_skip_permissions)"
   );
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
   expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
     "asked (now asked in new sessions (Ask me before it changes anything overrides dangerously_skip_permissions))"
   );
