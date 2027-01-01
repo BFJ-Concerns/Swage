@@ -114,22 +114,23 @@ impl ToolBlocks {
     }
 
     pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
+        let before: Vec<u64> = self.0.range(..index).map(|(&index, _)| index).collect();
+        self.finished_after(index, call, &before)
+    }
+
+    /// `finished`, where the indexes do not tell which calls are before it.
+    pub fn finished_after(&mut self, index: u64, call: ToolCall, before: &[u64]) -> StreamChunk {
         self.0.insert(index, BlockSlot::Emitted(call.clone()));
-        let earlier = if self
-            .0
-            .range(..index)
-            .any(|(_, slot)| matches!(slot, BlockSlot::Pending(_)))
-        {
-            self.0
-                .range(..index)
-                .map(|(&index, slot)| {
-                    (
-                        index,
-                        match slot {
-                            BlockSlot::Pending(p) => p.name.clone(),
-                            BlockSlot::Emitted(_) => String::new(),
-                        },
-                    )
+        let waiting = |index: &u64| matches!(self.0.get(index), Some(BlockSlot::Pending(_)));
+        let earlier = if before.iter().any(waiting) {
+            before
+                .iter()
+                .map(|&index| {
+                    let name = match self.0.get(&index) {
+                        Some(BlockSlot::Pending(call)) => call.name.clone(),
+                        _ => String::new(),
+                    };
+                    (index, name)
                 })
                 .collect()
         } else {
@@ -160,7 +161,9 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         StreamChunk::ToolCallsClosed => false,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
-        StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
+        StreamChunk::HeldReplyText { .. }
+        | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolOrder { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
         | StreamChunk::Upstream(_)
@@ -247,6 +250,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolOrder { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }

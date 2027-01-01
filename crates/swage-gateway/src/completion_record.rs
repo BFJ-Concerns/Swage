@@ -253,6 +253,8 @@ struct CompletionAccount {
     held_text: swage_core::ReportedHeldText,
     reasoning: String,
     tool_calls: std::collections::BTreeMap<u64, Value>,
+    /// Where the calls stand in the reply, where that is not their indexes.
+    tool_places: std::collections::BTreeMap<u64, u64>,
     pending_tool_positions: std::collections::BTreeSet<u64>,
     next_tool_call_index: u64,
     finish_reason: Option<FinishReason>,
@@ -308,6 +310,7 @@ impl CompletionAccount {
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            tool_places: std::collections::BTreeMap::new(),
             pending_tool_positions: std::collections::BTreeSet::new(),
             next_tool_call_index: 0,
             finish_reason: None,
@@ -344,6 +347,7 @@ impl CompletionAccount {
             held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            tool_places: std::collections::BTreeMap::new(),
             pending_tool_positions: std::collections::BTreeSet::new(),
             next_tool_call_index: 0,
             finish_reason: None,
@@ -505,6 +509,12 @@ impl CompletionAccount {
         })
     }
 
+    fn tool_calls_in_order(&self) -> Vec<&Value> {
+        let mut calls: Vec<_> = self.tool_calls.iter().collect();
+        calls.sort_by_key(|(index, _)| self.tool_places.get(index).unwrap_or(index));
+        calls.into_iter().map(|(_, call)| call).collect()
+    }
+
     fn outcome(&self) -> &'static str {
         if self.error.is_some() {
             return "failed";
@@ -550,6 +560,9 @@ impl CompletionAccount {
             }
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
+            }
+            StreamChunk::ToolOrder { calls } => {
+                self.tool_places = calls.iter().map(|call| (call.index, call.place)).collect();
             }
             StreamChunk::ToolUseAt {
                 index,
@@ -760,7 +773,7 @@ impl CompletionAccount {
             "provider_witness": self.provider_witness,
             "content": self.content,
             "reasoning": self.reasoning,
-            "tool_calls": self.tool_calls.values().collect::<Vec<_>>(),
+            "tool_calls": self.tool_calls_in_order(),
             "error": self.error,
         });
         let content_omitted = match secret_values {
@@ -1027,6 +1040,7 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
             | StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
             | StreamChunk::ToolPreparing { .. }
+            | StreamChunk::ToolOrder { .. }
             | StreamChunk::ToolUseAt { .. }
             | StreamChunk::ToolUse { .. }
             | StreamChunk::Usage(_)
@@ -2833,11 +2847,28 @@ mod tests {
         account.take_chunk(&chunk(1, vec![(0, "search".into())], "at-1"));
         account.take_chunk(&chunk(0, vec![], "at-0"));
         let ids: Vec<_> = account
-            .tool_calls
-            .values()
+            .tool_calls_in_order()
+            .iter()
             .map(|c| c["call_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["at-0", "at-1", "at-2"]);
+
+        // The provider can say later that the calls stand otherwise.
+        account.take_chunk(&StreamChunk::ToolOrder {
+            calls: [(1, 0), (0, 3), (2, 4)]
+                .map(|(index, place)| swage_core::OrderedCall {
+                    index,
+                    place,
+                    name: "search".into(),
+                })
+                .into(),
+        });
+        let moved: Vec<_> = account
+            .tool_calls_in_order()
+            .iter()
+            .map(|c| c["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(moved, ["at-1", "at-0", "at-2"]);
 
         // Chat Completions emits ToolUseAt for call 1 while call 0 is still open,
         // then unindexed ToolUse when call 0 finishes; the audit record must keep
@@ -2850,8 +2881,8 @@ mod tests {
             arguments: json!({ "index": 0 }),
         });
         let mixed_ids: Vec<_> = mixed
-            .tool_calls
-            .values()
+            .tool_calls_in_order()
+            .iter()
             .map(|c| c["call_id"].as_str().unwrap())
             .collect();
         assert_eq!(mixed_ids, ["call-0", "call-1"]);

@@ -3749,6 +3749,155 @@ async fn accounts_by_id_and_by_place_are_one_call_only_where_the_reply_says_so()
     }
 }
 
+/// A call is opened under its id or at its place, and its arguments come the
+/// other way, in part or whole. Nothing but the reply's end says that the two
+/// are of one call. If it ends well they are, whether its output names the
+/// call, lists nothing or is left out, and whether or not the call was given
+/// out before then.
+#[tokio::test]
+async fn arguments_told_the_other_way_reach_their_call_at_the_end() {
+    const IN: &str = r#"{"x":{}}"#;
+    let by = |id: bool, mut event: Value| {
+        if id {
+            event["item_id"] = json!("b");
+        } else {
+            event["output_index"] = json!(0);
+        }
+        event
+    };
+    let item = |id: bool, arguments: &str| {
+        let mut item =
+            json!({"type":"function_call","call_id":"w","name":"write","arguments":arguments});
+        if id {
+            item["id"] = json!("b");
+        }
+        item
+    };
+    let about = |id: bool, kind: &str, arguments: &str| {
+        let mut event = json!({"type":format!("response.output_item.{kind}"),
+            "item":item(id, arguments)});
+        if !id {
+            event["output_index"] = json!(0);
+        }
+        event
+    };
+    let delta = |id: bool, text: &str| {
+        by(
+            id,
+            json!({"type":"response.function_call_arguments.delta","delta":text}),
+        )
+    };
+    let done = |id: bool, text: &str| {
+        by(
+            id,
+            json!({"type":"response.function_call_arguments.done","arguments":text}),
+        )
+    };
+    let ends = |arguments: &str| {
+        [
+            json!({"status":"completed"}),
+            json!({"status":"completed","output":[]}),
+            json!({"status":"completed","output":[item(true, arguments)]}),
+            json!({"status":"completed","output":[item(false, arguments)]}),
+        ]
+    };
+    let mut cases = Vec::new();
+    for own in [true, false] {
+        let other = !own;
+        for (pieces, whole) in [
+            (vec![done(other, "{}")], "{}"),
+            (vec![delta(other, "{}")], "{}"),
+            (vec![delta(other, "{"), delta(other, "}")], "{}"),
+            (vec![delta(own, "{"), delta(other, "}")], "{}"),
+            (vec![delta(other, "{"), delta(own, "}")], "{}"),
+            // The middle would pass for the whole of it.
+            (
+                vec![
+                    delta(other, r#"{"x":"#),
+                    delta(own, "{}"),
+                    delta(other, "}"),
+                ],
+                IN,
+            ),
+            (
+                vec![delta(own, r#"{"x":"#), delta(other, "{}"), delta(own, "}")],
+                IN,
+            ),
+        ] {
+            for finish in [
+                vec![],
+                vec![done(own, whole)],
+                vec![done(other, whole)],
+                vec![about(own, "done", whole)],
+                vec![about(other, "done", whole)],
+                vec![done(own, whole), done(other, whole)],
+                vec![done(other, whole), about(other, "done", whole)],
+            ] {
+                for end in ends(whole) {
+                    let mut frames = vec![about(own, "added", "")];
+                    frames.extend(pieces.iter().cloned());
+                    frames.extend(finish.iter().cloned());
+                    cases.push((frames, end, Some(whole)));
+                }
+            }
+        }
+        // Two accounts of it that cannot both be true.
+        for said in [
+            vec![done(other, "{}"), done(own, IN)],
+            vec![done(own, IN), done(other, "{}")],
+            vec![delta(other, r#"{"y":"#), delta(own, "{}"), done(own, "{}")],
+        ] {
+            let conflict = said.len() == 2;
+            for end in ends(IN).into_iter().chain(ends("{}")) {
+                let listed = &end["output"][0]["arguments"];
+                if conflict || *listed == IN {
+                    let mut frames = vec![about(own, "added", "")];
+                    frames.extend(said.iter().cloned());
+                    cases.push((frames, end, None));
+                }
+            }
+        }
+        // Arguments that either of two calls could be asking with.
+        for arguments in [done(other, "{}"), delta(other, "{}")] {
+            for end in &ends("{}")[..2] {
+                let mut second = about(own, "added", "");
+                second["item"]["call_id"] = json!("v");
+                if own {
+                    second["item"]["id"] = json!("c");
+                } else {
+                    second["output_index"] = json!(1);
+                }
+                let frames = vec![about(own, "added", ""), second, arguments.clone()];
+                cases.push((frames, end.clone(), None));
+            }
+        }
+    }
+    for (mut frames, end, whole) in cases {
+        frames.push(json!({"type":"response.completed","response":end}));
+        let chunks = responses_chunks(&frames).await;
+        let calls = delivered_calls(&chunks);
+        if let Some(whole) = whole {
+            let whole: Value = serde_json::from_str(whole).unwrap();
+            assert_eq!(calls, [("w", whole)], "{frames:#?} {chunks:?}");
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse)
+                    })
+                ),
+                "{frames:#?} {chunks:?}"
+            );
+        } else {
+            assert!(calls.len() < 2, "{frames:#?} {chunks:?}");
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                "{frames:#?} {chunks:?}"
+            );
+        }
+    }
+}
+
 /// The final output says of each item which it is, and that settles all of
 /// them before any: a call listed without an id is never taken for one that
 /// is listed under its own.

@@ -3611,6 +3611,9 @@ impl Agent {
                                     let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
                                 }
                             }
+                            Some(StreamChunk::ToolOrder { calls: order }) => {
+                                calls.ordered(order, steps_after.is_some());
+                            }
                             Some(StreamChunk::ToolUse { call_id, name, arguments }) => {
                                 requested_calls = requested_calls.saturating_add(1);
                                 calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some()).await;

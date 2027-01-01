@@ -207,6 +207,18 @@ impl<'de> Deserialize<'de> for RequestDeparture {
 /// text in it is not shown and commits no attempt, and the stream may
 /// restate it or let it go. [`ReportedHeldText`] is how a reader follows
 /// it.
+/// Where one of a reply's calls stands among them, which its index does not
+/// tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedCall {
+    /// The index that `ToolPreparing` and `ToolUseAt` give the call.
+    pub index: u64,
+    /// No two calls share a place, and one left free is for a call to come.
+    pub place: u64,
+    /// Empty if still unknown.
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamChunk {
     /// A piece of the assistant's response text.
@@ -371,6 +383,11 @@ pub enum StreamChunk {
         earlier: Vec<(u64, String)>,
         call: ToolCall,
     },
+    /// The order of the reply's calls so far, sent where it is not that of
+    /// their indexes or is no longer what it was. It can change as the
+    /// provider says where a call stands, and each replaces the one before.
+    /// An index that it leaves out has turned out to be no call of its own.
+    ToolOrder { calls: Vec<OrderedCall> },
     /// A complete call in order. Any preview uses its zero-based tool
     /// position, as in Chat Completions.
     ToolUse {
@@ -458,6 +475,7 @@ impl ReportedHeldText {
             | StreamChunk::ToolCallsClosed
             | StreamChunk::ToolPreparing { .. }
             | StreamChunk::ToolUseAt { .. }
+            | StreamChunk::ToolOrder { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

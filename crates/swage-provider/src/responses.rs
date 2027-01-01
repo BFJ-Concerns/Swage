@@ -480,7 +480,17 @@ struct OutputItem {
     id: Option<String>,
     /// Its `output_index`, where an event gave one.
     position: Option<u64>,
+    /// Where the final output has it, if no event gave it a place.
+    listed: Option<u64>,
+    /// Its number in the order that the items were first met.
+    met: u64,
     open: bool,
+}
+
+impl OutputItem {
+    fn place(&self) -> Option<u64> {
+        self.position.or(self.listed)
+    }
 }
 
 /// The reply's items, each under a number of its own. Some servers leave out
@@ -489,13 +499,18 @@ struct OutputItem {
 /// taken for one: an event can still say where the item is. What is known by
 /// an id and what is known by a place are kept apart until an event, or the
 /// reply's final output, gives the two together. That two accounts are alike
-/// does not make them one, as a reply can make the same call twice.
+/// does not make them one, as a reply can make the same call twice. Nor does
+/// an item's number say where it stands among the others: `order` does.
 #[derive(Default)]
 struct OutputPositions {
     items: BTreeMap<u64, OutputItem>,
     by_id: BTreeMap<String, u64>,
     by_position: BTreeMap<u64, u64>,
     next: u64,
+    next_met: u64,
+    /// Places that hold something the stream told of by its place alone, and
+    /// that is no call.
+    elsewhere: std::collections::BTreeSet<u64>,
     /// An item's id or place became known.
     learned: bool,
     /// Items found to be another, each with the one it is now part of.
@@ -566,6 +581,7 @@ impl OutputPositions {
         self.learn(into, item.position, item.id.as_deref());
         if let Some(known) = self.items.get_mut(&into) {
             known.open |= item.open;
+            known.met = known.met.min(item.met);
         }
         self.merged.push((from, into));
     }
@@ -575,9 +591,88 @@ impl OutputPositions {
             .filter(|place| !self.items.contains_key(place))
             .unwrap_or(self.next);
         self.next = self.next.max(key.saturating_add(1));
-        self.items.insert(key, OutputItem::default());
+        let met = self.next_met;
+        self.next_met = met.saturating_add(1);
+        let item = OutputItem {
+            met,
+            ..Default::default()
+        };
+        self.items.insert(key, item);
         self.learn(key, position, id);
         key
+    }
+
+    /// Where each item stands in the reply, no two at one place. One whose
+    /// place is not known yet is given the first that is free and that it can
+    /// have: it can turn out to be at any, but one that is not `movable` is
+    /// taken to come after all that were met before it.
+    fn order(&self, movable: impl Fn(u64) -> bool) -> BTreeMap<u64, u64> {
+        let mut order: BTreeMap<u64, u64> = self
+            .items
+            .iter()
+            .filter_map(|(&key, item)| Some((key, item.place()?)))
+            .collect();
+        let mut taken: std::collections::BTreeSet<u64> =
+            order.values().chain(&self.elsewhere).copied().collect();
+        let mut unplaced: Vec<(u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(_, item)| item.place().is_none())
+            .map(|(&key, item)| (item.met, key))
+            .collect();
+        unplaced.sort_unstable();
+        for (met, key) in unplaced {
+            let before = self.items.values().filter(|item| item.met < met);
+            let first = before
+                .filter_map(OutputItem::place)
+                .max()
+                .filter(|_| !movable(key))
+                .map_or(0, |last| last.saturating_add(1));
+            let place = (first..=u64::MAX)
+                .find(|place| !taken.contains(place))
+                .unwrap_or(u64::MAX);
+            taken.insert(place);
+            order.insert(key, place);
+        }
+        order
+    }
+
+    /// Place the items of the final output that no event gave a place, each
+    /// after the one listed before it. The output can leave items out, so
+    /// where it has an item is its place only if the stream does not differ.
+    fn place_listed(&mut self, output: impl IntoIterator<Item = (usize, u64)>) {
+        let output: Vec<(u64, u64)> = output
+            .into_iter()
+            .map(|(at, key)| (at as u64, key))
+            .collect();
+        let mut taken: std::collections::BTreeSet<u64> = self
+            .by_position
+            .keys()
+            .chain(&self.elsewhere)
+            .copied()
+            .collect();
+        let mut first = 0;
+        for (nth, &(at, key)) in output.iter().enumerate() {
+            let place_of = |key: &u64| self.items.get(key).and_then(OutputItem::place);
+            let place = place_of(&key).or_else(|| {
+                let end = output[nth..]
+                    .iter()
+                    .find_map(|(_, key)| place_of(key))
+                    .unwrap_or(u64::MAX);
+                let free = |place: &u64| !taken.contains(place);
+                Some(at)
+                    .filter(|at| (first..end).contains(at) && free(at))
+                    .or_else(|| (first..end).find(free))
+            });
+            let Some(place) = place else {
+                continue;
+            };
+            first = first.max(place.saturating_add(1));
+            taken.insert(place);
+            if let Some(item) = self.items.get_mut(&key) {
+                item.listed = Some(place);
+            }
+        }
     }
 
     fn learn(&mut self, key: u64, position: Option<u64>, id: Option<&str>) {
@@ -641,6 +736,15 @@ impl OutputPositions {
         };
         self.unite(from, into);
         Ok(into)
+    }
+
+    /// Text and the like can come with a place alone, and no item is told of.
+    fn note_elsewhere(&mut self, payload: &Value) {
+        if let Some(place) = payload["output_index"].as_u64()
+            && !self.by_position.contains_key(&place)
+        {
+            self.learned |= self.elsewhere.insert(place);
+        }
     }
 
     fn check_free(&self, key: u64, position: u64, id: &str) -> Result<(), String> {
@@ -967,6 +1071,21 @@ impl StreamedArgs {
         };
     }
 
+    /// Whether the fragments are all of the arguments, if there are any.
+    fn in_full(&self) -> bool {
+        let fragments = self.fragments();
+        fragments.trim().is_empty() || serde_json::from_str::<Value>(&fragments).is_ok()
+    }
+
+    /// Whether nothing else said of the call can make this right. Fragments
+    /// that are wrong as they are can still have others between them.
+    fn refuted(&self) -> bool {
+        matches!(self.fault, Some(ArgsFault::Extra))
+            || self.finished.len() > 1
+            || self.call_ids.len() > 1
+            || self.names.len() > 1
+    }
+
     fn fits(&self, other: &Self) -> bool {
         let mut both = self.clone();
         both.absorb(other.clone());
@@ -1025,6 +1144,34 @@ fn pair_up(options: &[Vec<usize>], count: usize) -> Vec<Option<usize>> {
     paired
 }
 
+/// Which calls the arguments of no named call are of.
+#[derive(Clone, Default)]
+struct Binding {
+    /// Calls these make whole, each with its arguments and what they say.
+    made: BTreeMap<u64, (u64, Value)>,
+    /// Arguments of calls already given out.
+    sent: Vec<u64>,
+}
+
+impl Binding {
+    fn asks(&self) -> Vec<(u64, &Value)> {
+        let made = self.made.iter();
+        made.map(|(&call, (_, arguments))| (call, arguments))
+            .collect()
+    }
+}
+
+/// How closely the final output has to agree with the stream.
+#[derive(Clone, Copy)]
+struct Fit {
+    /// The pieces of each call's arguments are all there.
+    whole: bool,
+    /// The places the stream gave are those of the listings.
+    in_line: bool,
+    /// The output can leave out a call already given out.
+    leave_out: bool,
+}
+
 /// A call in the final output, and the items it was in the stream.
 struct Listed<'a> {
     at: usize,
@@ -1065,6 +1212,10 @@ struct SeenOutput {
     unreadable: Option<String>,
     error: Option<Value>,
     positions: OutputPositions,
+    /// The calls that the caller knows of, and where it has each.
+    told: BTreeMap<u64, u64>,
+    /// The stream has nothing more to say of where its items stand.
+    ended: bool,
     summaries: std::collections::BTreeSet<(u64, u64)>,
     current_part: BTreeMap<u64, u64>,
 }
@@ -1215,7 +1366,81 @@ impl SeenOutput {
         self.tool_call = true;
         let seq = self.next_seq();
         self.args.entry(index).or_default().finish_as(seq, &call);
-        self.tools.finished(index, call)
+        let order = self.order();
+        let mut before: Vec<u64> = self.tools.all_identities().map(|(key, _, _)| key).collect();
+        before.retain(|key| order.get(key) < order.get(&index));
+        before.sort_by_key(|key| order.get(key));
+        let sent = self.tools.finished_after(index, call, &before);
+        let listed: &[(u64, String)] = match &sent {
+            StreamChunk::ToolUseAt { earlier, .. } => earlier,
+            _ => &[],
+        };
+        for key in listed.iter().map(|(key, _)| *key).chain([index]) {
+            self.told.entry(key).or_insert(key);
+        }
+        sent
+    }
+
+    /// Where each item stands, as far as is known. A call given out is past
+    /// waiting to hear of its place, and at the end so is every other.
+    fn order(&self) -> BTreeMap<u64, u64> {
+        self.positions
+            .order(|key| !self.ended && self.tools.emitted(key).is_none())
+    }
+
+    /// Whether this call may yet turn out to be before one that it was met
+    /// after, as a place before that one is still free.
+    fn order_open(&self, index: u64) -> bool {
+        if self.ended || self.positions.has_place(index) {
+            return false;
+        }
+        let movable = |key| self.tools.emitted(key).is_none();
+        let first = self.positions.order(movable);
+        let last = self.positions.order(|key| key != index && movable(key));
+        let calls = self.tools.all_identities();
+        calls
+            .filter(|(key, _, _)| *key != index)
+            .any(|(key, _, _)| {
+                self.positions.has_place(key)
+                    && first[&index] < first[&key]
+                    && first[&key] < last[&index]
+            })
+    }
+
+    /// Tell the caller how the calls stand, if any has been given out and it
+    /// would have them otherwise.
+    fn tell_order(&mut self, chunks: &mut Vec<StreamChunk>) {
+        if self.calls_closed() {
+            return;
+        }
+        let order = self.order();
+        let mut calls: Vec<swage_core::OrderedCall> = self
+            .tools
+            .all_identities()
+            .map(|(index, _, name)| swage_core::OrderedCall {
+                index,
+                place: order.get(&index).copied().unwrap_or(index),
+                name: name.to_owned(),
+            })
+            .collect();
+        let sent = calls
+            .iter()
+            .filter(|call| self.tools.emitted(call.index).is_some());
+        let Some(last) = sent.map(|call| call.place).max() else {
+            return;
+        };
+        let known = calls.iter().all(|call| match self.told.get(&call.index) {
+            Some(place) => *place == call.place,
+            None => call.place > last,
+        });
+        if known && self.told.keys().all(|&key| self.tools.get(key).is_some()) {
+            return;
+        }
+        calls.sort_by_key(|call| call.place);
+        self.told = calls.iter().map(|call| (call.index, call.place)).collect();
+        let call = |chunk: &StreamChunk| matches!(chunk, StreamChunk::ToolUseAt { .. });
+        let at = chunks.iter().position(call).unwrap_or(0);
+        chunks.insert(at, StreamChunk::ToolOrder { calls });
     }
 
     /// What no later event can reconcile in the arguments streamed so far.
@@ -1291,6 +1516,26 @@ impl SeenOutput {
         self.positions.by_position.get(&(entry.at as u64)) == Some(&key)
     }
 
+    /// Whether an item's place can be that of a listing. The output can leave
+    /// items out but not reorder them, so places are at least as far apart as
+    /// the listings are.
+    fn in_line(&self, listed: &[Listed], at: usize, key: u64) -> bool {
+        let place = |key: &u64| self.positions.items.get(key)?.position;
+        let Some(here) = place(&key) else {
+            return true;
+        };
+        let index = listed[at].at as u64;
+        here >= index
+            && listed
+                .iter()
+                .filter_map(|other| Some((other.at as u64, other.items.iter().find_map(place)?)))
+                .filter(|(other, _)| *other != index)
+                .all(|(other, there)| {
+                    (other < index) == (there < here)
+                        && there.abs_diff(here) >= other.abs_diff(index)
+                })
+    }
+
     /// The listings that can be of this item, by its own account alone.
     fn listings_for(&self, listed: &[Listed], in_place: bool, key: u64) -> Vec<usize> {
         let args = &self.args[&key];
@@ -1300,17 +1545,14 @@ impl SeenOutput {
         let own = (0..listed.len()).filter(free).find(|&at| {
             in_place && args.call_ids.is_empty() && self.listed_there(&listed[at], key)
         });
-        let whole = self.whole(key);
         let mut fitting: Vec<usize> = own
             .map_or(0..listed.len(), |own| own..own + 1)
             .filter(free)
-            .filter(|&at| match (&listed[at].call, &whole) {
-                (Some(call), Some(whole)) => call == whole,
-                (Some(call), None) => {
+            .filter(|&at| {
+                listed[at].call.as_ref().is_some_and(|call| {
                     args.call_ids.iter().all(|id| *id == call.call_id)
                         && args.names.iter().all(|name| *name == call.name)
-                }
-                (None, _) => false,
+                })
             })
             .collect();
         fitting.sort_by_key(|&at| {
@@ -1321,16 +1563,24 @@ impl SeenOutput {
     }
 
     /// Give each item a listing, so that all said of each call can be true of
-    /// it. A call already given out can be one that the output leaves out.
+    /// it.
     fn fit_listed(
         &self,
         listed: &mut [Listed],
         said: &[(u64, Vec<usize>)],
-        leave_out: bool,
+        fit: Fit,
         tries: &mut u32,
     ) -> bool {
-        let Some(((key, listings), rest)) = said.split_first() else {
-            return listed.iter().all(|entry| entry.said.fault.is_none());
+        // What is wrong with a call so far, others of those left may mend.
+        let hopeful = listed.iter().enumerate().all(|(at, entry)| {
+            entry.said.fault.is_none()
+                || (!entry.said.refuted()
+                    && said.iter().any(|(key, listings)| {
+                        listings.contains(&at) && self.can_be_listed(entry, *key)
+                    }))
+        });
+        let Some(((key, listings), rest)) = said.split_first().filter(|_| hopeful) else {
+            return hopeful && (!fit.whole || listed.iter().all(|entry| entry.said.in_full()));
         };
         let sent = |key: u64| self.tools.emitted(key).is_some();
         for &at in listings {
@@ -1338,22 +1588,24 @@ impl SeenOutput {
                 return false;
             };
             *tries = left;
+            if fit.in_line && !self.in_line(listed, at, *key) {
+                continue;
+            }
             let entry = &mut listed[at];
             if !self.can_be_listed(entry, *key)
-                || !entry.said.fits(&self.args[key])
                 || (sent(*key) && entry.items.iter().any(|&item| sent(item)))
             {
                 continue;
             }
             let before = entry.said.clone();
             entry.take(*key, &self.args);
-            if self.fit_listed(listed, rest, leave_out, tries) {
+            if self.fit_listed(listed, rest, fit, tries) {
                 return true;
             }
             listed[at].items.pop();
             listed[at].said = before;
         }
-        leave_out && sent(*key) && self.fit_listed(listed, rest, leave_out, tries)
+        fit.leave_out && sent(*key) && self.fit_listed(listed, rest, fit, tries)
     }
 
     /// Find which items the calls in the final output are. It says of every
@@ -1399,6 +1651,10 @@ impl SeenOutput {
             }
             listed.push(entry);
         }
+        // An output with no call in it tells no more of them than none does.
+        if listed.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let mut left: Vec<u64> = self
             .tools
             .all_identities()
@@ -1424,19 +1680,42 @@ impl SeenOutput {
             .collect();
         said.sort_by_key(|(key, _)| {
             let sent = self.tools.emitted(*key).is_some();
-            (!sent, self.whole(*key).is_none())
+            (!sent, self.args[key].finished.is_empty())
         });
-        let mut tries = 2000;
-        if !self.fit_listed(&mut listed, &said, false, &mut tries)
-            && !self.fit_listed(&mut listed, &said, true, &mut tries)
-            && allow_calls
-        {
+        // What was only begun says which call it was, and no more. It has a
+        // listing too if everything agrees.
+        let begun = left.iter().copied().filter(|key| {
+            let args = self.args.get(key);
+            args.is_some_and(|args| !args.has_content() && !args.call_ids.is_empty())
+        });
+        let all: Vec<(u64, Vec<usize>)> = said
+            .iter()
+            .cloned()
+            .chain(begun.map(|key| (key, self.listings_for(&listed, in_place, key))))
+            .collect();
+        let agreed = Fit {
+            whole: true,
+            in_line: true,
+            leave_out: false,
+        };
+        let found = self.fit_listed(&mut listed, &all, agreed, &mut 2000)
+            || [(true, false), (false, false), (true, true), (false, true)]
+                .into_iter()
+                .any(|(in_line, leave_out)| {
+                    let fit = Fit {
+                        whole: false,
+                        in_line,
+                        leave_out,
+                    };
+                    self.fit_listed(&mut listed, &said, fit, &mut 2000)
+                });
+        if !found && allow_calls {
             return Err(format!(
                 "Responses {kind} listed no function_call that fits the arguments of each in the stream"
             ));
         }
         left.retain(|key| !listed.iter().any(|entry| entry.items.contains(key)));
-        // What was only begun says no more than which call it was.
+        // What was begun can still be found by that alone.
         left.retain(|&key| {
             let args = self.args.get(&key).filter(|args| !args.has_content());
             let found = args.and_then(|args| {
@@ -1446,11 +1725,15 @@ impl SeenOutput {
                         self.can_be_listed(entry, key)
                             && entry.said.fits(args)
                             && (self.listed_there(entry, key)
-                                || entry.said.call_ids.intersection(&args.call_ids).count() > 0)
+                                || entry.said.call_ids.intersection(&args.call_ids).count() > 0
+                                || (args.call_ids.is_empty()
+                                    && self.positions.has_place(key)
+                                    && self.in_line(&listed, at, key)))
                     })
                     .min_by_key(|&at| {
                         (
                             !self.listed_there(&listed[at], key),
+                            !self.in_line(&listed, at, key),
                             !listed[at].items.is_empty(),
                         )
                     })
@@ -1465,9 +1748,6 @@ impl SeenOutput {
                 let (call_id, name) = self.tools.slot_identity(key).unwrap_or_default();
                 let sent = self.tools.emitted(key).is_some();
                 let waiting = !sent && self.args.get(&key).is_some_and(StreamedArgs::has_content);
-                if waiting && call_id.is_empty() {
-                    return Err("Responses stream finished with unbound tool arguments".to_owned());
-                }
                 // A call listed for the first time cannot stand where the
                 // stream had another that the output leaves out. Nor can one
                 // that is yet to be given out go by the call_id of one that
@@ -1506,6 +1786,12 @@ impl SeenOutput {
             self.merge()?;
             numbers.push(into);
         }
+        self.positions.place_listed(
+            listed
+                .iter()
+                .map(|entry| entry.at)
+                .zip(numbers.iter().copied()),
+        );
         Ok(entries
             .into_iter()
             .map(|(at, entry)| (at, numbers[entry]))
@@ -1514,9 +1800,14 @@ impl SeenOutput {
 
     /// Settle what the final output does not list, by the best account left.
     /// A second account of a call already given out is taken to be that call
-    /// where nothing else can be meant. A call that was only named, and one
-    /// lot of arguments that no call was named for, belong together.
-    fn settle_unlisted(&mut self, listed: &std::collections::BTreeSet<u64>) -> Result<(), String> {
+    /// where nothing else can be meant. So are arguments that no call was named
+    /// for, if they are of a call that was: it does not matter which of the two
+    /// was told by an id and which by a place. Gives the calls that had only to
+    /// wait for their place.
+    fn settle_unlisted(
+        &mut self,
+        listed: &std::collections::BTreeSet<u64>,
+    ) -> Result<Vec<StreamChunk>, String> {
         let unbound = || "Responses stream finished with unbound tool arguments".to_owned();
         let left: Vec<u64> = self
             .tools
@@ -1524,9 +1815,15 @@ impl SeenOutput {
             .into_iter()
             .filter(|index| !listed.contains(index))
             .collect();
+        let mut given = Vec::new();
+        for &index in &left {
+            if let Some(call) = self.ready(index) {
+                given.push(self.send(index, call));
+            }
+        }
         let mut again = BTreeMap::new();
         for &index in &left {
-            if self.whole(index).is_none() {
+            if self.tools.emitted(index).is_some() || self.whole(index).is_none() {
                 continue;
             }
             match self.sent_as(index).as_slice() {
@@ -1545,33 +1842,86 @@ impl SeenOutput {
         self.merge()?;
         let (calls, pieces): (Vec<u64>, Vec<u64>) = left
             .into_iter()
-            .filter(|&index| self.tools.get(index).is_some())
+            .filter(|index| self.tools.pending_indices().contains(index))
             .partition(|&index| {
                 self.tools
                     .slot_identity(index)
                     .is_some_and(|(_, name)| !name.is_empty())
             });
-        let has_content = |index: &u64| self.args.get(index).is_some_and(StreamedArgs::has_content);
-        if let ([call], [piece]) = (calls.as_slice(), pieces.as_slice())
-            && self.may_be_one(*call, *piece)
-            && self.positions.is_unnamed(*piece)
-            && has_content(piece)
-            && !has_content(call)
-        {
-            // Either may be of a call already given out.
-            let sent = self.tools.all_identities().any(|(other, _, _)| {
-                self.tools.emitted(other).is_some()
-                    && self.may_be_one(*piece, other)
-                    && self.args[piece].fits(&self.args[&other])
-            });
-            if sent || !self.sent_as(*call).is_empty() {
-                return Err(unbound());
-            }
-            self.positions.unite(*piece, *call);
-            return self.merge();
+        let pieces: Vec<u64> = pieces
+            .into_iter()
+            .filter(|index| self.args.get(index).is_some_and(StreamedArgs::has_content))
+            .collect();
+        // Where the output lists calls, arguments it has no place for start
+        // none. They can only be more of a call already given out.
+        let open: Vec<u64> = calls
+            .iter()
+            .copied()
+            .filter(|&call| listed.is_empty() && self.sent_as(call).is_empty())
+            .collect();
+        let way = self
+            .ways_to_bind(&pieces, &open, &mut Binding::default(), &mut 2000)
+            .ok()
+            .flatten()
+            .ok_or_else(unbound)?;
+        for (call, (piece, _)) in way.made {
+            self.positions.unite(piece, call);
         }
-        // Arguments of no named call can only be a call's already given out.
-        let pieces: Vec<u64> = pieces.into_iter().filter(has_content).collect();
+        self.merge()?;
+        if calls.iter().any(|&call| self.may_gain(call)) {
+            return Err(unbound());
+        }
+        Ok(given)
+    }
+
+    /// Find the call that each of these arguments is of: one of `open` that
+    /// they make whole, or else one already given out that they agree with.
+    /// None if there is no way to. Fails if two ways would start different
+    /// calls, or if there are too many to try.
+    fn ways_to_bind(
+        &self,
+        pieces: &[u64],
+        open: &[u64],
+        way: &mut Binding,
+        tries: &mut u32,
+    ) -> Result<Option<Binding>, ()> {
+        *tries = tries.checked_sub(1).ok_or(())?;
+        let Some((&piece, rest)) = pieces.split_first() else {
+            return Ok(self.all_sent(&way.sent).then(|| way.clone()));
+        };
+        way.sent.push(piece);
+        let mut found = self.ways_to_bind(rest, open, way, tries)?;
+        way.sent.pop();
+        for &call in open {
+            if way.made.contains_key(&call) || !self.may_be_one(piece, call) {
+                continue;
+            }
+            let Some(arguments) = self.made_whole(call, piece) else {
+                continue;
+            };
+            way.made.insert(call, (piece, arguments));
+            let other = self.ways_to_bind(rest, open, way, tries)?;
+            way.made.remove(&call);
+            match (&found, other) {
+                (Some(known), Some(other)) if known.asks() != other.asks() => return Err(()),
+                (None, other) => found = other,
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// The arguments of a call begun, if these are the rest of them.
+    fn made_whole(&self, call: u64, piece: u64) -> Option<Value> {
+        let mut said = self.args.get(&call).cloned().unwrap_or_default();
+        said.absorb(self.args.get(&piece)?.clone());
+        let (call_id, name) = self.tools.slot_identity(call)?;
+        let whole = crate::provider::complete_object(call_id, name, &said.latest())?;
+        said.fault.is_none().then_some(whole.arguments)
+    }
+
+    /// Whether each of these can be of a different call already given out.
+    fn all_sent(&self, pieces: &[u64]) -> bool {
         let sent: Vec<u64> = self
             .args
             .keys()
@@ -1589,19 +1939,23 @@ impl SeenOutput {
                     .collect()
             })
             .collect();
-        let bound = pair_up(&options, sent.len());
-        if bound.into_iter().flatten().count() < pieces.len()
-            || calls.iter().any(|&call| self.may_gain(call))
-        {
-            return Err(unbound());
-        }
-        Ok(())
+        pair_up(&options, sent.len()).into_iter().flatten().count() == pieces.len()
+    }
+
+    /// A call that is not given out yet, if it is whole and can be no other.
+    fn ready(&self, index: u64) -> Option<ToolCall> {
+        self.whole(index).filter(|_| {
+            self.tools.emitted(index).is_none()
+                && self.sent_as(index).is_empty()
+                && !self.may_gain(index)
+        })
     }
 
     /// Give out the calls that are whole and can be no others. One that may be
     /// a second account of a call already given out waits until an event or
     /// the final output tells, and so does one that arguments said another way
-    /// may still be part of. Where the arguments still waiting contradict one
+    /// may still be part of, and one that may yet be told to come before a call
+    /// it was met after. Where the arguments still waiting contradict one
     /// another, the reply has failed, and that is all the event gives.
     fn emit_ready(&mut self, focus: Option<u64>, chunks: &mut Vec<StreamChunk>) {
         if self.calls_closed() {
@@ -1612,10 +1966,8 @@ impl SeenOutput {
             return;
         }
         for index in focus.into_iter().chain(self.tools.pending_indices()) {
-            if self.tools.emitted(index).is_none()
-                && let Some(call) = self.whole(index)
-                && self.sent_as(index).is_empty()
-                && !self.may_gain(index)
+            if let Some(call) = self.ready(index)
+                && !self.order_open(index)
             {
                 let call = self.send(index, call);
                 chunks.push(call);
@@ -2576,6 +2928,14 @@ impl ResponsesProvider {
         event: &SseEvent,
         seen: &mut SeenOutput,
     ) -> Vec<StreamChunk> {
+        let mut chunks = Self::judged_event(provider, event, seen);
+        if !chunks.iter().any(StreamChunk::fails_reply) {
+            seen.tell_order(&mut chunks);
+        }
+        chunks
+    }
+
+    fn judged_event(provider: &str, event: &SseEvent, seen: &mut SeenOutput) -> Vec<StreamChunk> {
         seen.positions.learned = false;
         let mut chunks = Self::read_event(provider, event, seen);
         // The reply's end judges them itself, with the rest of its outcome.
@@ -2589,6 +2949,7 @@ impl ResponsesProvider {
         if let Some(message) = seen.contradiction() {
             return vec![StreamChunk::Error { message }];
         }
+        seen.positions.note_elsewhere(&payload);
         // An item whose id and place are both known can make another call whole,
         // and is no longer taken for one that it is not.
         if seen.positions.learned {
@@ -2799,6 +3160,7 @@ impl ResponsesProvider {
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
                 let mut output_error = seen.unreadable.take().filter(|_| allow_calls);
+                seen.ended = true;
                 let mut final_calls: Vec<(u64, ToolCall)> = Vec::new();
                 let mut claimed_tool_indices = std::collections::BTreeSet::new();
                 let mut non_tool_positions: Vec<(u64, String)> = Vec::new();
@@ -2937,11 +3299,13 @@ impl ResponsesProvider {
                         }
                     }
                 }
+                let mut unlisted = Vec::new();
                 if allow_calls && output_error.is_none() {
-                    output_error = seen
-                        .settle_unlisted(&claimed_tool_indices)
-                        .err()
-                        .or_else(|| seen.contradiction());
+                    match seen.settle_unlisted(&claimed_tool_indices) {
+                        Ok(given) => unlisted = given,
+                        Err(message) => output_error = Some(message),
+                    }
+                    output_error = output_error.or_else(|| seen.contradiction());
                 }
                 if allow_calls && output_error.is_none() {
                     for (resolved, call) in final_calls {
@@ -2949,6 +3313,7 @@ impl ResponsesProvider {
                         chunks.push(seen.send(resolved, call));
                     }
                     let given = chunks.len();
+                    chunks.extend(unlisted);
                     seen.emit_ready(None, &mut chunks);
                     if chunks.len() > given {
                         finish = Ok(FinishReason::ToolUse);
@@ -5410,10 +5775,20 @@ mod tests {
                 opened["arguments"] = "".into();
                 self.tell(choices, "output_item.added", "item", opened);
             }
-            let pieces = match choices.of(3) {
+            let pieces = match choices.of(4) {
                 0 => vec![],
                 1 => vec![arguments.as_str()],
-                _ => vec![&arguments[..1], &arguments[1..]],
+                2 => vec![&arguments[..1], &arguments[1..]],
+                // What is inside can look like the whole.
+                _ => {
+                    let inside = arguments[1..].find('{').map_or(1, |at| at + 1);
+                    let end = arguments.len() - 1;
+                    vec![
+                        &arguments[..inside],
+                        &arguments[inside..end],
+                        &arguments[end..],
+                    ]
+                }
             };
             for piece in pieces {
                 let kind = "function_call_arguments.delta";
@@ -5437,21 +5812,25 @@ mod tests {
     /// the next. However the two are mixed, and however alike the calls are,
     /// the final output tells them apart: each is given once, with its own
     /// arguments. Where the finished arguments the stream gave are not those
-    /// of the output, the reply fails. Without that output, nothing is given
-    /// that the stream did not ask for, as long as it told all of each call.
+    /// of the output, the reply fails. The order it ends with is that of the
+    /// output. Without that output, or with an empty one, nothing is given that
+    /// the stream did not ask for, as long as it told all of each call, and a
+    /// call that is the only one is given.
     #[tokio::test]
     async fn calls_named_by_id_and_by_place_are_each_given_once() {
+        const IN: &str = r#"{"x":{}}"#;
         let alike = [
             [("w", "{}"), ("w", "{}"), ("w", "{}")],
             [("w", "{}"), ("w", r#"{"x":1}"#), ("w", "{}")],
             [("v", "{}"), ("w", "{}"), ("w", r#"{"x":1}"#)],
+            [("v", IN), ("w", "{}"), ("w", IN)],
         ];
         let mut choices = Choices(1);
         for round in 0..2000 {
             let first_place = [0, 0, 3][choices.of(3)];
             let count = 1 + choices.of(3);
             let wrong = (round % 4 == 0).then(|| choices.of(count));
-            let mut calls: Vec<ToldCall> = alike[choices.of(3)][..count]
+            let mut calls: Vec<ToldCall> = alike[choices.of(4)][..count]
                 .iter()
                 .enumerate()
                 .map(|(at, (call_id, arguments))| ToldCall {
@@ -5474,7 +5853,7 @@ mod tests {
                 }
                 output.push(item);
             }
-            let mut asked: Vec<String> = output
+            let in_order: Vec<String> = output
                 .iter()
                 .map(|item| {
                     format!(
@@ -5484,6 +5863,7 @@ mod tests {
                     )
                 })
                 .collect();
+            let mut asked = in_order.clone();
             asked.sort();
             // What comes before the calls is listed or left out.
             if choices.of(2) == 0 {
@@ -5506,10 +5886,12 @@ mod tests {
                 events.extend(told[next].next());
             }
 
-            for listed in [true, false] {
+            let mut unlisted = None;
+            for end in [Some(output), None, Some(Vec::new())] {
                 let mut response = serde_json::json!({"status": "completed"});
-                if listed {
-                    response["output"] = output.clone().into();
+                let listed = end.as_ref().is_some_and(|output| !output.is_empty());
+                if let Some(output) = end {
+                    response["output"] = output.into();
                 }
                 let end = serde_json::json!({"type": "response.completed", "response": response});
                 let frames = events.iter().chain([&end]);
@@ -5519,15 +5901,22 @@ mod tests {
                         .collect(),
                 )
                 .await;
-                let mut given: Vec<String> = chunks
-                    .iter()
-                    .filter_map(|chunk| match chunk {
-                        StreamChunk::ToolUseAt { call, .. } => {
-                            Some(format!("{:?} {}", call.call_id, call.arguments))
+                let mut places = BTreeMap::new();
+                let mut calls = Vec::new();
+                for chunk in &chunks {
+                    match chunk {
+                        StreamChunk::ToolOrder { calls } => {
+                            places = calls.iter().map(|call| (call.index, call.place)).collect();
                         }
-                        _ => None,
-                    })
-                    .collect();
+                        StreamChunk::ToolUseAt { index, call, .. } => {
+                            calls.push((*index, format!("{:?} {}", call.call_id, call.arguments)));
+                        }
+                        _ => {}
+                    }
+                }
+                calls.sort_by_key(|(index, _)| *places.get(index).unwrap_or(index));
+                let mut given: Vec<String> = calls.into_iter().map(|(_, call)| call).collect();
+                let ordered = given == in_order;
                 given.sort();
                 let done = matches!(chunks.last(), Some(StreamChunk::Done { .. }));
                 let context = || format!("{events:#?} {end:#} {given:?} {:?}", chunks.last());
@@ -5536,6 +5925,14 @@ mod tests {
                 }
                 if listed && done {
                     assert_eq!(given, asked, "{}", context());
+                    assert!(ordered, "{} {places:?}", context());
+                }
+                if !listed {
+                    if count == 1 && whole && wrong.is_none() {
+                        assert!(done && given == asked, "{}", context());
+                    }
+                    let same = unlisted.get_or_insert_with(|| (done, given.clone()));
+                    assert_eq!(*same, (done, given.clone()), "{}", context());
                 }
                 if wrong.is_none() && (listed || whole) {
                     let mut left = asked.clone();

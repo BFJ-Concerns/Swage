@@ -278,18 +278,23 @@ struct AppendAfterResponseHook {
 struct TruncatedMetadataTool;
 
 struct CountingTool {
-    calls: AtomicUsize,
+    calls: Mutex<Vec<serde_json::Value>>,
 }
 
 impl CountingTool {
     fn new() -> Self {
         Self {
-            calls: AtomicUsize::new(0),
+            calls: Mutex::default(),
         }
     }
 
     fn call_count(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+        self.made().len()
+    }
+
+    /// What each call gave, in the order that they were made.
+    fn made(&self) -> Vec<serde_json::Value> {
+        self.calls.lock().expect("the calls made").clone()
     }
 }
 
@@ -313,11 +318,12 @@ impl Tool for CountingTool {
 
     async fn execute(
         &self,
-        _params: serde_json::Value,
+        params: serde_json::Value,
         _ctx: &dyn swage_tool::context::ToolContext,
     ) -> Result<serde_json::Value, ToolError> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(json!({ "call": call }))
+        let mut calls = self.calls.lock().expect("the calls made");
+        calls.push(params);
+        Ok(json!({ "call": calls.len() }))
     }
 }
 
@@ -3768,6 +3774,64 @@ async fn a_turn_goes_on_with_the_reply_its_model_call_steps_return() {
     assert!(!next_round.contains("call-2"), "{next_round}");
 }
 
+/// The steps are given a reply's calls in the order the reply has them, which
+/// the provider can tell after the calls themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_call_steps_are_given_calls_in_the_order_the_provider_settles_on() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let mut rounds = two_calls_then_a_final_round();
+    let call = |index: u64, more: u64| StreamChunk::ToolUseAt {
+        index,
+        earlier: Vec::new(),
+        call: swage_core::ToolCall {
+            call_id: format!("call-{more}"),
+            name: "counting".into(),
+            arguments: json!({"more":more}),
+        },
+    };
+    let order = StreamChunk::ToolOrder {
+        calls: [(1, 0), (0, 1)]
+            .map(|(index, place)| swage_core::OrderedCall {
+                index,
+                place,
+                name: "counting".into(),
+            })
+            .into(),
+    };
+    rounds[0].splice(2..4, [call(0, 2), call(1, 1), order]);
+    let counting_tool = Arc::new(CountingTool::new());
+    let steps = Arc::new(ScriptedModelCallSteps {
+        seen: Mutex::new(Vec::new()),
+        edit: |_, reply| reply,
+        stop: None,
+    });
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(rounds)))
+        .storage(storage)
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            counting_tool.clone() as Arc<dyn Tool>
+        ]))
+        .model_call_steps(steps.clone())
+        .build()
+        .expect("agent");
+    agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Count", None),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .expect("turn");
+    let given: Vec<String> = steps.seen.lock().expect("seen replies")[0]
+        .1
+        .tool_calls
+        .iter()
+        .map(|call| call.call_id.clone())
+        .collect();
+    assert_eq!(given, ["call-1", "call-2"]);
+    assert_eq!(counting_tool.made(), [json!({"more":1}), json!({"more":2})]);
+}
+
 /// Stop during the steps' visit ends the turn with nothing of the held
 /// round shown or kept.
 #[tokio::test(flavor = "multi_thread")]
@@ -7199,12 +7263,12 @@ mod concurrent_calls {
     /// Where the reply's calls were closed by then, the turn has to end with
     /// no more of the reply. Otherwise as many changes as `in_the_gap` have to
     /// run before the reply goes on with `rest`. Gives how the turn ended, and
-    /// how many changes ran in all.
+    /// the changes that ran in all. A call that fails twice ends the turn.
     async fn changes_behind_a_fetch(
         said: &[serde_json::Value],
         in_the_gap: usize,
         rest: &[serde_json::Value],
-    ) -> (bool, Result<(), String>, usize) {
+    ) -> (bool, Result<(), String>, Vec<serde_json::Value>) {
         let frames = |events: &[serde_json::Value]| -> String {
             events
                 .iter()
@@ -7216,8 +7280,11 @@ mod concurrent_calls {
         let (opened, mut pages) = mpsc::unbounded_channel();
         let (closed_first, mut first) = mpsc::unbounded_channel();
         let changes = Arc::new(CountingTool::new());
+        let mut agent_config = resolved_config("agent-a");
+        agent_config.approval_prompts_enabled = false;
+        agent_config.max_identical_tool_failures = 2;
         let agent = AgentBuilder::new()
-            .config(resolved_config("agent-a"))
+            .config(agent_config)
             .provider(Arc::new(WatchedResponses {
                 reader: swage_provider::responses::ResponsesProvider::from_config(config),
                 closed_first,
@@ -7266,7 +7333,9 @@ mod concurrent_calls {
                 // One whose call_id was taken has got another.
                 assert_ne!(change, "page-1", "the fetch ends once");
             }
-            assert_eq!(changes.call_count(), in_the_gap);
+            // One that should have waited has the time to show itself.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(changes.call_count(), in_the_gap, "{said:?}");
             reply.send(frames(rest)).expect("the reply is open");
             drop(reply);
             None
@@ -7279,7 +7348,7 @@ mod concurrent_calls {
         (
             closed,
             outcome.map(|_| ()).map_err(|error| error.to_string()),
-            changes.call_count(),
+            changes.made(),
         )
     }
 
@@ -7338,7 +7407,7 @@ mod concurrent_calls {
                 said.push(second.clone());
                 let (closed, outcome, changes) = changes_behind_a_fetch(&said, 1, &[]).await;
                 assert_eq!(closed, !agrees, "{said:?}");
-                assert_eq!(changes, usize::from(agrees), "{said:?}");
+                assert_eq!(changes.len(), usize::from(agrees), "{said:?}");
                 let error = outcome.expect_err("the reply was not finished");
                 assert!(agrees || error.contains("conflicting arguments"), "{error}");
             }
@@ -7400,7 +7469,7 @@ mod concurrent_calls {
                 ];
                 let (closed, outcome, changes) = changes_behind_a_fetch(&said, 1, &rest).await;
                 assert_eq!(closed, !agrees, "{said:?}");
-                assert_eq!(changes, usize::from(agrees), "{said:?}");
+                assert_eq!(changes.len(), usize::from(agrees), "{said:?}");
                 assert_eq!(outcome.is_ok(), agrees, "{said:?} {outcome:?}");
                 if let Err(error) = outcome {
                     assert!(error.contains("item_2"), "{error}");
@@ -7482,15 +7551,15 @@ mod concurrent_calls {
                 1,
                 true,
             ),
-            // Opened under its id and finished at its place. That could be
-            // a later call, so it waits for the one that was opened.
+            // Opened under its id and finished at its place. Nothing can come
+            // before that place, whichever call was opened.
             (
                 vec![
                     opened.clone(),
                     placed("arguments.done"),
                     placed("item.done"),
                 ],
-                0,
+                1,
                 vec![&b],
                 1,
                 true,
@@ -7538,9 +7607,196 @@ mod concurrent_calls {
                 json!({"type":"response.completed","response":{"status":"completed","output":listed}}),
             ];
             let (closed, outcome, changes) = changes_behind_a_fetch(&said, in_the_gap, &rest).await;
-            assert_eq!(changes, in_all, "{said:?} {rest:?}");
+            assert_eq!(changes.len(), in_all, "{said:?} {rest:?}");
             assert_eq!(outcome.is_ok(), done, "{said:?} {rest:?} {outcome:?}");
             assert_eq!(closed, in_all == 0 && !said.is_empty(), "{said:?} {rest:?}");
+        }
+    }
+
+    /// Two changes are made in the order of their places in the reply, however
+    /// late the reply gives those and whichever change it finishes first. One
+    /// waits only while the other can still turn out to be before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_are_made_in_the_order_of_their_places() {
+        let item = |id: &str| {
+            let more = if id == "a" { 1 } else { 2 };
+            responses_call(id, id, "counting", &format!(r#"{{"more":{more}}}"#))
+        };
+        let (a, b) = (&item("a"), &item("b"));
+        let at = |place: Option<u64>, mut event: serde_json::Value| {
+            if let Some(place) = place {
+                event["output_index"] = json!(place);
+            }
+            event
+        };
+        let opened = |place, item: &serde_json::Value| {
+            let mut item = item.clone();
+            item["arguments"] = json!("");
+            at(
+                place,
+                json!({"type":"response.output_item.added","item":item}),
+            )
+        };
+        let done = |place, item: &serde_json::Value| {
+            at(
+                place,
+                json!({"type":"response.output_item.done","item":item}),
+            )
+        };
+        let begun = |id: &str| {
+            json!({"type":"response.function_call_arguments.delta","item_id":id,
+                "delta":r#"{"more":"#})
+        };
+        let text = |place: u64, id: &str| {
+            json!({"type":"response.output_text.done","output_index":place,
+                "item_id":id,"text":""})
+        };
+        let (first, second) = (Some(1), Some(2));
+        // What the reply says while the fetch runs, how many changes are made
+        // before it goes on, what more it says, and the order of its output.
+        for (said, in_the_gap, rest, output) in [
+            // The places are all there when the calls are opened.
+            (
+                vec![opened(first, a), opened(second, b), done(second, b)],
+                0,
+                vec![done(first, a)],
+                [a, b],
+            ),
+            (vec![done(first, b), done(second, a)], 2, vec![], [b, a]),
+            // The later call is met first, and told of its place afterwards.
+            (
+                vec![
+                    opened(None, b),
+                    opened(first, a),
+                    text(2, "b"),
+                    done(None, a),
+                    done(None, b),
+                ],
+                2,
+                vec![],
+                [a, b],
+            ),
+            (
+                vec![
+                    begun("b"),
+                    opened(first, a),
+                    opened(second, b),
+                    done(None, b),
+                    done(None, a),
+                ],
+                2,
+                vec![],
+                [a, b],
+            ),
+            (
+                vec![opened(None, b), opened(first, a), done(None, b)],
+                0,
+                vec![done(first, a), done(second, b)],
+                [a, b],
+            ),
+            // Both are met without one, and the calls are waiting when told.
+            (
+                vec![
+                    opened(None, b),
+                    opened(None, a),
+                    done(None, a),
+                    text(1, "a"),
+                    text(2, "b"),
+                    done(None, b),
+                ],
+                2,
+                vec![],
+                [a, b],
+            ),
+            // The earlier call is the one told of its place late.
+            (
+                vec![
+                    opened(second, b),
+                    opened(None, a),
+                    done(second, b),
+                    done(None, a),
+                    done(first, a),
+                ],
+                2,
+                vec![],
+                [a, b],
+            ),
+            (
+                vec![
+                    opened(second, b),
+                    begun("a"),
+                    done(second, b),
+                    done(first, a),
+                ],
+                2,
+                vec![],
+                [a, b],
+            ),
+            // Only the output tells.
+            (
+                vec![opened(second, b), done(None, a), done(second, b)],
+                0,
+                vec![],
+                [a, b],
+            ),
+            (vec![opened(None, b), done(second, a)], 0, vec![], [b, a]),
+            // Nothing is free before this one, so it does not wait.
+            (
+                vec![opened(None, b), done(first, a)],
+                1,
+                vec![done(None, b)],
+                [a, b],
+            ),
+            (
+                vec![opened(None, b), done(second, a), text(1, "said")],
+                1,
+                vec![done(None, b)],
+                [a, b],
+            ),
+        ] {
+            let mut listed = vec![first_fetch()];
+            listed.extend(output.map(Clone::clone));
+            let mut rest = rest;
+            rest.push(json!({"type":"response.completed","response":
+                {"status":"completed","output":listed}}));
+            let (closed, outcome, changes) = changes_behind_a_fetch(&said, in_the_gap, &rest).await;
+            let wanted = output.map(|item| {
+                serde_json::from_str::<serde_json::Value>(item["arguments"].as_str().unwrap())
+                    .expect("the arguments")
+            });
+            assert_eq!(changes, wanted, "{said:?} {rest:?}");
+            assert!(outcome.is_ok(), "{said:?} {rest:?} {outcome:?}");
+            assert!(!closed, "{said:?} {rest:?}");
+        }
+    }
+
+    /// A success gives a fresh attempt to the calls after it in the reply, and
+    /// not to one before it that the reply only placed late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_failures_are_counted_in_the_order_of_their_places() {
+        let good = responses_call("good", "good", "fetch", r#"{"page":2}"#);
+        let bad = |id: &str| responses_call(id, id, "fetch", r#"{"page":3,"missing":true}"#);
+        for (good_at, counted) in [(1, 2), (2, 1)] {
+            let bad_at = 3 - good_at;
+            let opened = json!({"type":"response.output_item.added","item":
+                {"type":"function_call","id":"bad","call_id":"bad","name":"fetch"}});
+            let mut rest = vec![
+                opened,
+                finished_item(good_at, &good),
+                finished_item(bad_at, &bad("bad")),
+                finished_item(3, &bad("again")),
+            ];
+            let mut listed = [first_fetch(), good.clone(), bad("bad"), bad("again")];
+            if good_at == 2 {
+                listed.swap(1, 2);
+            }
+            rest.push(json!({"type":"response.completed","response":
+                {"status":"completed","output":listed}}));
+            let (_, outcome, _) = changes_behind_a_fetch(&[], 0, &rest).await;
+            assert_eq!(outcome.is_err(), counted == 2, "{rest:?} {outcome:?}");
+            if let Err(error) = outcome {
+                assert!(error.contains("twice"), "{error}");
+            }
         }
     }
 

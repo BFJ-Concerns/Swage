@@ -459,6 +459,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::ProviderRequestRefused { .. }
                                 | StreamChunk::ProviderRequestHeld(_)
                                 | StreamChunk::ToolPreparing { .. }
+                                | StreamChunk::ToolOrder { .. }
                                 | StreamChunk::ToolUseAt { .. }
                                 | StreamChunk::ToolUse { .. } => {}
                             }
