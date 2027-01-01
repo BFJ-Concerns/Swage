@@ -459,7 +459,7 @@ impl Tool for DelegateStopTool {
 
         let at = chrono::Utc::now();
         if let Some(snapshot) = state.active_helpers.stop_helper(thread_id, id) {
-            let _ =
+            let saved =
                 crate::turn::stop_helper_turn(&state, &snapshot, STOPPED_DELEGATE.into(), at).await;
             announce_active_helpers(&state, session_id);
             // The child may have ended by itself just before. Its result says
@@ -479,6 +479,12 @@ impl Tool for DelegateStopTool {
                 && result.payload["stopped"] != true
             {
                 return Ok(already_finished_json(&result));
+            }
+            if !saved {
+                return Err(ToolError::ExecutionFailed {
+                    name: self.name().to_owned(),
+                    message: crate::turn::UNSAVED_STOP_MESSAGE.to_owned(),
+                });
             }
             let mut result = json!({
                 "stopped": true,

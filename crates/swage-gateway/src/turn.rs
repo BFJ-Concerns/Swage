@@ -2987,6 +2987,10 @@ pub(crate) struct Stopped {
     saved: bool,
 }
 
+/// What the caller is told when a Stop reached the work but could not be saved.
+pub(crate) const UNSAVED_STOP_MESSAGE: &str = "The work was stopped, but Swage could not save that it was. It keeps trying. If \
+     Swage closes before then, some of the work may start again when it opens.";
+
 impl Stopped {
     /// A Stop of `turn` alone, which its own record keeps.
     pub(crate) fn one_task(turn: Uuid, saved: bool) -> Self {
@@ -3003,11 +3007,7 @@ impl Stopped {
         if self.saved {
             return Ok(());
         }
-        Err(GatewayError::RuntimeError(
-            "The work was stopped, but Swage could not save that it was. It keeps trying. If \
-             Swage closes before then, some of the work may start again when it opens."
-                .into(),
-        ))
+        Err(GatewayError::RuntimeError(UNSAVED_STOP_MESSAGE.into()))
     }
 }
 

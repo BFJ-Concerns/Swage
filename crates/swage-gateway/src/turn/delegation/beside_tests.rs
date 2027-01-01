@@ -2348,3 +2348,71 @@ async fn a_waiting_message_in_a_waited_or_nested_helper_waits_through_restart_af
         );
     }
 }
+
+/// `delegate_stop` reports an error rather than unconditional success when the
+/// Stop record cannot be saved, while keeping background retries so the Stop
+/// lands once the store accepts writes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegate_stop_that_cannot_be_saved_says_so_and_retries() {
+    let conversation = Beside::new().await;
+    let helper = conversation
+        .state
+        .active_helpers
+        .list_for_session(conversation.session)
+        .remove(0);
+
+    conversation
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER block_delegate_stop_audit BEFORE INSERT ON audit_events \
+                 WHEN NEW.event_kind = 'stop_requested' \
+                 BEGIN SELECT RAISE(ABORT, 'store busy'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+    let base =
+        swage_tool::context::MockToolContext::new("gateway", conversation.session.to_string());
+    let (events, _rest) = mpsc::unbounded_channel();
+    let context =
+        crate::tool_executor::GatewayToolContext::new(&base, events, conversation.storage.clone())
+            .with_app_state(Some(conversation.state.clone()));
+
+    let err = crate::tool::Tool::execute(
+        &crate::tool::delegate_control::DelegateStopTool,
+        serde_json::json!({"id": helper.delegate_message_id.to_string()}),
+        &context,
+    )
+    .await
+    .expect_err("an unsaved delegate_stop reports failure");
+    assert!(
+        err.to_string().contains("could not save"),
+        "error should explain persistence failure: {err}"
+    );
+
+    conversation
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER block_delegate_stop_audit;"))
+        .await
+        .unwrap();
+
+    observe_until(async || {
+        let events = swage_storage::store::AuditStore::list_audit_events_filtered(
+            conversation.storage.as_ref(),
+            swage_storage::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(helper.child_turn_id.to_string()),
+                event_kind: Some(swage_storage::TURN_STOP_REQUESTED.into()),
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (!events.is_empty()).then_some(())
+    })
+    .await
+    .expect("background retry saves the Stop record once writes succeed");
+}
