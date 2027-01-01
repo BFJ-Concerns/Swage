@@ -154,19 +154,22 @@ the `knowledge-curation` and `knowledge-citation` bundles, and any tools
 installed by plugins later) remain available unless also denied.
 
 Getting a tool by name is separate from permission to make the call. `allow`
-narrows only the tools the agent starts with: under `workspace` with questions
-enabled, Swage asks before the agent gets a non-denied tool outside `allow`;
-under `takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted` or
-`dangerously_skip_permissions`, the agent gets any non-denied tool by name
+narrows only the tools the agent starts with: under `workspace` when questions
+are not skipped, Swage asks before the agent gets a non-denied tool outside `allow`;
+under `takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted`, or
+`dangerously_skip_permissions` (without `ask_before_changes`), the agent gets any non-denied tool by name
 without asking (unless it is listed in `require_approval`, which still waits
 under `takes_what_it_needs` and `unrestricted_but_asks`). Making the call then
-still waits if the tool is in `require_approval`, or needs something in
+still waits if the tool is in `require_approval` (including `Observe` calls), or needs something in
 `waits_for_yes`, when the
 session reviews calls, or — for any non-`Observe` call (not read-only tools
 such as `file_read`) — whenever `ask_before_changes` is on. `unrestricted`
-and `dangerously_skip_permissions` pass over `waits_for_yes` and
-`require_approval`, while `deny` and `ask_before_changes` (for non-`Observe`
-calls) still apply under every preset. To keep an agent read-only as tools are added, run it under
+passes over `waits_for_yes` and `require_approval`;
+`dangerously_skip_permissions` passes over them only when `ask_before_changes`
+is off (with `ask_before_changes` on, `session_policy` skips no questions, so
+`require_approval` — even for `Observe` calls — `waits_for_yes`, and other
+prompts still apply under presets that review calls). `deny` and
+`ask_before_changes` (for non-`Observe` calls) still apply under every preset. To keep an agent read-only as tools are added, run it under
 `workspace` with questions enabled and/or `ask_before_changes`, alongside any
 specific `deny` entries.
 
@@ -1088,7 +1091,8 @@ progress under its starting choice.
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,
 written above the first table. It skips questions about approvals, locations,
 sites and hooks. The allow list and its bundles set the
-starting tools. Explicit denies and `ask_before_changes` still apply.
+starting tools. Explicit denies still apply, and when `ask_before_changes` is
+on, no questions are skipped.
 
 | File | Covers | Takes effect |
 |---|---|---|
@@ -1096,7 +1100,9 @@ starting tools. Explicit denies and `ask_before_changes` still apply.
 | A topic's or an agent's | Sessions in that scope | At their next turn |
 
 No tool and no Settings control sets it. `security_settings` answers it as
-`questions_skipped`, and **Settings → Security** says **Questions: skipped**.
+`questions_skipped`, and **Settings → Security** says **Questions: skipped**
+(or notes that **Ask me before it changes anything** overrides it for new
+sessions when both are on).
 
 ### Resolution order
 
@@ -1250,18 +1256,23 @@ When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
 intersects with the config's default `["*"]`. With that default the agent
 starts with `tool_a` and `tool_b`. With `allow: []` the agent starts with no
 tools. Getting a missing tool by name is separate from permission to make the
-call: only `workspace` with questions enabled asks before granting a
+call: only `workspace` when questions are not skipped asks before granting a
 non-denied tool outside `allow`, while `takes_what_it_needs`,
-`unrestricted_but_asks`, `unrestricted` and `dangerously_skip_permissions`
+`unrestricted_but_asks`, `unrestricted`, and `dangerously_skip_permissions`
+(without `ask_before_changes`)
 grant it by name without asking (unless it is in `require_approval`, which still
 waits under `takes_what_it_needs` and `unrestricted_but_asks`). Once granted,
-the call still waits if the tool is in `require_approval`, or needs something
+the call still waits if the tool is in `require_approval` (including `Observe`
+calls), or needs something
 in `waits_for_yes`,
 and the session reviews calls, or — for any non-`Observe` call (not read-only
 tools such as `file_read`) — whenever `ask_before_changes` is on.
-`unrestricted` and `dangerously_skip_permissions` pass over `waits_for_yes`
-and `require_approval`, whereas `deny` and `ask_before_changes` (for
-non-`Observe` calls) still hold under every preset. A `deny` list withholds only the tools and bundles it
+`unrestricted` passes over `waits_for_yes` and `require_approval`;
+`dangerously_skip_permissions` passes over them only when `ask_before_changes`
+is off (with `ask_before_changes` on, `session_policy` skips no questions, so
+`require_approval` — even for `Observe` calls — `waits_for_yes`, and other
+prompts still hold under presets that review calls). `deny` and
+`ask_before_changes` (for non-`Observe` calls) still hold under every preset. A `deny` list withholds only the tools and bundles it
 names, not tools or plugins added later.
 
 ## Dispatch-bound grant intersection

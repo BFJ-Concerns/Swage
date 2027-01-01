@@ -188,18 +188,24 @@ Getting a tool by name is separate from permission to make the call. `allow`
 sets only the tools the agent starts with: under **Only what you gave it**
 with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`; under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits** or [skipping questions](#skipping-questions), the
+short list**, **No limits**, or [skipping questions](#skipping-questions)
+(without **Ask me before it changes anything**), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 `require_approval`, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). The `workflow` and
 `workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits when the tool is on `require_approval`,
+has the tool, making the call still waits when the tool is on `require_approval`
+(including read-only tools such as `file_read`),
 or needs something on **Actions that always ask** (in any session that reviews
 calls), or — for a call that changes or acts, rather than a read-only observation
 such as `file_read` — whenever **Ask me before it changes anything** is on. **No
-limits** and skipping questions pass over **Actions that always ask** and
-`require_approval`, while `deny` and **Ask me before it changes anything**
-(for calls that change or act) still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
+limits** passes over **Actions that always ask** and `require_approval`;
+skipping questions passes over them only when **Ask me before it changes
+anything** is off (when it is on, switching off questions skips no prompts, so
+`require_approval` — even for read-only calls — **Actions that always ask**,
+and other prompts still apply under presets that review calls). `deny` and
+**Ask me before it changes anything** (for calls that change or act) still hold
+under every preset. To keep an agent read-only as tools are added, run it under **Only
 what you gave it** with questions enabled and/or turn on **Ask me before it
 changes anything**, alongside any specific `deny` rules you want enforced
 everywhere.
@@ -969,7 +975,8 @@ In the install's `config.toml` it covers every session, once the gateway has
 restarted. In a topic's or an agent's `config.toml` it covers the sessions
 there, from their next turn. A topic cannot turn it off while the install has
 it on. Settings has no control for it, but **Settings → Security** says
-**Questions: skipped** where it is on.
+**Questions: skipped** where it is on (or notes that **Ask me before it changes
+anything** overrides it for new sessions when both are on).
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
 have other tools by calling them. The `workflow` and `workflow_question`
@@ -1182,18 +1189,24 @@ With the default installation rule `*`, an agent with
 is separate from permission to make the call. Under **Only what you gave it**
 with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits** or [skipping questions](#skipping-questions), the
+short list**, **No limits**, or [skipping questions](#skipping-questions)
+(without **Ask me before it changes anything**), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 `require_approval`, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). The `workflow` and
 `workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits if the tool is on `require_approval`,
+has the tool, making the call still waits if the tool is on `require_approval`
+(including read-only tools such as `file_read`),
 or needs something on **Actions that always ask**, and the session reviews calls,
 or — for a call that changes or acts, rather than a read-only observation such as
 `file_read` — whenever **Ask me before it changes anything** is on. **No limits**
-and skipping questions pass over **Actions that always ask** and
-`require_approval`, while `deny` and **Ask me before it changes anything**
-(for calls that change or act) still hold under every preset.
+passes over **Actions that always ask** and `require_approval`; skipping
+questions passes over them only when **Ask me before it changes anything** is
+off (when it is on, switching off questions skips no prompts, so
+`require_approval` — even for read-only calls — **Actions that always ask**,
+and other prompts still hold under presets that review calls). `deny` and
+**Ask me before it changes anything** (for calls that change or act) still hold
+under every preset.
 
 To keep a specific tool or bundle from an agent however it runs, add it to the
 agent's `deny` list (or **Settings → Tools → Tool deny rules** for all

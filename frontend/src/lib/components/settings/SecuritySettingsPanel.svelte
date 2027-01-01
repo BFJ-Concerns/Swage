@@ -100,6 +100,13 @@
     const newSessionsAsk = checks.permission_preset !== "unrestricted";
     return approvalList(asked) + (asked.length && !newSessionsAsk ? " (none in new sessions)" : "");
   }
+  function questionsWords(checks: EffectiveSecurityChecks): string {
+    if (!checks.questions_skipped) return "asked";
+    if (checks.ask_before_changes) {
+      return `asked in new sessions (${ASK_BEFORE_CHANGES} overrides dangerously_skip_permissions)`;
+    }
+    return "skipped (dangerously_skip_permissions)";
+  }
   // Each check by its name here, and what a set of checks makes of it.
   const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks, asked: RequireApprovalEntry[]) => string][] = [
     [labels.permission_preset, (checks) => WAYS_OF_RUNNING[checks.permission_preset].name],
@@ -114,7 +121,7 @@
     [labels.require_approval, (checks) => approvalList(checks.require_approval)],
     [labels.waits_for_yes, (checks) => checks.waits_for_yes.map(waitsWords).join("; ") || "nothing"],
     [labels.access_gate, (checks) => checks.access_gate],
-    ["Questions", (checks) => checks.questions_skipped ? "skipped (dangerously_skip_permissions)" : "asked"],
+    ["Questions", questionsWords],
   ];
   const askedAbout = $derived(security?.tools_asked_about ?? security?.effective.require_approval ?? []);
   // What the install's file holds otherwise than what is running.
@@ -369,7 +376,7 @@
       {/if}
       <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped && !security.effective.ask_before_changes ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (installation setting)" : ""}</p>
-      {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
+      {#if security.effective.questions_skipped}<p>Questions: {questionsWords(security.effective)}</p>{/if}
     </div>
     {#if waiting.length}
       <div class="notice warning" role="status" aria-label="Checks after a restart">
