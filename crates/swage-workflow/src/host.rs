@@ -478,7 +478,11 @@ pub trait WorkflowHost: Send + Sync {
     /// entry (a no-op on replay, where it is already completed). `wait()`
     /// awaits this before returning a timer wake, so a completed timer
     /// entry means exactly "the timer won a wait".
-    async fn confirm_timer(&self, _timer_id: u64) -> Result<(), String> {
+    async fn confirm_timer(
+        &self,
+        _timer_id: u64,
+        _cancellation: CancellationToken,
+    ) -> Result<(), String> {
         Err("WaitTimerError: this host does not support timers".into())
     }
 

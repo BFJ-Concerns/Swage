@@ -3,6 +3,7 @@
 use serde_json::Value;
 use swage_storage::NewWorkflowJournalIntent;
 use swage_workflow::{AwaitEventRequest, EventDelivery, RunEventPost, journal_args_hash};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{Outcome, Run};
@@ -113,6 +114,7 @@ pub(super) async fn deliver(run: &Run, selection: EventDelivery) -> Outcome<Resu
 pub(super) async fn await_event(
     run: &Run,
     request: AwaitEventRequest,
+    cancellation: CancellationToken,
 ) -> Outcome<Result<Value, String>, (Uuid, Question)> {
     let run_id = run.run_id;
     if request.kinds.is_empty() {
@@ -180,9 +182,21 @@ pub(super) async fn await_event(
             }
         },
     };
+    if cancellation.is_cancelled() {
+        return Outcome::Direct(Err("WorkflowCancelledError: workflow stopped".into()));
+    }
     match complete_await_event(&run.state, run_id, entry_id, current_seq, &kinds).await {
         Ok(Some(result)) => Outcome::Ordered(current_seq, Ok(result)),
-        Ok(None) => Outcome::Pending(current_seq, (entry_id, Question::Event { kinds })),
+        Ok(None) => Outcome::Pending(
+            current_seq,
+            (
+                entry_id,
+                Question::Event {
+                    kinds,
+                    cancellation,
+                },
+            ),
+        ),
         Err(error) => Outcome::Direct(Err(error)),
     }
 }

@@ -1191,6 +1191,7 @@ async fn an_event_wait_beside_an_in_flight_call_refuses_the_park_and_takes_the_p
 
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::AwaitEvent {
+        cancellation: tokio_util::sync::CancellationToken::new(),
         request: AwaitEventRequest {
             kinds: vec!["operator.decision".into()],
         },
@@ -2471,6 +2472,7 @@ async fn a_recorded_answer_of_any_kind_keeps_its_place() {
         let taken = [CancellationToken::new(), CancellationToken::new()];
         let send = |position: usize, command| {
             tx.send(HostCommand::Attended {
+                cancellation: CancellationToken::new(),
                 command: Box::new(command),
                 heard: taken[position].clone(),
             })
@@ -3267,6 +3269,7 @@ async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queu
                 name: "print day".into(),
                 description: String::new(),
                 source: r#"
+                const writer = await session({agent:"worker", label:"writer"});
                 await openBoard({workers: [], specialists: [{
                     address: "research", responsibility: "Research",
                     run: async () => {
@@ -3275,12 +3278,21 @@ async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queu
                             agent("queued", {agent:"worker"}),
                             gate({criteria:"Check publication"}),
                             deliver({content:"first"}),
-                            deliver({content:"queued"})
+                            deliver({content:"queued"}),
+                            awaitEvent({kinds:["issue.print"]}),
+                            deliverEvents(999),
+                            postEvent("issue.late", {}),
+                            staleness(writer),
+                            close(writer),
+                            session({agent:"worker", label:"late"}),
+                            budgetSnapshot(),
+                            workerPlacements()
                         ]);
                         return {summary:"sent"};
                     }
                 }]});
                 await postEvent("issue.print", {});
+                await postEvent("issue.second", {});
                 await gate({criteria:"Finish this issue"});
                 return "finished";
             "#
@@ -3329,6 +3341,26 @@ async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queu
         assert_eq!(ended.final_output, Some(serde_json::json!("finished")));
         assert_eq!(provider.workers.load(Ordering::SeqCst), 1);
         assert!(received.try_recv().is_err());
+        let events = storage.list_workflow_run_events(run.id).await.unwrap();
+        let issues = events
+            .iter()
+            .filter(|e| e.kind.starts_with("issue."))
+            .collect::<Vec<_>>();
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|e| e.delivered_at.is_none()));
+        let journal = storage.list_workflow_journal(run.id).await.unwrap();
+        let workers = journal
+            .iter()
+            .filter(|e| e.kind == "worker")
+            .collect::<Vec<_>>();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].request["action"], "open");
+        assert_eq!(workers[1].request["closed_by"], "run_end");
+        assert!(
+            !journal
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "budget" | "worker_placement"))
+        );
         server.abort();
     })
     .await;

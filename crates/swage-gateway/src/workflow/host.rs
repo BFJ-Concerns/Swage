@@ -36,6 +36,7 @@ pub(super) enum HostCommand {
     /// fires then, or when the caller is gone.
     Attended {
         command: Box<HostCommand>,
+        cancellation: CancellationToken,
         heard: CancellationToken,
     },
     Starting {
@@ -102,11 +103,11 @@ pub(super) enum HostCommand {
         reply: oneshot::Sender<Result<Value, String>>,
     },
     PostEvent {
-        cancellation: CancellationToken,
         event: RunEventPost,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     AwaitEvent {
+        cancellation: CancellationToken,
         request: AwaitEventRequest,
         reply: oneshot::Sender<Result<Value, String>>,
     },
@@ -177,28 +178,24 @@ impl HostCommandAdmission {
 }
 
 impl HostCommand {
-    /// The command itself, and when its answer has been taken, where its
-    /// caller tells.
-    pub(super) fn attended(self) -> (Self, Option<CancellationToken>) {
+    /// Test the caller's lifetime before dispatching any queued command,
+    /// including one deferred while the run tried to park. Long-running
+    /// commands also carry this token through their work.
+    pub(super) fn attended(self) -> Option<(Self, Option<CancellationToken>)> {
         match self {
-            Self::Attended { command, heard } => (*command, Some(heard)),
-            command => (command, None),
-        }
-    }
-
-    pub(super) fn cancelled(&self) -> bool {
-        match self {
-            Self::DispatchAgent { cancellation, .. }
-            | Self::Agent { cancellation, .. }
-            | Self::Workflow { cancellation, .. }
-            | Self::Gate { cancellation, .. }
-            | Self::Deliver { cancellation, .. }
-            | Self::PostEvent { cancellation, .. }
-            | Self::Board { cancellation, .. }
-            | Self::Hold { cancellation, .. }
-            | Self::Timer { cancellation, .. }
-            | Self::ProvisionWorker { cancellation, .. } => cancellation.is_cancelled(),
-            _ => false,
+            Self::Attended {
+                command,
+                cancellation,
+                heard,
+            } => {
+                if cancellation.is_cancelled() {
+                    command.reject("WorkflowCancelledError: workflow stopped");
+                    None
+                } else {
+                    Some((*command, Some(heard)))
+                }
+            }
+            command => Some((command, None)),
         }
     }
 
@@ -249,11 +246,14 @@ impl ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Board {
-            action,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Board {
+                action,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped board reply".to_string())?
@@ -261,10 +261,15 @@ impl ChannelWorkflowHost {
 
     /// Send a command whose answer the caller waits for. The caller keeps
     /// what this returns until it has the answer.
-    fn ask(&self, command: HostCommand) -> Result<DropGuard, String> {
+    fn ask(
+        &self,
+        cancellation: CancellationToken,
+        command: HostCommand,
+    ) -> Result<DropGuard, String> {
         let heard = CancellationToken::new();
         self.send(HostCommand::Attended {
             command: Box::new(command),
+            cancellation,
             heard: heard.clone(),
         })?;
         Ok(heard.drop_guard())
@@ -336,12 +341,15 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<AgentCallResult, WorkflowHostError> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Agent {
-            request,
-            resolved_working_directory,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Agent {
+                request,
+                resolved_working_directory,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped agent reply".to_string())?
@@ -353,11 +361,14 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<AgentCallResult, WorkflowHostError> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::DispatchAgent {
-            request,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::DispatchAgent {
+                request,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped agent reply".to_string())?
@@ -373,21 +384,27 @@ impl WorkflowHost for ChannelWorkflowHost {
                 return Ok(None);
             };
             let (reply, receive) = oneshot::channel();
-            let _unheard = self.ask(HostCommand::ResolveWorkerDirectory {
-                cwd: cwd.to_string(),
-                reply,
-            })?;
+            let _unheard = self.ask(
+                cancellation,
+                HostCommand::ResolveWorkerDirectory {
+                    cwd: cwd.to_string(),
+                    reply,
+                },
+            )?;
             return receive
                 .await
                 .map_err(|_| "workflow host dropped placement reply".to_string())?;
         };
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::ProvisionWorker {
-            cancellation,
-            cwd: request.cwd.clone(),
-            isolation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::ProvisionWorker {
+                cancellation,
+                cwd: request.cwd.clone(),
+                isolation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped placement reply".to_string())?
@@ -395,18 +412,18 @@ impl WorkflowHost for ChannelWorkflowHost {
 
     async fn list_worker_placements(
         &self,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::ListWorkerPlacements { reply })?;
+        let _unheard = self.ask(cancellation, HostCommand::ListWorkerPlacements { reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped placement-list reply".to_string())?
     }
 
-    async fn captured_sources(&self, _cancellation: CancellationToken) -> Result<Value, String> {
+    async fn captured_sources(&self, cancellation: CancellationToken) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::CapturedSources { reply })?;
+        let _unheard = self.ask(cancellation, HostCommand::CapturedSources { reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped captured-sources reply".to_string())?
@@ -418,11 +435,14 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<EffectReceipt, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Deliver {
-            payload,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Deliver {
+                payload,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped delivery reply".to_string())?
@@ -434,11 +454,14 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Workflow {
-            request,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Workflow {
+                request,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped workflow reply".to_string())?
@@ -451,12 +474,15 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Timer {
-            ms,
-            timer_id,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Timer {
+                ms,
+                timer_id,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped timer reply".to_string())?
@@ -466,9 +492,13 @@ impl WorkflowHost for ChannelWorkflowHost {
         let _ = self.send(HostCommand::AbandonTimer { timer_id });
     }
 
-    async fn confirm_timer(&self, timer_id: u64) -> Result<(), String> {
+    async fn confirm_timer(
+        &self,
+        timer_id: u64,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::ConfirmTimer { timer_id, reply })?;
+        let _unheard = self.ask(cancellation, HostCommand::ConfirmTimer { timer_id, reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped timer confirmation".to_string())?
@@ -520,11 +550,7 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::PostEvent {
-            event,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(cancellation, HostCommand::PostEvent { event, reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped event reply".to_string())?
@@ -533,10 +559,17 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn await_run_event(
         &self,
         request: AwaitEventRequest,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::AwaitEvent { request, reply })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::AwaitEvent {
+                request,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped awaited-event reply".to_string())?
@@ -548,11 +581,14 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Hold {
-            request,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Hold {
+                request,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped hold reply".to_string())?
@@ -564,11 +600,14 @@ impl WorkflowHost for ChannelWorkflowHost {
         cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::Gate {
-            request,
-            cancellation,
-            reply,
-        })?;
+        let _unheard = self.ask(
+            cancellation.clone(),
+            HostCommand::Gate {
+                request,
+                cancellation,
+                reply,
+            },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped gate reply".to_string())?
@@ -577,18 +616,21 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn deliver_run_events(
         &self,
         selection: EventDelivery,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::DeliverEvents { selection, reply })?;
+        let _unheard = self.ask(
+            cancellation,
+            HostCommand::DeliverEvents { selection, reply },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped delivery reply".to_string())?
     }
 
-    async fn budget_snapshot(&self, _cancellation: CancellationToken) -> Result<Value, String> {
+    async fn budget_snapshot(&self, cancellation: CancellationToken) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::BudgetSnapshot { reply })?;
+        let _unheard = self.ask(cancellation, HostCommand::BudgetSnapshot { reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped budget reply".to_string())?
@@ -597,10 +639,10 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn open_held_worker(
         &self,
         open: HeldWorkerOpen,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::OpenHeldWorker { open, reply })?;
+        let _unheard = self.ask(cancellation, HostCommand::OpenHeldWorker { open, reply })?;
         receive
             .await
             .map_err(|_| "workflow host dropped worker reply".to_string())?
@@ -609,10 +651,13 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn close_held_worker(
         &self,
         worker_id: Uuid,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::CloseHeldWorker { worker_id, reply })?;
+        let _unheard = self.ask(
+            cancellation,
+            HostCommand::CloseHeldWorker { worker_id, reply },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped worker reply".to_string())?
@@ -621,10 +666,13 @@ impl WorkflowHost for ChannelWorkflowHost {
     async fn held_worker_staleness(
         &self,
         worker_id: Uuid,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<Value, String> {
         let (reply, receive) = oneshot::channel();
-        let _unheard = self.ask(HostCommand::HeldWorkerStaleness { worker_id, reply })?;
+        let _unheard = self.ask(
+            cancellation,
+            HostCommand::HeldWorkerStaleness { worker_id, reply },
+        )?;
         receive
             .await
             .map_err(|_| "workflow host dropped worker reply".to_string())?

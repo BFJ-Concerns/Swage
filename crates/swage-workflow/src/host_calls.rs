@@ -131,7 +131,7 @@ impl HostCalls for WorkflowHostCalls {
         let mut cancellation = self.cancellation.clone();
         // Picking up a request and publishing its reply bookend the
         // specialist function, outside its async context.
-        if served.is_some() || matches!(name, "takeRequest" | "settleRequest") {
+        if served.is_some() || matches!(name, "awaitRequest" | "takeRequest" | "settleRequest") {
             cancellation = self.host.specialist_stop(name == "workflow", cancellation);
         }
         match name {
@@ -236,7 +236,7 @@ impl HostCalls for WorkflowHostCalls {
             }
             "confirmTimer" => {
                 let timer_id = number_argument(&arguments, 0);
-                match self.host.confirm_timer(timer_id as u64).await {
+                match self.host.confirm_timer(timer_id as u64, cancellation).await {
                     Ok(()) => ok(Value::Null),
                     Err(error) => host_failure(&error, "WaitTimerError"),
                 }
@@ -300,7 +300,7 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "RunEventError"),
                 }
             }
-            "awaitEvent" => {
+            "awaitEvent" | "awaitRequest" => {
                 let request: AwaitEventRequest =
                     match parse_argument(&arguments, 0, "RunEventError") {
                         Ok(request) => request,

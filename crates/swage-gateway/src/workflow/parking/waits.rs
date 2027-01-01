@@ -21,6 +21,7 @@ pub(in crate::workflow) enum Question {
     },
     Event {
         kinds: Vec<String>,
+        cancellation: CancellationToken,
     },
 }
 
@@ -35,7 +36,13 @@ pub(in crate::workflow) struct Waiting {
 impl Waiting {
     async fn check(&self, state: &AppState, run_id: Uuid) -> Result<Option<Value>, String> {
         match &self.question {
-            Question::Event { kinds } => {
+            Question::Event {
+                kinds,
+                cancellation,
+            } => {
+                if cancellation.is_cancelled() {
+                    return Err("WorkflowCancelledError: workflow stopped".into());
+                }
                 complete_await_event(state, run_id, self.entry_id, self.seq, kinds).await
             }
             Question::Hold { id, cancellation } => {
@@ -192,7 +199,7 @@ impl RunParking {
         for question in self.waits.iter().map(|wait| &wait.question).chain(question) {
             match question {
                 Question::Hold { id, .. } => holds.push(*id),
-                Question::Event { kinds: awaited } => kinds.extend_from_slice(awaited),
+                Question::Event { kinds: awaited, .. } => kinds.extend_from_slice(awaited),
             }
         }
         #[cfg(test)]

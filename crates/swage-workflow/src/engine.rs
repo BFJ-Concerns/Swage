@@ -1509,7 +1509,7 @@ const HOST_SHIM: &str = r#"
                         const serveSpecialists = async runs => {
                             for (;;) {
                                 const event = unwrapHostResponse(
-                                    await __awaitEvent(JSON.stringify({ kinds: [specialistRequested] }))
+                                    await __call("awaitRequest", JSON.stringify({ kinds: [specialistRequested] }))
                                 );
                                 let request;
                                 try {
@@ -2643,7 +2643,7 @@ mod tests {
             }
         }
 
-        async fn confirm_timer(&self, _: u64) -> Result<(), String> {
+        async fn confirm_timer(&self, _: u64, _: CancellationToken) -> Result<(), String> {
             Ok(())
         }
 

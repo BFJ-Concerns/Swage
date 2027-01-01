@@ -553,13 +553,9 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
             command.reject("WorkflowCancelledError: workflow stopped");
             continue;
         }
-        let (command, heard) = command.attended();
-        // In particular, never start a specialist's queued commands while
-        // draining behind a slow inline delivery.
-        if command.cancelled() {
-            command.reject("WorkflowCancelledError: workflow stopped");
+        let Some((command, heard)) = command.attended() else {
             continue;
-        }
+        };
         driver.parking.track_reply(&heard);
 
         match command {
@@ -629,8 +625,12 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 let outcome = hold::raise(&run, request, cancellation).await;
                 driver.question(heard, reply, outcome).await;
             }
-            HostCommand::AwaitEvent { request, reply } => {
-                let outcome = events::await_event(&run, request).await;
+            HostCommand::AwaitEvent {
+                request,
+                cancellation,
+                reply,
+            } => {
+                let outcome = events::await_event(&run, request, cancellation).await;
                 driver.question(heard, reply, outcome).await;
             }
             HostCommand::Board {
@@ -641,7 +641,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 let command = Box::pin(board::execute(&run, action, cancellation));
                 driver.inline(heard, reply, command).await;
             }
-            HostCommand::PostEvent { event, reply, .. } => {
+            HostCommand::PostEvent { event, reply } => {
                 driver.inline(heard, reply, events::post(&run, event)).await;
             }
             HostCommand::DeliverEvents { selection, reply } => {
