@@ -8243,6 +8243,8 @@ mod conversation_compaction {
         }
     }
 
+    const METRIC: &str = "Use metric units for this answer.";
+
     /// Repeats what it was given to sum up, so what a summary covers can be
     /// read from the summary.
     struct Covers(&'static CompactionWording);
@@ -8268,7 +8270,7 @@ mod conversation_compaction {
                     calls: vec![],
                 });
             }
-            let facts = counts_in_order(&body, &["passing note", "later note"]);
+            let facts = counts_in_order(&body, &["passing note", "later note", METRIC]);
             Ok(SummaryAnswer {
                 summary: Ok(format!("From the log: {}", facts.join(", "))),
                 calls: vec![],
@@ -8898,83 +8900,124 @@ mod conversation_compaction {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_old_request_can_give_way_to_its_saved_work_when_the_window_shrinks() {
         for window in [Some(4096), None] {
-            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-            let prior = storage
-                .create_turn(NewTurn {
-                    thread_id: thread.id,
-                    agent_id: "agent-a".into(),
-                    state: TurnState::Completed,
-                    user_input: Some("Count boxes".into()),
-                    parent_turn_id: None,
-                })
-                .await
-                .expect("earlier turn");
-            let mut history = Vec::new();
-            for (role, text) in [
-                (Role::User, " box".repeat(5000)),
-                (Role::User, "Just the blue ones.".into()),
-                (Role::Assistant, "I counted six.".into()),
-            ] {
-                let row = storage
-                    .append_message(swage_storage::fixtures::append_message(
-                        thread.id, role, text,
-                    ))
-                    .await
-                    .expect("history");
-                history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+            shrink_restored_history(window, None, 0).await;
+            for speaker in NOTE_SPEAKERS {
+                // Before and after the earlier correction, then a note
+                // that must itself be shortened to fit.
+                for (at, padding) in [(1, 0), (2, 0), (2, 5000)] {
+                    shrink_restored_history(window, Some((speaker, at)), padding).await;
+                }
             }
-            storage
-                .save_stretch(swage_storage::ConversationStretch {
-                    thread_id: thread.id,
-                    sequence: 1,
-                    turn_id: prior.id,
-                    round: 2,
-                    covered: vec![history[2].id()],
-                    summary: "Six blue boxes.".into(),
-                    account: None,
-                    reason: "Low space".into(),
-                })
+        }
+    }
+
+    async fn shrink_restored_history(
+        window: Option<u64>,
+        note: Option<((TextRole, bool), usize)>,
+        padding: usize,
+    ) {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let prior = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Count boxes".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("earlier turn");
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, " box".repeat(5000)),
+            (Role::User, "Just the blue ones.".into()),
+            (Role::Assistant, "I counted six.".into()),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
                 .await
-                .expect("saved count");
-            let provider = Arc::new(StreamingProvider {
-                input_limit: Some(4096),
-                ..StreamingProvider::new(vec![done()])
-            });
-            let mut config = resolved_config("agent-a");
-            config.context_window = window;
-            let mut request =
-                test_request(topic.id, session.id, thread.id, "How many again?", None);
-            history.append(&mut request.assembled_context);
-            request.assembled_context = history;
-            AgentBuilder::new()
-                .config(config)
-                .provider(provider.clone())
-                .storage(storage.clone())
-                .build()
-                .expect("small-window agent")
-                .process_turn_streaming(request, mpsc::unbounded_channel().0)
-                .await
-                .expect("continue with the saved count");
-            let sent = provider.requests();
-            assert_eq!(sent.len(), 1 + usize::from(window.is_none()));
-            let body =
-                swage_core::transcript_for_model_context(&sent.last().expect("follow-up").messages);
-            assert_eq!(body.matches("Six blue boxes.").count(), 1);
-            assert!(
-                body.split_once("Six blue boxes.")
-                    .expect("count")
-                    .1
-                    .contains("How many again?")
-            );
-            assert_eq!(
-                storage
-                    .conversation_stretches(thread.id)
-                    .await
-                    .expect("original summary")
-                    .len(),
-                1
+                .expect("history");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        storage
+            .save_stretch(swage_storage::ConversationStretch {
+                thread_id: thread.id,
+                sequence: 1,
+                turn_id: prior.id,
+                round: 2,
+                covered: vec![history[2].id()],
+                summary: "Six blue boxes.".into(),
+                account: None,
+                reason: "Low space".into(),
+            })
+            .await
+            .expect("saved count");
+        let provider = Arc::new(StreamingProvider {
+            input_limit: Some(4096),
+            ..StreamingProvider::new(vec![done()])
+        });
+        let mut config = resolved_config("agent-a");
+        config.context_window = window;
+        let mut request = test_request(topic.id, session.id, thread.id, "How many again?", None);
+        if let Some(((role, delivered), at)) = note {
+            history.insert(
+                at,
+                ChatMessage::new(
+                    role.into(),
+                    format!("{METRIC}{}", " measurement".repeat(padding)),
+                )
+                .with_delivered(delivered),
             );
         }
+        history.append(&mut request.assembled_context);
+        request.assembled_context = history;
+        AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .compaction_summariser(Arc::new(Covers(
+                &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
+            )))
+            .build()
+            .expect("small-window agent")
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("continue with the saved count");
+        let sent = provider.requests();
+        assert_eq!(sent.len(), 1 + usize::from(window.is_none()));
+        let body =
+            swage_core::transcript_for_model_context(&sent.last().expect("follow-up").messages);
+        for request in &sent {
+            let text = swage_core::transcript_for_model_context(&request.messages);
+            let (before, _) = text.split_once("Six blue boxes.").expect("saved count");
+            assert_eq!(
+                text.matches(METRIC).count(),
+                usize::from(note.is_some()),
+                "{note:?} {window:?}"
+            );
+            assert_eq!(
+                before.matches(METRIC).count(),
+                usize::from(note.is_some()),
+                "{note:?} {window:?}"
+            );
+        }
+        assert_eq!(body.matches("Six blue boxes.").count(), 1);
+        assert!(
+            body.split_once("Six blue boxes.")
+                .expect("count")
+                .1
+                .contains("How many again?")
+        );
+        assert_eq!(
+            storage
+                .conversation_stretches(thread.id)
+                .await
+                .expect("original summary")
+                .len(),
+            1
+        );
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -9063,6 +9106,7 @@ mod conversation_compaction {
             ] {
                 mixed_history(wording, Some(speaker), FollowUp::CompleteAccount).await;
                 mixed_history(wording, Some(speaker), FollowUp::RetryAnswer).await;
+                mixed_history(wording, Some(speaker), FollowUp::Restore).await;
             }
         }
     }
@@ -9094,8 +9138,8 @@ mod conversation_compaction {
             history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
         }
         if follow_up == FollowUp::Restore {
-            // The previous turn stopped between saving the question
-            // and shortening the answer. The note is gone on replay.
+            // Restore either a saved question awaiting its answer or
+            // a complete exchange now interrupted by a temporary note.
             let prior = storage
                 .create_turn(NewTurn {
                     thread_id: thread.id,
@@ -9112,8 +9156,16 @@ mod conversation_compaction {
                     sequence: 1,
                     turn_id: prior.id,
                     round: 1,
-                    covered: vec![history[0].id()],
-                    summary: "Asked for the boxes and their reference.".into(),
+                    covered: if speaker.is_some() {
+                        history.iter().map(ChatMessage::id).collect()
+                    } else {
+                        vec![history[0].id()]
+                    },
+                    summary: if speaker.is_some() {
+                        format!("Three boxes with reference {REFERENCE}.")
+                    } else {
+                        "Asked for the boxes and their reference.".into()
+                    },
                     account: None,
                     reason: "Low space".into(),
                 })
@@ -9320,8 +9372,24 @@ mod conversation_compaction {
         use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
         for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
             resume_counting(wording, 5, true, 2, FollowUp::LongReply, None).await;
-            for role in [Role::Assistant, Role::User] {
-                resume_counting(wording, 5, true, 2, FollowUp::LongReply, Some(role)).await;
+            for speaker in NOTE_SPEAKERS {
+                for follow_up in [FollowUp::LongReply, FollowUp::Restore] {
+                    // At five messages the first two results have separate
+                    // summaries. At nine they share one.
+                    for threshold in [5, 9] {
+                        for after in [0, 1] {
+                            resume_counting(
+                                wording,
+                                threshold,
+                                true,
+                                2,
+                                follow_up,
+                                Some((speaker, after)),
+                            )
+                            .await;
+                        }
+                    }
+                }
             }
             for (threshold, board) in [(5, false), (9, false), (5, true), (9, true)] {
                 for follow_up in [
@@ -9355,7 +9423,7 @@ mod conversation_compaction {
         board: bool,
         after_round: usize,
         follow_up: FollowUp,
-        note: Option<Role>,
+        note: Option<((TextRole, bool), usize)>,
     ) {
         const NOTE: &str = "A temporary observation.";
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -9473,9 +9541,20 @@ mod conversation_compaction {
         let mut next = test_request(topic.id, session.id, thread.id, "What is left?", None);
         history.append(&mut next.assembled_context);
         next.assembled_context = history.clone();
-        if let Some(role) = note {
-            next.assembled_context
-                .insert(1, ChatMessage::new(role, NOTE));
+        if let Some(((role, delivered), after)) = note {
+            let at = if after == 0 {
+                1
+            } else {
+                history
+                    .iter()
+                    .position(ChatMessage::carries_tool_result)
+                    .expect("first result")
+                    + 1
+            };
+            next.assembled_context.insert(
+                at,
+                ChatMessage::new(role.into(), NOTE).with_delivered(delivered),
+            );
         }
         let mut config = resolved_config("agent-a");
         if matches!(follow_up, FollowUp::LongReply | FollowUp::SplitResult) {
@@ -9486,7 +9565,7 @@ mod conversation_compaction {
         }
         let first_cut = threshold == 99;
         let late = after_round == 4;
-        let mut new_inputs = Vec::new();
+        let mut new_inputs = vec![NOTE];
         if first_cut {
             new_inputs.push(task);
         }
@@ -9604,10 +9683,30 @@ mod conversation_compaction {
                 rest = rest.split_once(fact).expect("account in order").1;
             }
         }
+        let continuation = swage_core::transcript_for_model_context(
+            &sent.last().expect("continuing request").messages,
+        );
+        assert_eq!(
+            continuation.matches(NOTE).count(),
+            usize::from(note.is_some())
+        );
+        if let Some((_, after)) = note {
+            let (earlier, later) = if after == 0 {
+                (task, "count-1")
+            } else {
+                ("count-1", "count-2")
+            };
+            let after_task = continuation.split_once(earlier).expect("earlier message").1;
+            let before_work = after_task.split_once(later).expect("following work").0;
+            assert!(before_work.contains(NOTE), "{note:?}: {continuation}");
+            assert!(saved.iter().all(|s| !s.summary.contains(NOTE)
+                && !s.account.as_deref().unwrap_or_default().contains(NOTE)));
+        }
         let replay = next_agent
             .restored_conversation(thread.id, history)
             .await
             .expect("reopen the thread after the follow-up cut");
+        assert!(!swage_core::transcript_for_model_context(&replay).contains(NOTE));
         for (round, messages) in (1..)
             .zip(sent.iter().map(|r| &r.messages).chain([&replay]))
             .skip(after_round)
@@ -9623,7 +9722,16 @@ mod conversation_compaction {
                         && s.round <= round
                         && s.summary.contains(&fact)
                 }) {
-                    assert_eq!(text.matches(&fact).count(), 1, "{round}: {fact}");
+                    // A native result also cites its call id. Count the call or
+                    // the fact in the text that has replaced it.
+                    let occurrences = messages
+                        .iter()
+                        .map(|m| {
+                            m.raised_call_ids().filter(|id| *id == fact).count()
+                                + m.text_content().matches(&fact).count()
+                        })
+                        .sum::<usize>();
+                    assert_eq!(occurrences, 1, "{round}: {fact}");
                 }
                 rest = rest
                     .split_once(&fact)

@@ -96,10 +96,10 @@ pub struct SummaryAnswer {
     pub calls: Vec<SuccessionCall>,
 }
 
-/// Material with no record in the thread, such as a note a plugin
-/// supplied. Keep its summary or, where that would be longer, the note
-/// itself. It holds for this turn alone and is never saved.
+/// A view for this turn alone. A temporary message has no record in the
+/// thread. A portion of a saved stretch has its original summary number.
 struct Passing {
+    portion: Option<usize>,
     text: String,
     verbatim: bool,
     /// How many of the saved stretches it comes after.
@@ -112,6 +112,11 @@ impl Passing {
     fn shown(&self) -> Shown<'_> {
         if self.verbatim {
             Shown::Verbatim { text: &self.text }
+        } else if let Some(number) = self.portion {
+            Shown::Summary {
+                number,
+                text: &self.text,
+            }
         } else {
             Shown::Unstored { text: &self.text }
         }
@@ -168,6 +173,15 @@ pub(crate) struct Conversation {
     readable_thread: Option<Uuid>,
     pinned: HashSet<Uuid>,
     current: Option<Uuid>,
+    /// How many stretches precede each message still visible among the
+    /// saved rounds. Temporary messages hold a place there too.
+    restored_after: HashMap<Uuid, usize>,
+    /// A message inserted inside one summary separates its original rounds.
+    /// Use those rounds for this turn without rewriting the saved account.
+    divided: HashSet<usize>,
+    /// Questions in force at the start of each separately replayed part.
+    /// An answer later in the saved prefix may already have ended them.
+    portion_inputs: HashMap<Uuid, Vec<std::sync::Arc<ChatMessage>>>,
     /// Inputs already shown to the writer beside the work now restored.
     /// They can still be visible, but are never part of a later stretch.
     restored_inputs: HashSet<Uuid>,
@@ -253,6 +267,26 @@ impl Conversation {
         if self.apart || stretches.is_empty() {
             return Ok(());
         }
+        // A summary has no boundary at which we could insert a new
+        // message. Replay both sides when the original stretch is present.
+        let positions: HashMap<_, _> = rounds(messages)
+            .filter(|range| {
+                let first = &messages[range.start];
+                first.role() != Role::System && !self.pinned.contains(&first.id())
+            })
+            .enumerate()
+            .map(|(at, range)| (messages[range.start].id(), at))
+            .collect();
+        for stretch in &stretches {
+            if stretch.covered.iter().all(|id| positions.contains_key(id))
+                && stretch
+                    .covered
+                    .windows(2)
+                    .any(|pair| positions[&pair[0]] + 1 < positions[&pair[1]])
+            {
+                self.divided.insert(stretch.sequence);
+            }
+        }
         self.stretches = stretches;
         let mut kept = Vec::new();
         restate(agent, messages, self.current);
@@ -260,11 +294,30 @@ impl Conversation {
         // Recover that relationship before removing any covered rounds.
         // A user-role result belongs to its call, never to a new request.
         let mut on = None;
+        let mut visible = Vec::new();
         let mut history = HistoricalInputs::default();
+        let mut previous = None;
+        // A long question can guide many parts of one interrupted stretch.
+        let mut shared = HashMap::new();
         for range in rounds(messages) {
             let first = &messages[range.start];
             let pinned = self.pinned.contains(&first.id());
             let number = covered.get(&first.id());
+            if number != previous && number.is_some_and(|n| self.divided.contains(n)) {
+                self.portion_inputs.insert(
+                    first.id(),
+                    history.inputs[history.after_reply..]
+                        .iter()
+                        .map(|&message| {
+                            shared
+                                .entry(message.id())
+                                .or_insert_with(|| std::sync::Arc::new(message.clone()))
+                                .clone()
+                        })
+                        .collect(),
+                );
+            }
+            previous = number;
             // Only a saved answer ends the exchange in the saved prefix.
             // A temporary assistant message can stand between its rounds.
             if first.role() == Role::User || number.is_some() {
@@ -277,12 +330,21 @@ impl Conversation {
                 // A covered message, even a later request, no longer
                 // separates this work from the last *visible* input.
                 history.mark_saved();
-                if let Some(id) = on {
+                self.restored_after
+                    .extend(visible.drain(..).map(|id| (id, number - 1)));
+                if self.divided.contains(&number) {
+                    let last = messages[range.end - 1].id();
+                    self.restored_after.insert(first.id(), number - 1);
+                    self.restored_after.insert(last, number - 1);
+                    on = Some(last);
+                    kept.extend_from_slice(&messages[range]);
+                } else if let Some(id) = on {
                     self.steps.insert(number, id);
                 }
                 continue;
             }
-            if first.role() == Role::User && !first.carries_tool_result() {
+            if first.role() != Role::System && !messages[range.end - 1].carries_tool_result() {
+                visible.push(first.id());
                 on = Some(first.id());
             }
             kept.extend_from_slice(&messages[range]);
@@ -325,6 +387,11 @@ impl Conversation {
     fn account_limit(&self) -> usize {
         let n = self.stretches.len();
         let through = self.latest_steps().map_or(n, |last| (last - 1).max(1));
+        let through = self
+            .divided
+            .iter()
+            .min()
+            .map_or(through, |n| through.min(n - 1));
         let position = self.steps.get(&1);
         let through = (2..=through)
             .find(|number| self.steps.get(number) != position)
@@ -352,6 +419,8 @@ impl Conversation {
         for next in first + 1..=end {
             let last = next - 1;
             if next == end
+                || self.divided.contains(&last)
+                || self.divided.contains(&next)
                 || self.steps.get(&last) != self.steps.get(&next)
                 || self.passing.iter().any(|p| p.after == last)
             {
@@ -390,9 +459,15 @@ impl Conversation {
         let mut reports = Vec::new();
         let wording = self.wording.unwrap_or(&SUMMARY_AND_ACCOUNT);
         while number < end {
-            if self.steps.get(&number) != self.steps.get(&(number - 1)) {
+            if self.divided.contains(&number)
+                || self.steps.get(&number) != self.steps.get(&(number - 1))
+            {
                 descriptions::abbreviate(&reports, &mut excerpts, codec, wording);
                 reports.clear();
+            }
+            if self.divided.contains(&number) {
+                number += 1;
+                continue;
             }
             let report = self.report(number);
             reports.push(report);
@@ -420,9 +495,24 @@ impl Conversation {
     /// A shorter local version of the prefix can stand in on a small model.
     fn place_opening(&mut self, messages: &mut Vec<ChatMessage>, local: Option<&str>) {
         self.clear_reminders(messages);
-        // A later cut can itself cover a formerly visible request.
-        self.steps
-            .retain(|_, id| messages.iter().any(|m| m.id() == *id));
+        // If a cut removes a note or an old request, keep its work after
+        // the last preceding message still visible on replay.
+        self.steps.retain(|number, id| {
+            if messages.iter().any(|m| m.id() == *id) {
+                return true;
+            }
+            if self.restored_after.contains_key(id)
+                && let Some(previous) = messages.iter().rev().find(|m| {
+                    self.restored_after
+                        .get(&m.id())
+                        .is_some_and(|after| after < number)
+                })
+            {
+                *id = previous.id();
+                return true;
+            }
+            false
+        });
         let through = self.account_limit();
         let account = match local {
             Some(text) if through > 1 => Some((through, text)),
@@ -455,6 +545,9 @@ impl Conversation {
             while let Some(p) = passing.next_if(|p| p.after < number) {
                 show(p.on, p.shown());
             }
+            if self.divided.contains(&number) {
+                continue;
+            }
             let shown = if let Some((through, text)) = account.filter(|(n, _)| *n == number) {
                 Shown::Account { through, text }
             } else {
@@ -472,6 +565,9 @@ impl Conversation {
         }
         for p in passing {
             show(p.on, p.shown());
+        }
+        if opening.is_empty() && placed.is_empty() {
+            return;
         }
         let opening = wording.opening_with_notes(&opening, &placed, self.readable_thread);
 
@@ -511,7 +607,7 @@ impl Conversation {
         let first = self.passing.first()?;
         self.passing
             .iter()
-            .all(|p| p.after == first.after && p.on == first.on)
+            .all(|p| p.portion.is_none() && p.after == first.after && p.on == first.on)
             .then_some((first.after, first.on))
     }
 
@@ -812,7 +908,11 @@ impl Conversation {
             let historical = run.on.is_none_or(|id| self.restored_inputs.contains(&id));
             let mut pieces = Vec::new();
             let mut source = part.iter().map(|&at| (at, false)).collect::<Vec<_>>();
-            if historical {
+            if let Some(inputs) = self.portion_inputs.get(&request.messages[part[0]].id()) {
+                for message in inputs {
+                    pieces.push((Piece::message(message, true), Boundary::None));
+                }
+            } else if historical {
                 for message in &history.inputs[history.after_reply..] {
                     // A temporary message can precede a visible correction
                     // even when the saved work already extends beyond it.
@@ -835,7 +935,7 @@ impl Conversation {
                 let boundary = Boundary::of(message, kept);
                 // A temporary note can divide a stored exchange into
                 // separate runs. Only stored inputs cross that gap.
-                if saved && historical {
+                if historical && run.needs_record() {
                     history.observe(boundary);
                 }
                 // A provider can carry a batch in one message. Give the
@@ -912,7 +1012,7 @@ impl Conversation {
                 )
             });
             for (run, text, verbatim) in originals.chain(summary.map(|text| (run, text, false))) {
-                if run.stored() {
+                if run.needs_record() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
                         sequence: self.stretches.len() + 1,
@@ -930,9 +1030,10 @@ impl Conversation {
                     self.stretches.push(stretch);
                 } else {
                     self.passing.push(Passing {
+                        portion: run.after.filter(|_| run.stored()).map(|n| n + 1),
                         text,
                         verbatim,
-                        after: self.stretches.len(),
+                        after: run.after.unwrap_or(self.stretches.len()),
                         on: run.on,
                     });
                     self.passing_account = None;
@@ -991,6 +1092,7 @@ impl Conversation {
             {
                 Ok(text) => {
                     self.passing_account = Some(Passing {
+                        portion: None,
                         text,
                         after,
                         on,
@@ -1049,7 +1151,7 @@ impl Conversation {
             && self.restored_inputs.is_empty()
             && failure.is_none()
             && self.opening.is_some()
-            && (!self.stretches.is_empty() || passing_place.is_some())
+            && (self.account_limit() > 0 || (self.stretches.is_empty() && passing_place.is_some()))
         {
             // A smaller model may not fit even the previous opening.
             // Fit a local version from the originals, leaving the saved
@@ -1071,6 +1173,7 @@ impl Conversation {
                 Ok(text) => {
                     if self.stretches.is_empty() {
                         self.passing_account = passing_place.map(|(after, on)| Passing {
+                            portion: None,
                             text,
                             after,
                             on,
@@ -1139,6 +1242,10 @@ impl Conversation {
         }
         // Replay can also include temporary user messages. Only inputs
         // belonging to the thread may guide a new saved summary.
+        self.restored_inputs.retain(|id| stored.contains(id));
+        for inputs in self.portion_inputs.values_mut() {
+            inputs.retain(|message| stored.contains(&message.id()));
+        }
         self.tail_inputs
             .retain(|message| stored.contains(&message.id()));
         let groups = rounds(messages).collect::<Vec<_>>();
@@ -1174,7 +1281,13 @@ impl Conversation {
                 // A later correction must stay behind the whole exchange.
                 cut.held_latest = true;
             } else {
-                let recorded = stored.contains(&first.id())
+                let after = self.restored_after.get(&first.id()).copied();
+                let replayed = after.is_some_and(|n| {
+                    self.divided.contains(&(n + 1))
+                        && self.stretches[n].covered.contains(&first.id())
+                });
+                let recorded = replayed
+                    || stored.contains(&first.id())
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
                 let record = (recorded && !self.apart).then_some(first.id());
@@ -1182,6 +1295,7 @@ impl Conversation {
                     range,
                     record,
                     on,
+                    after.filter(|_| replayed || !recorded),
                     on == self.current && self.tail_inputs.is_empty(),
                 );
             }
@@ -1195,6 +1309,9 @@ impl Conversation {
 #[derive(Default)]
 struct Run {
     on: Option<Uuid>,
+    /// A temporary note or part of a divided stretch has a place among
+    /// already saved summaries. Neither needs another record.
+    after: Option<usize>,
     indices: Vec<usize>,
     /// Empty for material supplied for this turn alone.
     covered: Vec<Uuid>,
@@ -1222,6 +1339,10 @@ impl Run {
     fn stored(&self) -> bool {
         !self.covered.is_empty()
     }
+
+    fn needs_record(&self) -> bool {
+        self.stored() && self.after.is_none()
+    }
 }
 
 /// What a cut takes, by place in the messages it was made for.
@@ -1244,6 +1365,7 @@ impl Cut {
         range: std::ops::Range<usize>,
         record: Option<Uuid>,
         on: Option<Uuid>,
+        after: Option<usize>,
         can_span_request: bool,
     ) {
         // Only an uninterrupted first stretch can share a summary with
@@ -1252,12 +1374,15 @@ impl Cut {
         if self.parts.last().is_none_or(|run| {
             let spans_request =
                 can_span_request && self.parts.len() == 1 && run.on.is_none() && record.is_some();
-            run.stored() != record.is_some() || (run.on != on && !spans_request)
+            run.after != after
+                || run.stored() != record.is_some()
+                || (run.on != on && !spans_request)
         }) {
             self.parts.push(Run::default());
         }
         let run = self.parts.last_mut().expect("a run of messages");
         run.on = on;
+        run.after = after;
         run.covered.extend(record);
         run.indices.extend(range);
     }
