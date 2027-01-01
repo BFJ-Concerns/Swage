@@ -834,16 +834,81 @@ impl InMemoryDb {
         })
     }
 
+    /// Stop events that reached `turn` (on `turn` itself or its conversation)
+    /// at or after `turn.created_at`.
+    fn stop_events_reaching_turn<'a>(
+        &'a self,
+        turn: &'a swage_storage::Turn,
+    ) -> impl Iterator<Item = &'a swage_storage::AuditEvent> + 'a {
+        let session = self
+            .threads
+            .get(&turn.thread_id)
+            .map(|thread| thread.session_id.to_string());
+        let turn_id = turn.id.to_string();
+        let created_at = turn.created_at;
+        self.audit_events.iter().filter(move |event| {
+            event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= created_at
+                && ((event.entity_kind == "session"
+                    && session.as_deref() == Some(event.entity_id.as_str()))
+                    || (event.entity_kind == "turn" && event.entity_id == turn_id))
+        })
+    }
+
     /// Whether the conversation's queue is held by a Stop at or after `since`.
     fn queue_stopped_since(&self, session_id: Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
         let session = session_id.to_string();
-        self.audit_events.iter().any(|event| {
+        let direct = self.audit_events.iter().any(|event| {
             event.event_kind == swage_storage::TURN_STOP_REQUESTED
                 && event.created_at >= since
                 && ((event.entity_kind == "session" && event.entity_id == session)
                     || (event.entity_kind == "turn"
                         && event.session_id == Some(session_id)
                         && event.metadata["hold_queue"] != false))
+        });
+        if direct {
+            return true;
+        }
+        self.turns.values().any(|leaf| {
+            if leaf.parent_turn_id.is_none()
+                || (leaf.state != swage_storage::TurnState::Cancelled && leaf.state.is_terminal())
+                || self
+                    .threads
+                    .get(&leaf.thread_id)
+                    .is_none_or(|thread| thread.session_id != session_id)
+            {
+                return false;
+            }
+            let leaf_id = leaf.id.to_string();
+            let opted_out = self.audit_events.iter().any(|event| {
+                event.entity_kind == "turn"
+                    && event.entity_id == leaf_id
+                    && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                    && event.metadata["hold_queue"] == false
+            });
+            if opted_out {
+                return false;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = leaf.parent_turn_id;
+            while let Some(anc_id) = cursor {
+                if !seen.insert(anc_id) {
+                    break;
+                }
+                let Some(anc) = self.turns.get(&anc_id) else {
+                    break;
+                };
+                if self.stop_events_reaching_turn(anc).any(|event| {
+                    event.created_at >= since
+                        && leaf
+                            .completed_at
+                            .is_none_or(|done| done >= event.created_at)
+                }) {
+                    return true;
+                }
+                cursor = anc.parent_turn_id;
+            }
+            false
         })
     }
 
@@ -6621,20 +6686,23 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError> {
         let stopped = {
             let db = self.db.lock().await;
-            let chain = std::iter::successors(db.turns.get(&turn_id), |turn| {
-                turn.parent_turn_id.and_then(|parent| db.turns.get(&parent))
-            });
-            chain.into_iter().any(|turn| {
-                let conversation = db.threads.get(&turn.thread_id);
-                conversation
-                    .is_some_and(|thread| db.stopped_since(thread.session_id, turn.created_at))
-                    || db.audit_events.iter().any(|event| {
-                        event.entity_kind == "turn"
-                            && event.entity_id == turn.id.to_string()
-                            && event.event_kind == swage_storage::TURN_STOP_REQUESTED
-                            && event.created_at >= turn.created_at
-                    })
-            })
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(turn_id);
+            let mut hit = false;
+            while let Some(id) = cursor {
+                if !seen.insert(id) {
+                    break;
+                }
+                let Some(turn) = db.turns.get(&id) else {
+                    break;
+                };
+                if db.stop_events_reaching_turn(turn).next().is_some() {
+                    hit = true;
+                    break;
+                }
+                cursor = turn.parent_turn_id;
+            }
+            hit
         };
         if stopped {
             let ending = swage_storage::model::TurnEnding::Cancelled;

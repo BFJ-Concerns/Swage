@@ -269,17 +269,40 @@ pub async fn shutdown_active_turns(state: &AppState) {
             for thread in state.storage.list_by_session(*session_id).await? {
                 for turn in state.storage.list_turns_by_thread(thread.id).await? {
                     if !turn.state.is_terminal() {
-                        let ending = if sealed.get(&turn.id) == Some(&TurnState::Cancelled) {
-                            TurnEnding::Cancelled
+                        if sealed.get(&turn.id) == Some(&TurnState::Cancelled) {
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Cancelled,
+                                )
+                                .await?;
                         } else if Some(turn.id) == restart_turn {
-                            TurnEnding::Completed
-                        } else {
-                            TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned())
-                        };
-                        state
-                            .storage
-                            .end_turn(thread.id, turn.id, None, Vec::new(), ending)
-                            .await?;
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Completed,
+                                )
+                                .await?;
+                        } else if !state.storage.end_stopped_turn(thread.id, turn.id).await? {
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned()),
+                                )
+                                .await?;
+                        }
                     }
                 }
             }

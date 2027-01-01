@@ -1980,3 +1980,371 @@ async fn a_waiting_message_in_a_helpers_conversation_waits_through_restart_after
         .unwrap_or_else(|| panic!("{how:?}: post-restart message runs the held one with it"));
     }
 }
+
+/// Real cancellation and SQLite restart across a direct helper (control), a
+/// waited-for child (`completion_mode: "wait"`), and a nested child (stopped
+/// both from the top conversation and from the intermediate task, beside an
+/// independent sibling helper). Each stopped helper keeps its waiting input
+/// through reopening and releases it once on the person's next message; the
+/// sibling helper is unaffected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_message_in_a_waited_or_nested_helper_waits_through_restart_after_stop() {
+    use tower::ServiceExt;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        DirectControl,
+        WaitedForChild,
+        NestedStopTop,
+        NestedStopIntermediate,
+    }
+
+    for case in [
+        Case::DirectControl,
+        Case::WaitedForChild,
+        Case::NestedStopTop,
+        Case::NestedStopIntermediate,
+    ] {
+        let (
+            conversation,
+            target_session,
+            target_thread,
+            target_turn,
+            stop_uri,
+            sibling,
+            parent_task,
+        ) = match case {
+            Case::DirectControl => {
+                let conversation = Beside::new().await;
+                let helper = conversation
+                    .state
+                    .active_helpers
+                    .list_for_session(conversation.session)
+                    .remove(0);
+                let stop_uri = format!("/api/conversations/{}/cancel", conversation.session);
+                (
+                    conversation,
+                    helper.child_session_id,
+                    helper.child_thread_id,
+                    helper.child_turn_id,
+                    stop_uri,
+                    None,
+                    None,
+                )
+            }
+            Case::WaitedForChild => {
+                let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+                register_test_agent(storage.as_ref(), "agent-b").await;
+                let topic = storage.general_scope().await.unwrap();
+                let session = storage
+                    .create_session(new_session(topic.id))
+                    .await
+                    .unwrap()
+                    .id;
+                let thread = ThreadStore::create(
+                    storage.as_ref(),
+                    NewThread {
+                        session_id: session,
+                        agent_id: "gateway".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id;
+                let (state, model) = gateway(&storage);
+                model
+                    .waits_for_helper
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let conversation = Beside {
+                    storage,
+                    state: state.clone(),
+                    model: model.clone(),
+                    session,
+                    thread,
+                };
+                let task = tokio::spawn(async move {
+                    let (events, _rest) = mpsc::unbounded_channel();
+                    let _ = process_turn(
+                        &state,
+                        session,
+                        Some(thread),
+                        "Does the sample fit?",
+                        events,
+                        Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+                        None,
+                    )
+                    .await;
+                });
+                tokio::time::timeout(HANG_BOUND, model.helper_started.notified())
+                    .await
+                    .expect("waited-for helper started");
+                let held = observe_until(async || {
+                    conversation
+                        .state
+                        .turn_ownership
+                        .held()
+                        .await
+                        .into_iter()
+                        .find(|h| h.session_id != session)
+                })
+                .await
+                .expect("waited-for helper holds its own session");
+                assert!(
+                    conversation.at_work().is_empty(),
+                    "waited-for child is not in active_helpers"
+                );
+                let child_turn = conversation
+                    .storage
+                    .get_turn(held.turn_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let stop_uri = format!("/api/conversations/{session}/cancel");
+                (
+                    conversation,
+                    held.session_id,
+                    child_turn.thread_id,
+                    held.turn_id,
+                    stop_uri,
+                    None,
+                    Some(task),
+                )
+            }
+            Case::NestedStopTop | Case::NestedStopIntermediate => {
+                let conversation = Beside::new().await;
+                let mid = conversation
+                    .state
+                    .active_helpers
+                    .list_for_session(conversation.session)
+                    .remove(0);
+                let sibling = if matches!(case, Case::NestedStopIntermediate) {
+                    let sib = conversation.sends(Some("sibling")).await.unwrap();
+                    tokio::time::timeout(HANG_BOUND, conversation.model.helper_started.notified())
+                        .await
+                        .expect("sibling helper started");
+                    Some(sib)
+                } else {
+                    None
+                };
+                let mid_held = observe_until(async || {
+                    conversation
+                        .state
+                        .turn_ownership
+                        .held()
+                        .await
+                        .into_iter()
+                        .find(|h| h.turn_id == mid.child_turn_id)
+                })
+                .await
+                .expect("intermediate helper holds its session");
+                let topic_id = conversation.storage.general_scope().await.unwrap().id;
+                let DelegationOutcome::Detached(nested) =
+                    GatewayDelegationHandler::unlimited_for_tests(conversation.state.clone())
+                        .handle_delegation(
+                            "agent-b",
+                            "Measure the sample",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            DispatchContextComposition::default(),
+                            "nested",
+                            None,
+                            "agent-b",
+                            mid.child_turn_id,
+                            topic_id,
+                            mid_held.token,
+                            DelegateCompletionMode::Detach,
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                else {
+                    panic!("nested helper works detached");
+                };
+                tokio::time::timeout(HANG_BOUND, conversation.model.helper_started.notified())
+                    .await
+                    .expect("nested helper started");
+                let stop_uri = match case {
+                    Case::NestedStopTop => {
+                        format!("/api/conversations/{}/cancel", conversation.session)
+                    }
+                    Case::NestedStopIntermediate => format!(
+                        "/api/conversations/{}/cancel?turn_id={}",
+                        mid.child_session_id, mid.child_turn_id
+                    ),
+                    _ => unreachable!(),
+                };
+                (
+                    conversation,
+                    nested.child_session_id,
+                    nested.child_thread_id,
+                    nested.child_turn_id,
+                    stop_uri,
+                    sibling,
+                    None,
+                )
+            }
+        };
+
+        crate::turn_queue::queue_input(
+            &conversation.state,
+            target_session,
+            target_thread,
+            "Also weigh it.".to_string().into(),
+            Some(target_turn),
+        )
+        .await
+        .unwrap();
+        if let Some(sib) = &sibling {
+            crate::turn_queue::queue_input(
+                &conversation.state,
+                sib.child_session_id,
+                sib.child_thread_id,
+                "Carry on sibling.".to_string().into(),
+                Some(sib.child_turn_id),
+            )
+            .await
+            .unwrap();
+        }
+
+        let response = crate::server::build_router(conversation.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&stop_uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NO_CONTENT,
+            "{case:?}"
+        );
+        if let Some(task) = parent_task {
+            tokio::time::timeout(HANG_BOUND, task)
+                .await
+                .expect("waited parent ends after Stop")
+                .unwrap();
+        }
+
+        observe_until(async || {
+            let turn = conversation.storage.get_turn(target_turn).await.unwrap()?;
+            (turn.state == TurnState::Cancelled).then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("{case:?}: target helper settles as Cancelled"));
+
+        assert!(
+            !conversation
+                .storage
+                .sessions_with_queue_to_run()
+                .await
+                .unwrap()
+                .contains(&target_session),
+            "{case:?}: stopped helper must not be scheduled to run"
+        );
+
+        // If an independent sibling branch exists, letting it finish drains its
+        // own waiting message unaffected by the Stop on the intermediate task.
+        if let Some(sib) = &sibling {
+            observe_until(async || {
+                conversation.model.helper_may_finish.notify_one();
+                let turns = conversation
+                    .storage
+                    .list_turns_by_thread(sib.child_thread_id)
+                    .await
+                    .unwrap();
+                let waiting = conversation
+                    .storage
+                    .list_queued_turn_inputs(sib.child_session_id)
+                    .await
+                    .unwrap();
+                (turns.len() == 2
+                    && turns[0].state == TurnState::Completed
+                    && turns[1].state == TurnState::Completed
+                    && turns[1].user_input.as_deref() == Some("Carry on sibling.")
+                    && waiting.is_empty())
+                .then_some(())
+            })
+            .await
+            .expect("independent sibling branch completes and drains its own queue");
+        }
+
+        let restarted = conversation.restarted().await;
+        crate::turn_queue::drain_queues_at_startup(&restarted.state)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let turns = restarted
+            .storage
+            .list_turns_by_thread(target_thread)
+            .await
+            .unwrap();
+        let waiting = restarted
+            .storage
+            .list_queued_turn_inputs(target_session)
+            .await
+            .unwrap();
+        assert_eq!(
+            turns.len(),
+            1,
+            "{case:?}: waiting input must not start a turn on reopening"
+        );
+        assert_eq!(
+            waiting.len(),
+            1,
+            "{case:?}: waiting input must be retained across reopening"
+        );
+        assert_eq!(waiting[0].content, "Also weigh it.");
+
+        // Sending the person's next message releases the held input once.
+        crate::turn_queue::queue_input(
+            &restarted.state,
+            target_session,
+            target_thread,
+            "Now weigh it.".to_string().into(),
+            None,
+        )
+        .await
+        .unwrap();
+        observe_until(async || {
+            restarted.model.helper_may_finish.notify_one();
+            let turns = restarted
+                .storage
+                .list_turns_by_thread(target_thread)
+                .await
+                .unwrap();
+            let waiting = restarted
+                .storage
+                .list_queued_turn_inputs(target_session)
+                .await
+                .unwrap();
+            (turns.len() == 2
+                && turns[1].state == TurnState::Completed
+                && turns[1].user_input.as_deref().is_some_and(|text| {
+                    text.contains("Also weigh it.") && text.contains("Now weigh it.")
+                })
+                && waiting.is_empty())
+            .then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("{case:?}: next message releases held input once"));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            restarted
+                .storage
+                .list_turns_by_thread(target_thread)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "{case:?}: held input is released once and starts no third turn"
+        );
+    }
+}

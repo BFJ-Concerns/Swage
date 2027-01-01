@@ -30,6 +30,8 @@ pub(crate) struct SendsAHelper {
     pub(crate) keeps_replying: Arc<AtomicBool>,
     /// The agent is in a reply it is kept from ending.
     pub(crate) still_replying: Arc<Notify>,
+    /// Sends the helper with `completion_mode: "wait"` instead of detached.
+    pub(crate) waits_for_helper: Arc<AtomicBool>,
 }
 
 impl SendsAHelper {
@@ -111,14 +113,18 @@ impl LlmProvider for SendsAHelper {
             self.replied.notify_one();
             return Box::pin(stream::iter(says(Self::MEANWHILE)));
         }
+        let mut arguments = serde_json::json!({
+            "target_agent": "agent-b",
+            "task": Self::TASK,
+        });
+        if self.waits_for_helper.load(Ordering::SeqCst) {
+            arguments["completion_mode"] = serde_json::json!("wait");
+        }
         Box::pin(stream::iter(vec![
             StreamChunk::ToolUse {
                 call_id: "send-a-helper".into(),
                 name: "delegate".into(),
-                arguments: serde_json::json!({
-                    "target_agent": "agent-b",
-                    "task": Self::TASK,
-                }),
+                arguments,
             },
             StreamChunk::Done {
                 finish_reason: None,

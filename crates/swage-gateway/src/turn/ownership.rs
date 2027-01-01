@@ -551,6 +551,7 @@ impl SessionTurns {
             Slot::Running {
                 turn_id: running,
                 token,
+                stopped,
                 stop_requested,
                 interrupted_for_message,
                 stopped_at,
@@ -558,7 +559,7 @@ impl SessionTurns {
                 ..
             } if *running == turn_id => {
                 let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
-                let state = if stop_requested.is_some() || cancelled {
+                let state = if stop_requested.is_some() || stopped.is_cancelled() || cancelled {
                     TurnState::Cancelled
                 } else {
                     proposed

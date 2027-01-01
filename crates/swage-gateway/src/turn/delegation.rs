@@ -1629,26 +1629,42 @@ impl Drop for RegisteredChild {
         std::mem::drop(record_writes.spawn(self.work.clone().within(async move {
             use swage_storage::TurnState;
             let _costs = costs;
+            if state.active_helpers.cancel_for_turn(turn_id) > 0 {
+                announce_active_helpers(&state, session_id);
+            }
             match state.storage.get_turn(turn_id).await {
                 Ok(Some(turn)) => {
                     // The child's agent went with its execution, so its
                     // ending — calls and idle thread with it — is written
-                    // here in one write: interrupted with the shutdown's
+                    // here in one write: cancelled where a Stop reached it or
+                    // its ancestors, else interrupted with the shutdown's
                     // reason when the gateway is stopping, else cancelled. A
                     // turn already ended keeps its ending.
-                    let ending = match state.turn_interruption.get() {
-                        Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
-                        None => swage_storage::model::TurnEnding::Cancelled,
-                    };
-                    let settled = match state
-                        .storage
-                        .end_turn(turn.thread_id, turn_id, None, Vec::new(), ending)
-                        .await
-                    {
-                        Ok(_) => true,
-                        Err(error) => {
-                            tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn's ending");
-                            false
+                    let already_stopped = !turn.state.is_terminal()
+                        && state
+                            .storage
+                            .end_stopped_turn(turn.thread_id, turn_id)
+                            .await
+                            .unwrap_or(false);
+                    let settled = if already_stopped {
+                        true
+                    } else {
+                        let ending = match state.turn_interruption.get() {
+                            Some(reason) => {
+                                swage_storage::model::TurnEnding::ShutDown(reason.clone())
+                            }
+                            None => swage_storage::model::TurnEnding::Cancelled,
+                        };
+                        match state
+                            .storage
+                            .end_turn(turn.thread_id, turn_id, None, Vec::new(), ending)
+                            .await
+                        {
+                            Ok(_) => true,
+                            Err(error) => {
+                                tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn's ending");
+                                false
+                            }
                         }
                     };
                     // One that never held its session had not begun.

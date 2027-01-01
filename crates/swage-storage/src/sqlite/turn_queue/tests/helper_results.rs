@@ -932,3 +932,188 @@ async fn a_turn_stop_holds_its_conversations_queue_unless_left_open() {
         .expect("the replacement message drains at once");
     assert_eq!(drained.turn.user_input.as_deref(), Some("Do this instead."));
 }
+
+/// An ancestor Stop holds waiting messages in every delegated helper it ended
+/// regardless of depth, without holding sibling branches, unrelated turns in a
+/// helper's conversation, or work started after a prior Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ancestor_stop_holds_its_ended_helpers_queue_without_touching_unrelated_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("store.db");
+    let (storage, top, top_thread) =
+        session_and_thread_in(SqliteStorage::open(&file).unwrap()).await;
+    let topic = storage.get_session(top).await.unwrap().unwrap().topic_id;
+    let new_conv = async |storage: &SqliteStorage, agent: &str| {
+        let session = storage.create_session(new_session(topic)).await.unwrap().id;
+        let thread = ThreadStore::create(
+            storage,
+            NewThread {
+                session_id: session,
+                agent_id: agent.into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        (session, thread)
+    };
+    let (mid, mid_thread) = new_conv(&storage, "helper").await;
+    let (deep, deep_thread) = new_conv(&storage, "helper").await;
+    let (sibling, sibling_thread) = new_conv(&storage, "helper").await;
+
+    // 1. Stop on `mid_t1` holds `deep` across reopen without touching `sibling`.
+    let top_t1 = turn(&storage, top_thread, TurnState::Processing, None).await;
+    let mid_t1 = turn(&storage, mid_thread, TurnState::Processing, Some(top_t1)).await;
+    let deep_t1 = turn(&storage, deep_thread, TurnState::Processing, Some(mid_t1)).await;
+    let sib_t1 = turn(
+        &storage,
+        sibling_thread,
+        TurnState::Processing,
+        Some(top_t1),
+    )
+    .await;
+    storage
+        .enqueue_turn_input(queued(deep, deep_thread, "Also weigh it."))
+        .await
+        .unwrap();
+    storage
+        .enqueue_turn_input(queued(sibling, sibling_thread, "Keep measuring."))
+        .await
+        .unwrap();
+    storage
+        .record_turn_stop(mid_t1, "stopped by the person", Utc::now(), true)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(mid_t1, TurnState::Cancelled)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(deep_t1, TurnState::Cancelled)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(sib_t1, TurnState::Completed)
+        .await
+        .unwrap();
+    drop(storage);
+
+    let storage = SqliteStorage::open(&file).unwrap();
+    let runnable = storage.sessions_with_queue_to_run().await.unwrap();
+    assert!(
+        !runnable.contains(&deep),
+        "nested helper waiting message stays held after intermediate Stop"
+    );
+    assert!(
+        runnable.contains(&sibling),
+        "independent sibling branch is unaffected by Stop on another helper"
+    );
+    assert!(
+        storage
+            .drain_queued_turn_inputs(deep, "helper")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let sib_run = storage
+        .drain_queued_turn_inputs(sibling, "helper")
+        .await
+        .unwrap()
+        .expect("sibling drains cleanly");
+    assert_eq!(sib_run.turn.user_input.as_deref(), Some("Keep measuring."));
+    storage
+        .update_turn_state(sib_run.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    // A post-Stop message releases the held message in `deep` once.
+    storage
+        .enqueue_turn_input(queued(deep, deep_thread, "Now weigh it."))
+        .await
+        .unwrap();
+    let deep_run = storage
+        .drain_queued_turn_inputs(deep, "helper")
+        .await
+        .unwrap()
+        .expect("post-Stop message releases both");
+    assert_eq!(
+        deep_run.turn.user_input.as_deref(),
+        Some("Also weigh it.\n\nNow weigh it.")
+    );
+    storage
+        .update_turn_state(deep_run.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    // 2. Unrelated work in `mid` after `mid_t1` already ended is NOT held by a
+    // later Stop on `top`.
+    let mid_own = turn(&storage, mid_thread, TurnState::Processing, None).await;
+    storage
+        .enqueue_turn_input(queued(mid, mid_thread, "My own follow-up."))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    storage
+        .record_conversation_stopped(top, "stopped by the person", Utc::now())
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(top_t1, TurnState::Cancelled)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(mid_own, TurnState::Completed)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .sessions_with_queue_to_run()
+            .await
+            .unwrap()
+            .contains(&mid),
+        "a later Stop on top does not hold unrelated work in a previously used helper"
+    );
+    let mid_own_next = storage
+        .drain_queued_turn_inputs(mid, "helper")
+        .await
+        .unwrap()
+        .expect("unrelated work drains");
+    assert_eq!(
+        mid_own_next.turn.user_input.as_deref(),
+        Some("My own follow-up.")
+    );
+    storage
+        .update_turn_state(mid_own_next.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    // 3. A prior Stop on `top` does not suppress later work sent from a new
+    // turn on `top`.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let top_t2 = turn(&storage, top_thread, TurnState::Processing, None).await;
+    let (fresh, fresh_thread) = new_conv(&storage, "helper").await;
+    let fresh_t = turn(&storage, fresh_thread, TurnState::Processing, Some(top_t2)).await;
+    storage
+        .enqueue_turn_input(queued(fresh, fresh_thread, "After prior stop."))
+        .await
+        .unwrap();
+    assert!(
+        !storage
+            .end_stopped_turn(fresh_thread, fresh_t)
+            .await
+            .unwrap(),
+        "a prior Stop on top does not end a helper of a later turn"
+    );
+    storage
+        .update_turn_state(fresh_t, TurnState::Completed)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .sessions_with_queue_to_run()
+            .await
+            .unwrap()
+            .contains(&fresh),
+        "a prior Stop on top does not hold later work"
+    );
+}

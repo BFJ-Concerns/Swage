@@ -457,14 +457,10 @@ impl Tool for DelegateStopTool {
                 message: "'id' must be a non-empty string".into(),
             })?;
 
+        let at = chrono::Utc::now();
         if let Some(snapshot) = state.active_helpers.stop_helper(thread_id, id) {
-            let _ = crate::turn::stop_helper_turn(
-                &state,
-                &snapshot,
-                STOPPED_DELEGATE.into(),
-                chrono::Utc::now(),
-            )
-            .await;
+            let _ =
+                crate::turn::stop_helper_turn(&state, &snapshot, STOPPED_DELEGATE.into(), at).await;
             announce_active_helpers(&state, session_id);
             // The child may have ended by itself just before. Its result says
             // which came first, and is there once it is no longer at work.

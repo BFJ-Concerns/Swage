@@ -333,16 +333,73 @@ fn conversation_stopped_since(conversation: &str, since: &str) -> String {
     )
 }
 
-/// Whether `conversation`'s queue is held by a Stop at or after `since`:
-/// either a Stop of the whole conversation or a Stop of one of its turns that
-/// holds its queue (`hold_queue` absent or true).
-fn queue_stopped_since(conversation: &str, since: &str) -> String {
+/// SQL condition that audit event `event` is a Stop that reached `turn` (in
+/// `thread`): a Stop of `turn` itself or of `thread`'s conversation recorded
+/// at or after `turn` began.
+fn stop_reached_turn(event: &str, turn: &str, thread: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM audit_events s
-                 WHERE s.event_kind = '{TURN_STOP_REQUESTED}' AND s.created_at >= {since}
-                   AND ((s.entity_kind = 'session' AND s.entity_id = {conversation})
-                        OR (s.entity_kind = 'turn' AND s.session_id = {conversation}
-                            AND COALESCE(json_extract(s.metadata_json, '$.hold_queue'), 1) != 0)))"
+        "{event}.event_kind = '{TURN_STOP_REQUESTED}' \
+         AND {event}.created_at >= {turn}.created_at \
+         AND (({event}.entity_kind = 'session' AND {event}.entity_id = {thread}.session_id) \
+              OR ({event}.entity_kind = 'turn' AND {event}.entity_id = {turn}.id))"
+    )
+}
+
+/// Whether `session_id`'s queue is held by a Stop at or after `since`:
+/// - a Stop of `session_id` itself,
+/// - a Stop of one of its turns that holds its queue (`hold_queue` absent or true), or
+/// - a Stop that reached an ancestor of a delegated turn in `session_id` which
+///   Stop ended (still open or cancelled at or after the Stop, and not marked
+///   `hold_queue = false` on that turn itself).
+fn queue_stopped_since(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+    since: DateTime<Utc>,
+) -> rusqlite::Result<bool> {
+    let reached = stop_reached_turn("s", "anc", "ah");
+    conn.query_row(
+        &format!(
+            "WITH RECURSIVE ancestors(leaf_id, leaf_completed_at, anc_id) AS (
+                 SELECT leaf.id, leaf.completed_at, leaf.parent_turn_id
+                 FROM turns leaf
+                 JOIN threads lh ON lh.id = leaf.thread_id
+                 WHERE lh.session_id = ?1
+                   AND leaf.parent_turn_id IS NOT NULL
+                   AND leaf.state IN ('cancelled', 'pending', 'processing', 'awaiting_approval', 'delegating')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM audit_events own
+                       WHERE own.entity_kind = 'turn' AND own.entity_id = leaf.id
+                         AND own.event_kind = ?3
+                         AND COALESCE(json_extract(own.metadata_json, '$.hold_queue'), 1) = 0
+                   )
+                 UNION
+                 SELECT a.leaf_id, a.leaf_completed_at, parent.parent_turn_id
+                 FROM ancestors a
+                 JOIN turns parent ON parent.id = a.anc_id
+                 WHERE parent.parent_turn_id IS NOT NULL
+             )
+             SELECT EXISTS (
+                 SELECT 1 FROM audit_events s
+                 WHERE s.event_kind = ?3 AND s.created_at >= ?2
+                   AND ((s.entity_kind = 'session' AND s.entity_id = ?1)
+                        OR (s.entity_kind = 'turn' AND s.session_id = ?1
+                            AND COALESCE(json_extract(s.metadata_json, '$.hold_queue'), 1) != 0))
+             )
+             OR EXISTS (
+                 SELECT 1 FROM ancestors a
+                 JOIN turns anc ON anc.id = a.anc_id
+                 JOIN threads ah ON ah.id = anc.thread_id
+                 JOIN audit_events s ON {reached}
+                 WHERE s.created_at >= ?2
+                   AND (a.leaf_completed_at IS NULL OR a.leaf_completed_at >= s.created_at)
+             )"
+        ),
+        params![
+            session_id.to_string(),
+            since.to_rfc3339(),
+            TURN_STOP_REQUESTED
+        ],
+        |row| row.get(0),
     )
 }
 
@@ -1028,12 +1085,7 @@ impl TurnQueueStore for SqliteStorage {
             // live as after a restart: drain only once something came after.
             let mut has_after_stop = false;
             for item in &queued {
-                let stopped: bool = tx.query_row(
-                    &format!("SELECT {}", queue_stopped_since("?1", "?2")),
-                    params![item.session_id.to_string(), item.created_at.to_rfc3339()],
-                    |row| row.get(0),
-                )?;
-                if !stopped {
+                if !queue_stopped_since(&tx, item.session_id, item.created_at)? {
                     has_after_stop = true;
                     break;
                 }
@@ -1267,6 +1319,7 @@ impl TurnQueueStore for SqliteStorage {
         let stopped = self
             .with_conn(move |conn| {
                 let id = turn_id.to_string();
+                let reached = stop_reached_turn("s", "t", "h");
                 let stopped: bool = conn.query_row(
                     &format!(
                         "WITH RECURSIVE work(id) AS (
@@ -1274,14 +1327,12 @@ impl TurnQueueStore for SqliteStorage {
                              UNION SELECT t.parent_turn_id FROM work
                                  JOIN turns t ON t.id = work.id WHERE t.parent_turn_id IS NOT NULL)
                          SELECT EXISTS (
-                             SELECT 1 FROM work JOIN turns t ON t.id = work.id
-                                 JOIN threads h ON h.id = t.thread_id
-                             WHERE {} OR EXISTS (SELECT 1 FROM audit_events e
-                                 WHERE e.entity_kind = 'turn' AND e.entity_id = t.id
-                                   AND e.event_kind = ?2 AND e.created_at >= t.created_at))",
-                        conversation_stopped_since("h.session_id", "t.created_at")
+                             SELECT 1 FROM work
+                             JOIN turns t ON t.id = work.id
+                             JOIN threads h ON h.id = t.thread_id
+                             JOIN audit_events s ON {reached})"
                     ),
-                    params![id, TURN_STOP_REQUESTED],
+                    params![id],
                     |row| row.get(0),
                 )?;
                 if stopped {
@@ -1473,15 +1524,27 @@ impl TurnQueueStore for SqliteStorage {
 
     async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT DISTINCT q.session_id FROM turn_queue q WHERE NOT {} ORDER BY q.session_id",
-                queue_stopped_since("q.session_id", "q.created_at")
-            ))?;
-            let rows = stmt.query_map([], |row| {
-                let id: String = row.get(0)?;
-                parse_uuid(&id)
-            })?;
-            rows.collect()
+            let mut stmt = conn.prepare(
+                "SELECT session_id, created_at FROM turn_queue ORDER BY session_id, seq",
+            )?;
+            let rows: Vec<(Uuid, DateTime<Utc>)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        parse_uuid(&row.get::<_, String>(0)?)?,
+                        parse_dt(&row.get::<_, String>(1)?)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut sessions = Vec::new();
+            for (session_id, created_at) in rows {
+                if sessions.last() == Some(&session_id) {
+                    continue;
+                }
+                if !queue_stopped_since(conn, session_id, created_at)? {
+                    sessions.push(session_id);
+                }
+            }
+            Ok(sessions)
         })
         .await
     }
