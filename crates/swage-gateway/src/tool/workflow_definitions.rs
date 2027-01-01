@@ -110,6 +110,18 @@
 //!   promises no more than that: a worker's request and its answer stay in
 //!   the journal, whatever of a discussion they repeat. A board's contents
 //!   are read only by `view` `discussions`, with a use of the board.
+//! - **A reply kept from the reader**, wherever a worker's reply is shown: a
+//!   step of the `journal` view, a worker's record read by `worker_id`, an
+//!   entry of `partial_results`, and a worker's record under the `ending`
+//!   view of a run that has not ended. It has `output` null and
+//!   `private_exchange` `reply_withheld`, and the rest of the record as it
+//!   would be. It is every reply a worker completed after a private message
+//!   it sent or was sent, read by an agent that neither sent that message nor
+//!   was sent it as a worker on that board. The text promises that the worker
+//!   replied, that the script was given the reply whole, that what the
+//!   script did with it is read as it stands, and that the person can open
+//!   the reply on the run's page. `message_member` tells a sender the same
+//!   from the other side, before it sends.
 //! - **`workflow_run`**: what it returns today, and for a run that comes
 //!   back `parked`, `questions`, by which reads would go ahead for the
 //!   caller with no approval of their own. Where a read of the run would
@@ -858,8 +870,9 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          private messages that member sent or was sent, in the order they were made and \
          whole, read on with `after_post_seq` as a discussion is. A private message has \
          `to`, the address it was sent to, and `needs_answer`, whether it is a question. \
-         Only its two correspondents see a private message: no view shows one between two \
-         other members, and the person sees none that they neither sent nor were sent.\n\n\
+         The board shows a private message to its two correspondents alone: no view shows \
+         one between two other members, and the person is shown none that they neither \
+         sent nor were sent.\n\n\
          `post_id` reads one post whole, in `post`, under either view: with the \
          `discussion_id` and `title` of its discussion, or without them for a private \
          message.\n\n\
@@ -888,6 +901,52 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
          them, sends a private message and answers a member's question."
     } else {
         " Posting to a board is not among your tools."
+    });
+    text
+}
+
+/// What `workflow_inspect` says of a worker's reply that is kept from the
+/// agent reading the run. The three arguments are the parts of the tool the
+/// agent is offered, each of which meets such a reply in a place of its own,
+/// so that the text names only the places this agent can look in and stands
+/// for an agent that has one part alone.
+fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
+    let mut places = Vec::new();
+    if reads {
+        places.push("in a worker's record read by `worker_id`");
+    }
+    if ending {
+        places.push(
+            "under `view` `ending`, both in `partial_results` and in the workers' records of a \
+             run that has not ended",
+        );
+    }
+    if journal {
+        places.push("in the steps of `view` `journal`");
+    }
+    let places = match places.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{}; and {last}", rest.join("; ")),
+        _ => places.concat(),
+    };
+    let mut text = format!(
+        "A worker's reply can be withheld from you. A worker that has sent or been sent a \
+         private message on its run's board can repeat that message in any reply it gives \
+         afterwards, so each reply it gives from then on is kept from the agents that had no \
+         part in the message. Where you are one of them, the reply has `output` null and is \
+         marked `private_exchange` `reply_withheld`. You can meet one {places}. Read it as a \
+         reply you are not shown, never as a worker that returned nothing or failed. The \
+         worker did reply, and the run's script was given the reply whole. The rest of its \
+         record is \
+         as it would be, with how its call ended, what it cost, the model that answered and \
+         the directory it worked in, wherever the record has them. What the script did with \
+         the reply is not withheld: what the run returned or failed with, and what it went \
+         on to ask of other workers, read as they stand. The person can open the reply on \
+         the run's page"
+    );
+    text.push_str(if reads {
+        ", at `view_url`, so where they need what it said, tell them it is there."
+    } else {
+        ", so where they need what it said, tell them it is there."
     });
     text
 }
@@ -1072,8 +1131,9 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
              `unsettled`, each with the directory it worked in. A completed worker's \
              worktree stays on disk if it has changes or new commits. An unchanged one \
              is removed when the worker finishes. A run that ended without returning \
-             has the output of its completed workers in `partial_results`: work that can \
-             be recovered, and never the run's result. \
+             has the output of its completed workers in `partial_results`, apart from any \
+             reply withheld from you (below): work that can be recovered, and never the \
+             run's result. \
              For a run that has not ended it gives the workers' records so far.",
         );
         if anywhere && account && !status {
@@ -1085,6 +1145,11 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
         if !account {
             text.push_str(" This view takes `any_topic` true.");
         }
+    }
+
+    if reads || ending {
+        text.push_str("\n\n");
+        text.push_str(&reply_withheld(reads, ending, anywhere));
     }
 
     if board {
@@ -1133,7 +1198,10 @@ fn inspect(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
                 "`journal`, with `run_id` and `any_topic` true: the run's record in `run`, \
                  with its `args` and the `source` of a run started from source, and in \
                  `journal` every step its script has taken, each with its `kind`, `request`, \
-                 `result` and any `error_message`. A run whose script used a board gives \
+                 `result` and any `error_message`. A worker's step whose reply is withheld \
+                 from you has `output` null in its `result` and `private_exchange` \
+                 `reply_withheld`, as this tool's description sets out: the worker did \
+                 reply. A run whose script used a board gives \
                  less, because this view does not read a board: a step of `kind` `board` \
                  has only its action in `request`, and no `result` or `error_message`, and \
                  `run` has `source` and `args` null, since either can carry what was \
@@ -1372,11 +1440,25 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          anyone: an address or an `@` written in the words of a post sends it to \
          nobody.\n\n\
          `message_member` sends `body` to the one member `to` names, in private. Only its \
-         sender and that member see it: nobody else on the board does, the person included \
-         unless they are one of the two. `needs_answer` true makes it a question. \
+         sender and that member are shown it on the board. No other member is. The person \
+         is only where they are one of the two, and an agent they let read the board in \
+         their place then reads it too. `needs_answer` true makes it a question. \
          `reply_to` names an earlier private message between the same two that it replies \
          to, or a post in a discussion that it is about, and the message is private either \
          way.\n\n\
+         That is all that private means here, so before sending one, know where its words \
+         can still turn up. The member it is sent to can repeat it in the reply it gives to \
+         its turn, whatever it was asked. That reply goes whole to the run's script, and \
+         whatever the script then returns, logs or gives another worker is open to \
+         everyone who can read the run. The person can open the reply on the run's page, \
+         and any worker's conversation. An agent the person allows to read conversations \
+         can find the message in the conversation it was sent from and in the one it \
+         reached. So write in private what the rest of the team has no need of, never \
+         what must be kept secret, and promise the member you write to no more than this. \
+         A private message also has a cost. Once a worker has sent or been sent one, each \
+         reply it gives to a turn is withheld from the agents reading the run that had no \
+         part in the message, since the reply may repeat it. The script still gets every \
+         reply.\n\n\
          A post that asks for an answer, by `ask` or by `needs_answer`, is a question to \
          each member it asks. It stays open for each of them until that member answers it \
          with `answer_member`: reading it closes nothing, and neither does an ordinary \
