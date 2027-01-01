@@ -386,10 +386,11 @@ replies are treated as though they might:
   is null and `private_exchange` is `reply_withheld`. This holds for the
   journal, a worker's own entry and the partial results of a run that never
   returned, which `workflow_run` can itself return.
-- **A worker on the other side** still gets the reply, as long as the worker
-  that gave it had exchanged private messages with nobody else by then. Once
-  a worker has written in private with two other members, no agent reads its
-  later replies.
+- **A worker on the other side** still gets the reply while the run goes on,
+  as long as the worker that gave it had exchanged private messages with
+  nobody else by then. Once a worker has written in private with two other
+  members, no agent but the worker itself reads its later replies. When the
+  run ends, all these replies are withheld from every agent.
 - **The person** sees on the run's page that a reply may repeat messages they
   were not part of, and can open it. In the run's JSON, `private_exchange` is
   `reply_may_repeat`.

@@ -1889,7 +1889,8 @@ async fn the_person_is_warned_of_a_reply_only_where_an_exchange_left_them_out() 
 
 /// Somebody a worker wrote to in private reads what it replies next. Once it
 /// has also written to somebody else, neither of them reads what follows,
-/// whether the run is going on or its replies were recovered.
+/// and only the worker that gave it does. Nobody is at work on the board once
+/// the run is over, so its recovered replies are kept from them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else() {
     let (state, person) = sqlite_state_with_session().await;
@@ -1939,6 +1940,24 @@ async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else(
             .await
             .unwrap();
     }
+    // The writer's next turn is a call of its own.
+    let next = store
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 21,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&second.request),
+            request: second.request.clone(),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_session_metadata_key(sessions[0], "agent_call_scope", json!(next.id))
+        .await
+        .unwrap();
 
     let tools = dispatcher(&["workflow_run_status", "workflow_run_account"]);
     let ending = async |session: Uuid| {
@@ -1968,16 +1987,27 @@ async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else(
     };
     let checker = ["Checker, page four is late.", "reply_withheld"];
     let printer = ["reply_withheld", "reply_withheld"];
-    for (session, expected) in [(sessions[1], checker), (sessions[2], printer)] {
+    let writer = [checker[0], "Printer, page four is here."];
+    let readers = [
+        (sessions[0], writer),
+        (sessions[1], checker),
+        (sessions[2], printer),
+    ];
+    for (session, expected) in readers {
         let going = ending(session).await;
         let read = seen(&going["workers"], "id", |entry| &entry["result"]["output"]);
         assert_eq!(read, expected);
     }
-    let recovered = [
-        (&first, checker[0]),
-        (second, "Printer, page four is here."),
-    ]
-    .map(|(call, said)| json!({"journal_entry_id":call.id, "seq":call.seq, "output":said}));
+    for entry in store.list_workflow_journal(run).await.unwrap() {
+        if entry.status == "started" {
+            store
+                .fail_workflow_journal_entry(entry.id, "cancelled")
+                .await
+                .unwrap();
+        }
+    }
+    let recovered = [(&first, writer[0]), (second, writer[1])]
+        .map(|(call, said)| json!({"journal_entry_id":call.id, "seq":call.seq, "output":said}));
     store
         .set_workflow_run_terminal_account(
             run,
@@ -1992,10 +2022,10 @@ async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else(
         )
         .await
         .unwrap();
-    for (session, expected) in [(sessions[1], checker), (sessions[2], printer)] {
+    for (session, _) in readers {
         let ended = ending(session).await;
         let results = &ended["partial_results"]["results"];
         let read = seen(results, "journal_entry_id", |result| &result["output"]);
-        assert_eq!(read, expected);
+        assert_eq!(read, ["reply_withheld"; 2]);
     }
 }
