@@ -1098,7 +1098,9 @@ pub(super) fn worker(
 }
 
 /// Judge by when a message was sent, not by its receipt: a receipt can come
-/// late or never, and the message may have been read all the same.
+/// late or never, and the message may have been read all the same. An agent is
+/// a correspondent only while the run can go on: a run that was interrupted
+/// for good keeps its unfinished calls open, and one of those is no turn.
 pub(super) fn private_replies(
     conn: &Connection,
     run_ids: &str,
@@ -1120,7 +1122,9 @@ pub(super) fn private_replies(
                  SELECT 1 FROM workflow_board_members r
                  WHERE r.run_id=p.run_id AND r.id IN (p.author_id, d.member_id)
                    AND CASE WHEN ?2 IS NULL THEN r.role='operator'
-                       ELSE r.id=(SELECT m.id {WORKER_CALL} AND s.id=?2) END))"
+                       ELSE r.id=(SELECT m.id {WORKER_CALL} AND s.id=?2
+                         AND NOT EXISTS (SELECT 1 FROM workflow_runs r
+                                         WHERE r.id=m.run_id AND {NEVER_GOES_ON})) END))"
     ))?
     .query_map(params![run_ids, reader.map(|id| id.to_string())], |row| {
         uuid(row.get(0)?)

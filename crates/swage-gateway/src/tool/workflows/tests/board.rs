@@ -1993,39 +1993,60 @@ async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else(
         (sessions[1], checker),
         (sessions[2], printer),
     ];
-    for (session, expected) in readers {
-        let going = ending(session).await;
-        let read = seen(&going["workers"], "id", |entry| &entry["result"]["output"]);
-        assert_eq!(read, expected);
-    }
-    for entry in store.list_workflow_journal(run).await.unwrap() {
-        if entry.status == "started" {
+    // A run that stopped with the gateway can still go on, and its workers
+    // with it.
+    for stop in [false, true] {
+        if stop {
             store
-                .fail_workflow_journal_entry(entry.id, "cancelled")
+                .record_gateway_interruption(chrono::Utc::now())
                 .await
                 .unwrap();
         }
+        for (session, expected) in readers {
+            let going = ending(session).await;
+            let read = seen(&going["workers"], "id", |entry| &entry["result"]["output"]);
+            assert_eq!(read, expected, "stopped: {stop}");
+        }
     }
+
+    // It is over once its script is found missing, though its workers' last
+    // calls were never settled.
     let recovered = [(&first, writer[0]), (second, writer[1])]
         .map(|(call, said)| json!({"journal_entry_id":call.id, "seq":call.seq, "output":said}));
     store
         .set_workflow_run_terminal_account(
             run,
             json!({
-                "ending": {"ending":"cancelled"},
+                "ending": {"ending":"interrupted_without_resume", "reason":"script gone"},
                 "workers": {"done":[], "failed":[], "cut_short":[], "unsettled":[]},
-                "partial_results": {
-                    "reason": "the run was cancelled before returning", "results": recovered
-                },
+                "partial_results": {"reason": "the run was interrupted", "results": recovered},
                 "settled_at": "2026-12-31T00:00:00Z"
             }),
         )
         .await
         .unwrap();
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|entry| entry.id == next.id && entry.status == "started")
+    );
     for (session, _) in readers {
         let ended = ending(session).await;
         let results = &ended["partial_results"]["results"];
         let read = seen(results, "journal_entry_id", |result| &result["output"]);
         assert_eq!(read, ["reply_withheld"; 2]);
+        let record = tools
+            .dispatch(
+                WORKFLOW_INSPECT,
+                json!({"run_id":run, "worker_id":first.id}),
+                &context(&state, session, &tools),
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result;
+        assert!(record.to_string().contains("reply_withheld"), "{record}");
+        assert!(!record.to_string().contains(writer[0]), "{record}");
     }
 }
