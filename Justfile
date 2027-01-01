@@ -62,11 +62,18 @@ test-e2e *args: fetch-v8
 test-repeat filter count: fetch-v8
     cargo run -p xtask -- test-repeat {{ quote(filter) }} {{ quote(count) }}
 
+# A few of one package's library tests, from the build the gate makes. Each
+# name after the package is a part of the names to run, and several may be
+# given: `just test-lib swage-gateway first_name second_name`. Nextest's own
+# filters go through too: `just test-lib swage-gateway -E 'test(/one|other/)'`.
+[positional-arguments]
 test-lib package *filter: fetch-v8
-    cargo run -p xtask -- test-lib {{ package }} {{ filter }}
+    cargo run -p xtask -- test-lib "$@"
 
+# The same for one integration test target, most often named `integration`.
+[positional-arguments]
 test-integration package target *filter: fetch-v8
-    cargo run -p xtask -- test-integration {{ package }} {{ target }} {{ filter }}
+    cargo run -p xtask -- test-integration "$@"
 
 # CI runs this same recipe, so the local gate and CI cannot drift apart.
 # The full gate: check-gate, the Rust and frontend tests, desktop smoke and

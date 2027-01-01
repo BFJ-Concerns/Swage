@@ -64,6 +64,18 @@ sequences by hand:
   that gives it its gateway and environment. Whoever changes a control, a
   sentence or a frame that a journey reads brings the journey along, and shows
   it with `just test-e2e -g`.
+- `just test-lib <package> [name...]` for a few of a package's library tests,
+  and `just test-integration <package> <target> [name...]` for a few of an
+  integration test target's (`integration` in most packages). Use these rather
+  than `cargo test -p`, which builds the dependencies again for that package
+  alone: these use what the gate, or a run for another package, has built. A
+  change to a package others depend on therefore builds the tests of those
+  too, as the gate would. Several names run every test that contains one of
+  them; `-E '<filterset>'` takes nextest's own filter language, as in
+  `just test-lib swage-gateway -E 'test(/first|second/)'`, and chooses within
+  the package. A test that hangs is ended after three minutes and named. With
+  `SWAGE_TEST_RUNNER=cargo`, for a machine without nextest, the package is
+  built alone, `-E` is refused and nothing ends a hung test.
 - `just test-repeat <filter> <count>` for a Rust test that fails by chance. It
   runs the whole Rust workspace `<count>` times, for the load a full gate
   makes, with the temporary directory on a disk and then again with it in

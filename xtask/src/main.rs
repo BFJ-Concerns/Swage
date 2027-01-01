@@ -1,5 +1,6 @@
 mod changelog;
 mod estate_leakage;
+mod few_tests;
 mod release_check;
 #[cfg(unix)]
 mod test_repeat;
@@ -108,8 +109,8 @@ fn run() -> Result<()> {
         Some("test-e2e") => browser_journeys(args),
         #[cfg(unix)]
         Some("test-repeat") => test_repeat::run(args),
-        Some("test-lib") => test_lib(args),
-        Some("test-integration") => test_integration(args),
+        Some("test-lib") => few_tests::test_lib(args),
+        Some("test-integration") => few_tests::test_integration(args),
         Some("verify" | "ci") => verify(),
         Some("check-release") => release_check::check_release(args),
         Some("assert-release-checked") => release_check::assert_release_checked(args),
@@ -570,34 +571,46 @@ fn browser_journeys(args: impl Iterator<Item = String>) -> Result<()> {
 // Both runners need the stand-in binary for Codex's integration tests.
 const TEST_FEATURES: &str = "swage-codex/fake-app-server";
 
-/// The gate and repeated measurements must schedule the same workspace.
-fn workspace_tests() -> Command {
+#[derive(Clone, Copy)]
+enum TestRunner {
+    Nextest,
+    Cargo,
+}
+
+fn test_runner() -> Result<TestRunner> {
+    match env::var("SWAGE_TEST_RUNNER").as_deref() {
+        Ok("nextest") => Ok(TestRunner::Nextest),
+        Ok("cargo") | Err(_) => Ok(TestRunner::Cargo),
+        Ok(other) => Err(format!("unknown SWAGE_TEST_RUNNER '{other}'").into()),
+    }
+}
+
+/// Every nextest run selects the workspace and its features alike, so that
+/// each uses what another has built.
+fn workspace_nextest() -> Command {
     command(
         "cargo",
-        [
-            "nextest",
-            "run",
-            "--workspace",
-            "--features",
-            TEST_FEATURES,
-            "--profile",
-            "ci",
-            "--success-output",
-            "immediate",
-        ],
+        ["nextest", "run", "--workspace", "--features", TEST_FEATURES],
     )
+}
+
+/// The gate and repeated measurements must schedule the same workspace.
+fn workspace_tests() -> Command {
+    let mut command = workspace_nextest();
+    command.args(["--profile", "ci", "--success-output", "immediate"]);
+    command
 }
 
 fn run_test_suite() -> Result<()> {
     setup()?;
 
     let mut failures = Vec::new();
-    match env::var("SWAGE_TEST_RUNNER").as_deref() {
+    match test_runner()? {
         // Nextest's ci profile retries, so a flaky test is reported as a flake
         // instead of failing the run. It cannot run doctests, though — see
         // <https://nexte.st/docs/running/> — so those get their own stage
         // below and are never silently dropped.
-        Ok("nextest") => {
+        TestRunner::Nextest => {
             record_stage_result(
                 &mut failures,
                 "Running Rust tests (nextest)",
@@ -610,7 +623,7 @@ fn run_test_suite() -> Result<()> {
             );
         }
         // Plain `cargo test --workspace` already includes doctests.
-        Ok("cargo") | Err(_) => record_stage_result(
+        TestRunner::Cargo => record_stage_result(
             &mut failures,
             "Running Rust tests",
             command(
@@ -626,7 +639,6 @@ fn run_test_suite() -> Result<()> {
                 ],
             ),
         ),
-        Ok(other) => return Err(format!("unknown SWAGE_TEST_RUNNER '{other}'").into()),
     }
     record_stage_result(
         &mut failures,
@@ -676,57 +688,6 @@ fn run_command(label: &str, mut command: Command) -> Result<()> {
         return Err(format!("{label} failed with {status}").into());
     }
     Ok(())
-}
-
-fn test_lib(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let package = args
-        .next()
-        .ok_or("usage: cargo run -p xtask -- test-lib <package> [filter...]")?;
-    let filters: Vec<String> = args.collect();
-    let mut command = Command::new("cargo");
-    command
-        .arg("test")
-        .arg("-p")
-        .arg(&package)
-        .arg("--lib")
-        .args(&filters);
-    run_command(
-        &format!("Running {package} library tests{}", filter_label(&filters)),
-        command,
-    )
-}
-
-fn test_integration(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let package = args.next().ok_or(
-        "usage: cargo run -p xtask -- test-integration <package> <test-target> [filter...]",
-    )?;
-    let target = args.next().ok_or(
-        "usage: cargo run -p xtask -- test-integration <package> <test-target> [filter...]",
-    )?;
-    let filters: Vec<String> = args.collect();
-    let mut command = Command::new("cargo");
-    command
-        .arg("test")
-        .arg("-p")
-        .arg(&package)
-        .arg("--test")
-        .arg(&target)
-        .args(&filters);
-    run_command(
-        &format!(
-            "Running {package} integration test target {target}{}",
-            filter_label(&filters)
-        ),
-        command,
-    )
-}
-
-fn filter_label(filters: &[String]) -> String {
-    if filters.is_empty() {
-        String::new()
-    } else {
-        format!(" matching {}", filters.join(" "))
-    }
 }
 
 /// The gate: everything that must pass before work lands, run identically here
