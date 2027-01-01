@@ -497,17 +497,24 @@ on is the same whoever opened the discussion:
   repeat a private message in its reply to `send()`, whatever its prompt
   asks, and the script is given every reply whole. So from the first private
   message a worker sends or is sent, each reply it gives is treated as one
-  that may repeat it. Nothing changes for the script. Every agent reading
-  the run, the one that started it included, is shown that the worker
-  replied and that the reply is withheld, in place of what it said: in the
-  journal, in the worker's record and in the `partial_results` of a run that
-  ended without returning. Only a worker on the other side of the message is
-  still shown it. The person can open the reply on the run's page. What the
-  script does with a reply, the script publishes: whatever it returns, logs,
-  throws or puts in another worker's prompt is read as it stands by everyone
-  who can read the run. So carry a reply no further than the work needs, and
-  return from the script whatever an agent is to read of the result, since
-  the replies themselves may be closed to it.
+  that may repeat it. Nothing changes for the script. An agent reading the
+  run, the one that started it included, is shown that the worker replied
+  and that the reply is withheld, in place of what it said: in the journal,
+  in the worker's record and in the `partial_results` of a run that ended
+  without returning. A worker on the board is still shown such a reply only
+  where it was one of the two in every private exchange the replying worker
+  had had by then. So the worker on the other side of a message reads the
+  later replies only while the one replying has written in private with
+  nobody else, the person included, and once a worker has written in private
+  with two different members no other agent reads its later replies. Who
+  writes to whom is the members' to choose as the run goes, so count on no
+  agent reading a worker's reply from the run's record. The person can open
+  the reply on the run's page. What the script does with a reply, the script
+  publishes: whatever it returns, logs, throws or puts in another worker's
+  prompt is read as it stands by everyone who can read the run. So carry a
+  reply no further than the work needs, and return from the script whatever
+  an agent is to read of the result, since the replies themselves may be
+  closed to it.
 - **The board starts no turn.** A worker reads and posts during the turns the
   script gives it, and the posts sent to it arrive once, as its next `send()`
   begins, ahead of the prompt. So a discussion moves, and a question is read
