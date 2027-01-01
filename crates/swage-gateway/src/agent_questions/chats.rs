@@ -450,8 +450,6 @@ pub(crate) struct Shown {
     /// Whether this chat may still answer it.
     pub(crate) for_chat: bool,
     pub(crate) answered_here: bool,
-    /// How many numbered answers it offered.
-    pub(crate) choices: u64,
 }
 
 impl Shown {
@@ -464,7 +462,6 @@ impl Shown {
             current: closed_at.is_none_or(|at| written.just_after(at)),
             for_chat: true,
             answered_here: false,
-            choices: 0,
         }
     }
 
@@ -503,18 +500,11 @@ pub(crate) async fn shown_to(
         let mut question = Shown::of(copy, row.closed_at, written);
         question.for_chat = question.current && entitled(state, &row, &chat).await?;
         question.answered_here = row.answered_from.as_ref() == Some(&chat);
-        question.choices = row
-            .wording_at(copy.revision)
-            .map_or(0, |wording| wording.suggestions.len() as u64);
         shown.push(question);
     }
     for removed in state.storage.removed_question_copies(&chat).await? {
         if seen(&removed.copy) {
-            shown.push(Shown {
-                // Its answers went with it, so any number may be one.
-                choices: u64::MAX,
-                ..Shown::of(&removed.copy, Some(removed.closed_at), written)
-            });
+            shown.push(Shown::of(&removed.copy, Some(removed.closed_at), written));
         }
     }
     Ok(shown)

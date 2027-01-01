@@ -232,7 +232,7 @@ pub(crate) fn read(message: &str) -> Option<Said> {
         Some(Said {
             allows: true,
             scope,
-            bare: scope.is_none() && BARE_YES.contains(&yes),
+            bare: BARE_YES.contains(&yes),
             about,
         })
     };

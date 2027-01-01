@@ -14,15 +14,15 @@ fn a_message_that_only_says_yes_or_no_is_an_answer() {
         ("Yes.", true, None, true),
         ("OK!", true, None, true),
         ("allow it", true, None, false),
-        ("Yes, always", true, Some(AnswerScope::Everywhere), false),
+        ("Yes, always", true, Some(AnswerScope::Everywhere), true),
         (
             "yes, for this schedule.",
             true,
             Some(AnswerScope::Schedule),
-            false,
+            true,
         ),
         ("Allow just this once", true, Some(AnswerScope::Once), false),
-        ("Yes for this agent", true, Some(AnswerScope::Agent), false),
+        ("Yes for this agent", true, Some(AnswerScope::Agent), true),
         ("no", false, None, true),
         ("Don’t allow it", false, None, false),
         ("Do not allow", false, None, false),
@@ -778,4 +778,117 @@ async fn steering_or_queueing_allow_never_answers_the_question_on_display() {
         assert!(rx.try_recv().is_err());
         assert_eq!(state_of(&gateway, open).await, ApprovalState::Pending);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
+    use swage_protocol::client::agent_question::QuestionWording;
+    use swage_storage::agent_questions::{Change, Edit};
+
+    let phrases = [
+        "Yes, everywhere",
+        "yes, always",
+        "yes, just this once",
+        "yes, this time",
+        "yes, for this conversation",
+        "ok for everyone",
+        "do it once",
+    ];
+
+    for closed in [false, true] {
+        let gateway = started().await;
+        let open = left(&gateway, "example.org", None).await;
+        let turn = crate::question::fixture::running(&gateway, false)
+            .await
+            .turn_id;
+        let ask = Edit::Ask {
+            wording: QuestionWording {
+                question: "Should I use British spelling everywhere?".into(),
+                suggestions: Vec::new(),
+                multiple: false,
+            },
+            wait: true,
+        };
+        crate::agent_questions::ask(&gateway.state, turn, None, vec![ask])
+            .await
+            .unwrap()
+            .unwrap();
+        if closed {
+            let withdraw = Change::Edit {
+                turn,
+                hold: false,
+                minutes: None,
+                route: Default::default(),
+                edits: vec![Edit::Withdraw { number: 1 }],
+            };
+            assert!(
+                gateway
+                    .state
+                    .storage
+                    .change_agent_questions(withdraw)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+        for words in phrases {
+            let err = answer(&gateway.state, gateway.session_id, None, words, Some(open))
+                .await
+                .err();
+            assert!(err.is_some(), "closed={closed}, words={words:?}");
+            assert_eq!(
+                state_of(&gateway, open).await,
+                ApprovalState::Pending,
+                "closed={closed}, words={words:?}"
+            );
+        }
+        let decided = answer(
+            &gateway.state,
+            gateway.session_id,
+            None,
+            "allow everywhere",
+            Some(open),
+        )
+        .await
+        .unwrap();
+        assert!(decided.is_some(), "closed={closed}");
+        assert_eq!(
+            state_of(&gateway, open).await,
+            ApprovalState::Approved,
+            "closed={closed}"
+        );
+    }
+
+    // A prose question from the agent also claims a scoped yes without "allow".
+    let gateway = started().await;
+    let (main, _) = gateway.branched().await;
+    let open = left(&gateway, "example.org", None).await;
+    agent_says(&gateway, main, "Should I use British spelling everywhere?").await;
+    for words in phrases {
+        assert!(
+            answer(&gateway.state, gateway.session_id, Some(main), words, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "{words}"
+        );
+        assert_eq!(
+            state_of(&gateway, open).await,
+            ApprovalState::Pending,
+            "{words}"
+        );
+    }
+    assert!(
+        answer(
+            &gateway.state,
+            gateway.session_id,
+            Some(main),
+            "allow everywhere",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(state_of(&gateway, open).await, ApprovalState::Approved);
 }

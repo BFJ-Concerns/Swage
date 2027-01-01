@@ -879,15 +879,14 @@ pub(crate) async fn answer_with_origin_meta(
             .chat_code
             .map(|n| n.to_string())
             .unwrap_or_else(|| hex_code(&question));
-        if let Some(ChatRef::Number(number)) = reference
+        if let Some(ChatRef::Number(_)) = reference
             && asked.iter().any(|q| {
-                number <= q.choices
-                    && ((q.current && (!q.answered_here || q.open_then))
-                        || (!q.answered_here
-                            && q.below(
-                                delivery.external_message_ids.last().copied(),
-                                delivery.sent_at,
-                            )))
+                (q.current && (!q.answered_here || q.open_then))
+                    || (!q.answered_here
+                        && q.below(
+                            delivery.external_message_ids.last().copied(),
+                            delivery.sent_at,
+                        ))
             })
         {
             let words = if said.allows() {

@@ -1737,9 +1737,9 @@ the conversation to be read.
 
 An answer tells the agent what you want. It never gives permission: whatever
 [needs your yes](#approval-flow) is still asked for. No agent can answer for
-you. In a linked chat, a plain "yes" below an agent's question allows nothing,
-even if that question has closed since. Swage tells you how to answer the
-request for permission instead.
+you. In a linked chat, saying "yes" (even with words like "always" or "just
+this once") below an agent's question allows nothing, even if that question has
+closed since. Swage tells you how to answer the request for permission instead.
 
 A schedule's run can ask too. It ends without holding anything up, and your
 answer takes the work up again. To get its questions in a linked chat, choose

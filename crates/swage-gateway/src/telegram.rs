@@ -3635,7 +3635,17 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            for ambiguous in ["yes", "yes 1"] {
+            for ambiguous in [
+                "yes",
+                "Yes, everywhere",
+                "yes, always",
+                "yes, just this once",
+                "yes, for this conversation",
+                "ok for everyone",
+                "do it once",
+                "yes 1",
+                "yes, always 1",
+            ] {
                 say_in_chat(&telegram, ambiguous);
                 Box::pin(poll_once(state, &client)).await.unwrap();
                 assert_eq!(
@@ -3711,32 +3721,35 @@ mod tests {
             })
             .await
             .unwrap();
-        let after = (2 * telegram.sent.lock().unwrap().len() + 1) as i64;
-        telegram.updates.lock().unwrap().push(TelegramUpdate {
-            update_id: after,
-            message: Some(TelegramMessage {
-                message_id: Some(after),
-                reply_to_message: None,
-                date: Some(written_at.timestamp()),
-                chat: TelegramChat {
-                    id: 777,
-                    kind: "private".into(),
-                },
-                from: Some(TelegramUser { id: 777 }),
-                text: Some("yes".into()),
-            }),
-        });
-        Box::pin(poll_once(state, &client)).await.unwrap();
-        assert_eq!(
-            state
-                .storage
-                .get_approval(permit.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            ApprovalState::Pending
-        );
+        for words in ["yes", "Yes, everywhere", "yes, just this once"] {
+            let after = (2 * telegram.sent.lock().unwrap().len() + 1) as i64;
+            telegram.updates.lock().unwrap().push(TelegramUpdate {
+                update_id: after,
+                message: Some(TelegramMessage {
+                    message_id: Some(after),
+                    reply_to_message: None,
+                    date: Some(written_at.timestamp()),
+                    chat: TelegramChat {
+                        id: 777,
+                        kind: "private".into(),
+                    },
+                    from: Some(TelegramUser { id: 777 }),
+                    text: Some(words.into()),
+                }),
+            });
+            Box::pin(poll_once(state, &client)).await.unwrap();
+            assert_eq!(
+                state
+                    .storage
+                    .get_approval(permit.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ApprovalState::Pending,
+                "{words}"
+            );
+        }
         assert!(
             state
                 .storage
@@ -3750,9 +3763,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn words_for_the_permission_itself_allow_it_beside_an_agents_question() {
         use swage_storage::ApprovalState;
-        for (unclear, clear) in [("yes", "allow"), ("yes 1", "yes #1"), ("yes 1", "allow 1")] {
-            let (gateway, client, telegram, permit, _) =
-                permission_above_a_question(&["Bath", "York"]).await;
+        for (unclear, clear) in [
+            ("yes", "allow"),
+            ("Yes, everywhere", "allow everywhere"),
+            ("yes, always", "allow everywhere"),
+            ("yes, just this once", "allow just this once"),
+            ("yes, this time", "yes, everywhere #1"),
+            ("yes, for this conversation", "allow for this conversation"),
+            ("ok for everyone", "allow everywhere 1"),
+            ("do it once", "yes #1"),
+            ("yes 1", "yes #1"),
+            ("yes 1", "allow 1"),
+        ] {
+            let (gateway, client, telegram, permit, _) = permission_above_a_question(&[]).await;
             let state = &gateway.state;
             for (words, expected) in [
                 (unclear, ApprovalState::Pending),
