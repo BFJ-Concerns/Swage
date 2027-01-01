@@ -712,12 +712,15 @@ async fn run_model<'a>(
     // Before the turn reads as completed: what is still going is stopped with
     // it.
     let mut calls = CallsOf::the(request);
+    let mut recorded = Ok(());
     for heard in worker.rest().await {
         if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
             work.own_calls.insert(call.id.clone());
         }
-        record_work(state, request, &mut calls, reply.round, heard).await?;
+        // One that ends the turn leaves the rest to be told all the same.
+        recorded = recorded.and(record_work(state, request, &mut calls, reply.round, heard).await);
     }
+    recorded?;
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();

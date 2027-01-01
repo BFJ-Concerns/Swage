@@ -473,6 +473,11 @@ impl NestedRecords {
                 admitted_as.clone(),
             )
             .await;
+        // The turn ended without waiting for this, and shows the call's end
+        // as its ending settled it.
+        if matches!(settled, Ok(false)) {
+            return Ok(());
+        }
 
         let _ = self.ws_tx.send(ServerEvent::ToolEnd {
             admitted_as,
@@ -486,7 +491,7 @@ impl NestedRecords {
             total_bytes: event_total_bytes,
             parent_call_id: Some(self.parent_call_id.clone()),
         });
-        settled
+        settled.map(|_| ())
     }
 
     /// Settle an answered call with its own outcome, and say what the
@@ -1218,7 +1223,7 @@ impl Drop for ArmedNestedCall {
 
 impl CutShortNestedCall {
     async fn settle(self) {
-        let record = match self.storage.get_tool_call(self.record_id).await {
+        let mut record = match self.storage.get_tool_call(self.record_id).await {
             Ok(Some(record)) => record,
             Ok(None) => return,
             Err(error) => {
@@ -1233,6 +1238,13 @@ impl CutShortNestedCall {
             self.turn_interruption.as_deref(),
         )
         .await;
+        record.execution = self.progress.cut_short_execution().or(record.execution);
+        let settlement = match record.execution {
+            Some(how_far) if settlement == swage_storage::store::INTERRUPTED_TOOL_RESULT => {
+                swage_storage::store::interrupted_call_result(how_far.completion)
+            }
+            _ => settlement,
+        };
         let mut result = swage_storage::store::cut_short_result(
             settlement,
             self.progress.progress().cut_short_account().as_deref(),
@@ -2703,7 +2715,7 @@ mod tests {
         std::fs::write(outside.join("notes.txt"), "elsewhere").unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let turn_id = create_turn(storage.as_ref()).await;
-        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
             &swage_config::ResolvedConfig::default(),
             crate::tool::shell::ShellEnvironment::Constructed,
@@ -2745,6 +2757,8 @@ mod tests {
             serialise_tool_context(&context),
         )
         .with_questions(Some(Arc::new(Unanswered(Arc::clone(&asked)))));
+        let parent = swage_tool::context::CallProgress::default();
+        let runtime = runtime.with_call_progress(Some(parent.clone()));
 
         let call = tokio::spawn(async move {
             runtime
@@ -2755,6 +2769,12 @@ mod tests {
         // Stop drops the running program, and the call with it.
         call.abort();
         let _ = call.await;
+        assert!(
+            parent
+                .nested_calls_settled(std::time::Duration::from_secs(5))
+                .await,
+            "the stopped call settles"
+        );
         storage
             .settle_started_tool_calls(
                 turn_id,
@@ -2773,6 +2793,15 @@ mod tests {
             call.admitted_as, None,
             "a call stopped while it waited on its location ran nothing"
         );
+        let not_run = swage_protocol::client::conversation::ToolExecution::cancelled(false);
+        assert_eq!(call.execution, Some(not_run));
+        let shown: Vec<_> = std::iter::from_fn(|| ws_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                ServerEvent::ToolEnd { execution, .. } => Some(execution),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [Some(not_run)], "the page is told the same");
         let summaries: Vec<_> = storage
             .list_audit_events()
             .await
@@ -3363,6 +3392,67 @@ mod tests {
         .await
         .expect("the call is settled");
         assert!(settled.contains("written so far"), "{settled}");
+    }
+
+    /// A nested call answers after its turn has ended and settled it. The
+    /// record and the page keep the ending they have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_after_the_turn_settled_the_call_replaces_nothing() {
+        struct Slow(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "answers once released (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.0.notify_one();
+                self.1.notified().await;
+                Ok(json!({ "output": "late" }))
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tool: Arc<dyn Tool> = Arc::new(Slow(Arc::clone(&started), Arc::clone(&release)));
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![tool])),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+        let call = tokio::spawn(async move { runtime.dispatch_tool("slow", json!({})).await });
+        started.notified().await;
+        let (result, status) =
+            swage_storage::store::started_call_settlement(&TurnState::Interrupted);
+        storage
+            .settle_started_tool_calls(turn_id, result, status)
+            .await
+            .unwrap();
+        let ended = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        release.notify_one();
+        let _ = call.await.unwrap();
+
+        let kept = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].status.as_deref(), Some(status));
+        assert_eq!(kept[0].result, ended[0].result);
+        assert!(
+            !std::iter::from_fn(|| ws_rx.try_recv().ok())
+                .any(|event| matches!(event, ServerEvent::ToolEnd { .. })),
+            "the turn's ending shows how the call ended"
+        );
     }
 
     #[tokio::test]

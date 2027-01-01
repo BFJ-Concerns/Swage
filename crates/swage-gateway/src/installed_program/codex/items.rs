@@ -102,7 +102,7 @@ pub(super) fn ended_as_stopped(mut ended: Heard, stopped: bool) -> Heard {
 
 /// How something ended that Codex did not say it had stopped.
 const NOT_KNOWN: ToolExecution = ToolExecution {
-    outcome: ToolOutcome::Failed,
+    outcome: ToolOutcome::Cancelled,
     stage: ToolExecutionStage::Unknown,
     completion: ToolCompletion::Unknown,
 };

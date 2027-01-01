@@ -4550,10 +4550,35 @@ impl Agent {
                     .map(|account| self.masked_account(dispatcher, account)),
             });
         }
-        // The call is settled with the turn's ending, by whoever holds its
-        // partial reply (`settle_stopped_turn_with_calls`), so its account,
-        // partial reply, state and idle thread land in one write.
-        let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
+        self.leave_to_the_turns_ending(
+            call,
+            execution,
+            approval_scope,
+            &ctx,
+            execution_outcome,
+            dispatch_started_at,
+            ending_calls,
+        )
+        .await;
+        Err(AgentError::Cancelled)
+    }
+
+    /// Settle `call`, which was stopped with its turn, having got as far as
+    /// `execution_outcome`. The turn's ending writes it, by whoever holds the
+    /// partial reply (`settle_stopped_turn_with_calls`), so its account,
+    /// partial reply, state and idle thread land in one write.
+    #[allow(clippy::too_many_arguments)]
+    async fn leave_to_the_turns_ending(
+        &self,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        approval_scope: &TurnApprovalScope,
+        ctx: &AgentToolContext,
+        execution_outcome: swage_protocol::client::conversation::ToolExecution,
+        started_at: std::time::Instant,
+        ending_calls: &mut tool_call::CallEnding,
+    ) {
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         let admitted_as = self.mask_admitted_invocation(ctx.admission.admitted_as(
             &call.name,
             &call.arguments,
@@ -4573,13 +4598,14 @@ impl Agent {
         } else {
             settlement
         };
-        let result = self.masked_account(
-            dispatcher,
-            swage_storage::store::cut_short_result(
-                settlement,
-                ctx.progress.cut_short_account().as_deref(),
-            ),
+        let result = swage_storage::store::cut_short_result(
+            settlement,
+            ctx.progress.cut_short_account().as_deref(),
         );
+        let result = match &self.tool_dispatcher {
+            Some(dispatcher) => self.masked_account(dispatcher, result),
+            None => self.scan_output(&result),
+        };
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 &result,
@@ -4614,7 +4640,45 @@ impl Agent {
             duration_ms: Some(duration_ms),
             parent_call_id: None,
         });
-        Err(AgentError::Cancelled)
+    }
+
+    /// Show how the calls a turn ended on ended, once its ending has settled
+    /// them. One that saved its own result first has shown that already.
+    async fn show_call_ends(
+        &self,
+        turn_id: Uuid,
+        ends: Vec<AgentEvent>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if ends.is_empty() {
+            return;
+        }
+        let records = self
+            .storage
+            .list_tool_calls_by_turn(turn_id)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%turn_id, %error,
+                    "a turn's calls could not be read back; they are shown as its ending had them");
+            })
+            .unwrap_or_default();
+        for end in ends {
+            if let AgentEvent::ToolEnd {
+                call_id, status, ..
+            } = &end
+            {
+                let mut kept = records
+                    .iter()
+                    .filter(|record| record.call_id == *call_id)
+                    .peekable();
+                if kept.peek().is_some()
+                    && kept.all(|record| record.status.as_ref() != Some(status))
+                {
+                    continue;
+                }
+            }
+            let _ = event_tx.send(end);
+        }
     }
 
     /// `text`, which tells what a call cut short had done in the tool's own
@@ -4649,11 +4713,7 @@ impl Agent {
                     continue;
                 }
             };
-            // What a call says it had done outweighs having no word that it
-            // started.
-            let execution = nested.execution.filter(|execution| {
-                execution.completion != ToolCompletion::NotRun || nested.account.is_none()
-            });
+            let execution = nested.execution;
             let reason = store::interrupted_call_result(
                 execution.map_or(ToolCompletion::Unknown, |execution| execution.completion),
             );
@@ -4710,9 +4770,11 @@ impl Agent {
                 )
                 .await;
             match settled {
-                Ok(()) => {
+                Ok(true) => {
                     let _ = event_tx.send(end);
                 }
+                // It saved its own result meanwhile, and showed it.
+                Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(%error, record_id = %nested.record_id,
                         "could not settle a nested call with its progress");

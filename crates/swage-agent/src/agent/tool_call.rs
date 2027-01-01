@@ -432,16 +432,36 @@ impl Agent {
                 result.execution = execution;
                 (result, None)
             }
-            // A call waiting its turn to ask can see withdrawal while
-            // Stop is still being recorded. It cannot stop its siblings
-            // or settle an open question on the turn owner's behalf.
-            Err(AgentError::Cancelled)
+            Err(AgentError::Cancelled) => {
+                // A call waiting its turn to ask can see withdrawal while
+                // Stop is still being recorded. It cannot stop its siblings
+                // or settle an open question on the turn owner's behalf.
                 if approval_scope
                     .round_closed
                     .as_ref()
-                    .is_some_and(|closed| closed.is_cancelled()) =>
-            {
-                cancel_token.cancelled().await;
+                    .is_some_and(|closed| closed.is_cancelled())
+                {
+                    cancel_token.cancelled().await;
+                }
+                // One stopped in dispatch has said how far it got. One that
+                // was still waiting for a yes, or for its turn to ask, had
+                // not begun, and only this knows it.
+                if !ending_calls
+                    .settlements
+                    .iter()
+                    .any(|settled| settled.id == record.id)
+                {
+                    self.leave_to_the_turns_ending(
+                        call,
+                        execution,
+                        approval_scope,
+                        &ctx,
+                        ctx.stop.interrupted_execution(),
+                        start,
+                        ending_calls,
+                    )
+                    .await;
+                }
                 return Err(AgentError::Cancelled);
             }
             Err(error @ AgentError::ApprovalTimedOut) => (
@@ -545,6 +565,7 @@ impl Agent {
         let mut safe_result = safe_result;
         let mut end_result = result_value;
         let mut end_status = status.clone();
+        let mut execution_outcome = Some(dispatch_result.execution);
         let admitted_as = self.mask_admitted_invocation(admission.admitted_as(
             &call.name,
             &call.arguments,
@@ -564,7 +585,7 @@ impl Agent {
                     execution: Some(dispatch_result.execution),
                     admitted_as: admitted_as.clone(),
                 });
-            Ok(())
+            Ok(true)
         } else {
             self.storage
                 .update_tool_call_result(
@@ -580,7 +601,20 @@ impl Agent {
                 )
                 .await
         };
-        if let Err(error) = settled {
+        // The turn ended without waiting, and its ending settled the call.
+        let other_ending = match settled {
+            Ok(false) => self.storage.get_tool_call(record.id).await.ok().flatten(),
+            _ => None,
+        };
+        if let Some(kept) = other_ending {
+            let result = kept.result.unwrap_or_default();
+            safe_result = kept.model_result.unwrap_or_else(|| result.clone());
+            is_error = true;
+            result_images.clear();
+            end_result = Value::String(result);
+            end_status = kept.status.unwrap_or(end_status);
+            execution_outcome = kept.execution;
+        } else if let Err(error) = settled {
             let reason = format!("tool '{}' record could not be settled: {error}", call.name);
             let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
                 turn_id: execution.turn_id,
@@ -596,7 +630,7 @@ impl Agent {
         }
         let end_event = AgentEvent::ToolEnd {
             admitted_as,
-            execution: Some(dispatch_result.execution),
+            execution: execution_outcome,
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
             result: end_result,

@@ -267,7 +267,12 @@ pub(super) async fn serve(
                 }
                 () = closing.cancelled(), if !closed => None,
                 () = turn.closing(), if !closed => None,
-                next = asked.recv(), if !closed && waiting.is_none() => next,
+                next = asked.recv(), if !closed && waiting.is_none() => {
+                    if let Some(Asked::Action { action, .. }) = &next {
+                        turn.asked(&action.id);
+                    }
+                    next
+                }
             }
         };
         let Some(next) = next else {

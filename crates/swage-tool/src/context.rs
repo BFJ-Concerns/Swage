@@ -66,7 +66,7 @@ pub struct UnfinishedNestedCall {
     /// none where it had reported nothing, as a call still waiting for a yes
     /// to start has not.
     pub account: Option<String>,
-    /// How far it had got, where its side tells ([`NestedCallProgress::stops_with`]).
+    /// How far it had got ([`NestedCallProgress::cut_short_execution`]).
     pub execution: Option<swage_protocol::client::conversation::ToolExecution>,
 }
 
@@ -95,6 +95,16 @@ impl NestedCallProgress {
         self.standing().stop = Some(stop.clone());
     }
 
+    /// How far the call had got, for one cut short, where its stop was named
+    /// ([`stops_with`](Self::stops_with)). None where that is not known: what
+    /// a call says it had done outweighs having no word that it started.
+    pub fn cut_short_execution(
+        &self,
+    ) -> Option<swage_protocol::client::conversation::ToolExecution> {
+        let stop = self.standing().stop.clone();
+        how_far(stop.as_ref(), &self.progress)
+    }
+
     /// The call finished and its record holds its result, so what it
     /// reported on the way is no part of what its caller had done.
     pub fn finished(self) {
@@ -106,6 +116,17 @@ impl NestedCallProgress {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn how_far(
+    stop: Option<&crate::call_stop::CallStop>,
+    progress: &CallProgress,
+) -> Option<swage_protocol::client::conversation::ToolExecution> {
+    use swage_protocol::client::conversation::ToolCompletion;
+    stop.map(crate::call_stop::CallStop::interrupted_execution)
+        .filter(|execution| {
+            execution.completion != ToolCompletion::NotRun || progress.cut_short_account().is_none()
+        })
 }
 
 impl NestedCallWatch {
@@ -234,7 +255,7 @@ impl CallProgress {
                     .map(|record_id| UnfinishedNestedCall {
                         record_id,
                         account: call.progress.cut_short_account(),
-                        execution: call.stop.map(|stop| stop.interrupted_execution()),
+                        execution: how_far(call.stop.as_ref(), &call.progress),
                     })
                     .into_iter()
                     .chain(call.progress.unfinished_nested_calls())

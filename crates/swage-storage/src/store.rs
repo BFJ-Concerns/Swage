@@ -1577,6 +1577,8 @@ pub trait ToolCallStore: Send + Sync {
     /// which history replays to the provider. `id` identifies the exact row
     /// returned by `create_tool_call`, even if a provider reuses a call ID.
     /// `admitted_as` records a replacement handed to execution under that ID.
+    /// Returns whether this settled it: a call that already has an ending
+    /// keeps that one, and whoever came second tells nobody of theirs.
     #[allow(clippy::too_many_arguments)]
     async fn update_tool_call_result(
         &self,
@@ -1589,7 +1591,7 @@ pub trait ToolCallStore: Send + Sync {
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
-    ) -> Result<(), StorageError>;
+    ) -> Result<bool, StorageError>;
 
     /// Record what a started call that has not settled is handed to
     /// execution as, in place of the call raised (`admitted_as` on its
@@ -1670,18 +1672,22 @@ pub trait ToolCallStore: Send + Sync {
             result,
             status,
         );
-        self.update_tool_call_result(
-            record.id,
-            result,
-            &model_result,
-            status,
-            record.duration_ms.unwrap_or(0),
-            false,
-            None,
-            execution,
-            record.admitted_as.clone(),
-        )
-        .await?;
+        let settled = self
+            .update_tool_call_result(
+                record.id,
+                result,
+                &model_result,
+                status,
+                record.duration_ms.unwrap_or(0),
+                false,
+                None,
+                execution,
+                record.admitted_as.clone(),
+            )
+            .await?;
+        if !settled {
+            return Ok(None);
+        }
         Ok(Some(ToolCallRecord {
             result: Some(result.to_owned()),
             model_result: Some(model_result),
@@ -1693,9 +1699,9 @@ pub trait ToolCallStore: Send + Sync {
 }
 
 /// The model-facing result and the execution a started call records when it
-/// is settled with `result` and `status`: a cancelled call keeps any
-/// execution it had already reported, and otherwise records an unknown stage
-/// and completion; every other settlement records no execution.
+/// is settled with `result` and `status`: the execution it had already
+/// reported, where it had. Otherwise a cancelled call records an unknown
+/// stage and completion, and every other settlement records no execution.
 pub fn started_call_settled_record(
     turn_id: Uuid,
     call_id: &str,
@@ -1712,12 +1718,14 @@ pub fn started_call_settled_record(
         true,
         swage_core::tool_result_reference(&turn_id.to_string(), call_id, Some(record_id)),
     );
-    let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
-        execution.unwrap_or(swage_protocol::client::conversation::ToolExecution {
-            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
-            stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
-            completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
-        })
+    let execution = execution.or_else(|| {
+        (status == CANCELLED_TOOL_STATUS).then_some(
+            swage_protocol::client::conversation::ToolExecution {
+                outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+                stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
+                completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
+            },
+        )
     });
     (model_result, execution)
 }
@@ -5403,7 +5411,7 @@ mod tests {
             _total_bytes: Option<i64>,
             _execution: Option<swage_protocol::client::conversation::ToolExecution>,
             _admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
-        ) -> Result<(), StorageError> {
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn record_tool_call_handover(

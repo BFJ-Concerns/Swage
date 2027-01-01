@@ -943,20 +943,12 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
         false,
     )
     .await;
-    storage
-        .update_tool_call_result(
-            calls[0],
-            "FIXTURE_WRITTEN_AND_VALIDATED",
-            "FIXTURE_WRITTEN_AND_VALIDATED",
-            "success",
-            1,
-            false,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    for call in &mut storage.db.lock().await.tool_calls {
+        if call.id == calls[0] {
+            call.result = Some("FIXTURE_WRITTEN_AND_VALIDATED".into());
+            call.model_result = call.result.clone();
+        }
+    }
     storage
         .append_message(AppendMessage {
             turn_id: Some(validated_turn),

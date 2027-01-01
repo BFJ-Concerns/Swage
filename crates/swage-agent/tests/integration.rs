@@ -5432,6 +5432,50 @@ mod concurrent_calls {
         assert_eq!(provider.call_count(), 2);
     }
 
+    /// A page that is still loading says nothing of the calls made after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_still_running_does_not_hold_off_the_limit_on_repeated_failures() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let fail = |id: &str| StreamChunk::ToolUse {
+            call_id: id.into(),
+            name: "fetch".into(),
+            arguments: json!({"page":0,"missing":true}),
+        };
+        let provider = Arc::new(StreamingProvider::new(vec![vec![
+            fetch(1),
+            fail("a"),
+            fail("b"),
+            fail("c"),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]]));
+        let mut config = resolved_config("agent-a");
+        config.approval_prompts_enabled = false;
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+            ]))
+            .build()
+            .unwrap();
+        let request = test_request(topic.id, session.id, thread.id, "Read the pages", None);
+        let (tx, _events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let _still_loading = next_page(&mut pages).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("the limit waited for the page")
+            .unwrap();
+        assert!(
+            matches!(result, Err(AgentError::RepeatedToolFailure(_))),
+            "{result:?}"
+        );
+    }
+
     struct LabelResults;
 
     #[async_trait]
@@ -6844,6 +6888,123 @@ mod concurrent_calls {
         }
     }
 
+    /// Serves one Chat Completions reply, a frame at a time as the test sends
+    /// them, and ends it when the sender goes.
+    fn chat_completions_server() -> (
+        swage_provider::ProviderConfig,
+        mpsc::UnboundedSender<String>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let address = listener.local_addr().expect("the bound address");
+        let (frames, mut written) = mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line)? > 0 && line != "\r\n" {
+                line.clear();
+            }
+            drop(reader);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )?;
+            while let Some(frame) = written.blocking_recv() {
+                write!(socket, "{frame}")?;
+                socket.flush()?;
+            }
+            Ok(())
+        });
+        let config =
+            swage_provider::ProviderConfig::new("key", "test-model", format!("http://{address}"));
+        (config, frames)
+    }
+
+    /// A change waits behind a running fetch while the model writes one more
+    /// call. Arguments nothing can mend keep the change from starting once the
+    /// fetch ends, with the reply still open; arguments that are only
+    /// unfinished do not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn arguments_that_cannot_be_read_hold_back_a_change_while_the_reply_goes_on() {
+        let called = |index: u64, id: &str, name: &str, arguments: &str| {
+            let frame = json!({"choices":[{"delta":{"tool_calls":[{
+                "index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }]}}]});
+            format!("data: {frame}\n\n")
+        };
+        for (fragment, readable) in [("]", false), ("1", true)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let (config, reply) = chat_completions_server();
+            let (opened, mut pages) = mpsc::unbounded_channel();
+            let changes = Arc::new(CountingTool::new());
+            let agent = AgentBuilder::new()
+                .config(resolved_config("agent-a"))
+                .provider(Arc::new(
+                    swage_provider::openai::OpenAiProvider::from_config(config),
+                ))
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                    changes.clone(),
+                ]))
+                .build()
+                .unwrap();
+            let request = test_request(topic.id, session.id, thread.id, "Fetch, then change", None);
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+            reply
+                .send(called(0, "page-1", "fetch", "{\"page\":1}"))
+                .unwrap();
+            reply.send(called(1, "change", "counting", "{}")).unwrap();
+            reply
+                .send(called(2, "page-2", "fetch", "{\"page\":"))
+                .unwrap();
+            let page = next_page(&mut pages).await;
+            let said = json!({"choices":[{"delta":{"content":"One moment."}}]});
+            reply
+                .send(called(2, "page-2", "fetch", fragment) + &format!("data: {said}\n\n"))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(
+                    events.recv().await.expect("the turn goes on"),
+                    AgentEvent::Token { .. }
+                ) {}
+            })
+            .await
+            .expect("the reply is read past the fragment");
+            page.release.send(()).unwrap();
+            assert_eq!(ended(&mut events).await, "page-1");
+
+            if readable {
+                assert_eq!(ended(&mut events).await, "change");
+                assert_eq!(changes.call_count(), 1);
+            }
+            assert!(!turn.is_finished(), "the reply is still being written");
+            drop(reply);
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .expect("the turn ends with its reply")
+                .unwrap();
+            assert!(outcome.is_err(), "{outcome:?}");
+            let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+            assert_eq!(turn.state, TurnState::Failed);
+            let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+            let recorded: Vec<_> = calls
+                .iter()
+                .map(|call| (call.call_id.as_str(), call.status.as_deref()))
+                .collect();
+            let mut expected = vec![("page-1", Some("success"))];
+            if readable {
+                expected.push(("change", Some("success")));
+            }
+            assert_eq!(recorded, expected, "after {fragment:?}");
+            assert_eq!(changes.call_count(), usize::from(readable));
+        }
+    }
+
     /// Releasing a running fetch in the exact poll that delivers a terminal
     /// error, refusal, anomaly or cut-off must still never launch an
     /// authorised queued change.
@@ -7215,6 +7376,81 @@ mod concurrent_calls {
         }
     }
 
+    /// A Stop finds one call at its question and another waiting to ask.
+    /// Neither had begun, and the record and the page both say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_stopped_before_its_yes_is_recorded_and_shown_as_not_run() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let mut tools = swage_tool::registry::ToolRegistry::new();
+        tools.register(Arc::new(Fetch("fetch", opened))).unwrap();
+        let (register, mut questions) = mpsc::unbounded_channel();
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                fetch(1),
+                fetch(2),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ]])))
+            .storage(storage.clone())
+            .tool_dispatcher(dispatcher_requiring_approval(tools, "fetch"))
+            .approval_registrar(Arc::new(move |_, sender| {
+                register.send(sender).unwrap();
+                Default::default()
+            }))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Fetch both", None);
+        let withdrawal = tokio_util::sync::CancellationToken::new();
+        let stop = request.cancellation_token.clone();
+        request.provider_withdrawal = Some(withdrawal.clone());
+        let (tx, events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+        let _unanswered = tokio::time::timeout(Duration::from_secs(5), questions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while storage.list_tool_calls_by_turn(id).await.unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both calls are recorded");
+
+        withdrawal.cancel();
+        stop.cancel();
+        assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+        assert!(pages.try_recv().is_err(), "nothing was fetched");
+        let calls = storage.list_tool_calls_by_turn(id).await.unwrap();
+        let events = drain_events(events);
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.status.as_deref(), Some("cancelled"), "{call:?}");
+            assert_eq!(
+                call.execution,
+                Some(ToolExecution::cancelled(false)),
+                "{call:?}"
+            );
+            let shown: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ToolEnd {
+                        call_id,
+                        status,
+                        execution,
+                        ..
+                    } if *call_id == call.call_id => Some((status.clone(), *execution)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shown, [("cancelled".to_owned(), call.execution)]);
+        }
+    }
+
     /// Item 3b repro: an interrupting approval timeout must not let a sibling
     /// call open a second approval question before sibling calls stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7298,8 +7534,21 @@ mod concurrent_calls {
             Some("interrupted"),
             "{sibling:?}"
         );
-        assert!(drain_events(events).iter().any(|event| matches!(event,
-            AgentEvent::ToolEnd {call_id, status, ..} if call_id == "other" && status == "interrupted")));
+        let waiting = calls.iter().find(|call| call.call_id == "page-2").unwrap();
+        assert_eq!(
+            waiting.execution,
+            Some(ToolExecution::cancelled(false)),
+            "it never came to ask: {waiting:?}"
+        );
+        let events = drain_events(events);
+        for id in ["other", "page-2"] {
+            assert!(
+                events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolEnd {call_id, status, ..}
+                        if call_id == id && status == "interrupted")),
+                "{id} is shown as interrupted"
+            );
+        }
     }
 
     /// Item 3b repro (tool question timeout): when a tool's own question times

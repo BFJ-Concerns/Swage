@@ -260,9 +260,9 @@ async fn settle_interrupted(
             )
             .await;
         if result.is_some() {
-            for event in deferred_ends {
-                let _ = views.sender.send(event);
-            }
+            agent
+                .show_call_ends(execution.turn_id, deferred_ends, views.sender)
+                .await;
         }
         return AgentError::Cancelled;
     }
@@ -298,9 +298,9 @@ async fn settle_interrupted(
         .await
         .is_some()
     {
-        for end_event in deferred_ends {
-            let _ = views.sender.send(end_event);
-        }
+        agent
+            .show_call_ends(execution.turn_id, deferred_ends, views.sender)
+            .await;
     }
     if let Some(event) = event {
         let _ = views.sender.send(event);
@@ -453,11 +453,6 @@ impl RoundCallsRunner<'_> {
             CallCommand::FinishRound { reply } => {
                 self.pending_wait = Some(PendingWait::FinishRound(reply));
                 self.start_ready();
-                if self.first_error.is_none()
-                    && let Err(error) = self.count_ready()
-                {
-                    self.first_error = Some((error, Vec::new(), Vec::new()));
-                }
                 self.try_resolve_wait();
             }
             CallCommand::Interrupt { initial, reply } => {
@@ -593,12 +588,10 @@ impl RoundCallsRunner<'_> {
     }
 
     fn spawn_call(&mut self, key: u64, call: ToolCall, observes: bool) {
+        let position = self.position_of(key);
         let Some(turn) = self.turn.as_deref_mut() else {
             return;
         };
-        let position = self
-            .base_position
-            .saturating_add(i32::try_from(key).unwrap_or(i32::MAX));
         self.max_position = self.max_position.max(position.saturating_add(1));
         let mut scope = turn.approval.for_call_under(&self.queue_closed);
         scope.reply_closed = self.reply_closed.clone();
@@ -636,36 +629,33 @@ impl RoundCallsRunner<'_> {
         }));
     }
 
-    /// A successful call clears the failures *before* it, even when
-    /// later observations finished first. Replay reads this same order.
-    fn count_ready(&mut self) -> Result<(), AgentError> {
+    /// Count how the call at `key` ended towards the limit on a call that
+    /// keeps failing. A call still running holds back no other's count: each
+    /// takes its place among the turn's calls whenever it finishes.
+    fn count(&mut self, key: u64) -> Result<(), AgentError> {
         // The limit prevents another attempt. Once the turn is ending,
         // keep running calls' results without replacing its cause.
         if self.turn_ending.is_cancelled() || self.stop.is_cancelled() {
             return Ok(());
         }
+        let position = self.position_of(key);
         let Some(turn) = self.turn.as_deref_mut() else {
             return Ok(());
         };
-        // An unfinished preview might still precede the next result.
-        // Once the reply ends, only calls that ran are in the record.
-        let finished = matches!(self.pending_wait, Some(PendingWait::FinishRound(_)))
-            && self.running.is_empty();
-        for (key, slot) in &self.slots {
-            if !finished && !matches!(slot, Slot::Done) {
-                break;
-            }
-            if let Some((call, result)) = self.results.get_mut(key)
-                && let Some(outcome) = result.outcome.take()
-            {
-                let position = self
-                    .base_position
-                    .saturating_add(i32::try_from(*key).unwrap_or(i32::MAX));
-                turn.failures
-                    .note(position, call, outcome, &result.content, &self.agent.config)?;
-            }
-        }
-        Ok(())
+        let Some((call, result)) = self.results.get_mut(&key) else {
+            return Ok(());
+        };
+        let Some(outcome) = result.outcome.take() else {
+            return Ok(());
+        };
+        turn.failures
+            .note(position, call, outcome, &result.content, &self.agent.config)
+    }
+
+    /// The place among the turn's calls of the one at `key` in its round.
+    fn position_of(&self, key: u64) -> i32 {
+        self.base_position
+            .saturating_add(i32::try_from(key).unwrap_or(i32::MAX))
     }
 
     fn handle_finished(&mut self, done: Finished) {
@@ -679,7 +669,7 @@ impl RoundCallsRunner<'_> {
         }
         let result = done.result.and_then(|settled| {
             self.results.insert(done.key, (done.call, settled));
-            self.count_ready()
+            self.count(done.key)
         });
         match result {
             Ok(()) => self.start_ready(),
