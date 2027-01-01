@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::hold::run_hold_projections;
 use super::internal;
 use super::journal::journal_with_live_workers;
+use super::private_replies::{RunReader, keep_from_runs};
 
 use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
@@ -150,6 +151,7 @@ pub(super) async fn for_run_reader(
     caller: &RouteCaller,
     runs: &mut [WorkflowRun],
 ) {
+    keep_from_runs(state, RunReader::of(caller), runs).await;
     if caller.agent().is_none() || runs.is_empty() {
         return;
     }
@@ -172,10 +174,10 @@ pub(super) async fn for_run_reader(
 pub(crate) async fn get_run_for_caller(
     state: State<AppState>,
     caller: RouteCaller,
-    path: Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
     use swage_protocol::client::workflow::WorkflowJournalEntryKind;
-    let Json(mut detail) = get_run(state.clone(), path).await?;
+    let mut detail = run_detail(&state, id, RunReader::of(&caller)).await?;
     if caller.agent().is_some() {
         let private = state
             .storage
@@ -209,18 +211,26 @@ pub(crate) async fn get_run_for_caller(
 pub(crate) async fn list_runs_for_caller(
     state: State<AppState>,
     caller: RouteCaller,
-    path: Path<Uuid>,
-    query: Query<WorkflowRunListQuery>,
+    Path(topic_id): Path<Uuid>,
+    Query(query): Query<WorkflowRunListQuery>,
 ) -> Result<Json<WorkflowRunListResponse>, ApiError> {
-    let Json(mut list) = list_runs(state.clone(), path, query).await?;
-    for_run_reader(&state, &caller, &mut list.runs).await;
-    Ok(Json(list))
+    let mut runs = topic_runs(&state, topic_id, &query).await?;
+    for_run_reader(&state, &caller, &mut runs).await;
+    Ok(Json(WorkflowRunListResponse { runs }))
 }
 
 pub async fn get_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
+    run_detail(&state, id, RunReader::Person).await.map(Json)
+}
+
+async fn run_detail(
+    state: &AppState,
+    id: Uuid,
+    reader: RunReader,
+) -> Result<WorkflowRunDetailResponse, ApiError> {
     let run = state
         .storage
         .get_workflow_run(id)
@@ -275,11 +285,11 @@ pub async fn get_run(
     // interrupted one actually made.
     #[cfg(test)]
     workflow_test_hook::pause_once(id).await;
-    let mut journal = journal_with_live_workers(&state, id, entries, true)
+    let mut journal = journal_with_live_workers(state, id, entries, true, reader)
         .await
         .map_err(internal)?;
-    let mut holds = run_hold_projections(&state, id).await?;
-    super::ListedNames::new(&state)
+    let mut holds = run_hold_projections(state, id).await?;
+    super::ListedNames::new(state)
         .name_answerers(run.topic_id, &mut journal, &mut holds)
         .await
         .map_err(internal)?;
@@ -301,20 +311,22 @@ pub async fn get_run(
             .sum::<usize>() as u32,
     };
     let timer_wake_at = run.timer_wake_at;
-    Ok(Json(WorkflowRunDetailResponse {
+    let mut run = run_wire(run)?;
+    keep_from_runs(state, reader, std::slice::from_mut(&mut run)).await;
+    Ok(WorkflowRunDetailResponse {
         has_board: state
             .storage
             .workflow_board(id)
             .await
             .map_err(internal)?
             .is_some(),
-        run: run_wire(run)?,
+        run,
         timer_wake_at,
         journal,
         wake_metrics,
         holds,
         hold_metrics,
-    }))
+    })
 }
 
 pub async fn list_runs(
@@ -322,7 +334,17 @@ pub async fn list_runs(
     Path(topic_id): Path<Uuid>,
     Query(query): Query<WorkflowRunListQuery>,
 ) -> Result<Json<WorkflowRunListResponse>, ApiError> {
-    let runs = state
+    let mut runs = topic_runs(&state, topic_id, &query).await?;
+    keep_from_runs(&state, RunReader::Person, &mut runs).await;
+    Ok(Json(WorkflowRunListResponse { runs }))
+}
+
+async fn topic_runs(
+    state: &AppState,
+    topic_id: Uuid,
+    query: &WorkflowRunListQuery,
+) -> Result<Vec<WorkflowRun>, ApiError> {
+    state
         .storage
         .list_workflow_runs(topic_id)
         .await
@@ -335,8 +357,7 @@ pub async fn list_runs(
                 .is_none_or(|task| run.task.as_ref() == Some(task))
         })
         .map(run_wire)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(WorkflowRunListResponse { runs }))
+        .collect()
 }
 
 #[cfg(test)]

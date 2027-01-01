@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { writable, fromStore } from "svelte/store";
 import WorkflowRunView from "../components/WorkflowRunView.svelte";
+import { readableText } from "./readable-text";
 import type { WorkflowRun } from "../protocol/WorkflowRun";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEnding } from "../protocol/WorkflowRunEnding";
@@ -310,6 +311,40 @@ describe("WorkflowRunView", () => {
     // The completed worker's output survives the run that never returned.
     expect(text).toContain("the run was cancelled before returning");
     expect(text).toContain("the survey text");
+  });
+
+  it.each(["still going", "ended"])("keeps a reply that may repeat a private exchange folded until it is opened (run %s)", (standing) => {
+    const reply = (id: string, output: string, private_exchange?: "reply_may_repeat") => ({
+      id, seq: 1, kind: "agent_call", status: "completed", label: id, private_exchange,
+      request: {}, result: { kind: "agent_call", output }, agent_call: { session_id: `session-${id}` },
+    });
+    const worker = (id: string) => ({ journal_entry_id: id, seq: 1, label: id, redispatch_causes: [] });
+    const account: WorkflowRunTerminalAccount = {
+      ...emptyAccount({ ending: "cancelled" }),
+      workers: { done: [worker("writer"), worker("printer")], failed: [], cut_short: [], unsettled: [] },
+      partial_results: { reason: "cancelled", results: [
+        { journal_entry_id: "writer", seq: 1, label: "writer", output: "The price is a secret", private_exchange: "reply_may_repeat" },
+        { journal_entry_id: "printer", seq: 1, label: "printer", output: "Plates ready" },
+      ] },
+    };
+    component = mount(WorkflowRunView, { target: document.body, props: {
+      detail: {
+        ...detail(run(standing === "ended" ? account : null)),
+        journal: [reply("writer", "The price is a secret", "reply_may_repeat"), reply("printer", "Plates ready")],
+      } as unknown as WorkflowRunDetailResponse,
+      loadState: "loaded", errorMessage: "",
+    } });
+    const readable = (text: string) => readableText().split(text).length - 1;
+    const places = standing === "ended" ? 2 : 1;
+    expect(readable("Plates ready")).toBe(places);
+    expect(readable("The price is a secret")).toBe(0);
+    const controls = [...document.querySelectorAll<HTMLElement>("button, summary, [role=button]")]
+      .filter((control) => control.textContent?.trim() === "Show the reply");
+    expect(controls).toHaveLength(places);
+    controls.forEach((control, opened) => {
+      flushSync(() => control.click());
+      expect(readable("The price is a secret")).toBe(opened + 1);
+    });
   });
 
   it("shows each interruption the run lived through and marks workers redispatched after one", async () => {

@@ -443,6 +443,18 @@ pub struct WorkflowWorkerPartition {
     pub unsettled: Vec<WorkflowWorkerAccount>,
 }
 
+/// What became, for this reader, of a worker's reply written after private
+/// messages on the run's board that the reader had no part in. The reply may
+/// repeat them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowPrivateExchange {
+    /// The person's view. The reply is here, to be opened knowingly.
+    ReplyMayRepeat,
+    /// An agent's view. `output` is null in place of what the worker replied.
+    ReplyWithheld,
+}
+
 /// A completed worker's output recovered from a run that never returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -453,6 +465,9 @@ pub struct WorkflowPartialResult {
     pub label: Option<String>,
     #[ts(type = "unknown")]
     pub output: Value,
+    /// Set as the account is read, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_exchange: Option<WorkflowPrivateExchange>,
     /// Where the work was done, still on disk.
     pub placement: Option<String>,
 }
@@ -1080,6 +1095,10 @@ pub struct WorkflowJournalEntry {
     #[ts(type = "unknown")]
     pub request: Value,
     pub result: Option<WorkflowJournalResult>,
+    /// Set where `result` holds a worker's reply that may repeat private
+    /// messages the reader had no part in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_exchange: Option<WorkflowPrivateExchange>,
     pub error_message: Option<String>,
     pub agent_call: Option<WorkflowAgentCallDetail>,
     pub effect: Option<WorkflowEffectDetail>,
