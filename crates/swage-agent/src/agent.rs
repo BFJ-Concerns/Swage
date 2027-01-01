@@ -4464,15 +4464,26 @@ impl Agent {
             tracing::warn!(
                 turn_id = %execution.turn_id,
                 call_id = %call.call_id,
-                "calls nested in a stopped call had not settled in time; the turn's ending settles them"
+                "calls nested in a stopped call had not settled in time; they are settled for them"
             );
         }
-        if settles_nested {
-            let ending =
-                matches!(cause, DispatchStop::QuestionTimedOut).then_some(&mut *ending_calls);
-            self.settle_unfinished_nested(dispatcher, &ctx.progress, event_tx, ending)
-                .await;
-        }
+        // One that has not settled itself by now could find that the turn's
+        // ending has, without what the call knows of how far it got.
+        let (reason, status) = if settles_nested {
+            swage_storage::store::started_call_settlement(&TurnState::Interrupted)
+        } else {
+            self.stopped_call_settlement(execution.turn_id).await
+        };
+        let ending = matches!(cause, DispatchStop::QuestionTimedOut).then_some(&mut *ending_calls);
+        self.settle_unfinished_nested(
+            dispatcher,
+            &ctx.progress,
+            execution.turn_id,
+            (reason, status),
+            event_tx,
+            ending,
+        )
+        .await;
         let stopped = match (&cause, stopped) {
             (DispatchStop::Turn, StoppedCall::Answered(result)) => return Ok(result),
             (_, stopped) => stopped,
@@ -4640,51 +4651,71 @@ impl Agent {
         self.scan_output(&dispatcher.scan_output_text(&text))
     }
 
-    /// Settle the calls a running tool had made and left unfinished, each
-    /// with how far it got. A question that ran out of time settles them in
-    /// the turn's ending, and shows them with it. Otherwise the turn follows
-    /// something else to its end, so they are settled and shown now.
+    /// Settle the calls a running tool had made and left unfinished as
+    /// `settlement` has it, each with how far it got. A question that ran out
+    /// of time settles them in the turn's ending, and shows them with it.
+    /// Otherwise the turn follows something else to its end, so they are
+    /// settled and shown now.
     async fn settle_unfinished_nested(
         &self,
         dispatcher: &ToolDispatcher,
         progress: &swage_tool::context::CallProgress,
+        turn_id: Uuid,
+        (settlement, status): (&str, &str),
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         mut ending: Option<&mut tool_call::CallEnding>,
     ) {
         use swage_protocol::client::conversation::ToolCompletion;
         use swage_storage::store;
 
-        for nested in progress.unfinished_nested_calls() {
-            let record = match self.storage.get_tool_call(nested.record_id).await {
-                Ok(Some(record)) if record.status.is_none() => record,
-                Ok(_) => continue,
-                Err(error) => {
-                    tracing::warn!(%error, record_id = %nested.record_id,
-                        "a nested call's record could not be read; it is settled without what it had done");
-                    continue;
-                }
+        let unfinished = progress.unfinished_nested_calls();
+        if unfinished.is_empty() {
+            return;
+        }
+        // A record still being made was asked for before this, and the store
+        // answers in turn, so it is among these.
+        let mut records = match self.storage.list_tool_calls_by_turn(turn_id).await {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(%error, %turn_id,
+                    "the records of nested calls could not be read; they are settled without what they had done");
+                return;
+            }
+        };
+        records.retain(|record| record.status.is_none());
+        for nested in unfinished {
+            let Some(at) = records
+                .iter()
+                .position(|record| record.call_id == nested.call_id)
+            else {
+                continue;
             };
-            let execution = nested.execution;
-            let reason = store::interrupted_call_result(
-                execution.map_or(ToolCompletion::Unknown, |execution| execution.completion),
-            );
+            let record = records.swap_remove(at);
+            let known = nested.execution.or(record.execution);
+            let reason = if settlement == store::INTERRUPTED_TOOL_RESULT {
+                store::interrupted_call_result(
+                    known.map_or(ToolCompletion::Unknown, |execution| execution.completion),
+                )
+            } else {
+                settlement
+            };
             let result = self.masked_account(
                 dispatcher,
                 store::cut_short_result(reason, nested.account.as_deref()),
             );
-            let (model_result, _) = store::started_call_settled_record(
+            let (model_result, execution) = store::started_call_settled_record(
                 record.turn_id,
                 &record.call_id,
                 record.id,
-                record.execution,
+                known,
                 &result,
-                store::INTERRUPTED_TOOL_STATUS,
+                status,
             );
             let settlement = swage_storage::model::ToolCallSettlement {
                 id: record.id,
                 result: result.clone(),
                 model_result,
-                status: store::INTERRUPTED_TOOL_STATUS.to_owned(),
+                status: status.to_owned(),
                 duration_ms: 0,
                 truncated: false,
                 total_bytes: None,
@@ -4727,7 +4758,7 @@ impl Agent {
                 // It saved its own result meanwhile, and showed it.
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, record_id = %nested.record_id,
+                    tracing::warn!(%error, call_id = %nested.call_id,
                         "could not settle a nested call with its progress");
                 }
             }

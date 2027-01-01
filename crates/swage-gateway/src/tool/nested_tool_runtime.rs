@@ -229,6 +229,13 @@ impl NestedToolRuntime {
             tool_name: tool_name.to_owned(),
             parent_call_id: self.parent_call_id.clone(),
         };
+        // The call's own stop, raised when the program is stopped while it
+        // waits on this call, so the call answers with what it had done. A
+        // program stopped before the call could start runs none of it, and
+        // one stopped while the record is being created says so too.
+        let stop = swage_tool::call_stop::CallStop::default();
+        cut_short.progress.raised_as(&call_id);
+        cut_short.progress.stops_with(&stop);
         // The record's creation runs to its end even where this call is
         // dropped while it waits: a record created then is settled as cut
         // short, so no call is left started with no end.
@@ -277,7 +284,6 @@ impl NestedToolRuntime {
         };
         let agent_id = ctx.agent_id().to_owned();
         cut_short.record_id = record.id;
-        cut_short.progress.recorded_as(record.id);
         let cut_short = cut_short.arm();
 
         // The nested call is raised under its own ID, so it has an admission
@@ -293,11 +299,6 @@ impl NestedToolRuntime {
             tool_name,
             &arguments,
         );
-        // The call's own stop, raised when the program is stopped while it
-        // waits on this call, so the call answers with what it had done. A
-        // program stopped before the call could start runs none of it.
-        let stop = swage_tool::call_stop::CallStop::default();
-        cut_short.registration().stops_with(&stop);
         let reports = cut_short.progress().each_report(|mut message| {
             self.storage.registered_secret_values().mask(&mut message);
             let _ = self.ws_tx.send(ServerEvent::ToolProgress {
@@ -1192,12 +1193,12 @@ impl CutShortNestedCall {
 }
 
 impl ArmedNestedCall {
-    fn registration(&self) -> &NestedCallProgress {
-        &self.0.as_ref().expect("armed until disarmed").progress
-    }
-
     fn progress(&self) -> &CallProgress {
-        self.registration().progress()
+        self.0
+            .as_ref()
+            .expect("armed until disarmed")
+            .progress
+            .progress()
     }
 
     /// The call returned and settles itself; hand back its registration,
@@ -2382,6 +2383,92 @@ mod tests {
             call.status.as_deref(),
             Some(swage_storage::store::CANCELLED_TOOL_STATUS)
         );
+    }
+
+    /// A call whose record is still being made when its program's host gives
+    /// it up never began, and its record and the page both say so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_given_up_while_its_record_is_made_did_not_run() {
+        struct NeverReached;
+
+        #[async_trait]
+        impl Tool for NeverReached {
+            fn name(&self) -> &str {
+                "shell"
+            }
+            fn description(&self) -> &str {
+                "fails the test if it runs (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                panic!("the call was given up before it could start");
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let parent = swage_tool::context::CallProgress::default();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(NeverReached) as Arc<dyn Tool>,
+            ])),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        )
+        .with_call_progress(Some(parent.clone()));
+
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::spawn({
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .with_conn(move |_| {
+                        let _ = held.send(());
+                        let _ = released.recv();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        holding.await.unwrap();
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("shell", json!({ "command": "w" }))
+                .await
+        });
+        assert!(matches!(
+            ws_rx.recv().await,
+            Some(ServerEvent::ToolStart { .. })
+        ));
+        call.abort();
+        let _ = call.await;
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        assert!(
+            parent
+                .nested_calls_settled(std::time::Duration::from_secs(5))
+                .await,
+            "the call settles once its record is there"
+        );
+
+        let not_run = swage_protocol::client::conversation::ToolExecution::cancelled(false);
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [record] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(record.status.as_deref(), Some("cancelled"));
+        assert_eq!(record.execution, Some(not_run));
+        let Some(ServerEvent::ToolEnd { execution, .. }) = ws_rx.recv().await else {
+            panic!("the page is told how the call ended");
+        };
+        assert_eq!(execution, Some(not_run));
     }
 
     /// A nested call cut short with the call that ran it — a plugin's or a

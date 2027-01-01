@@ -2592,35 +2592,28 @@ struct AskingTool {
     storage: Arc<SqliteStorage>,
 }
 
-impl AskingTool {
-    /// The record of a call this one makes itself.
-    async fn nested_record(
-        &self,
-        call_id: &str,
-        ctx: &dyn swage_tool::context::ToolContext,
-    ) -> uuid::Uuid {
-        self.storage
-            .create_tool_call(swage_storage::model::NewToolCall {
-                execution: None,
-                turn_id: ctx.turn_id().expect("a turn"),
-                agent_id: "gateway".into(),
-                call_id: call_id.into(),
-                tool: "browser_act".into(),
-                arguments: "{}".into(),
-                result: None,
-                model_result: None,
-                status: None,
-                duration_ms: None,
-                truncated: false,
-                total_bytes: None,
-                provider_round: 0,
-                position: 0,
-                parent_call_id: ctx.call_id().map(str::to_owned),
-                display_summary: None,
-            })
-            .await
-            .expect("nested record")
-            .id
+/// A call the one `ctx` serves makes itself, as its record opens.
+fn nested_call(
+    call_id: &str,
+    ctx: &dyn swage_tool::context::ToolContext,
+) -> swage_storage::model::NewToolCall {
+    swage_storage::model::NewToolCall {
+        execution: None,
+        turn_id: ctx.turn_id().expect("a turn"),
+        agent_id: "gateway".into(),
+        call_id: call_id.into(),
+        tool: "browser_act".into(),
+        arguments: "{}".into(),
+        result: None,
+        model_result: None,
+        status: None,
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 0,
+        position: 0,
+        parent_call_id: ctx.call_id().map(str::to_owned),
+        display_summary: None,
     }
 }
 
@@ -2695,13 +2688,21 @@ impl Tool for AskingTool {
         progress.report("filled in the form");
         let _report = ReportOnDrop(progress.clone());
         let nested = progress.nested_call("browser_act");
-        nested.recorded_as(self.nested_record("call-nested", ctx).await);
+        nested.raised_as("call-nested");
+        self.storage
+            .create_tool_call(nested_call("call-nested", ctx))
+            .await
+            .expect("nested record");
         nested.progress().report(format!(
             "clicked link \"Pay\", with {STORED_SECRET} and {UNHELD_CREDENTIAL}"
         ));
         // Another waits for its first yes, so it has nothing to report.
         let waiting = progress.nested_call("browser_act");
-        waiting.recorded_as(self.nested_record("call-waiting", ctx).await);
+        waiting.raised_as("call-waiting");
+        self.storage
+            .create_tool_call(nested_call("call-waiting", ctx))
+            .await
+            .expect("nested record");
         waiting.stops_with(&swage_tool::call_stop::CallStop::default());
         let mut question = swage_tool::question::ToolQuestion {
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
@@ -3047,6 +3048,131 @@ async fn a_stopped_call_waits_for_its_nested_calls_to_settle() {
             .as_str()
         )
     );
+}
+
+/// Makes a call of its own while the store is held up, so that the record of
+/// it is still to come when the turn is stopped.
+struct NestingOnHeldStore {
+    storage: Arc<SqliteStorage>,
+    started: Arc<tokio::sync::Notify>,
+    released: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[async_trait]
+impl Tool for NestingOnHeldStore {
+    fn name(&self) -> &str {
+        "nesting"
+    }
+
+    fn description(&self) -> &str {
+        "Makes a call on a store that is held up."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let nested = ctx
+            .call_progress()
+            .expect("a turn's call reports progress")
+            .nested_call("browser_act");
+        nested.raised_as("call-nested");
+        nested.stops_with(&swage_tool::call_stop::CallStop::default());
+        let released = self
+            .released
+            .lock()
+            .ok()
+            .and_then(|mut held| held.take())
+            .expect("called once");
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let storage = self.storage.clone();
+        tokio::spawn(async move {
+            storage
+                .with_conn(move |_| {
+                    let _ = held.send(());
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .await
+        });
+        holding.await.expect("the store is held");
+        let storage = self.storage.clone();
+        let call = nested_call("call-nested", ctx);
+        // Its own side never gets to settle it.
+        tokio::spawn(async move {
+            storage.create_tool_call(call).await.expect("nested record");
+            std::future::pending::<()>().await;
+            drop(nested);
+        });
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A Stop comes while the record of a call that a running call made is still
+/// being written. That call never began, and whoever settles it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_call_whose_record_comes_after_the_stop_did_not_run() {
+    use swage_protocol::client::conversation::ToolExecution;
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = std::sync::mpsc::channel();
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(NestingOnHeldStore {
+        storage: storage.clone(),
+        started: started.clone(),
+        released: std::sync::Mutex::new(Some(released)),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::ToolUse {
+                call_id: "call-nesting".into(),
+                name: "nesting".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]])))
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Run it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    // Longer than nested calls are waited for.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    release.send(()).unwrap();
+    assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+
+    let turn_id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+    let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+    let nested = calls
+        .iter()
+        .find(|call| call.call_id == "call-nested")
+        .expect("the nested call is recorded");
+    assert_eq!(nested.status.as_deref(), Some("cancelled"));
+    assert_eq!(nested.execution, Some(ToolExecution::cancelled(false)));
+    let shown: Vec<_> = drain_events(events)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolEnd {
+                call_id, execution, ..
+            } if call_id == "call-nested" => Some(execution),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [nested.execution], "the page is told the same, once");
 }
 
 #[tokio::test(flavor = "multi_thread")]

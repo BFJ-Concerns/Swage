@@ -53,7 +53,7 @@ struct NestedCallWatch {
 /// What a nested call's side has told its caller of the call itself.
 #[derive(Debug, Default)]
 struct NestedCallStanding {
-    record_id: Option<uuid::Uuid>,
+    call_id: Option<String>,
     stop: Option<crate::call_stop::CallStop>,
     finished: bool,
 }
@@ -61,7 +61,8 @@ struct NestedCallStanding {
 /// A nested call left without a result, for its turn's ending to settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfinishedNestedCall {
-    pub record_id: uuid::Uuid,
+    /// The id its record has, once that is there.
+    pub call_id: String,
     /// What it had done, as [`CallProgress::cut_short_account`] tells it;
     /// none where it had reported nothing, as a call still waiting for a yes
     /// to start has not.
@@ -85,9 +86,10 @@ impl NestedCallProgress {
         &self.progress
     }
 
-    /// Name the call's record, once it has one.
-    pub fn recorded_as(&self, record_id: uuid::Uuid) {
-        self.standing().record_id = Some(record_id);
+    /// Name the call, before its record is made: a turn that ends meanwhile
+    /// then finds the record, and can say how far the call had got.
+    pub fn raised_as(&self, call_id: impl Into<String>) {
+        self.standing().call_id = Some(call_id.into());
     }
 
     /// Name the call's own stop, which hears how far the call has got.
@@ -139,7 +141,7 @@ impl NestedCallWatch {
         (!standing.finished).then(|| UnfinishedWatch {
             tool_name: self.tool_name.clone(),
             progress: self.progress.clone(),
-            record_id: standing.record_id,
+            call_id: standing.call_id.clone(),
             stop: standing.stop.clone(),
         })
     }
@@ -149,7 +151,7 @@ impl NestedCallWatch {
 struct UnfinishedWatch {
     tool_name: String,
     progress: CallProgress,
-    record_id: Option<uuid::Uuid>,
+    call_id: Option<String>,
     stop: Option<crate::call_stop::CallStop>,
 }
 
@@ -244,16 +246,16 @@ impl CallProgress {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// Every unfinished call under this one, at any depth, that has a record:
-    /// what a turn's ending settles them with where they were left to it
-    /// ([`settle_nested_with_turn`](Self::settle_nested_with_turn)).
+    /// Every unfinished call under this one, at any depth, that was named
+    /// ([`NestedCallProgress::raised_as`]): what its turn settles it with
+    /// where it has not settled itself.
     pub fn unfinished_nested_calls(&self) -> Vec<UnfinishedNestedCall> {
         self.unfinished_nested()
             .into_iter()
             .flat_map(|call| {
-                call.record_id
-                    .map(|record_id| UnfinishedNestedCall {
-                        record_id,
+                call.call_id
+                    .map(|call_id| UnfinishedNestedCall {
+                        call_id,
                         account: call.progress.cut_short_account(),
                         execution: how_far(call.stop.as_ref(), &call.progress),
                     })
