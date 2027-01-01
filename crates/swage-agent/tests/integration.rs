@@ -7768,6 +7768,42 @@ mod concurrent_calls {
             assert!(outcome.is_ok(), "{said:?} {rest:?} {outcome:?}");
             assert!(!closed, "{said:?} {rest:?}");
         }
+
+        // Only what is left over at the reply's end tells where the first is,
+        // which its output can leave out.
+        let only_placed = |kind: &str, field: &str| {
+            at(
+                first,
+                json!({"type":format!("response.function_call_arguments.{kind}"),
+                    field:a["arguments"]}),
+            )
+        };
+        let mut nameless = opened(first, a);
+        nameless["item"].as_object_mut().unwrap().remove("id");
+        for placed in [
+            only_placed("delta", "delta"),
+            only_placed("done", "arguments"),
+            nameless,
+        ] {
+            let said = [opened(None, a), placed, done(None, a), done(second, b)];
+            for output in [
+                None,
+                Some(vec![]),
+                Some(vec![first_fetch()]),
+                Some(vec![first_fetch(), b.clone()]),
+                Some(vec![first_fetch(), a.clone(), b.clone()]),
+            ] {
+                let mut response = json!({"status":"completed"});
+                if let Some(output) = output {
+                    response["output"] = json!(output);
+                }
+                let rest = [json!({"type":"response.completed","response":response})];
+                let (_, outcome, changes) = changes_behind_a_fetch(&said, 0, &rest).await;
+                let wanted = [json!({"more":1}), json!({"more":2})];
+                assert_eq!(changes, wanted, "{said:?} {rest:?}");
+                assert!(outcome.is_ok(), "{said:?} {rest:?} {outcome:?}");
+            }
+        }
     }
 
     /// A success gives a fresh attempt to the calls after it in the reply, and

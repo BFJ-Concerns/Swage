@@ -3898,6 +3898,143 @@ async fn arguments_told_the_other_way_reach_their_call_at_the_end() {
     }
 }
 
+/// Arguments come the other way from the call they are of, between two calls
+/// that are told of in full. They can repeat as much of the call as they like,
+/// and the output can leave out any of the three. All are given, in order.
+#[tokio::test]
+async fn arguments_reach_a_call_that_the_final_output_leaves_out() {
+    const B: &str = r#"{"n":1}"#;
+    let item = |id: &str, arguments: &str| json!({"type":"function_call","id":id,"call_id":id,"name":"write","arguments":arguments});
+    let done = |index: u64, item: &Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+    let (a, b, c) = (
+        item("a", r#"{"n":0}"#),
+        item("b", B),
+        item("c", r#"{"n":2}"#),
+    );
+    let named = |id: bool, mut event: Value| {
+        if id && event["item"].is_object() {
+            event["item"]["id"] = json!("b");
+        } else if id {
+            event["item_id"] = json!("b");
+        } else {
+            event["output_index"] = json!(1);
+        }
+        event
+    };
+    let about = |id: bool, kind: &str, arguments: &str| {
+        let item =
+            json!({"type":"function_call","call_id":"b","name":"write","arguments":arguments});
+        named(
+            id,
+            json!({"type":format!("response.output_item.{kind}"),"item":item}),
+        )
+    };
+    let arguments = |id: bool, kind: &str, field: &str, text: &str| {
+        named(
+            id,
+            json!({"type":format!("response.function_call_arguments.{kind}"),field:text}),
+        )
+    };
+    let listed = [a.clone(), b.clone(), c.clone()];
+    let mut outputs: Vec<Option<Vec<Value>>> = vec![None];
+    for which in 0..8 {
+        let kept = (0..3).filter(|at| which >> at & 1 == 1);
+        outputs.push(Some(kept.map(|at| listed[at].clone()).collect()));
+    }
+    for own in [true, false] {
+        let confirmed = |also: &[&str]| {
+            let mut event = arguments(!own, "done", "arguments", B);
+            for field in also {
+                event[field] = b[field].clone();
+            }
+            event
+        };
+        let mut nameless = about(own, "added", "");
+        nameless["item"].as_object_mut().unwrap().remove("call_id");
+        let opened = || about(own, "added", "");
+        for said in [
+            vec![opened(), confirmed(&[])],
+            vec![opened(), confirmed(&["name"])],
+            vec![opened(), confirmed(&["call_id"])],
+            vec![opened(), confirmed(&["name", "call_id"])],
+            vec![nameless.clone(), confirmed(&["call_id"])],
+            vec![nameless, confirmed(&["name", "call_id"])],
+            vec![opened(), arguments(!own, "delta", "delta", B)],
+            vec![
+                opened(),
+                arguments(own, "delta", "delta", r#"{"n":"#),
+                arguments(!own, "delta", "delta", "1}"),
+            ],
+        ] {
+            for finished in [false, true] {
+                for output in &outputs {
+                    let mut frames = vec![done(0, &a)];
+                    frames.extend(said.iter().cloned());
+                    if finished {
+                        frames.push(about(own, "done", B));
+                    }
+                    frames.push(done(2, &c));
+                    let mut response = json!({"status":"completed"});
+                    if let Some(output) = output {
+                        response["output"] = json!(output);
+                    }
+                    frames.push(json!({"type":"response.completed","response":response}));
+                    let chunks = responses_chunks(&frames).await;
+                    let mut places = std::collections::BTreeMap::new();
+                    let mut calls = Vec::new();
+                    for chunk in &chunks {
+                        match chunk {
+                            StreamChunk::ToolOrder { calls } => {
+                                places =
+                                    calls.iter().map(|call| (call.index, call.place)).collect();
+                            }
+                            StreamChunk::ToolUseAt { index, call, .. } => {
+                                calls.push((*index, call.call_id.as_str(), &call.arguments["n"]));
+                            }
+                            _ => {}
+                        }
+                    }
+                    calls.sort_by_key(|(index, ..)| *places.get(index).unwrap_or(index));
+                    let calls: Vec<_> = calls.into_iter().map(|(_, id, n)| (id, n)).collect();
+                    assert_eq!(
+                        calls,
+                        [("a", &json!(0)), ("b", &json!(1)), ("c", &json!(2))],
+                        "{frames:#?} {chunks:?}"
+                    );
+                    assert!(
+                        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                        "{frames:#?} {chunks:?}"
+                    );
+                }
+            }
+        }
+        // Another tool's name, or other arguments, are of no call here.
+        let mut other = confirmed(&[]);
+        other["name"] = json!("read");
+        for (said, finished) in [
+            (other, false),
+            (arguments(!own, "done", "arguments", "{}"), true),
+        ] {
+            for output in &outputs {
+                let mut frames = vec![done(0, &a), opened(), said.clone()];
+                if finished {
+                    frames.push(about(own, "done", B));
+                }
+                let mut response = json!({"status":"completed"});
+                if let Some(output) = output {
+                    response["output"] = json!(output);
+                }
+                frames.push(json!({"type":"response.completed","response":response}));
+                let chunks = responses_chunks(&frames).await;
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                    "{frames:#?} {chunks:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The final output says of each item which it is, and that settles all of
 /// them before any: a call listed without an id is never taken for one that
 /// is listed under its own.
