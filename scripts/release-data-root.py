@@ -174,6 +174,9 @@ class Unanswered(Failed):
 
 ARCHIVE_RULE = "Use the archive on Birch Street."
 ARCHIVE_HISTORY = "The archive has moved. " + ARCHIVE_RULE + " bundle" * 22000
+# A summary is taken only where it gives its points under the labels it was
+# asked for.
+ARCHIVE_SUMMARY = f"Rules from the user:\n- {ARCHIVE_RULE}"
 
 
 class StubModel(BaseHTTPRequestHandler):
@@ -205,7 +208,7 @@ class StubModel(BaseHTTPRequestHandler):
             return self.answer("application/json", json.dumps({
                 "id": "archive-summary", "model": request["model"],
                 "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": ARCHIVE_RULE}}],
+                             "message": {"role": "assistant", "content": ARCHIVE_SUMMARY}}],
                 "usage": {"prompt_tokens": 22000, "completion_tokens": 8, "total_tokens": 22008},
             }))
         offered = {tool["function"]["name"] for tool in request.get("tools", [])}
@@ -847,7 +850,7 @@ def upgrade(work, old, new):
             take_turn(gateway, archive, "Check the archive.")
             read = gateway.call("GET", f"/api/conversations/{archive}")
             summaries = read.get("compactions", [])
-            if ([entry["summary"] for entry in summaries] != [ARCHIVE_RULE]
+            if ([entry["summary"] for entry in summaries] != [ARCHIVE_SUMMARY]
                     or summaries[0].get("account") is not None
                     or not any(message["content"] == ARCHIVE_HISTORY for message in read["messages"])):
                 raise Failed("the long conversation did not retain its history and one summary")
