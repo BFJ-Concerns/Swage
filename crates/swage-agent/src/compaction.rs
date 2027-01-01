@@ -139,6 +139,9 @@ pub(crate) struct Conversation {
     /// Inputs already shown to the writer beside the work now restored.
     /// They can still be visible, but are never part of a later stretch.
     restored_inputs: HashSet<Uuid>,
+    /// Of those inputs, the ones still guiding work at the end of the
+    /// last saved stretch. Earlier answers can themselves be covered.
+    tail_inputs: HashSet<Uuid>,
     /// Which visible request or correction each stretch of work follows.
     steps: HashMap<usize, Uuid>,
     /// Local joins after the account, keyed by first summary number.
@@ -225,17 +228,22 @@ impl Conversation {
         // Recover that relationship before removing any covered rounds.
         // A user-role result belongs to its call, never to a new request.
         let mut on = None;
-        let mut through = 0;
+        let mut inputs = Vec::new();
+        let mut after_reply = 0;
+        let mut tail = 0..0;
         for range in rounds(messages) {
             let first = &messages[range.start];
             let user = first.role() == Role::User && !first.carries_tool_result();
+            if first.role() == Role::Assistant && !messages[range.end - 1].carries_tool_result() {
+                after_reply = inputs.len();
+            }
             if first.role() != Role::System
                 && !self.pinned.contains(&first.id())
                 && let Some(&number) = covered.get(&first.id())
             {
                 // A covered message, even a later request, no longer
                 // separates this work from the last *visible* input.
-                through = kept.len();
+                tail = after_reply..inputs.len();
                 if let Some(id) = on {
                     self.steps.insert(number, id);
                 }
@@ -243,22 +251,17 @@ impl Conversation {
             }
             if user {
                 on = Some(first.id());
+                if !self.pinned.contains(&first.id()) {
+                    inputs.push(first.id());
+                }
             }
             kept.extend_from_slice(&messages[range]);
         }
         // Include the entire batch, even when several inputs came
         // before the first round of work. Messages after the last
         // covered round still belong to the next stretch.
-        self.restored_inputs.extend(
-            kept[..through]
-                .iter()
-                .filter(|m| {
-                    m.role() == Role::User
-                        && !m.carries_tool_result()
-                        && !self.pinned.contains(&m.id())
-                })
-                .map(ChatMessage::id),
-        );
+        self.restored_inputs.extend(&inputs[..tail.end]);
+        self.tail_inputs.extend(&inputs[tail]);
         self.readable_thread = readable(agent, thread_id);
         // What was saved can be shown whether or not more could be written.
         if let Err(error) = self.wording(agent).await {
@@ -698,6 +701,7 @@ impl Conversation {
                     !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
                 });
                 self.restored_inputs.clear();
+                self.tail_inputs.clear();
                 used_saved = true;
                 work.record.messages_removed += before - request.messages.len();
                 work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
@@ -753,7 +757,8 @@ impl Conversation {
         let Cut {
             parts,
             carried,
-            kept,
+            live_inputs,
+            tail_inputs,
             ..
         } = cut;
         let before = self.stretches.len();
@@ -766,7 +771,13 @@ impl Conversation {
             let part = &run.indices;
             let saved = run.stored();
             let last = run.last();
-            // What stays before the agent is shown where work on it follows.
+            // The tail of an earlier exchange needs its own question and
+            // corrections. Never repeat them with work on the live request.
+            let kept = if run.on.is_some_and(|id| self.restored_inputs.contains(&id)) {
+                &tail_inputs
+            } else {
+                &live_inputs
+            };
             let mut source = part
                 .iter()
                 .map(|&at| (at, false))
@@ -1085,13 +1096,15 @@ impl Conversation {
                 cut.carried.extend_from_slice(group);
                 if first.role() != Role::System {
                     on = Some(first.id());
-                    cut.kept.extend(range);
+                    cut.live_inputs.extend(range);
                 }
             } else if self.restored_inputs.contains(&first.id()) {
-                // Its steps already have summaries. Keep this place for
-                // the tail without telling the writer the request came
-                // again after those steps.
+                // Keep the input in place. It can explain the remaining
+                // work without becoming part of a later stretch.
                 on = Some(first.id());
+                if self.tail_inputs.contains(&first.id()) {
+                    cut.tail_inputs.extend(range);
+                }
             } else if cut.held_latest
                 || (range.start >= last_request && Some(range.start) == latest && !include_latest)
             {
@@ -1151,8 +1164,10 @@ struct Cut {
     parts: Vec<Run>,
     /// What stands before the agent again afterwards.
     carried: Vec<ChatMessage>,
-    /// The places of those of it that are part of the conversation.
-    kept: Vec<usize>,
+    /// Kept context for work on the current request.
+    live_inputs: Vec<usize>,
+    /// Kept context for the unfinished stretch on replay.
+    tail_inputs: Vec<usize>,
 }
 
 impl Cut {
