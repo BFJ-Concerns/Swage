@@ -1028,31 +1028,52 @@ impl Work<'_> {
             &mut asked,
         );
         let program_loop = async {
-            let mut outcome = {
+            // Run the program and consume what it reports concurrently. Putting
+            // `now.hear(...).await` inside a `select!` beside `working` stops
+            // polling `working` while awaiting a fair storage lock, which
+            // deadlocks whenever `working` already holds a queued waiter on
+            // that same lock.
+            let round_done = CancellationToken::new();
+            let worker_outcome = async {
                 // Dropped with this block where the turn stops first, which
                 // stops the program. What it still waited for leave to do goes
                 // with it.
                 let mut working = self.worker.run(&task);
                 let mut holds_too_much = self.worker.holds_too_much();
+                let outcome = tokio::select! {
+                    biased;
+                    () = turn.stopped() => Err(Ended::Turn(AgentError::Cancelled)),
+                    () = round_done.cancelled() => Err(Ended::Turn(AgentError::Cancelled)),
+                    error = &mut holds_too_much => Err(Ended::Turn(error)),
+                    done = &mut working => done.map_err(|failure| Ended::Program {
+                        failure,
+                        began: false,
+                    }),
+                };
+                round_done.cancel();
+                outcome
+            };
+            let hear_outcome = async {
                 loop {
                     tokio::select! {
                         biased;
-                        () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
-                        error = &mut holds_too_much => break Err(Ended::Turn(error)),
                         Some(heard) = hearing.recv() => {
                             if let Err(error) = now
                                 .hear(self.state, request, heard, &mut attempt, conversation, reply)
                                 .await
                             {
+                                round_done.cancel();
                                 break Err(Ended::Turn(error));
                             }
                         }
-                        done = &mut working => break done.map_err(|failure| Ended::Program {
-                            failure,
-                            began: false,
-                        }),
+                        () = round_done.cancelled() => break Ok(()),
                     }
                 }
+            };
+            let (worker_res, hear_res) = tokio::join!(worker_outcome, hear_outcome);
+            let mut outcome = match (hear_res, worker_res) {
+                (Err(error), _) => Err(error),
+                (Ok(()), outcome) => outcome,
             };
             while let Ok(heard) = hearing.try_recv() {
                 if let Err(error) = now
