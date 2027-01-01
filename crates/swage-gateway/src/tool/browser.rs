@@ -822,7 +822,13 @@ impl Tool for BrowserHandOverTool {
         };
         person.ask(question).await.map_err(|error| {
             refused(match error {
-                QuestionError::Rejected => hand_over_definition::NOT_DONE,
+                QuestionError::Rejected => {
+                    return ToolError::Declined {
+                        name: self.name().into(),
+                        told: hand_over_definition::NOT_DONE.into(),
+                    }
+                    .before_execution();
+                }
                 QuestionError::Expired | QuestionError::Waiting => hand_over_definition::UNANSWERED,
                 QuestionError::Gone => hand_over_definition::PAGE_GONE,
                 QuestionError::Unavailable | QuestionError::UnsupportedSubject => {

@@ -859,6 +859,19 @@ async fn run_program_answering_its_nested_question(
     shell: swage_config::model::RequireApprovalEntry,
     nested_decision: Option<&str>,
 ) -> (Vec<Value>, Arc<SqliteStorage>) {
+    run_asking_program(
+        "try:\n    print(swage.shell('echo nested-ran')['output'])\nexcept Exception as error:\n    print('nested-refused', error)",
+        shell,
+        nested_decision,
+    )
+    .await
+}
+
+async fn run_asking_program(
+    code: &str,
+    shell: swage_config::model::RequireApprovalEntry,
+    nested_decision: Option<&str>,
+) -> (Vec<Value>, Arc<SqliteStorage>) {
     let interrupts = matches!(
         shell,
         swage_config::model::RequireApprovalEntry::WithOptions(
@@ -873,7 +886,7 @@ async fn run_program_answering_its_nested_question(
             StreamChunk::ToolUse {
                 call_id: "asking_parent".into(),
                 name: "python_execute".into(),
-                arguments: json!({"code": "try:\n    print(swage.shell('echo nested-ran')['output'])\nexcept Exception as error:\n    print('nested-refused', error)"}),
+                arguments: json!({"code": code}),
             },
             StreamChunk::Done {
                 finish_reason: None,
@@ -1110,6 +1123,36 @@ async fn ptc_nested_call_the_person_refuses_does_not_run() {
     assert!(
         result.contains("nested-refused") && !result.contains("nested-ran"),
         "{parent}"
+    );
+    // A program reads the no as the agent reads one of a call of its own.
+    assert!(
+        result.contains(swage_tool::person_said_no::WHAT_FOLLOWS),
+        "{parent}"
+    );
+}
+
+/// The person said no to one call of a program, which went on without it and
+/// then failed for a reason of its own. Only the call is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_a_program_that_fails_after_a_refused_call_is_not_recorded_as_refused() {
+    let (events, _) = run_asking_program(
+        "try:\n    swage.shell('echo nested-ran')\nexcept Exception:\n    pass\nraise ValueError('a fault of its own')",
+        shell_asks(),
+        Some("rejected"),
+    )
+    .await;
+    let ended = |tool: &str| {
+        events
+            .iter()
+            .find(|event| event["type"] == "tool_end" && event["tool"] == tool)
+            .unwrap_or_else(|| panic!("{tool} must finish"))
+    };
+    assert_eq!(ended("shell")["status"], "rejected");
+    let program = ended("python_execute");
+    assert_eq!(program["status"], "error", "{program}");
+    assert!(
+        program["result"].to_string().contains("a fault of its own"),
+        "{program}"
     );
 }
 

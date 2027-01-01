@@ -2092,7 +2092,8 @@ mod tests {
     }
 
     /// A browser can ask before handing over a page, or after a click.
-    /// It can also finish successfully without opening a declined site.
+    /// It can also finish without opening a declined site, or fail for a
+    /// reason of its own, which is not the person's no.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn declining_a_running_tools_question_preserves_what_ran() {
         use swage_core::ToolError;
@@ -2127,9 +2128,7 @@ mod tests {
                         host: "shop.example".into(),
                     }
                 };
-                let decision = ctx
-                    .questions()
-                    .expect("an attended turn")
+                let declined = ctx
                     .ask(ToolQuestion {
                         subject,
                         tool_name: self.name().into(),
@@ -2142,32 +2141,33 @@ mod tests {
                         under_way: None,
                         gone: None,
                     })
-                    .await;
-                assert!(matches!(
-                    decision,
-                    Err(swage_tool::question::QuestionError::Rejected)
-                ));
-                if params["action"] != "snapshot" {
-                    let error = ToolError::ExecutionFailed {
+                    .await
+                    .expect_err("the person says no");
+                match params["action"].as_str() {
+                    Some("hand_over") => Err(declined.before_execution()),
+                    Some("click") => Err(declined.after_execution()),
+                    // Goes on without the site, and fails at something else.
+                    Some("print") => Err(ToolError::ExecutionFailed {
                         name: self.name().into(),
-                        message: "Page left open".into(),
-                    };
-                    return Err(if hand_over {
-                        error.before_execution()
-                    } else {
-                        error.after_execution()
-                    });
+                        message: "No printer".into(),
+                    }
+                    .after_execution()),
+                    _ => Ok(json!({"page":"shop"})),
                 }
-                Ok(json!({"page":"shop"}))
             }
         }
         let mut hosted = hosted(false, ApprovalDecisionValue::Rejected).await;
         let visit = Arc::new(Visit) as Arc<dyn Tool>;
         hosted.turn.agent.tool_dispatcher = Some(ToolDispatcher::allow_all([visit]));
-        for (id, action) in ["hand_over", "hand_over", "hand_over", "click", "snapshot"]
-            .into_iter()
-            .enumerate()
-        {
+        let actions = [
+            "hand_over",
+            "hand_over",
+            "hand_over",
+            "click",
+            "print",
+            "snapshot",
+        ];
+        for (id, action) in actions.into_iter().enumerate() {
             let result = hosted
                 .turn
                 .call_tool(
@@ -2204,6 +2204,7 @@ mod tests {
                 ("rejected", ToolExecution::refused()),
                 ("rejected", ToolExecution::refused()),
                 ("rejected", ToolExecution::failed()),
+                ("error", ToolExecution::failed()),
                 ("success", ToolExecution::succeeded()),
             ]
         );

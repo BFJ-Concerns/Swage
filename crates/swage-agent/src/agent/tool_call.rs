@@ -486,27 +486,18 @@ impl Agent {
             }
             result => (result?, None),
         };
-        // A tool may ask after it has started and return an ordinary
-        // error when the person says no. Keep the tool's account of what
-        // ran, and the decision that stopped it, together on the record.
         let mut dispatch_result = dispatch_result;
-        if dispatch_result.status == "error" {
-            match dispatch_result.execution.outcome {
-                ToolOutcome::Refused | ToolOutcome::Failed if approval_scope.declined_by_person => {
-                    dispatch_result.status = "rejected".to_owned();
-                }
-                ToolOutcome::Cancelled => {
-                    dispatch_result.status = if approval_scope.call_interruption.get().is_some()
-                        || approval_scope.reply_closed()
-                    {
-                        swage_storage::store::INTERRUPTED_TOOL_STATUS
-                    } else {
-                        self.stopped_call_settlement(execution.turn_id).await.1
-                    }
-                    .to_owned();
-                }
-                _ => {}
+        if dispatch_result.status == "error"
+            && dispatch_result.execution.outcome == ToolOutcome::Cancelled
+        {
+            dispatch_result.status = if approval_scope.call_interruption.get().is_some()
+                || approval_scope.reply_closed()
+            {
+                swage_storage::store::INTERRUPTED_TOOL_STATUS
+            } else {
+                self.stopped_call_settlement(execution.turn_id).await.1
             }
+            .to_owned();
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;

@@ -561,6 +561,14 @@ impl NestedRecords {
             Err(error) => {
                 let failure = Value::String(error.to_string());
                 let status = self.call_status(&error.execution(), Some(&error)).await;
+                // A no the program passes on reaches the model as its output.
+                let no = status == "rejected"
+                    || matches!(error.cause(), swage_core::ToolError::DeclinedEarlier { .. });
+                let told = if no {
+                    swage_agent::agent::format_tool_error_for_model(&error)
+                } else {
+                    error.to_string()
+                };
                 let message = match self
                     .finish_tool_call(
                         record_id,
@@ -574,9 +582,9 @@ impl NestedRecords {
                     )
                     .await
                 {
-                    Ok(()) => error.to_string(),
+                    Ok(()) => told,
                     Err(settlement) => {
-                        format!("{error}; and the call's record could not be settled: {settlement}")
+                        format!("{told}; and the call's record could not be settled: {settlement}")
                     }
                 };
                 Err(WorkerToolError {

@@ -447,6 +447,12 @@ pub enum ToolError {
     #[error("{told}")]
     Declined { name: String, told: String },
 
+    /// What the call needs is what the person said no to for an earlier one.
+    /// Nobody was asked about this call and none of it ran, so it is no
+    /// refusal of theirs. `told` is as [`ToolError::Declined`]'s.
+    #[error("{told}")]
+    DeclinedEarlier { name: String, told: String },
+
     /// The call was taken back before any of it ran: the reply that made it
     /// failed or was stopped while the call waited to start. Nobody refused
     /// it, so it is recorded as cancelled and not run, and no wrapper
@@ -612,6 +618,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::DeclinedEarlier { .. }
             | Self::Withdrawn
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
@@ -633,6 +640,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::DeclinedEarlier { .. }
             | Self::Withdrawn
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -651,6 +659,7 @@ impl ToolError {
             | Self::Refused { .. }
             | Self::ResourceRefused { .. }
             | Self::WaitsForYes { .. }
+            | Self::DeclinedEarlier { .. }
             | Self::Withdrawn
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {

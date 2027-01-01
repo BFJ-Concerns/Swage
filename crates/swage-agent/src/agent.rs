@@ -1049,7 +1049,7 @@ mod approval_tests {
                     alternative: None,
                     decision: crate::approval::ApprovalDecisionValue::Rejected,
                     scope: crate::approval::AnswerScope::Once,
-                    reason: Some("denied by the user".into()),
+                    reason: Some("approval card".into()),
                 })
                 .expect("registered sender accepts rejection");
             crate::approval::ApprovalChannelRegistration::default()
@@ -1081,14 +1081,13 @@ mod approval_tests {
             panic!("expected rejected approval, got {outcome:?}");
         };
         assert_eq!(feedback, crate::approval::user_denied_feedback());
-        assert!(feedback.contains("The user denied this tool call"));
         assert!(!feedback.contains("approval card"));
         let model_result = compact_tool_result_for_model_with_reference(
             &feedback,
             true,
             tool_result_reference(&execution.turn_id.to_string(), "call-1", None),
         );
-        assert!(model_result.contains("The user denied this tool call"));
+        assert!(model_result.contains(&feedback));
         assert!(!model_result.contains("approval card"));
     }
 
@@ -1165,49 +1164,6 @@ mod approval_tests {
                 .expect("registered sender accepts the decision");
             crate::approval::ApprovalChannelRegistration::default()
         })
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn denied_tool_call_feedback_names_the_user_denial_not_the_reason() {
-        let (agent, execution) = approval_fixture(deciding_registrar(
-            crate::approval::ApprovalDecisionValue::Rejected,
-            crate::approval::AnswerScope::Once,
-            Some("approval card"),
-        ))
-        .await;
-        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let outcome = agent
-            .handle_approval_gate(
-                None,
-                &execution,
-                QuestionSubject::ToolCall {
-                    tool: "file_write".into(),
-                    action: None,
-                },
-                Some("file_write".into()),
-                None,
-                None,
-                "Allow file_write?".into(),
-                None,
-                Some(swage_core::QuestionTimer {
-                    after: std::time::Duration::from_secs(5),
-                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
-                }),
-                &event_tx,
-                &tokio_util::sync::CancellationToken::new(),
-                &mut TurnApprovalScope::default(),
-            )
-            .await
-            .expect("approval gate");
-
-        let crate::approval::ApprovalGateOutcome::Rejected { feedback } = outcome else {
-            panic!("expected a rejected outcome, got {outcome:?}");
-        };
-        assert_eq!(
-            feedback, "The user denied this tool call. It did not run, and no approval is pending.",
-            "the denial must read as final and carry no UI reason string"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4227,16 +4183,8 @@ pub fn decided_status(error: &swage_core::ToolError) -> Option<&'static str> {
 /// detail survives the agent's compaction policy.
 pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
     use swage_core::ToolError;
+    use swage_tool::person_said_no::{self, Work};
 
-    let declined = |told: &str, done: &str| {
-        format!(
-            "{told}. {done} Do not ask again, or reach the same thing another way, unless they \
-             tell you to. Do what does not depend on it, and say in your reply what that leaves \
-             undone."
-        )
-    };
-    const MAY_HAVE_RUN: &str = "The call may already have done part of its work before they were \
-        asked, and that part has not been undone.";
     match error {
         ToolError::AfterExecution { source }
             if matches!(source.as_ref(), ToolError::InvalidParameters { .. }) =>
@@ -4249,12 +4197,12 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ToolError::BeforeExecution { source }
             if let ToolError::Declined { told, .. } = source.as_ref() =>
         {
-            declined(told, "The call did not run.")
+            person_said_no::told(told, Work::NotRun)
         }
         ToolError::AfterExecution { source } | ToolError::ExecutionUncertain { source }
             if let ToolError::Declined { told, .. } = source.cause() =>
         {
-            declined(told, MAY_HAVE_RUN)
+            person_said_no::told(told, Work::MayHaveRun)
         }
         // It says itself what was left undone.
         ToolError::ExecutionUncertain { source }
@@ -4315,7 +4263,10 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         }
         // Whole, and with no word of trying again: the question is asked.
         ToolError::WaitsForYes { told, .. } => format!("{told}."),
-        ToolError::Declined { told, .. } => declined(told, MAY_HAVE_RUN),
+        ToolError::Declined { told, .. } => person_said_no::told(told, Work::MayHaveRun),
+        ToolError::DeclinedEarlier { told, .. } => {
+            person_said_no::told(told, Work::StoppedByAnEarlierNo)
+        }
         ToolError::Withdrawn => format!("{error}."),
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",

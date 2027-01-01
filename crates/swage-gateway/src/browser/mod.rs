@@ -2279,12 +2279,16 @@ impl BrowserTurn {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(stopped) = refusal {
-                return cannot_answer(stopped.into_error(
+                let error = cannot_answer(stopped.into_error(
                     tool,
                     PagePlace::Stayed,
                     &self.page_secrets(page),
-                ))
-                .before_execution();
+                ));
+                // The person said that no to the call that asked them.
+                return match error {
+                    ToolError::Declined { name, told } => ToolError::DeclinedEarlier { name, told },
+                    error => error.before_execution(),
+                };
             }
             if open.url.is_none() {
                 return unknown_box_site(tool).before_execution();
@@ -2930,7 +2934,8 @@ fn browser_error_message(mut inner: &mut ToolError) -> Option<&mut String> {
             ToolError::ExecutionFailed { message, .. }
             | ToolError::InvalidParameters { message, .. }
             | ToolError::WaitsForYes { told: message, .. }
-            | ToolError::Declined { told: message, .. } => {
+            | ToolError::Declined { told: message, .. }
+            | ToolError::DeclinedEarlier { told: message, .. } => {
                 return Some(message);
             }
             ToolError::BeforeExecution { source }

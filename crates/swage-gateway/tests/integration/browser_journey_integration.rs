@@ -2141,6 +2141,57 @@ async fn an_answered_window_is_reported_when_the_next_box_is_private() {
     }
 }
 
+/// The person says no to the site of a message box. The box still blocks the
+/// calls that follow, which tell of that no without being recorded as one:
+/// nobody was asked about them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_blocked_by_a_site_refused_earlier_is_not_the_persons_no() {
+    use swage_agent::agent::decided_status;
+    use swage_protocol::client::conversation::ToolExecution;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let mut settings = host.settings.clone();
+    settings.allow_hosts.pop();
+    let turn = host.turn("refused-box");
+    let page = turn
+        .navigate(&fixture.url("/asks-privately?known"))
+        .await
+        .unwrap();
+    let ok = first_question(&turn, &page.output, "Stay").await;
+    let restricted = BrowserTurn::new(host.host.clone(), "refused-box".into(), &settings);
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = host.hold_sites("refused-box", asker, true, unrestricted());
+    let (refused, ()) = tokio::join!(
+        soon("answering the first question", restricted.click(&ok)),
+        async {
+            let request: swage_gateway::browser::SiteRequest = requests.recv().await.unwrap();
+            request.declined();
+        }
+    );
+    let refused = refused.expect_err("the next question is of a site the person refuses");
+    assert_eq!(decided_status(&refused), Some("rejected"), "{refused:?}");
+    let blocked = soon("an address", restricted.navigate(&fixture.url("/help")))
+        .await
+        .expect_err("the box is still open");
+    assert!(requests.try_recv().is_err(), "nobody is asked again");
+    assert_eq!(decided_status(&blocked), None, "{blocked:?}");
+    assert_eq!(blocked.execution(), ToolExecution::refused());
+    assert!(blocked.to_string().contains("localhost"), "{blocked}");
+    let told = swage_agent::agent::format_tool_error_for_model(&blocked);
+    assert!(
+        told.contains(swage_tool::person_said_no::WHAT_FOLLOWS),
+        "{told}"
+    );
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_window_interrupting_a_prompt_leaves_its_draft_intact() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
