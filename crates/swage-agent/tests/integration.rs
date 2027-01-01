@@ -306,7 +306,7 @@ impl Tool for CountingTool {
     fn parameters(&self) -> serde_json::Value {
         json!({
             "type": "object",
-            "properties": {},
+            "properties": {"more": {"type": "integer"}},
             "additionalProperties": false
         })
     }
@@ -7262,7 +7262,9 @@ mod concurrent_calls {
             Some(reply)
         } else {
             for _ in 0..in_the_gap {
-                assert!(ended(&mut events).await.starts_with("change"));
+                let change = ended(&mut events).await;
+                // One whose call_id was taken has got another.
+                assert_ne!(change, "page-1", "the fetch ends once");
             }
             assert_eq!(changes.call_count(), in_the_gap);
             reply.send(frames(rest)).expect("the reply is open");
@@ -7422,6 +7424,13 @@ mod concurrent_calls {
             {"type":"function_call","id":"b","call_id":"change","name":"counting"}});
         let elsewhere = json!({"type":"response.output_text.done","output_index":1,
             "item_id":"said","text":""});
+        let more = responses_call("b", "change", "counting", r#"{"more":1}"#);
+        let placed = |kind: &str| match kind {
+            "arguments.done" => json!({"type":"response.function_call_arguments.done",
+                "output_index":1,"arguments":"{}"}),
+            _ => json!({"type":format!("response.output_{kind}"),"output_index":1,
+                "item":nameless}),
+        };
         let beside = |id: &str, item: &serde_json::Value| {
             let mut event = finished_item(1, item);
             event["item_id"] = json!(id);
@@ -7471,6 +7480,47 @@ mod concurrent_calls {
                 1,
                 vec![&b],
                 1,
+                true,
+            ),
+            // Opened under its id and finished at its place. That could be
+            // a later call, so it waits for the one that was opened.
+            (
+                vec![
+                    opened.clone(),
+                    placed("arguments.done"),
+                    placed("item.done"),
+                ],
+                0,
+                vec![&b],
+                1,
+                true,
+            ),
+            // Two alike, and the id turns out to be of the later place.
+            (
+                vec![
+                    placed("item.added"),
+                    json!({"type":"response.output_item.done","item":b}),
+                    finished_item(4, &b),
+                    placed("item.done"),
+                ],
+                2,
+                vec![&nameless, &b],
+                2,
+                true,
+            ),
+            // The output confirms the first and adds one that differs.
+            (
+                vec![placed("item.done")],
+                1,
+                vec![&more, &nameless],
+                2,
+                true,
+            ),
+            (
+                vec![placed("item.done")],
+                1,
+                vec![&nameless, &more],
+                2,
                 true,
             ),
             // A call that was begun and left does not take the next one's turn.

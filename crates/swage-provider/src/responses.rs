@@ -486,16 +486,18 @@ struct OutputItem {
 /// The reply's items, each under a number of its own. Some servers leave out
 /// an item's id or its place, so an item can be known by either alone. Its
 /// number is its place where that was given first and is free, and is never
-/// taken for one: an event can still say where the item is. Two items turn out
-/// to be one when an event gives the id of the first with the place of the
-/// second. Without an index, match only when unambiguous. An unknown id
-/// arriving while unnamed items exist waits until an event pairs it.
+/// taken for one: an event can still say where the item is. What is known by
+/// an id and what is known by a place are kept apart until an event, or the
+/// reply's final output, gives the two together. That two accounts are alike
+/// does not make them one, as a reply can make the same call twice.
 #[derive(Default)]
 struct OutputPositions {
     items: BTreeMap<u64, OutputItem>,
     by_id: BTreeMap<String, u64>,
     by_position: BTreeMap<u64, u64>,
     next: u64,
+    /// An item's id or place became known.
+    learned: bool,
     /// Items found to be another, each with the one it is now part of.
     merged: Vec<(u64, u64)>,
 }
@@ -520,18 +522,52 @@ impl OutputPositions {
         self.items.get(&key).is_none_or(|item| item.id.is_none())
     }
 
-    /// Whether both of an item's names are known, so that it can be no other.
-    fn is_known(&self, key: u64) -> bool {
-        self.items
-            .get(&key)
-            .is_some_and(|item| item.id.is_some() && item.position.is_some())
+    /// Where an item is, in the words of the stream.
+    fn label(&self, key: u64) -> String {
+        match self.items.get(&key) {
+            Some(OutputItem {
+                position: Some(position),
+                ..
+            }) => format!("at index {position}"),
+            Some(OutputItem { id: Some(id), .. }) => format!("for item '{id}'"),
+            _ => "without a place".to_owned(),
+        }
     }
 
-    fn unnamed(&self, open: bool) -> impl Iterator<Item = u64> {
+    fn any_unnamed(&self) -> bool {
+        self.items.values().any(|item| item.id.is_none())
+    }
+
+    fn has_place(&self, key: u64) -> bool {
         self.items
-            .iter()
-            .filter(move |(_, item)| item.id.is_none() && item.open == open)
-            .map(|(&key, _)| key)
+            .get(&key)
+            .is_some_and(|item| item.position.is_some())
+    }
+
+    /// Whether two items can still turn out to be one: each lacks what the
+    /// other is known by. Two that are known by nothing were met apart.
+    fn may_be_one(&self, one: u64, other: u64) -> bool {
+        let (Some(a), Some(b)) = (self.items.get(&one), self.items.get(&other)) else {
+            return false;
+        };
+        let ids = (a.id.is_some(), b.id.is_some());
+        let places = (a.position.is_some(), b.position.is_some());
+        one != other
+            && ids != (true, true)
+            && places != (true, true)
+            && (ids, places) != ((false, false), (false, false))
+    }
+
+    /// Make two items one, under the second's number.
+    fn unite(&mut self, from: u64, into: u64) {
+        let Some(item) = self.items.remove(&from) else {
+            return;
+        };
+        self.learn(into, item.position, item.id.as_deref());
+        if let Some(known) = self.items.get_mut(&into) {
+            known.open |= item.open;
+        }
+        self.merged.push((from, into));
     }
 
     fn add(&mut self, position: Option<u64>, id: Option<&str>) -> u64 {
@@ -546,6 +582,7 @@ impl OutputPositions {
 
     fn learn(&mut self, key: u64, position: Option<u64>, id: Option<&str>) {
         let item = self.items.entry(key).or_default();
+        self.learned |= position.is_some() || id.is_some();
         if let Some(position) = position {
             item.position = Some(position);
             self.by_position.insert(position, key);
@@ -602,12 +639,7 @@ impl OutputPositions {
         } else {
             (there, named)
         };
-        let open = self.items.remove(&from).is_some_and(|item| item.open);
-        self.learn(into, Some(position), Some(id));
-        if let Some(item) = self.items.get_mut(&into) {
-            item.open |= open;
-        }
-        self.merged.push((from, into));
+        self.unite(from, into);
         Ok(into)
     }
 
@@ -620,57 +652,10 @@ impl OutputPositions {
         }
     }
 
-    /// Whether what is known of a call leaves it free to be this one.
-    fn may_be(key: u64, call: &Value, tools: &crate::provider::ToolBlocks) -> bool {
-        let Some((call_id, name)) = tools.slot_identity(key) else {
-            return false;
-        };
-        let agrees = |known: &str, said: &Value| {
-            let said = said.as_str().unwrap_or_default();
-            known.is_empty() || said.is_empty() || known == said
-        };
-        let whole = |arguments: &str| serde_json::from_str::<Value>(arguments).ok();
-        let known = match tools.get(key) {
-            Some(crate::provider::BlockSlot::Emitted(call)) => Some(call.arguments.clone()),
-            Some(crate::provider::BlockSlot::Pending(call)) => whole(&call.arguments),
-            None => None,
-        };
-        let said = call["arguments"].as_str().and_then(whole);
-        agrees(call_id, &call["call_id"])
-            && agrees(name, &call["name"])
-            && (known.is_none() || said.is_none() || known == said)
-    }
-
-    /// The one item that this call completes: of its id and its place, each
-    /// has what the other leaves out, and they share a call_id.
-    fn complement(
-        &self,
-        position: Option<u64>,
-        id: Option<&str>,
-        call: &Value,
-        tools: Option<&crate::provider::ToolBlocks>,
-    ) -> Option<u64> {
-        let call_id = call["call_id"].as_str().filter(|id| !id.is_empty())?;
-        let tools = tools?;
-        let mut fitting = self.items.iter().filter(|(key, item)| {
-            (position.is_none() || item.position.is_none())
-                && (id.is_none() || item.id.is_none())
-                && tools
-                    .slot_identity(**key)
-                    .is_some_and(|(known, _)| known == call_id)
-                && Self::may_be(**key, call, tools)
-        });
-        fitting
-            .next()
-            .filter(|_| fitting.next().is_none())
-            .map(|(&key, _)| key)
-    }
-
     fn match_closed_function_call(
         item: &Value,
         tools: &crate::provider::ToolBlocks,
         candidates: &[u64],
-        id_label: &str,
     ) -> Result<Option<u64>, String> {
         if candidates.is_empty() {
             return Ok(None);
@@ -688,13 +673,14 @@ impl OutputPositions {
             .unwrap_or_default();
         match exact.as_slice() {
             [only] => Ok(Some(*only)),
-            [_, _, ..] => Err(format!(
-                "Responses output_item.done{id_label} omitted output_index while multiple closed calls matched"
-            )),
+            [_, _, ..] => Err(
+                "Responses output_item.done omitted output_index while multiple closed calls matched"
+                    .to_owned(),
+            ),
             [] => match Self::with_call_id(item, tools, candidates).as_slice() {
                 [only] => Ok(Some(*only)),
                 [_, _, ..] => Err(format!(
-                    "Responses output_item.done{id_label} omitted output_index while multiple closed calls shared call_id {}",
+                    "Responses output_item.done omitted output_index while multiple closed calls shared call_id {}",
                     item["call_id"]
                 )),
                 [] => Ok(None),
@@ -721,66 +707,43 @@ impl OutputPositions {
         candidates.iter().copied().filter(shares).collect()
     }
 
-    /// An item can open, and even confirm once, without an id, and have it
-    /// only on output_item.done without output_index. Match it to the unnamed
-    /// item it finishes, so that the call is confirmed and not repeated.
-    fn match_unnamed(
-        &self,
-        id: &str,
+    /// A finished item may have been opened under its other name, or under
+    /// none. Count that one as finished too where it is plain which it is, so
+    /// that an event naming neither is not taken to be of it.
+    fn close_opened(
+        &mut self,
+        key: u64,
         item: &Value,
         tools: Option<&crate::provider::ToolBlocks>,
-    ) -> Result<Option<u64>, String> {
-        let open: Vec<u64> = self.unnamed(true).collect();
-        let Some(tools) = tools else {
-            return Ok(open.first().copied().filter(|_| open.len() == 1));
-        };
-        let is_call = item["type"].as_str() == Some("function_call");
-        let identity = call_identity(item);
-        let fitting: Vec<u64> = open
-            .into_iter()
-            .filter(|&key| {
-                if is_call {
-                    Self::may_be(key, &identity, tools)
-                } else {
-                    tools.get(key).is_none()
-                }
-            })
+    ) {
+        let is_call = item["type"] == "function_call";
+        let opened: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|(other, opened)| opened.open && self.may_be_one(key, **other))
+            .map(|(&other, _)| other)
+            .filter(|&other| tools.is_none_or(|tools| tools.get(other).is_some() == is_call))
             .collect();
-        match fitting.as_slice() {
-            // Other arguments make it another call, met here first, unless
-            // it goes by the same call_id and so contradicts that one.
-            [only]
-                if is_call
-                    && !Self::may_be(*only, item, tools)
-                    && Self::with_call_id(item, tools, &fitting).is_empty() =>
-            {
-                Ok(None)
-            }
-            [only] => Ok(Some(*only)),
-            [] if is_call => {
-                let closed: Vec<u64> = self
-                    .unnamed(false)
-                    .filter(|&key| Self::may_be(key, &identity, tools))
-                    .collect();
-                Self::match_closed_function_call(item, tools, &closed, &format!(" for item '{id}'"))
-            }
-            [] => Ok(None),
-            several if is_call => {
-                let all_identified = several.iter().all(|&key| {
-                    tools
-                        .slot_identity(key)
-                        .is_some_and(|(call_id, _)| !call_id.is_empty())
-                });
-                match Self::with_call_id(item, tools, several).as_slice() {
-                    [only] if all_identified => Ok(Some(*only)),
-                    _ => Err(format!(
-                        "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed calls were open"
-                    )),
+        let fitting = match tools.filter(|_| is_call) {
+            Some(tools) => {
+                let shared = Self::with_call_id(item, tools, &opened);
+                if shared.is_empty() {
+                    let unsaid = |key: &u64| {
+                        tools
+                            .slot_identity(*key)
+                            .is_some_and(|(call_id, _)| call_id.is_empty())
+                    };
+                    opened.into_iter().filter(unsaid).collect()
+                } else {
+                    shared
                 }
             }
-            _ => Err(format!(
-                "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed items were open"
-            )),
+            None => opened,
+        };
+        if let [only] = fitting.as_slice()
+            && let Some(item) = self.items.get_mut(only)
+        {
+            item.open = false;
         }
     }
 
@@ -798,36 +761,16 @@ impl OutputPositions {
         } else {
             payload
         };
-        let known = id.is_some_and(|id| self.by_id.contains_key(id))
-            || position.is_some_and(|position| self.by_position.contains_key(&position));
-        // An opening is of an item not met before.
-        let complement = (!known && !opening && position.is_some())
-            .then(|| self.complement(position, id, item, tools))
-            .flatten();
-        if let Some(key) = complement {
-            self.learn(key, position, id);
-        }
         let key = match (position, id) {
             (Some(position), Some(id)) => self.bind(position, id, tools)?,
             (Some(position), None) => match self.by_position.get(&position) {
                 Some(&key) => key,
                 None => self.add(Some(position), None),
             },
-            (None, Some(id)) => {
-                if let Some(&key) = self.by_id.get(id) {
-                    key
-                } else if opening || self.items.values().all(|item| item.id.is_some()) {
-                    self.add(None, Some(id))
-                } else if !done {
-                    // It can be of any unnamed item, or of one not met yet.
-                    return Ok(None);
-                } else if let Some(key) = self.match_unnamed(id, item, tools)? {
-                    self.learn(key, None, Some(id));
-                    key
-                } else {
-                    self.add(None, Some(id))
-                }
-            }
+            (None, Some(id)) => match self.by_id.get(id) {
+                Some(&key) => key,
+                None => self.add(None, Some(id)),
+            },
             (None, None) if opening => self.add(None, None),
             (None, None) => {
                 let open: Vec<u64> = self
@@ -843,7 +786,7 @@ impl OutputPositions {
                     ([], Some(tools)) => {
                         let closed: Vec<u64> =
                             tools.all_identities().map(|(key, _, _)| key).collect();
-                        match Self::match_closed_function_call(item, tools, &closed, "")? {
+                        match Self::match_closed_function_call(item, tools, &closed)? {
                             Some(key) => key,
                             None => self.add(None, None),
                         }
@@ -868,6 +811,9 @@ impl OutputPositions {
         };
         if let Some(item) = self.items.get_mut(&key) {
             item.open = !done;
+        }
+        if done {
+            self.close_opened(key, item, tools);
         }
         Ok(Some(key))
     }
@@ -897,86 +843,6 @@ impl OutputPositions {
             _ => self.add(None, id),
         }
     }
-
-    /// The items that the calls in the final output are, in its order. Those
-    /// listed under an id the stream gave come first, and then those whose
-    /// own id can be an unnamed item's, so that a call listed without an id
-    /// takes none of theirs. Others are new.
-    fn final_calls(
-        &mut self,
-        output: &[Value],
-        tools: &crate::provider::ToolBlocks,
-    ) -> BTreeMap<usize, u64> {
-        let calls: Vec<(usize, &Value, Option<&str>)> = output
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item["type"] == "function_call")
-            .map(|(at, item)| (at, item, item["id"].as_str().filter(|id| !id.is_empty())))
-            .collect();
-        let mut found: BTreeMap<usize, u64> = calls
-            .iter()
-            .filter_map(|&(at, _, id)| Some((at, *self.by_id.get(id?)?)))
-            .collect();
-        for named in [true, false] {
-            // An account of a call already sent outweighs the place, and both
-            // outweigh a shared call_id alone.
-            for rule in 0..4 {
-                for &(at, item, id) in &calls {
-                    if found.contains_key(&at) || id.is_some() != named {
-                        continue;
-                    }
-                    // Listed twice, and the first was matched by this.
-                    if let Some(&key) = id.and_then(|id| self.by_id.get(id)) {
-                        found.insert(at, key);
-                        continue;
-                    }
-                    let free: Vec<u64> = tools
-                        .all_identities()
-                        .map(|(key, _, _)| key)
-                        .filter(|key| {
-                            (id.is_none() || self.is_unnamed(*key))
-                                && !found.values().any(|taken| taken == key)
-                        })
-                        .collect();
-                    let here = self.listed_at(at as u64).filter(|key| free.contains(key));
-                    let same = |key: &u64| {
-                        tools.emitted(*key).is_some()
-                            && tools.emitted(*key)
-                                == ResponsesProvider::parse_function_call_item(item)
-                                    .ok()
-                                    .as_ref()
-                    };
-                    let key = match rule {
-                        0 => here.filter(same),
-                        1 => free.into_iter().find(same),
-                        2 => here.filter(|key| Self::may_be(*key, &call_identity(item), tools)),
-                        _ => match Self::with_call_id(item, tools, &free).as_slice() {
-                            [only] => Some(*only),
-                            _ => None,
-                        },
-                    };
-                    if let Some(key) = key {
-                        self.learn(key, None, id);
-                        found.insert(at, key);
-                    }
-                }
-            }
-        }
-        for (at, _, id) in calls {
-            found
-                .entry(at)
-                .or_insert_with(|| match id.and_then(|id| self.by_id.get(id)) {
-                    Some(&key) => key,
-                    None => self.add(None, id),
-                });
-        }
-        found
-    }
-}
-
-/// What a call's item says it is, without what it says to do.
-fn call_identity(item: &Value) -> Value {
-    serde_json::json!({"call_id": item["call_id"], "name": item["name"]})
 }
 
 /// Why what the stream says of a call's arguments cannot all be true.
@@ -1001,6 +867,8 @@ struct StreamedArgs {
     finished_at: Option<u64>,
     call_ids: std::collections::BTreeSet<String>,
     names: std::collections::BTreeSet<String>,
+    /// The whole call, as its finished item gave it.
+    call: Option<ToolCall>,
     /// What is wrong with all this if it is of one call and complete. Taken
     /// together with what was said the other way it may still be right.
     fault: Option<ArgsFault>,
@@ -1040,6 +908,7 @@ impl StreamedArgs {
 
     fn finish_as(&mut self, seq: u64, call: &ToolCall) {
         self.note_account(seq, call.arguments.to_string(), call.arguments.clone());
+        self.call.get_or_insert_with(|| call.clone());
         self.identify(Some(&call.call_id), Some(&call.name));
     }
 
@@ -1068,6 +937,7 @@ impl StreamedArgs {
         }
         self.call_ids.extend(other.call_ids);
         self.names.extend(other.names);
+        self.call = self.call.take().or(other.call);
         self.weigh();
     }
 
@@ -1110,22 +980,6 @@ impl StreamedArgs {
         these: &[(K, &'a Self)],
         those: &[(O, &Self)],
     ) -> Option<(K, &'a Self)> {
-        fn pair(
-            one: usize,
-            options: &[Vec<usize>],
-            tried: &mut [bool],
-            paired: &mut [Option<usize>],
-        ) -> bool {
-            for &option in &options[one] {
-                if !std::mem::replace(&mut tried[option], true)
-                    && paired[option].is_none_or(|other| pair(other, options, tried, paired))
-                {
-                    paired[option] = Some(one);
-                    return true;
-                }
-            }
-            false
-        }
         let wrong: Vec<_> = these
             .iter()
             .filter(|(_, args)| args.fault.is_some())
@@ -1138,10 +992,55 @@ impl StreamedArgs {
                     .collect()
             })
             .collect();
-        let mut paired = vec![None; those.len()];
+        let paired = pair_up(&options, those.len());
         (0..wrong.len())
-            .find(|&one| !pair(one, &options, &mut vec![false; those.len()], &mut paired))
+            .find(|&one| !paired.contains(&Some(one)))
             .map(|one| *wrong[one])
+    }
+}
+
+/// Give as many as can be each an option of its own. Tells whose each option
+/// became.
+fn pair_up(options: &[Vec<usize>], count: usize) -> Vec<Option<usize>> {
+    fn pair(
+        one: usize,
+        options: &[Vec<usize>],
+        tried: &mut [bool],
+        paired: &mut [Option<usize>],
+    ) -> bool {
+        for &option in &options[one] {
+            if !std::mem::replace(&mut tried[option], true)
+                && paired[option].is_none_or(|other| pair(other, options, tried, paired))
+            {
+                paired[option] = Some(one);
+                return true;
+            }
+        }
+        false
+    }
+    let mut paired = vec![None; count];
+    for one in 0..options.len() {
+        pair(one, options, &mut vec![false; count], &mut paired);
+    }
+    paired
+}
+
+/// A call in the final output, and the items it was in the stream.
+struct Listed<'a> {
+    at: usize,
+    id: Option<&'a str>,
+    call: Option<ToolCall>,
+    /// What the output and those items say of it, taken together.
+    said: StreamedArgs,
+    items: Vec<u64>,
+}
+
+impl Listed<'_> {
+    fn take(&mut self, item: u64, args: &BTreeMap<u64, StreamedArgs>) {
+        self.items.push(item);
+        if let Some(said) = args.get(&item) {
+            self.said.absorb(said.clone());
+        }
     }
 }
 
@@ -1150,12 +1049,11 @@ impl StreamedArgs {
 #[derive(Default)]
 struct SeenOutput {
     tools: crate::provider::ToolBlocks,
-    /// Arguments arriving with an item_id whose output_index is not yet
-    /// unambiguous while unnamed items exist.
-    unplaced_args: BTreeMap<String, StreamedArgs>,
-    /// The same for each item met, until its call has gone out and both its
-    /// item_id and its output_index are known.
-    placed_args: BTreeMap<u64, StreamedArgs>,
+    /// What was said of each call, under the number of its item.
+    args: BTreeMap<u64, StreamedArgs>,
+    /// Arguments that were not shown as they came, since the item they were
+    /// for had only an id while others had only a place.
+    unshown: BTreeMap<u64, String>,
     next_delta_seq: u64,
     /// Observed Responses item type per output index, to reject type changes.
     item_types: BTreeMap<u64, String>,
@@ -1167,8 +1065,6 @@ struct SeenOutput {
     unreadable: Option<String>,
     error: Option<Value>,
     positions: OutputPositions,
-    /// An event brought together what had been said of one call two ways.
-    joined: bool,
     summaries: std::collections::BTreeSet<(u64, u64)>,
     current_part: BTreeMap<u64, u64>,
 }
@@ -1205,42 +1101,25 @@ impl SeenOutput {
 
     fn fault_at(&self, index: u64, fault: ArgsFault) -> String {
         let name = self.tools.slot_identity(index).map_or("", |(_, name)| name);
+        let at = self.positions.label(index);
         match fault {
             ArgsFault::Extra => format!(
-                "Responses stream sent extra tool arguments for '{name}' at index {index} after they were finished"
+                "Responses stream sent extra tool arguments for '{name}' {at} after they were finished"
             ),
-            ArgsFault::Conflict => format!(
-                "Responses stream confirmed conflicting arguments for '{name}' at index {index}"
-            ),
+            ArgsFault::Conflict => {
+                format!("Responses stream confirmed conflicting arguments for '{name}' {at}")
+            }
         }
     }
 
-    /// Hold what came under an item's id against the call already sent for it.
-    fn check_against_sent(&mut self, index: u64, buffered: StreamedArgs) -> Result<(), String> {
-        let args = self.placed_args.entry(index).or_default();
-        args.absorb(buffered);
-        match args.fault {
-            Some(fault) => Err(self.fault_at(index, fault)),
-            None => Ok(()),
-        }
-    }
-
-    /// The place of an event's item, joined by what had come under its id
-    /// before the two were known to go together. Gives what that was.
-    fn place(
-        &mut self,
-        payload: &Value,
-        opening: bool,
-        done: bool,
-    ) -> Result<Option<(u64, Option<String>)>, String> {
+    /// The item an event is of. An event that gives both an id and a place can
+    /// bring together what was said under each.
+    fn place(&mut self, payload: &Value, opening: bool, done: bool) -> Result<Option<u64>, String> {
         let index = self
             .positions
             .resolve(payload, opening, done, Some(&self.tools))?;
         self.merge()?;
-        let id = OutputPositions::item_id(payload)?;
-        index
-            .map(|index| Ok((index, self.join(index, id)?)))
-            .transpose()
+        Ok(index)
     }
 
     /// Take an event at its word where it gives both an id and a place. Any
@@ -1248,9 +1127,8 @@ impl SeenOutput {
     fn identify(&mut self, payload: &Value) -> Result<(), String> {
         let id = OutputPositions::item_id(payload)?;
         if let (Some(index), Some(id)) = (payload["output_index"].as_u64(), id) {
-            let index = self.positions.bind(index, id, Some(&self.tools))?;
+            self.positions.bind(index, id, Some(&self.tools))?;
             self.merge()?;
-            self.join(index, Some(id))?;
         }
         Ok(())
     }
@@ -1258,12 +1136,12 @@ impl SeenOutput {
     /// Bring together what was said of items found to be one.
     fn merge(&mut self) -> Result<(), String> {
         for (from, into) in std::mem::take(&mut self.positions.merged) {
-            self.joined = true;
             if let Some(kind) = self.item_types.remove(&from) {
                 let known = self.item_types.entry(into).or_insert_with(|| kind.clone());
                 if *known != kind {
                     return Err(format!(
-                        "Responses stream changed item type at index {into} from '{known}' to '{kind}'"
+                        "Responses stream changed item type {} from '{known}' to '{kind}'",
+                        self.positions.label(into)
                     ));
                 }
             }
@@ -1277,12 +1155,16 @@ impl SeenOutput {
                 .collect();
             self.summaries
                 .extend(parts.into_iter().map(|part| (into, part)));
-            let other = self.tools.remove(from);
-            if let Some(said) = self.placed_args.remove(&from) {
-                self.placed_args.entry(into).or_default().absorb(said);
+            if let Some(text) = self.unshown.remove(&from) {
+                self.unshown.entry(into).or_default().push_str(&text);
             }
+            let other = self.tools.remove(from);
+            if let Some(said) = self.args.remove(&from) {
+                self.args.entry(into).or_default().absorb(said);
+            }
+            let args = self.args.get(&into);
             if self.tools.emitted(into).is_some() {
-                if let Some(fault) = self.placed_args.get(&into).and_then(|args| args.fault) {
+                if let Some(fault) = args.and_then(|args| args.fault) {
                     return Err(self.fault_at(into, fault));
                 }
             } else if let Some(crate::provider::BlockSlot::Pending(other)) = other
@@ -1294,7 +1176,7 @@ impl SeenOutput {
                 if call.name.is_empty() {
                     call.name = other.name;
                 }
-                if let Some(args) = self.placed_args.get(&into) {
+                if let Some(args) = args {
                     call.arguments = args.latest();
                 }
             }
@@ -1302,55 +1184,38 @@ impl SeenOutput {
         Ok(())
     }
 
-    fn join(&mut self, index: u64, id: Option<&str>) -> Result<Option<String>, String> {
-        let Some(buffered) = id.and_then(|id| self.unplaced_args.remove(id)) else {
-            return Ok(None);
-        };
-        self.joined = true;
-        let said = buffered.latest();
-        if self.tools.emitted(index).is_some() {
-            self.check_against_sent(index, buffered)?;
-        } else if buffered.has_content() || self.tools.get(index).is_some() {
-            if self
-                .item_types
-                .get(&index)
-                .is_some_and(|kind| kind != "function_call")
-            {
-                return Err(format!(
-                    "Responses stream sent tool arguments for non-function item at index {index}"
-                ));
-            }
-            self.item_types.insert(index, "function_call".to_owned());
-            let args = self.placed_args.entry(index).or_default();
-            args.absorb(buffered);
-            if let Some(call) = self.tools.pending(index) {
-                call.arguments = args.latest();
-            }
-        }
-        Ok(Some(said))
-    }
-
     fn finish_item(&mut self, index: u64, call: &ToolCall) {
         let seq = self.next_seq();
-        self.placed_args
-            .entry(index)
-            .or_default()
-            .finish_as(seq, call);
+        let args = self.args.entry(index).or_default();
+        args.finish_as(seq, call);
+        if let Some(pending) = self.tools.pending(index) {
+            pending.call_id.clone_from(&call.call_id);
+            pending.name.clone_from(&call.name);
+            pending.arguments = args.latest();
+        }
     }
 
-    /// A call that has gone out is finished. What was said at its place is
-    /// kept while an id or a place may still turn out to be its own.
-    fn sent(&mut self, index: u64) {
+    /// The call, if all of it is known.
+    fn whole(&self, index: u64) -> Option<ToolCall> {
+        match self.tools.get(index)? {
+            crate::provider::BlockSlot::Emitted(call) => Some(call.clone()),
+            crate::provider::BlockSlot::Pending(call) => self
+                .args
+                .get(&index)
+                .and_then(|args| args.call.clone())
+                .or_else(|| {
+                    crate::provider::complete_object(&call.call_id, &call.name, &call.arguments)
+                }),
+        }
+    }
+
+    /// Give a call out. That finishes it, and what was said of it is kept, as
+    /// more can turn out to have been of the same call.
+    fn send(&mut self, index: u64, call: ToolCall) -> StreamChunk {
         self.tool_call = true;
         let seq = self.next_seq();
-        if self.positions.is_known(index) {
-            self.placed_args.remove(&index);
-        } else if let Some(call) = self.tools.emitted(index) {
-            self.placed_args
-                .entry(index)
-                .or_default()
-                .finish_as(seq, call);
-        }
+        self.args.entry(index).or_default().finish_as(seq, &call);
+        self.tools.finished(index, call)
     }
 
     /// What no later event can reconcile in the arguments streamed so far.
@@ -1358,33 +1223,24 @@ impl SeenOutput {
     /// or of one known only by its place, and the other way round, so it is
     /// wrong only if no pairing of the two makes it right.
     fn contradiction(&self) -> Option<String> {
-        let mut all = self.placed_args.values().chain(self.unplaced_args.values());
-        if all.all(|args| args.fault.is_none()) {
+        if self.args.values().all(|args| args.fault.is_none()) {
             return None;
         }
-        let (known, partly): (Vec<_>, Vec<_>) = self
-            .placed_args
+        let (places, named): (Vec<_>, Vec<_>) = self
+            .args
             .iter()
-            .partition(|(index, _)| self.positions.is_known(**index));
-        let (places, named): (Vec<_>, Vec<_>) = partly
-            .into_iter()
             .partition(|(index, _)| self.positions.is_unnamed(**index));
-        let mut ids: Vec<(&str, &StreamedArgs)> = self
-            .unplaced_args
-            .iter()
-            .map(|(id, args)| (id.as_str(), args))
-            .collect();
-        ids.extend(named.into_iter().filter_map(|(index, args)| {
-            let id = self.positions.items.get(index)?.id.as_deref()?;
-            Some((id, args))
-        }));
+        let (known, ids): (Vec<_>, Vec<_>) = named
+            .into_iter()
+            .partition(|(index, _)| self.positions.has_place(**index));
         if let Some((&index, args)) = StreamedArgs::beyond_pairing::<_, ()>(&known, &[])
             .or_else(|| StreamedArgs::beyond_pairing(&places, &ids))
             && let Some(fault) = args.fault
         {
             return Some(self.fault_at(index, fault));
         }
-        let (id, args) = StreamedArgs::beyond_pairing(&ids, &places)?;
+        let (index, args) = StreamedArgs::beyond_pairing(&ids, &places)?;
+        let id = self.positions.items.get(index)?.id.as_deref()?;
         Some(match args.fault? {
             ArgsFault::Extra => format!(
                 "Responses stream sent extra tool arguments for item '{id}' after they were finished"
@@ -1395,68 +1251,358 @@ impl SeenOutput {
         })
     }
 
-    /// Whether arguments said another way may still be part of this call.
-    fn may_gain(&self, index: u64) -> bool {
-        if self.positions.is_known(index) {
-            return false;
-        }
-        let unnamed = self.positions.is_unnamed(index);
-        if unnamed && !self.unplaced_args.is_empty() {
-            return true;
-        }
-        let nothing = StreamedArgs::default();
-        let args = self.placed_args.get(&index).unwrap_or(&nothing);
-        self.placed_args.iter().any(|(&other, said)| {
-            other != index
-                && !self.positions.is_known(other)
-                && self.positions.is_unnamed(other) != unnamed
-                && self.tools.emitted(other).is_none()
-                && said.has_content()
-                && args.fits(said)
-        })
+    /// Whether two items can still turn out to be the same call.
+    fn may_be_one(&self, one: u64, other: u64) -> bool {
+        let kinds = (self.item_types.get(&one), self.item_types.get(&other));
+        self.positions.may_be_one(one, other)
+            && !matches!(kinds, (Some(one), Some(other)) if one != other)
     }
 
-    /// At the reply's end, one call that was only named and one lot of
-    /// arguments that no call was named for belong together.
-    fn match_leftovers(&mut self, listed: &std::collections::BTreeSet<u64>) -> Result<(), String> {
-        let left = self.tools.pending_indices().into_iter();
-        let (calls, pieces): (Vec<u64>, Vec<u64>) = left
+    /// The calls already given out that this one may be a second account of.
+    fn sent_as(&self, index: u64) -> Vec<u64> {
+        let identity = self.tools.slot_identity(index);
+        self.tools
+            .all_identities()
+            .filter(|(_, call_id, name)| Some((*call_id, *name)) == identity)
+            .map(|(other, _, _)| other)
+            .filter(|&other| self.tools.emitted(other).is_some() && self.may_be_one(index, other))
+            .collect()
+    }
+
+    /// Whether arguments said another way may still be part of this call.
+    fn may_gain(&self, index: u64) -> bool {
+        let nothing = StreamedArgs::default();
+        let args = self.args.get(&index).unwrap_or(&nothing);
+        args.finished.is_empty()
+            && self.args.iter().any(|(&other, said)| {
+                self.tools.emitted(other).is_none()
+                    && !said.latest().is_empty()
+                    && self.may_be_one(index, other)
+                    && args.fits(said)
+            })
+    }
+
+    fn can_be_listed(&self, entry: &Listed, key: u64) -> bool {
+        (entry.id.is_none() || self.positions.is_unnamed(key))
+            && entry.items.iter().all(|&item| self.may_be_one(item, key))
+    }
+
+    fn listed_there(&self, entry: &Listed, key: u64) -> bool {
+        self.positions.by_position.get(&(entry.at as u64)) == Some(&key)
+    }
+
+    /// The listings that can be of this item, by its own account alone.
+    fn listings_for(&self, listed: &[Listed], in_place: bool, key: u64) -> Vec<usize> {
+        let args = &self.args[&key];
+        let free = |at: &usize| self.can_be_listed(&listed[*at], key);
+        // Where the stream never said which call the arguments are of, nothing
+        // but their place tells.
+        let own = (0..listed.len()).filter(free).find(|&at| {
+            in_place && args.call_ids.is_empty() && self.listed_there(&listed[at], key)
+        });
+        let whole = self.whole(key);
+        let mut fitting: Vec<usize> = own
+            .map_or(0..listed.len(), |own| own..own + 1)
+            .filter(free)
+            .filter(|&at| match (&listed[at].call, &whole) {
+                (Some(call), Some(whole)) => call == whole,
+                (Some(call), None) => {
+                    args.call_ids.iter().all(|id| *id == call.call_id)
+                        && args.names.iter().all(|name| *name == call.name)
+                }
+                (None, _) => false,
+            })
+            .collect();
+        fitting.sort_by_key(|&at| {
+            let entry = &listed[at];
+            (!self.listed_there(entry, key), !entry.items.is_empty())
+        });
+        fitting
+    }
+
+    /// Give each item a listing, so that all said of each call can be true of
+    /// it. A call already given out can be one that the output leaves out.
+    fn fit_listed(
+        &self,
+        listed: &mut [Listed],
+        said: &[(u64, Vec<usize>)],
+        leave_out: bool,
+        tries: &mut u32,
+    ) -> bool {
+        let Some(((key, listings), rest)) = said.split_first() else {
+            return listed.iter().all(|entry| entry.said.fault.is_none());
+        };
+        let sent = |key: u64| self.tools.emitted(key).is_some();
+        for &at in listings {
+            let Some(left) = tries.checked_sub(1) else {
+                return false;
+            };
+            *tries = left;
+            let entry = &mut listed[at];
+            if !self.can_be_listed(entry, *key)
+                || !entry.said.fits(&self.args[key])
+                || (sent(*key) && entry.items.iter().any(|&item| sent(item)))
+            {
+                continue;
+            }
+            let before = entry.said.clone();
+            entry.take(*key, &self.args);
+            if self.fit_listed(listed, rest, leave_out, tries) {
+                return true;
+            }
+            listed[at].items.pop();
+            listed[at].said = before;
+        }
+        leave_out && sent(*key) && self.fit_listed(listed, rest, leave_out, tries)
+    }
+
+    /// Find which items the calls in the final output are. It says of every
+    /// call which it is, so it settles them together: an id belongs to its
+    /// own item, a call already given out to a listing with its very words,
+    /// and arguments still waiting to a listing they can be part of. What
+    /// cannot be given such a place fails the reply, unless the output leaves
+    /// out its call altogether. Gives the item for each place in the output.
+    fn match_listed(
+        &mut self,
+        output: &[Value],
+        kind: &str,
+        allow_calls: bool,
+    ) -> Result<BTreeMap<usize, u64>, String> {
+        let mut listed: Vec<Listed> = Vec::new();
+        let mut entries: BTreeMap<usize, usize> = BTreeMap::new();
+        for (at, item) in output.iter().enumerate() {
+            if item["type"] != "function_call" {
+                continue;
+            }
+            let id = item["id"].as_str().filter(|id| !id.is_empty());
+            let again = listed
+                .iter()
+                .position(|entry| id.is_some() && entry.id == id);
+            entries.insert(at, again.unwrap_or(listed.len()));
+            if again.is_some() {
+                continue;
+            }
+            let call = ResponsesProvider::parse_function_call_item(item).ok();
+            let mut said = StreamedArgs::default();
+            if let Some(call) = &call {
+                said.finish_as(u64::MAX, call);
+            }
+            let mut entry = Listed {
+                at,
+                id,
+                call,
+                said,
+                items: Vec::new(),
+            };
+            if let Some(&key) = id.and_then(|id| self.positions.by_id.get(id)) {
+                entry.take(key, &self.args);
+            }
+            listed.push(entry);
+        }
+        let mut left: Vec<u64> = self
+            .tools
+            .all_identities()
+            .map(|(key, _, _)| key)
+            .filter(|key| !listed.iter().any(|entry| entry.items.contains(key)))
+            .collect();
+        // The output can leave items out, which moves those after them.
+        let moved = listed
+            .iter()
+            .filter(|entry| !entry.items.is_empty())
+            .filter_map(|entry| Some((entry, self.positions.items.get(&entry.items[0])?.position?)))
+            .any(|(entry, position)| position != entry.at as u64);
+        let last = self.positions.by_position.keys().next_back();
+        let in_place = !moved && last.is_none_or(|last| *last < output.len() as u64);
+        // Those with something to say, the surest first. One whose call_id no
+        // listing has is of a call that the output leaves out.
+        let mut said: Vec<(u64, Vec<usize>)> = left
+            .iter()
+            .copied()
+            .filter(|key| self.args.get(key).is_some_and(StreamedArgs::has_content))
+            .map(|key| (key, self.listings_for(&listed, in_place, key)))
+            .filter(|(key, listings)| !listings.is_empty() || self.args[key].call_ids.is_empty())
+            .collect();
+        said.sort_by_key(|(key, _)| {
+            let sent = self.tools.emitted(*key).is_some();
+            (!sent, self.whole(*key).is_none())
+        });
+        let mut tries = 2000;
+        if !self.fit_listed(&mut listed, &said, false, &mut tries)
+            && !self.fit_listed(&mut listed, &said, true, &mut tries)
+            && allow_calls
+        {
+            return Err(format!(
+                "Responses {kind} listed no function_call that fits the arguments of each in the stream"
+            ));
+        }
+        left.retain(|key| !listed.iter().any(|entry| entry.items.contains(key)));
+        // What was only begun says no more than which call it was.
+        left.retain(|&key| {
+            let args = self.args.get(&key).filter(|args| !args.has_content());
+            let found = args.and_then(|args| {
+                (0..listed.len())
+                    .filter(|&at| {
+                        let entry = &listed[at];
+                        self.can_be_listed(entry, key)
+                            && entry.said.fits(args)
+                            && (self.listed_there(entry, key)
+                                || entry.said.call_ids.intersection(&args.call_ids).count() > 0)
+                    })
+                    .min_by_key(|&at| {
+                        (
+                            !self.listed_there(&listed[at], key),
+                            !listed[at].items.is_empty(),
+                        )
+                    })
+            });
+            if let Some(at) = found {
+                listed[at].take(key, &self.args);
+            }
+            found.is_none()
+        });
+        if allow_calls {
+            for key in left {
+                let (call_id, name) = self.tools.slot_identity(key).unwrap_or_default();
+                let sent = self.tools.emitted(key).is_some();
+                let waiting = !sent && self.args.get(&key).is_some_and(StreamedArgs::has_content);
+                if waiting && call_id.is_empty() {
+                    return Err("Responses stream finished with unbound tool arguments".to_owned());
+                }
+                // A call listed for the first time cannot stand where the
+                // stream had another that the output leaves out. Nor can one
+                // that is yet to be given out go by the call_id of one that
+                // was, and is not listed: that is one call under two names.
+                let replaced = listed.iter().any(|entry| {
+                    let shares = !call_id.is_empty() && entry.said.call_ids.contains(call_id);
+                    let new = entry.items.is_empty();
+                    let unsent = entry
+                        .items
+                        .iter()
+                        .all(|&item| self.tools.emitted(item).is_none());
+                    (in_place && new && self.listed_there(entry, key))
+                        || (shares && sent && unsent)
+                        || (shares && waiting && self.can_be_listed(entry, key))
+                });
+                if replaced {
+                    return Err(format!(
+                        "Responses {kind} listed another function_call in place of '{name}' {}",
+                        self.positions.label(key)
+                    ));
+                }
+            }
+        }
+        let mut numbers = Vec::new();
+        for entry in &listed {
+            let sent = |key: &&u64| self.tools.emitted(**key).is_some();
+            let first = entry.items.iter().find(sent).or(entry.items.iter().min());
+            let Some(&into) = first else {
+                numbers.push(self.positions.add(None, entry.id));
+                continue;
+            };
+            self.positions.learn(into, None, entry.id);
+            for &from in entry.items.iter().filter(|&&key| key != into) {
+                self.positions.unite(from, into);
+            }
+            self.merge()?;
+            numbers.push(into);
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(at, entry)| (at, numbers[entry]))
+            .collect())
+    }
+
+    /// Settle what the final output does not list, by the best account left.
+    /// A second account of a call already given out is taken to be that call
+    /// where nothing else can be meant. A call that was only named, and one
+    /// lot of arguments that no call was named for, belong together.
+    fn settle_unlisted(&mut self, listed: &std::collections::BTreeSet<u64>) -> Result<(), String> {
+        let unbound = || "Responses stream finished with unbound tool arguments".to_owned();
+        let left: Vec<u64> = self
+            .tools
+            .pending_indices()
+            .into_iter()
             .filter(|index| !listed.contains(index))
-            .filter(|index| !self.positions.is_known(*index))
+            .collect();
+        let mut again = BTreeMap::new();
+        for &index in &left {
+            if self.whole(index).is_none() {
+                continue;
+            }
+            match self.sent_as(index).as_slice() {
+                [] => {}
+                [only] if !listed.contains(only) => {
+                    if again.insert(*only, index).is_some() {
+                        return Err(unbound());
+                    }
+                }
+                _ => return Err(unbound()),
+            }
+        }
+        for (into, from) in again {
+            self.positions.unite(from, into);
+        }
+        self.merge()?;
+        let (calls, pieces): (Vec<u64>, Vec<u64>) = left
+            .into_iter()
+            .filter(|&index| self.tools.get(index).is_some())
             .partition(|&index| {
                 self.tools
                     .slot_identity(index)
                     .is_some_and(|(_, name)| !name.is_empty())
             });
+        let has_content = |index: &u64| self.args.get(index).is_some_and(StreamedArgs::has_content);
         if let ([call], [piece]) = (calls.as_slice(), pieces.as_slice())
+            && self.may_be_one(*call, *piece)
             && self.positions.is_unnamed(*piece)
-            && !self
-                .placed_args
-                .get(call)
-                .is_some_and(StreamedArgs::has_content)
+            && has_content(piece)
+            && !has_content(call)
         {
-            self.positions.merged.push((*piece, *call));
-            self.merge()?;
+            // Either may be of a call already given out.
+            let sent = self.tools.all_identities().any(|(other, _, _)| {
+                self.tools.emitted(other).is_some()
+                    && self.may_be_one(*piece, other)
+                    && self.args[piece].fits(&self.args[&other])
+            });
+            if sent || !self.sent_as(*call).is_empty() {
+                return Err(unbound());
+            }
+            self.positions.unite(*piece, *call);
+            return self.merge();
+        }
+        // Arguments of no named call can only be a call's already given out.
+        let pieces: Vec<u64> = pieces.into_iter().filter(has_content).collect();
+        let sent: Vec<u64> = self
+            .args
+            .keys()
+            .copied()
+            .filter(|&index| self.tools.emitted(index).is_some())
+            .collect();
+        let options: Vec<Vec<usize>> = pieces
+            .iter()
+            .map(|piece| {
+                (0..sent.len())
+                    .filter(|&at| {
+                        self.may_be_one(*piece, sent[at])
+                            && self.args[piece].fits(&self.args[&sent[at]])
+                    })
+                    .collect()
+            })
+            .collect();
+        let bound = pair_up(&options, sent.len());
+        if bound.into_iter().flatten().count() < pieces.len()
+            || calls.iter().any(|&call| self.may_gain(call))
+        {
+            return Err(unbound());
         }
         Ok(())
     }
 
-    /// Whether the reply ends with a call that arguments said another way may
-    /// have been part of, so that it was held back or never made whole.
-    fn left_unmatched(&self, listed: &std::collections::BTreeSet<u64>) -> bool {
-        self.tools.pending_indices().into_iter().any(|index| {
-            let identified = self
-                .tools
-                .slot_identity(index)
-                .is_some_and(|(_, name)| !name.is_empty());
-            !listed.contains(&index) && identified && self.may_gain(index)
-        })
-    }
-
-    /// Emit any pending calls that are now complete and no longer risk missing
-    /// buffered fragments from an unbound `item_id`. Where the arguments still
-    /// waiting contradict one another, the reply has failed, and that is all
-    /// the event gives.
+    /// Give out the calls that are whole and can be no others. One that may be
+    /// a second account of a call already given out waits until an event or
+    /// the final output tells, and so does one that arguments said another way
+    /// may still be part of. Where the arguments still waiting contradict one
+    /// another, the reply has failed, and that is all the event gives.
     fn emit_ready(&mut self, focus: Option<u64>, chunks: &mut Vec<StreamChunk>) {
         if self.calls_closed() {
             return;
@@ -1465,15 +1611,13 @@ impl SeenOutput {
             *chunks = vec![StreamChunk::Error { message }];
             return;
         }
-        let mut ready: Vec<u64> = focus.into_iter().collect();
-        if self.unplaced_args.is_empty() {
-            ready.extend(self.tools.pending_indices());
-        }
-        for index in ready {
-            if !self.may_gain(index)
-                && let Some(call) = self.tools.ready(index)
+        for index in focus.into_iter().chain(self.tools.pending_indices()) {
+            if self.tools.emitted(index).is_none()
+                && let Some(call) = self.whole(index)
+                && self.sent_as(index).is_empty()
+                && !self.may_gain(index)
             {
-                self.sent(index);
+                let call = self.send(index, call);
                 chunks.push(call);
             }
         }
@@ -1494,14 +1638,15 @@ impl SeenOutput {
                 .unwrap_or("unknown")
                 .to_owned();
             let index = match self.place(payload, true, false) {
-                Ok(Some((index, _))) => index,
+                Ok(Some(index)) => index,
                 Ok(None) => return Vec::new(),
                 Err(message) => return vec![StreamChunk::Error { message }],
             };
+            let at = self.positions.label(index);
             if self.tools.get(index).is_some() {
                 return vec![StreamChunk::Error {
                     message: format!(
-                        "Responses stream changed item type at index {index} from 'function_call' to '{item_type}'"
+                        "Responses stream changed item type {at} from 'function_call' to '{item_type}'"
                     ),
                 }];
             }
@@ -1510,7 +1655,7 @@ impl SeenOutput {
             {
                 return vec![StreamChunk::Error {
                     message: format!(
-                        "Responses stream changed item type at index {index} from '{prev}' to '{item_type}'"
+                        "Responses stream changed item type {at} from '{prev}' to '{item_type}'"
                     ),
                 }];
             }
@@ -1530,10 +1675,10 @@ impl SeenOutput {
         {
             self.note_finished(args);
         }
-        let (index, joined) = match self.place(payload, opening, false) {
-            Ok(Some(placed)) => placed,
+        let index = match self.place(payload, opening, false) {
+            Ok(Some(index)) => index,
             Ok(None) => {
-                // Reject malformed argument fields even before the item binds.
+                // Of an unknown item it can still be malformed.
                 if kind == "response.function_call_arguments.delta"
                     && let Some(raw_delta) = payload.get("delta")
                     && !raw_delta.is_null()
@@ -1550,43 +1695,24 @@ impl SeenOutput {
                         message: "Responses stream sent non-string arguments in function_call_arguments.done".to_owned(),
                     }];
                 }
-                // Buffer arguments keyed by item_id until an unambiguous match arrives.
-                let mut chunks = Vec::new();
-                if let Some(id) = payload["item_id"].as_str().filter(|s| !s.is_empty()) {
-                    if kind == "response.function_call_arguments.delta"
-                        && let Some(delta) = payload["delta"].as_str()
-                    {
-                        let seq = self.next_seq();
-                        let args = self.unplaced_args.entry(id.to_owned()).or_default();
-                        args.add(seq, delta);
-                    } else if kind == "response.function_call_arguments.done"
-                        && let Some(finished) = payload["arguments"].as_str()
-                        && !finished.trim().is_empty()
-                    {
-                        let seq = self.next_seq();
-                        let args = self.unplaced_args.entry(id.to_owned()).or_default();
-                        args.finish(seq, finished);
-                        args.identify(payload["call_id"].as_str(), payload["name"].as_str());
-                    }
-                    self.emit_ready(None, &mut chunks);
-                }
-                return chunks;
+                return Vec::new();
             }
             Err(message) => return vec![StreamChunk::Error { message }],
         };
+        let at = self.positions.label(index);
         if let Some(prev) = self.item_types.get(&index)
             && prev != "function_call"
         {
             return vec![StreamChunk::Error {
                 message: format!(
-                    "Responses stream changed item type at index {index} from '{prev}' to 'function_call'"
+                    "Responses stream changed item type {at} from '{prev}' to 'function_call'"
                 ),
             }];
         }
         self.item_types.insert(index, "function_call".to_owned());
 
         if let Some(emitted) = self.tools.emitted(index).cloned() {
-            return Self::check_emitted_continuation(index, &emitted, kind, payload, item);
+            return Self::check_emitted_continuation(&at, &emitted, kind, payload, item);
         }
 
         if self.calls_closed() {
@@ -1601,7 +1727,7 @@ impl SeenOutput {
                     Some(_) => {
                         return vec![StreamChunk::Error {
                             message: format!(
-                                "Responses stream sent non-string tool argument delta at index {index}"
+                                "Responses stream sent non-string tool argument delta {at}"
                             ),
                         }];
                     }
@@ -1610,13 +1736,23 @@ impl SeenOutput {
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
-                let args = self.placed_args.entry(index).or_default();
+                let args = self.args.entry(index).or_default();
                 args.add(seq, delta);
                 if args.finished.is_empty() {
                     call.arguments.push_str(delta);
                 }
-                let mut preview = joined.unwrap_or_default();
+                let mut preview = self.unshown.remove(&index).unwrap_or_default();
                 preview.push_str(delta);
+                // The call it is for may be shown already, by its place.
+                if call.name.is_empty()
+                    && !self.positions.is_unnamed(index)
+                    && !self.positions.has_place(index)
+                    && self.positions.any_unnamed()
+                {
+                    self.unshown.insert(index, preview);
+                    self.emit_ready(None, &mut chunks);
+                    return chunks;
+                }
                 (None, preview)
             }
             _ => {
@@ -1625,7 +1761,7 @@ impl SeenOutput {
                 {
                     return vec![StreamChunk::Error {
                         message: format!(
-                            "Responses stream sent non-string arguments in function_call_arguments.done at index {index}"
+                            "Responses stream sent non-string arguments in function_call_arguments.done {at}"
                         ),
                     }];
                 }
@@ -1634,21 +1770,19 @@ impl SeenOutput {
                     && !raw_args.is_string()
                 {
                     return vec![StreamChunk::Error {
-                        message: format!(
-                            "Responses stream sent non-string tool arguments at index {index}"
-                        ),
+                        message: format!("Responses stream sent non-string tool arguments {at}"),
                     }];
                 }
                 let seq = self.next_seq();
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
-                let args = self.placed_args.entry(index).or_default();
+                let args = self.args.entry(index).or_default();
                 if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
                     if !call.call_id.is_empty() && call.call_id != id {
                         return vec![StreamChunk::Error {
                             message: format!(
-                                "Responses stream changed call_id at index {index} from '{}' to '{id}'",
+                                "Responses stream changed call_id {at} from '{}' to '{id}'",
                                 call.call_id
                             ),
                         }];
@@ -1662,7 +1796,7 @@ impl SeenOutput {
                 {
                     return vec![StreamChunk::Error {
                         message: format!(
-                            "Responses stream changed tool name at index {index} from '{}' to '{incoming}'",
+                            "Responses stream changed tool name {at} from '{}' to '{incoming}'",
                             call.name
                         ),
                     }];
@@ -1695,13 +1829,14 @@ impl SeenOutput {
                     call.arguments = args.latest();
                 }
                 let arguments = call.arguments.clone();
+                self.unshown.remove(&index);
                 if let Some(whole) = opened_whole
-                    && let Some(said) = self.placed_args.insert(index, whole)
+                    && let Some(said) = self.args.insert(index, whole)
                 {
                     if let Some(message) = self.contradiction() {
                         return vec![StreamChunk::Error { message }];
                     }
-                    self.placed_args.insert(index, said);
+                    self.args.insert(index, said);
                 }
                 (name.map(str::to_owned), arguments)
             }
@@ -1722,7 +1857,7 @@ impl SeenOutput {
     }
 
     fn check_emitted_continuation(
-        index: u64,
+        at: &str,
         emitted: &ToolCall,
         kind: &str,
         payload: &Value,
@@ -1733,13 +1868,13 @@ impl SeenOutput {
                 Some(Value::String(delta)) if delta.trim().is_empty() => Vec::new(),
                 Some(Value::String(_)) => vec![StreamChunk::Error {
                     message: format!(
-                        "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
+                        "Responses stream sent extra tool arguments after call '{}' {at} completed",
                         emitted.name
                     ),
                 }],
                 _ => vec![StreamChunk::Error {
                     message: format!(
-                        "Responses stream sent malformed tool argument delta after call '{}' at index {index} completed",
+                        "Responses stream sent malformed tool argument delta after call '{}' {at} completed",
                         emitted.name
                     ),
                 }],
@@ -1752,7 +1887,7 @@ impl SeenOutput {
                         Some(id) if !id.is_empty() && id != emitted.call_id => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                                    "Responses stream confirmed conflicting call_id '{id}' for call {at}"
                                 ),
                             }];
                         }
@@ -1760,7 +1895,7 @@ impl SeenOutput {
                         None => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream sent non-string call_id confirmation for '{}' at index {index}",
+                                    "Responses stream sent non-string call_id confirmation for '{}' {at}",
                                     emitted.name
                                 ),
                             }];
@@ -1774,7 +1909,7 @@ impl SeenOutput {
                         Some(name) if !name.is_empty() && name != emitted.name => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                                    "Responses stream confirmed conflicting tool name '{name}' for call {at}"
                                 ),
                             }];
                         }
@@ -1782,7 +1917,7 @@ impl SeenOutput {
                         None => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream sent non-string tool name confirmation for '{}' at index {index}",
+                                    "Responses stream sent non-string tool name confirmation for '{}' {at}",
                                     emitted.name
                                 ),
                             }];
@@ -1792,7 +1927,7 @@ impl SeenOutput {
                 let Some(raw) = item.get("arguments").and_then(Value::as_str) else {
                     return vec![StreamChunk::Error {
                         message: format!(
-                            "Responses stream sent non-string arguments confirmation for '{}' at index {index}",
+                            "Responses stream sent non-string arguments confirmation for '{}' {at}",
                             emitted.name
                         ),
                     }];
@@ -1804,13 +1939,13 @@ impl SeenOutput {
                     Ok(parsed) if parsed == emitted.arguments => Vec::new(),
                     Ok(_) => vec![StreamChunk::Error {
                         message: format!(
-                            "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                            "Responses stream confirmed conflicting arguments for '{}' {at}",
                             emitted.name
                         ),
                     }],
                     Err(error) => vec![StreamChunk::Error {
                         message: format!(
-                            "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                            "Responses stream sent malformed arguments confirmation for '{}' {at}: {error}",
                             emitted.name
                         ),
                     }],
@@ -1824,7 +1959,7 @@ impl SeenOutput {
                         Some(id) if !id.is_empty() && id != emitted.call_id => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting call_id '{id}' for call at index {index}"
+                                    "Responses stream confirmed conflicting call_id '{id}' for call {at}"
                                 ),
                             }];
                         }
@@ -1832,7 +1967,7 @@ impl SeenOutput {
                         None => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream sent non-string call_id confirmation for '{}' at index {index}",
+                                    "Responses stream sent non-string call_id confirmation for '{}' {at}",
                                     emitted.name
                                 ),
                             }];
@@ -1846,7 +1981,7 @@ impl SeenOutput {
                         Some(name) if !name.is_empty() && name != emitted.name => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting tool name '{name}' for call at index {index}"
+                                    "Responses stream confirmed conflicting tool name '{name}' for call {at}"
                                 ),
                             }];
                         }
@@ -1854,7 +1989,7 @@ impl SeenOutput {
                         None => {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream sent non-string tool name confirmation for '{}' at index {index}",
+                                    "Responses stream sent non-string tool name confirmation for '{}' {at}",
                                     emitted.name
                                 ),
                             }];
@@ -1867,7 +2002,7 @@ impl SeenOutput {
                     let Some(raw) = raw_args.as_str() else {
                         return vec![StreamChunk::Error {
                             message: format!(
-                                "Responses stream sent non-string arguments confirmation for '{}' at index {index}",
+                                "Responses stream sent non-string arguments confirmation for '{}' {at}",
                                 emitted.name
                             ),
                         }];
@@ -1881,7 +2016,7 @@ impl SeenOutput {
                             Ok(_) => {
                                 return vec![StreamChunk::Error {
                                     message: format!(
-                                        "Responses stream confirmed conflicting arguments for '{}' at index {index}",
+                                        "Responses stream confirmed conflicting arguments for '{}' {at}",
                                         emitted.name
                                     ),
                                 }];
@@ -1889,7 +2024,7 @@ impl SeenOutput {
                             Err(error) => {
                                 return vec![StreamChunk::Error {
                                     message: format!(
-                                        "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
+                                        "Responses stream sent malformed arguments confirmation for '{}' {at}: {error}",
                                         emitted.name
                                     ),
                                 }];
@@ -1923,8 +2058,17 @@ impl SeenOutput {
     }
 
     fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
+        // Its item may be shown already, by its place. The finished item has
+        // the words again.
+        if let Ok(Some(id)) = OutputPositions::item_id(payload)
+            && payload["output_index"].is_null()
+            && !self.positions.by_id.contains_key(id)
+            && self.positions.any_unnamed()
+        {
+            return None;
+        }
         let item = match self.place(payload, false, false) {
-            Ok(placed) => placed?.0,
+            Ok(placed) => placed?,
             Err(message) => {
                 return (!self.calls_closed()).then_some(StreamChunk::Error { message });
             }
@@ -2432,7 +2576,7 @@ impl ResponsesProvider {
         event: &SseEvent,
         seen: &mut SeenOutput,
     ) -> Vec<StreamChunk> {
-        seen.joined = false;
+        seen.positions.learned = false;
         let mut chunks = Self::read_event(provider, event, seen);
         // The reply's end judges them itself, with the rest of its outcome.
         if chunks.iter().any(settles) || seen.calls_closed() {
@@ -2445,9 +2589,9 @@ impl ResponsesProvider {
         if let Some(message) = seen.contradiction() {
             return vec![StreamChunk::Error { message }];
         }
-        // What came under an id can make a call whole, and no longer holds
-        // back the others.
-        if seen.joined {
+        // An item whose id and place are both known can make another call whole,
+        // and is no longer taken for one that it is not.
+        if seen.positions.learned {
             let place = payload["output_index"].as_u64();
             let item = place.and_then(|place| seen.positions.by_position.get(&place).copied());
             seen.emit_ready(item, &mut chunks);
@@ -2523,15 +2667,16 @@ impl ResponsesProvider {
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
                     let index = match seen.place(&payload, false, true) {
-                        Ok(Some((index, _))) => index,
+                        Ok(Some(index)) => index,
                         Ok(None) => return Vec::new(),
                         Err(message) => return vec![StreamChunk::Error { message }],
                     };
+                    let at = seen.positions.label(index);
                     if item_type != "function_call" {
                         if seen.tools.get(index).is_some() {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream changed item type at index {index} from 'function_call' to '{item_type}'"
+                                    "Responses stream changed item type {at} from 'function_call' to '{item_type}'"
                                 ),
                             }];
                         }
@@ -2540,7 +2685,7 @@ impl ResponsesProvider {
                         {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream changed item type at index {index} from '{prev}' to '{item_type}'"
+                                    "Responses stream changed item type {at} from '{prev}' to '{item_type}'"
                                 ),
                             }];
                         }
@@ -2554,7 +2699,7 @@ impl ResponsesProvider {
                     {
                         return vec![StreamChunk::Error {
                             message: format!(
-                                "Responses stream changed item type at index {index} from '{prev}' to 'function_call'"
+                                "Responses stream changed item type {at} from '{prev}' to 'function_call'"
                             ),
                         }];
                     }
@@ -2565,7 +2710,7 @@ impl ResponsesProvider {
                         if seen.tools.emitted(index).is_some() {
                             return vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream marked already-completed call at index {index} as incomplete"
+                                    "Responses stream marked already-completed call {at} as incomplete"
                                 ),
                             }];
                         }
@@ -2580,7 +2725,7 @@ impl ResponsesProvider {
                             }
                             Ok(_) => vec![StreamChunk::Error {
                                 message: format!(
-                                    "Responses stream confirmed conflicting function_call at index {index}"
+                                    "Responses stream confirmed conflicting function_call {at}"
                                 ),
                             }],
                             Err(message) => vec![StreamChunk::Error { message }],
@@ -2595,7 +2740,7 @@ impl ResponsesProvider {
                                 if !pending.call_id.is_empty() && pending.call_id != call.call_id {
                                     return vec![StreamChunk::Error {
                                         message: format!(
-                                            "Responses stream changed call_id at index {index} from '{}' to '{}'",
+                                            "Responses stream changed call_id {at} from '{}' to '{}'",
                                             pending.call_id, call.call_id
                                         ),
                                     }];
@@ -2603,19 +2748,15 @@ impl ResponsesProvider {
                                 if !pending.name.is_empty() && pending.name != call.name {
                                     return vec![StreamChunk::Error {
                                         message: format!(
-                                            "Responses stream changed tool name at index {index} from '{}' to '{}'",
+                                            "Responses stream changed tool name {at} from '{}' to '{}'",
                                             pending.name, call.name
                                         ),
                                     }];
                                 }
                             }
                             seen.finish_item(index, &call);
-                            if let Some(message) = seen.contradiction() {
-                                return vec![StreamChunk::Error { message }];
-                            }
-                            let mut chunks = vec![seen.tools.finished(index, call)];
-                            seen.sent(index);
-                            seen.emit_ready(None, &mut chunks);
+                            let mut chunks = Vec::new();
+                            seen.emit_ready(Some(index), &mut chunks);
                             chunks
                         }
                         Err(message) => vec![StreamChunk::Error { message }],
@@ -2660,11 +2801,14 @@ impl ResponsesProvider {
                 let mut output_error = seen.unreadable.take().filter(|_| allow_calls);
                 let mut final_calls: Vec<(u64, ToolCall)> = Vec::new();
                 let mut claimed_tool_indices = std::collections::BTreeSet::new();
-                // Calls not met before, by where the output lists them.
-                let mut added: Vec<(u64, &str)> = Vec::new();
                 let mut non_tool_positions: Vec<(u64, String)> = Vec::new();
                 if let Some(items) = response["output"].as_array() {
-                    let calls = seen.positions.final_calls(items, &seen.tools);
+                    let calls =
+                        seen.match_listed(items, kind, allow_calls)
+                            .unwrap_or_else(|message| {
+                                output_error.get_or_insert(message);
+                                BTreeMap::new()
+                            });
                     let mut kinds: BTreeMap<&str, &Value> = BTreeMap::new();
                     for item in items {
                         if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty())
@@ -2681,29 +2825,20 @@ impl ResponsesProvider {
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
-                        if let Some(&resolved) = calls.get(&index) {
-                            claimed_tool_indices.insert(resolved);
-                            if seen.tools.get(resolved).is_none() {
-                                added.push((
-                                    index as u64,
-                                    item["call_id"].as_str().unwrap_or_default(),
-                                ));
-                            }
-                            let item_id = item["id"].as_str().filter(|s| !s.is_empty());
-                            if output_error.is_some() {
+                        if item_type == "function_call" {
+                            let Some(&resolved) = calls.get(&index) else {
                                 continue;
-                            }
-                            if let Err(message) = seen.join(resolved, item_id)
-                                && (allow_calls || seen.tools.emitted(resolved).is_some())
-                            {
-                                output_error = Some(message);
+                            };
+                            claimed_tool_indices.insert(resolved);
+                            let at = seen.positions.label(resolved);
+                            if output_error.is_some() {
                                 continue;
                             }
                             let emitted = seen.tools.emitted(resolved).cloned();
                             if let Some(emitted) = emitted {
                                 if item["status"] == "incomplete" {
                                     output_error = Some(format!(
-                                        "Responses {kind} marked already-completed call '{}' at index {resolved} as incomplete",
+                                        "Responses {kind} marked already-completed call '{}' {at} as incomplete",
                                         emitted.name
                                     ));
                                 } else {
@@ -2711,7 +2846,7 @@ impl ResponsesProvider {
                                         Ok(parsed) if parsed == emitted => {}
                                         Ok(_) => {
                                             output_error = Some(format!(
-                                                "Responses {kind} confirmed conflicting function_call for '{}' at index {resolved}",
+                                                "Responses {kind} confirmed conflicting function_call for '{}' {at}",
                                                 emitted.name
                                             ));
                                         }
@@ -2723,7 +2858,7 @@ impl ResponsesProvider {
                                     && prev != "function_call"
                                 {
                                     output_error = Some(format!(
-                                        "Responses {kind} changed item type at index {resolved} from '{prev}' to 'function_call'"
+                                        "Responses {kind} changed item type {at} from '{prev}' to 'function_call'"
                                     ));
                                     continue;
                                 }
@@ -2734,20 +2869,25 @@ impl ResponsesProvider {
                                         {
                                             if !stored_id.is_empty() && stored_id != call.call_id {
                                                 output_error = Some(format!(
-                                                    "Responses {kind} changed call_id at index {resolved} from '{stored_id}' to '{}'",
+                                                    "Responses {kind} changed call_id {at} from '{stored_id}' to '{}'",
                                                     call.call_id
                                                 ));
                                                 continue;
                                             }
                                             if !stored_name.is_empty() && stored_name != call.name {
                                                 output_error = Some(format!(
-                                                    "Responses {kind} changed tool name at index {resolved} from '{stored_name}' to '{}'",
+                                                    "Responses {kind} changed tool name {at} from '{stored_name}' to '{}'",
                                                     call.name
                                                 ));
                                                 continue;
                                             }
                                         }
                                         seen.finish_item(resolved, &call);
+                                        // Listed twice, and not the same.
+                                        if let Some(fault) = seen.args[&resolved].fault {
+                                            output_error = Some(seen.fault_at(resolved, fault));
+                                            continue;
+                                        }
                                         // One listed twice is still one call.
                                         if final_calls.iter().all(|(known, _)| *known != resolved) {
                                             final_calls.push((resolved, call));
@@ -2766,19 +2906,12 @@ impl ResponsesProvider {
                             if output_error.is_some() {
                                 continue;
                             }
-                            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                                if seen
-                                    .unplaced_args
-                                    .remove(id)
-                                    .is_some_and(|b| b.has_content())
-                                {
-                                    output_error = Some(format!(
-                                        "Responses {kind} bound tool arguments to non-function item '{id}'"
-                                    ));
-                                } else if let Some(resolved) = known {
+                            if item["id"].as_str().is_some_and(|id| !id.is_empty()) {
+                                if let Some(resolved) = known {
                                     if seen.tools.get(resolved).is_some() {
+                                        let at = seen.positions.label(resolved);
                                         output_error = Some(format!(
-                                            "Responses {kind} changed item type at index {resolved} from 'function_call' to '{item_type}'"
+                                            "Responses {kind} changed item type {at} from 'function_call' to '{item_type}'"
                                         ));
                                     }
                                 } else {
@@ -2796,51 +2929,24 @@ impl ResponsesProvider {
                             continue;
                         };
                         if !claimed_tool_indices.contains(&idx) && seen.tools.get(idx).is_some() {
+                            let at = seen.positions.label(idx);
                             output_error = Some(format!(
-                                "Responses {kind} changed item type at index {idx} from 'function_call' to '{item_type}'"
+                                "Responses {kind} changed item type {at} from 'function_call' to '{item_type}'"
                             ));
                             break;
                         }
                     }
                 }
                 if allow_calls && output_error.is_none() {
-                    // A call not met before cannot stand where the stream had
-                    // another that the output leaves out, or go by the call_id
-                    // of one already sent: that is one call under two names.
-                    let replaced = seen.tools.all_identities().find(|(known, call_id, _)| {
-                        !claimed_tool_indices.contains(known)
-                            && added.iter().any(|(listed, listed_id)| {
-                                seen.positions.by_position.get(listed) == Some(known)
-                                    || (!call_id.is_empty()
-                                        && call_id == listed_id
-                                        && seen.tools.emitted(*known).is_some())
-                            })
-                    });
-                    output_error = replaced.map(|(known, _, name)| {
-                        format!(
-                            "Responses {kind} listed another function_call in place of '{name}' at index {known}"
-                        )
-                    });
-                }
-                if allow_calls && output_error.is_none() {
                     output_error = seen
-                        .match_leftovers(&claimed_tool_indices)
+                        .settle_unlisted(&claimed_tool_indices)
                         .err()
                         .or_else(|| seen.contradiction());
                 }
-                if allow_calls
-                    && output_error.is_none()
-                    && (seen.unplaced_args.values().any(StreamedArgs::has_content)
-                        || seen.left_unmatched(&claimed_tool_indices))
-                {
-                    output_error =
-                        Some("Responses stream finished with unbound tool arguments".to_owned());
-                }
                 if allow_calls && output_error.is_none() {
                     for (resolved, call) in final_calls {
-                        seen.tool_call = true;
                         finish = Ok(FinishReason::ToolUse);
-                        chunks.push(seen.tools.finished(resolved, call));
+                        chunks.push(seen.send(resolved, call));
                     }
                     let given = chunks.len();
                     seen.emit_ready(None, &mut chunks);
@@ -3315,6 +3421,40 @@ impl ResponsesStreamWitness {
         }
     }
 
+    /// The item to count an event under. Nothing hangs on the count but the
+    /// account, so the one item an id can be of is taken to have it.
+    fn item_of(&mut self, payload: &Value, opening: bool, done: bool) -> Option<u64> {
+        if let Ok(Some(id)) = OutputPositions::item_id(payload)
+            && payload["output_index"].is_null()
+            && !opening
+            && !self.positions.by_id.contains_key(id)
+            && self.positions.any_unnamed()
+        {
+            if !done {
+                return None;
+            }
+            let items = self.positions.items.iter();
+            let open: Vec<u64> = items
+                .filter(|(_, item)| item.id.is_none() && item.open)
+                .map(|(&key, _)| key)
+                .collect();
+            if let [only] = open.as_slice() {
+                self.positions.learn(*only, None, Some(id));
+            }
+        }
+        self.positions.resolve(payload, opening, done, None).ok()?
+    }
+
+    fn listed_item(&mut self, index: u64, item: &Value) -> u64 {
+        let key = self.positions.final_item(index, item);
+        if let Some(&there) = self.positions.by_position.get(&index)
+            && self.positions.may_be_one(key, there)
+        {
+            self.positions.unite(there, key);
+        }
+        key
+    }
+
     fn item(&mut self, index: u64, item_type: &str) -> &mut ItemTally {
         self.items.entry(index).or_insert_with(|| ItemTally {
             item_type: item_type.to_owned(),
@@ -3361,11 +3501,10 @@ impl ResponsesStreamWitness {
         match kind {
             "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = payload.get("item")
-                    && let Ok(Some(index)) = self.positions.resolve(
+                    && let Some(index) = self.item_of(
                         &payload,
                         kind == "response.output_item.added",
                         kind == "response.output_item.done",
-                        None,
                     )
                 {
                     let item_type = item_type(item);
@@ -3376,7 +3515,7 @@ impl ResponsesStreamWitness {
             }
             "response.function_call_arguments.done" => {
                 if let Some(args) = payload["arguments"].as_str()
-                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false, None)
+                    && let Some(index) = self.item_of(&payload, false, false)
                 {
                     let tally = self.item(index, "function_call");
                     tally.bytes = tally.bytes.max(args.len() as u64);
@@ -3389,7 +3528,7 @@ impl ResponsesStreamWitness {
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
                         let item_type = item_type(item);
-                        let index = self.positions.final_item(index as u64, item);
+                        let index = self.listed_item(index as u64, item);
                         let tally = self.item(index, &item_type);
                         tally.item_type = item_type;
                         tally.bytes = tally.bytes.max(content_bytes(item));
@@ -3406,7 +3545,7 @@ impl ResponsesStreamWitness {
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
                 if let Some(text) = payload.get("delta").and_then(Value::as_str)
-                    && let Ok(Some(index)) = self.positions.resolve(&payload, false, false, None)
+                    && let Some(index) = self.item_of(&payload, false, false)
                 {
                     self.item(index, delta_item_type(delta)).bytes += text.len() as u64;
                 }
@@ -5211,6 +5350,202 @@ mod tests {
             chunks.push(chunk);
         }
         chunks
+    }
+
+    /// A repeatable run of choices.
+    struct Choices(u64);
+
+    impl Choices {
+        fn of(&mut self, sides: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((self.0 >> 33) % sides as u64).unwrap()
+        }
+    }
+
+    /// One call of a made-up reply, and how the stream tells of it: each event
+    /// names it by its id, by its place or by both, as it happens.
+    struct ToldCall {
+        id: &'static str,
+        place: usize,
+        item: Value,
+        events: Vec<Value>,
+    }
+
+    impl ToldCall {
+        fn tell(&mut self, choices: &mut Choices, kind: &str, field: &str, said: Value) {
+            let mut event = serde_json::json!({"type": format!("response.{kind}"), field: said});
+            let by = choices.of(3);
+            if by != 0 {
+                event["output_index"] = self.place.into();
+            }
+            if by != 1 {
+                if field == "item" {
+                    event["item"]["id"] = self.id.into();
+                } else {
+                    event["item_id"] = self.id.into();
+                }
+            }
+            self.events.push(event);
+        }
+
+        /// Whether the stream says all of the call, if not all in one place.
+        fn is_whole(&self) -> bool {
+            let has = |field: &str| self.events.iter().any(|event| !event[field].is_null());
+            has("item") && (has("delta") || has("arguments"))
+                || self
+                    .events
+                    .iter()
+                    .any(|event| event["type"] == "response.output_item.done")
+        }
+
+        /// Tell of the call in some of the ways there are. An account of its
+        /// finished arguments is `said_as` where that is given.
+        fn tell_all(&mut self, choices: &mut Choices, said_as: Option<&str>) {
+            let arguments = self.item["arguments"].as_str().unwrap().to_owned();
+            if choices.of(4) != 0 {
+                let mut opened = self.item.clone();
+                opened["arguments"] = "".into();
+                self.tell(choices, "output_item.added", "item", opened);
+            }
+            let pieces = match choices.of(3) {
+                0 => vec![],
+                1 => vec![arguments.as_str()],
+                _ => vec![&arguments[..1], &arguments[1..]],
+            };
+            for piece in pieces {
+                let kind = "function_call_arguments.delta";
+                self.tell(choices, kind, "delta", piece.into());
+            }
+            let finished = said_as.unwrap_or(&arguments);
+            let ending = choices.of(4);
+            if ending == 1 || ending == 3 || said_as.is_some() {
+                let kind = "function_call_arguments.done";
+                self.tell(choices, kind, "arguments", finished.into());
+            }
+            if ending >= 2 {
+                let mut item = self.item.clone();
+                item["arguments"] = finished.into();
+                self.tell(choices, "output_item.done", "item", item);
+            }
+        }
+    }
+
+    /// A server can name a call by its id in one event and by its place in
+    /// the next. However the two are mixed, and however alike the calls are,
+    /// the final output tells them apart: each is given once, with its own
+    /// arguments. Where the finished arguments the stream gave are not those
+    /// of the output, the reply fails. Without that output, nothing is given
+    /// that the stream did not ask for, as long as it told all of each call.
+    #[tokio::test]
+    async fn calls_named_by_id_and_by_place_are_each_given_once() {
+        let alike = [
+            [("w", "{}"), ("w", "{}"), ("w", "{}")],
+            [("w", "{}"), ("w", r#"{"x":1}"#), ("w", "{}")],
+            [("v", "{}"), ("w", "{}"), ("w", r#"{"x":1}"#)],
+        ];
+        let mut choices = Choices(1);
+        for round in 0..2000 {
+            let first_place = [0, 0, 3][choices.of(3)];
+            let count = 1 + choices.of(3);
+            let wrong = (round % 4 == 0).then(|| choices.of(count));
+            let mut calls: Vec<ToldCall> = alike[choices.of(3)][..count]
+                .iter()
+                .enumerate()
+                .map(|(at, (call_id, arguments))| ToldCall {
+                    id: ["item_b", "item_c", "item_d"][at],
+                    place: first_place + at,
+                    item: serde_json::json!({"type": "function_call", "call_id": call_id,
+                        "name": "write", "arguments": arguments}),
+                    events: Vec::new(),
+                })
+                .collect();
+            let mut output = Vec::new();
+            for (at, call) in calls.iter_mut().enumerate() {
+                call.tell_all(
+                    &mut choices,
+                    (wrong == Some(at)).then_some(r#"{"other":1}"#),
+                );
+                let mut item = call.item.clone();
+                if choices.of(3) != 0 {
+                    item["id"] = call.id.into();
+                }
+                output.push(item);
+            }
+            let mut asked: Vec<String> = output
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{} {}",
+                        item["call_id"],
+                        item["arguments"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            asked.sort();
+            // What comes before the calls is listed or left out.
+            if choices.of(2) == 0 {
+                let message = serde_json::json!({"type": "message", "content": []});
+                output.splice(0..0, vec![message; first_place]);
+            }
+            let whole = calls.iter().all(ToldCall::is_whole);
+            let mut told: Vec<_> = calls
+                .into_iter()
+                .map(|call| call.events.into_iter())
+                .collect();
+            let mixed = choices.of(2) == 0;
+            let mut events = Vec::new();
+            while told.iter().any(|left| left.len() > 0) {
+                let next = if mixed {
+                    choices.of(count)
+                } else {
+                    told.iter().position(|left| left.len() > 0).unwrap()
+                };
+                events.extend(told[next].next());
+            }
+
+            for listed in [true, false] {
+                let mut response = serde_json::json!({"status": "completed"});
+                if listed {
+                    response["output"] = output.clone().into();
+                }
+                let end = serde_json::json!({"type": "response.completed", "response": response});
+                let frames = events.iter().chain([&end]);
+                let chunks = forwarded(
+                    frames
+                        .map(|frame| Ok(event(frame["type"].as_str().unwrap(), &frame.to_string())))
+                        .collect(),
+                )
+                .await;
+                let mut given: Vec<String> = chunks
+                    .iter()
+                    .filter_map(|chunk| match chunk {
+                        StreamChunk::ToolUseAt { call, .. } => {
+                            Some(format!("{:?} {}", call.call_id, call.arguments))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                given.sort();
+                let done = matches!(chunks.last(), Some(StreamChunk::Done { .. }));
+                let context = || format!("{events:#?} {end:#} {given:?} {:?}", chunks.last());
+                if listed {
+                    assert_eq!(done, wrong.is_none(), "{}", context());
+                }
+                if listed && done {
+                    assert_eq!(given, asked, "{}", context());
+                }
+                if wrong.is_none() && (listed || whole) {
+                    let mut left = asked.clone();
+                    for call in &given {
+                        let at = left.iter().position(|one| one == call);
+                        left.remove(at.unwrap_or_else(|| panic!("{}", context())));
+                    }
+                }
+            }
+        }
     }
 
     fn item_event(kind: &str, output_index: u64, item: Value) -> SseEvent {

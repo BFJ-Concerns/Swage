@@ -3621,6 +3621,134 @@ async fn an_id_and_a_place_met_apart_become_one_call() {
     );
 }
 
+/// What is known of a call by its id and what is known of one by its place
+/// can be of one call or of two, however alike they are. Neither is given
+/// twice, and neither is lost: an event that says where the id belongs tells
+/// them apart, or else the final output does.
+#[tokio::test]
+async fn accounts_by_id_and_by_place_are_one_call_only_where_the_reply_says_so() {
+    let item = |id: &str, arguments: &str| {
+        let mut item =
+            json!({"type":"function_call","call_id":"w","name":"write","arguments":arguments});
+        if !id.is_empty() {
+            item["id"] = json!(id);
+        }
+        item
+    };
+    let at = |index: u64, mut event: Value| {
+        event["output_index"] = json!(index);
+        event
+    };
+    let opened = |id: &str| json!({"type":"response.output_item.added","item":item(id, "")});
+    let done = |id: &str, arguments: &str| json!({"type":"response.output_item.done","item":item(id, arguments)});
+    let said = |kind: &str, field: &str, text: &str| {
+        let mut event = json!({"type":format!("response.function_call_arguments.{kind}")});
+        event[field] = json!(text);
+        event
+    };
+    const X: &str = r#"{"x":1}"#;
+    let mut cases = Vec::new();
+    // One call, opened under its id and finished at its place.
+    for pieces in [
+        vec![at(0, said("done", "arguments", "{}"))],
+        vec![at(0, said("delta", "delta", "{}"))],
+        vec![
+            at(0, said("delta", "delta", "{")),
+            at(0, said("delta", "delta", "}")),
+        ],
+        vec![],
+    ] {
+        let mut frames = vec![opened("b")];
+        frames.extend(pieces);
+        frames.push(at(0, done("", "{}")));
+        cases.push((frames, Some(vec![item("b", "{}")]), Some(vec!["{}"])));
+    }
+    // Two calls alike, where the id turns out to be of another place.
+    for frames in [
+        vec![at(0, opened("")), done("b", "{}"), at(4, done("b", "{}"))],
+        vec![
+            at(0, done("", "{}")),
+            done("b", "{}"),
+            at(4, done("b", "{}")),
+        ],
+        vec![done("b", "{}"), at(0, opened("")), at(4, done("b", "{}"))],
+        vec![
+            done("b", "{}"),
+            at(0, done("", "{}")),
+            at(4, said("done", "arguments", "{}")),
+            at(4, done("b", "{}")),
+        ],
+    ] {
+        for output in [
+            vec![item("a", "{}"), item("b", "{}")],
+            vec![item("", "{}"), item("b", "{}")],
+            vec![item("b", "{}"), item("", "{}")],
+        ] {
+            cases.push((frames.clone(), Some(output), Some(vec!["{}", "{}"])));
+        }
+        if frames
+            .iter()
+            .any(|frame| frame["output_index"] == 0 && frame["type"] == "response.output_item.done")
+        {
+            cases.push((frames, None, Some(vec!["{}", "{}"])));
+        }
+    }
+    // The listing that is just what the stream gave is that call, and not one
+    // that only shares its call_id.
+    for place in [Some(0), Some(4), None] {
+        for mut output in [
+            [item("", "{}"), item("b", X)],
+            [item("", "{}"), item("", X)],
+        ] {
+            for _ in 0..2 {
+                output.reverse();
+                let frame = match place {
+                    Some(place) => at(place, done("", "{}")),
+                    None => done("", "{}"),
+                };
+                cases.push((vec![frame], Some(output.to_vec()), Some(vec!["{}", X])));
+            }
+        }
+    }
+    // Arguments given at a place have to be those of the call listed there.
+    for kind in [("done", "arguments"), ("delta", "delta")] {
+        let frames = |text: &str| vec![opened("b"), at(0, said(kind.0, kind.1, text))];
+        cases.push((frames(X), Some(vec![item("b", "{}")]), None));
+        cases.push((frames(X), Some(vec![item("b", X)]), Some(vec![X])));
+        cases.push((frames(X), None, Some(vec![X])));
+        let swapped = vec![at(0, opened("")), {
+            let mut event = said(kind.0, kind.1, X);
+            event["item_id"] = json!("b");
+            event
+        }];
+        cases.push((swapped.clone(), Some(vec![item("b", "{}")]), None));
+        cases.push((swapped, Some(vec![item("b", X)]), Some(vec![X])));
+    }
+    for (mut frames, output, expected) in cases {
+        let mut response = json!({"status":"completed"});
+        if let Some(output) = output {
+            response["output"] = json!(output);
+        }
+        frames.push(json!({"type":"response.completed","response":response}));
+        let chunks = responses_chunks(&frames).await;
+        let mut given: Vec<String> = delivered_calls(&chunks)
+            .iter()
+            .map(|(_, arguments)| arguments.to_string())
+            .collect();
+        given.sort_by_key(String::len);
+        assert_eq!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            expected.is_some(),
+            "{frames:#?} {chunks:?}"
+        );
+        assert_eq!(
+            given,
+            expected.unwrap_or_default(),
+            "{frames:#?} {chunks:?}"
+        );
+    }
+}
+
 /// The final output says of each item which it is, and that settles all of
 /// them before any: a call listed without an id is never taken for one that
 /// is listed under its own.
