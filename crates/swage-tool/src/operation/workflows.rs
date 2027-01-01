@@ -4,7 +4,10 @@
 //! includes answering as well as listing holds.
 
 use super::{Grant, JoinedTool, Operation};
-use crate::session_policy::CallEffect::{self, Act, Observe, StandIn};
+use crate::session_policy::{
+    CallConcurrency,
+    CallEffect::{self, Act, Observe, StandIn},
+};
 use serde_json::{Value, json};
 
 const fn grant(name: &'static str, aliases: &'static [&'static str]) -> Grant {
@@ -42,18 +45,28 @@ const fn op(id: &'static str, grant: &'static Grant, effect: CallEffect) -> Oper
         id,
         grant,
         effect,
+        concurrency: None,
         action: None,
     }
 }
 
 const fn route(id: &'static str, grant: &'static Grant, effect: CallEffect) -> Operation {
     Operation {
+        id,
+        grant,
+        effect,
+        concurrency: None,
         action: Some(id),
-        ..op(id, grant, effect)
     }
 }
 
-static RUN: Operation = op("run", &START, Act);
+static RUN: Operation = Operation {
+    id: "run",
+    grant: &START,
+    effect: Act,
+    concurrency: Some(CallConcurrency::Concurrent),
+    action: None,
+};
 static LIST_HERE: Operation = op("list", &LIST, Observe);
 static WRITE: Operation = op("save", &SAVE, Act);
 static LIST_SCRIPTS: Operation = route("list_workflow_scripts", &ANY, Observe);

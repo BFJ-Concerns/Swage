@@ -40,7 +40,7 @@ async fn exercise_delegation_bound(
         };
         rounds.push(vec![StreamChunk::ToolUse {
             call_id: format!("depth-{depth}"), name: "delegate".into(),
-            arguments: serde_json::json!({"target_agent": target, "task": "continue the chain"}),
+            arguments: serde_json::json!({"target_agent": target, "task": "continue the chain", "completion_mode": "wait"}),
         }, StreamChunk::Done { finish_reason: Some(FinishReason::ToolUse) }]);
     }
     for _ in 0..=expected_limit {
@@ -73,6 +73,7 @@ async fn exercise_delegation_bound(
             None,
             DispatchContextComposition::default(),
             "root-call",
+            None,
             "root",
             parent_turn,
             topic,

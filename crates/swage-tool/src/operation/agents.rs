@@ -20,6 +20,7 @@ const fn definition(action: &'static str, effect: CallEffect) -> Operation {
         id: action,
         grant: &DEFINITIONS,
         effect,
+        concurrency: None,
         action: Some(action),
     }
 }
@@ -29,6 +30,7 @@ const fn topic(action: &'static str, effect: CallEffect) -> Operation {
         id: action,
         grant: &TOPIC,
         effect,
+        concurrency: None,
         action: Some(action),
     }
 }

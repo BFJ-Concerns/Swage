@@ -453,6 +453,8 @@ pub struct GatewayState {
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Which registered delegated children have had their `turn_end` hooks told.
     pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
+    /// Live detached helpers, per-session concurrency slots, and wake guards.
+    pub(crate) active_helpers: Arc<crate::turn::ActiveHelpers>,
     /// Deliveries of detached delegations' results, one at a time per thread.
     pub(crate) thread_deliveries: Arc<crate::turn::ThreadDeliveries>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
@@ -856,6 +858,7 @@ impl AppState {
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),
+            active_helpers: Arc::default(),
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             running_scripts: Default::default(),

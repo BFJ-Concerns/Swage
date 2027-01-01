@@ -116,6 +116,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         ServerEvent::MessageAppended { message, .. }
         | ServerEvent::RequestRecorded { message, .. }
         | ServerEvent::QueuedMessageSent { message, .. } => mask_message(message, secrets),
+        ServerEvent::ActiveHelpersUpdated { helpers, .. } => {
+            for helper in helpers {
+                super::mask_active_helper(helper, secrets);
+            }
+        }
         ServerEvent::MessageQueued { queued, .. } => mask_queued_message(queued, secrets),
         ServerEvent::ContextAssembled { report, .. } => {
             swage_storage::mask_context_report(report, secrets);

@@ -222,13 +222,47 @@ async fn interrupt_and_send(
         announce_queued(state, session_id, &view).await;
         Ok(view)
     };
+    let mut helpers = Vec::new();
+    let mut interrupted_at = chrono::Utc::now();
     let view = state
         .turn_ownership
         .session(session_id)
         .interrupt(target, reserve, async |id| {
-            crate::turn::record_questions_stopped(state, id, crate::turn::STOPPED_BY_PERSON).await;
+            let at = chrono::Utc::now();
+            interrupted_at = at;
+            if !crate::turn::record_turn_stop_once(
+                state,
+                id,
+                crate::turn::STOPPED_BY_PERSON,
+                at,
+                false,
+            )
+            .await
+            {
+                crate::turn::keep_recording_turn_stop(
+                    state,
+                    id,
+                    crate::turn::STOPPED_BY_PERSON.into(),
+                    at,
+                    false,
+                );
+            }
+            // Before the turn ends, which would record them as cut off.
+            helpers = state.active_helpers.stop_with_turn(id);
         })
         .await?;
+    for helper in &helpers {
+        let _ = crate::turn::stop_helper_turn(
+            state,
+            helper,
+            crate::turn::STOPPED_BY_PERSON.into(),
+            interrupted_at,
+        )
+        .await;
+    }
+    if !helpers.is_empty() {
+        crate::turn::announce_active_helpers(state, session_id);
+    }
     crate::resumption::stop_what_follows(state, target, None).await;
     Ok(view)
 }
@@ -246,18 +280,20 @@ pub(crate) async fn queue_arrival(
     if queued.is_empty() {
         return Ok(Vec::new());
     }
+    let wakes_after_stop = queued
+        .iter()
+        .filter(|item| item.origin != MessageOrigin::Delegation)
+        .map(|item| item.created_at)
+        .max();
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
     if let Some(claim) = state
         .turn_ownership
         .session(session_id)
-        .claim_arrival(found_holding)
+        .claim_arrival_at(found_holding, wakes_after_stop)
         .await
     {
-        let state = state.clone();
-        tokio::spawn(async move {
-            report_drain(session_id, drain_claimed(&state, Some(claim)).await);
-        });
+        spawn_drain_claimed(state.clone(), session_id, claim);
     }
     Ok(views)
 }
@@ -414,6 +450,17 @@ pub fn spawn_drain(state: AppState, session_id: Uuid) {
     tokio::spawn(async move {
         let claim = state.turn_ownership.session(session_id).claim().await;
         report_drain(session_id, drain_claimed(&state, claim).await);
+    });
+}
+
+/// Run the queue's drain on its own task under `claim`, already taken.
+fn spawn_drain_claimed(
+    state: AppState,
+    session_id: Uuid,
+    claim: crate::turn::ownership::TurnClaim,
+) {
+    tokio::spawn(async move {
+        report_drain(session_id, drain_claimed(&state, Some(claim)).await);
     });
 }
 
@@ -803,13 +850,19 @@ async fn targets_for_input(
 }
 
 /// Take out of the queues what would go on with work the person has stopped,
-/// and out of the views that show it waiting.
+/// and out of the views that show it waiting. A helper's result among it is
+/// shown where its conversation now keeps it.
 pub(crate) async fn drop_stopped_continuations(
     state: &AppState,
 ) -> Result<(), swage_core::StorageError> {
     let mut dropped: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
-    for (session_id, queued_id) in state.storage.take_stopped_continuations().await? {
-        dropped.entry(session_id).or_default().push(queued_id);
+    let mut kept = Vec::new();
+    for taken in state.storage.take_stopped_continuations().await? {
+        dropped
+            .entry(taken.session_id)
+            .or_default()
+            .push(taken.queued_id);
+        kept.extend(taken.kept.map(|message| (taken.session_id, message)));
     }
     for (session_id, message_ids) in dropped {
         state
@@ -822,6 +875,9 @@ pub(crate) async fn drop_stopped_continuations(
             )
             .await;
     }
+    for (session_id, message) in kept {
+        crate::service::announce_kept_result(state, session_id, message).await;
+    }
     Ok(())
 }
 
@@ -833,13 +889,18 @@ pub(crate) async fn announce_taken(
     batch: &swage_storage::DrainedTurnQueue,
 ) -> Result<(), GatewayError> {
     for (recorded, input) in batch.messages.iter().zip(&batch.inputs) {
+        let mut message = message_view(recorded.clone(), pending_turn_state(), Vec::new())?;
+        if recorded.origin == MessageOrigin::Delegation && recorded.delivered {
+            message.helper_result =
+                Some(swage_protocol::client::conversation::HelperResultDelivery::StartedTurn);
+        }
         state
             .send_to_session(
                 session_id,
                 &ServerEvent::QueuedMessageSent {
                     session_id,
                     queued_id: input.id,
-                    message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
+                    message,
                 },
             )
             .await;
@@ -890,9 +951,10 @@ pub(crate) async fn keep_origins(
 }
 
 /// After a restart: every session with a queue and no live turn runs its
-/// queue, once the orphaned turns have been settled.
+/// queue, once the orphaned turns have been settled. One the person stopped
+/// waits for their next message, as it did before.
 pub async fn drain_queues_at_startup(state: &AppState) -> Result<usize, GatewayError> {
-    let sessions = state.storage.sessions_with_queued_turn_inputs().await?;
+    let sessions = state.storage.sessions_with_queue_to_run().await?;
     let count = sessions.len();
     for session_id in sessions {
         spawn_drain(state.clone(), session_id);

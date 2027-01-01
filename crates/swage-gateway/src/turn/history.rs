@@ -220,12 +220,18 @@ async fn rebuild_thread_history(
     for message in stored_history.extract_if(.., |message| places.contains_key(&message.id)) {
         let turn_id = message.turn_id.expect("receipt matched by turn");
         let attachments = super::message_attachments(&message.attachments)?;
+        let content = if message.delivered {
+            frame.wrap(&message.content)
+        } else {
+            message.content
+        };
         let input = ChatMessage::recorded_parts(
             message.id,
             message.created_at,
             message.role,
-            super::content_parts(message.content, &attachments),
-        );
+            super::content_parts(content, &attachments),
+        )
+        .with_delivered(message.delivered);
         replay
             .steers
             .entry(turn_id)
@@ -265,12 +271,24 @@ async fn rebuild_thread_history(
     // A turn sent no input of its own where it retries an earlier attempt's
     // input, as a workflow call's fallback model does, but also where it was
     // refused or failed before its input was recorded. Material delivered
-    // to a turn is not its input, so a result delivered as a retry began
-    // leaves it a retry.
+    // to a turn is its input where the turn was started with it, as one that
+    // a helper's result starts is; a result delivered as a retry began leaves
+    // it a retry.
+    let started_with: HashMap<Uuid, &str> = turns
+        .iter()
+        .filter_map(|turn| Some((turn.id, turn.user_input.as_deref()?)))
+        .collect();
     let turns_sent_input: HashSet<Uuid> = stored_history
         .iter()
-        .filter(|message| message.role == Role::User && !message.delivered)
-        .filter_map(|message| message.turn_id)
+        .filter(|message| message.role == Role::User)
+        .filter_map(|message| {
+            let turn = message.turn_id?;
+            let sent = !message.delivered
+                || started_with
+                    .get(&turn)
+                    .is_some_and(|input| input.contains(&message.content));
+            sent.then_some(turn)
+        })
         .collect();
     // A turn that left no row at all, as a retry stopped before it answered
     // does, still replays the rounds it ran, where it stands among the
@@ -794,20 +812,18 @@ struct RoundReplies<'a> {
 }
 
 impl RoundReplies<'_> {
-    /// The text each of `rounds` goes back with. The agent's reply holds
-    /// every round's text in order, so where each round's text is known and
-    /// the reply opens with them, each round takes its own back from the
-    /// reply's front, beside the reasoning that came with it, and the reply
-    /// keeps the rest. Otherwise every round goes back without text and the
+    /// The text each of `rounds` goes back with, each told whether it made
+    /// calls. The agent's reply holds every round's text in order, a gap after
+    /// one that made none, so where each round's text is known and the reply
+    /// opens with them, each round takes its own back from the reply's front,
+    /// beside the reasoning that came with it, and the reply keeps the rest.
+    /// Otherwise every round goes back without text and the
     /// reply whole, as a reply rewritten after its rounds, or a round whose
     /// text was not kept, leaves no way to tell the rounds' text apart.
-    fn round_text(
-        &mut self,
-        rounds: impl Iterator<Item = i32>,
-        steered: bool,
-    ) -> BTreeMap<i32, String> {
+    fn round_text(&mut self, rounds: BTreeMap<i32, bool>, steered: bool) -> BTreeMap<i32, String> {
         let Some(known) = rounds
-            .map(|round| Some((round, self.text.get(&round)?.clone())))
+            .keys()
+            .map(|round| Some((*round, self.text.get(round)?.clone())))
             .collect::<Option<BTreeMap<_, _>>>()
         else {
             return BTreeMap::new();
@@ -815,8 +831,17 @@ impl RoundReplies<'_> {
         let Some(reply) = self.reply.as_deref_mut() else {
             return known;
         };
-        let opening: String = known.values().map(String::as_str).collect();
-        match reply.strip_prefix(&opening) {
+        let rest = known
+            .iter()
+            .try_fold(reply.as_str(), |rest, (round, text)| {
+                let rest = rest.strip_prefix(text.as_str())?;
+                Some(if rounds[round] {
+                    rest
+                } else {
+                    rest.strip_prefix("\n\n").unwrap_or(rest)
+                })
+            });
+        match rest {
             Some(rest) if steered || !rest.is_empty() => {
                 *reply = rest.to_owned();
                 known
@@ -864,10 +889,20 @@ fn compact_tool_replay_messages_with_retrieval(
             .push((swage_storage::model::call_order(records, index), record));
     }
 
-    let mut round_text = replies.round_text(
-        records_by_round.keys().map(|&(round, _)| round),
-        !steers.is_empty(),
-    );
+    let mut rounds: BTreeMap<i32, bool> = records_by_round
+        .keys()
+        .map(|&(round, _)| (round, true))
+        .collect();
+    // A reply that the agent went on from, as it does once a helper it waited
+    // for has answered, stands before what it was given next.
+    for (&round, text) in replies.text {
+        let given_next = steers.partition_point(|(place, _)| !place.follows(round, None));
+        if !text.is_empty() && given_next < steers.len() && !rounds.contains_key(&round) {
+            rounds.insert(round, false);
+            records_by_round.insert((round, given_next), Vec::new());
+        }
+    }
+    let mut round_text = replies.round_text(rounds, !steers.is_empty());
     let mut replay_messages = Vec::new();
     let mut inputs = steers.into_iter().map(|(_, message)| message);
     let mut sent = 0;
@@ -875,6 +910,12 @@ fn compact_tool_replay_messages_with_retrieval(
     for ((round, preceding), mut round_records) in records_by_round {
         replay_messages.extend(inputs.by_ref().take(preceding - sent));
         sent = preceding;
+        if round_records.is_empty() {
+            if let Some(text) = round_text.remove(&round) {
+                replay_messages.push(ChatMessage::new(Role::Assistant, text));
+            }
+            continue;
+        }
         // A nested call goes after the call that made it.
         round_records.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut tool_calls = Vec::new();

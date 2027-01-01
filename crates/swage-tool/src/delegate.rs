@@ -6,15 +6,24 @@
 //! error variant and orchestrates the delegation via a [`DelegationHandler`],
 //! following the same pattern as `RequiresApproval` for HITL gates.
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::{DelegateCompletionMode, ToolError};
 
 use crate::context::ToolContext;
+use crate::session_policy::CallConcurrency;
 use crate::tool::Tool;
 
 /// Tool name used for delegation — reserved in the protected namespace.
 pub const DELEGATE_TOOL_NAME: &str = "delegate";
+
+/// Tool name used to wait for detached helpers launched by this conversation.
+pub const DELEGATE_WAIT_TOOL_NAME: &str = "delegate_wait";
+
+/// Tool name used to stop one detached helper launched by this conversation.
+pub const DELEGATE_STOP_TOOL_NAME: &str = "delegate_stop";
 
 /// Built-in tool that triggers inter-agent delegation.
 ///
@@ -30,20 +39,30 @@ impl Tool for DelegateTool {
     }
 
     fn description(&self) -> &str {
-        "Hand one self-contained task to another agent, which works on it in a \
-         session of its own and answers when it is done. The child starts from \
-         `task`. Of this conversation it sees only what the installation is set \
-         to pass it, which may be nothing and which no argument here changes, so \
-         `task` carries everything the child needs, the background as well as \
-         the job. \
+        "Hand a self-contained task to another agent, a child that works on it \
+         in a session of its own. The child starts from `task`. Of this \
+         conversation it sees only what the installation is set to pass it, \
+         which may be nothing and which no argument here changes, so `task` \
+         carries everything the child needs, the background as well as the \
+         job.\n\n\
+         The child works in the background unless you ask otherwise: the call \
+         returns at once and you carry on with your own work. You can start \
+         several, in one reply or one after another, and they work at the same \
+         time as each other and as you. Each child's result is brought to you \
+         when it is ready: before your next step if you are still working, or \
+         by starting this conversation again if you have finished your reply. \
+         So you never need to poll for a result, wait for it or end your reply \
+         to receive it. Where you can do nothing more until an answer comes, \
+         wait for it: with `delegate_wait` for children already at work, or \
+         with `completion_mode` on the call that starts the child. \
+         `delegate_stop` ends a child whose work is no longer wanted.\n\n\
          The child runs on the model this conversation is on, unless its \
          task definition or the agent it runs as names a model of its own. \
          `light_work` hands a simple task to the Light work model instead, \
-         where the person has chosen one. \
-         `completion_mode` decides whether this turn waits for the child's \
-         answer or carries on beside it. A job of many agent calls that has to \
-         survive an interruption belongs to `workflow_run`. Name a \
-         child to come back to it later with its context intact."
+         where the person has chosen one.\n\n\
+         A job of many agent calls that has to survive an interruption belongs \
+         to `workflow_run`. Name a child to come back to it later with its \
+         context intact."
     }
 
     fn parameters(&self) -> Value {
@@ -69,7 +88,7 @@ impl Tool for DelegateTool {
                 },
                 "child": {
                     "type": "string",
-                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it."
+                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it. A named child takes one task at a time: a call that names one still at work returns an error and starts nothing, so give that child its next task once it has finished, and give work that should go on meanwhile to a child under another name or none."
                 },
                 "light_work": {
                     "type": "boolean",
@@ -79,8 +98,8 @@ impl Tool for DelegateTool {
                 "completion_mode": {
                     "type": "string",
                     "enum": ["wait", "detach"],
-                    "default": "wait",
-                    "description": "`wait`, the default, when the next step needs the child's answer: this turn stops until the child finishes, and the call returns what it answered, with an `incomplete_reason` where the child was cut short. `detach` for work that can go on beside this turn: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result reaches this conversation when it is ready."
+                    "default": "detach",
+                    "description": "`detach`, the default, for work that can go on beside yours: the call returns at once with references to the child's work (`delegate_message_id`, `child_session_id`, `child_thread_id`), and the child's result is brought to this conversation when it is ready. `wait` when your next step cannot be taken without the child's answer: the call returns only once the child has finished, with what it answered, and with an `incomplete_reason` where the child was cut short."
                 },
                 "cwd": {
                     "type": "string",
@@ -109,6 +128,16 @@ impl Tool for DelegateTool {
             },
             "required": ["target_agent", "task"]
         })
+    }
+
+    fn concurrency(&self, params: &Value) -> CallConcurrency {
+        // Two calls to the same named child must run in order because a named
+        // child takes one turn at a time; distinct named children and unnamed
+        // helpers stand on their own and run alongside neighbouring calls.
+        match child_name(params) {
+            Some(name) => CallConcurrency::Scoped(Cow::Owned(format!("delegate:child:{name}"))),
+            None => CallConcurrency::Concurrent,
+        }
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -161,10 +190,7 @@ impl Tool for DelegateTool {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let child = params
-            .get("child")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let child = child_name(&params).map(str::to_string);
         let cwd = params
             .get("cwd")
             .and_then(Value::as_str)
@@ -217,8 +243,18 @@ impl Tool for DelegateTool {
     }
 }
 
+/// The name a call gives its child, without the spaces around it, as
+/// `delegate_wait` and `delegate_stop` read one. A blank name is none.
+fn child_name(params: &Value) -> Option<&str> {
+    params
+        .get("child")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 fn parse_completion_mode(value: Option<&Value>) -> Result<DelegateCompletionMode, ToolError> {
-    match value.and_then(Value::as_str).unwrap_or("wait") {
+    match value.and_then(Value::as_str).unwrap_or("detach") {
         "wait" => Ok(DelegateCompletionMode::Wait),
         "detach" => Ok(DelegateCompletionMode::Detach),
         other => Err(ToolError::InvalidParameters {
@@ -256,7 +292,7 @@ mod tests {
             ToolError::RequiresDelegation { request } => {
                 assert_eq!(request.target_agent_id, "reviewer");
                 assert_eq!(request.task, "Review this code for correctness");
-                assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+                assert_eq!(request.completion_mode, DelegateCompletionMode::Detach);
                 assert!(!request.light_work, "work is not light unless marked");
             }
             other => panic!("expected RequiresDelegation, got: {other:?}"),
@@ -291,9 +327,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegate_tool_accepts_detached_completion_mode() {
+    async fn delegate_tool_accepts_wait_and_detached_completion_modes() {
         let tool = DelegateTool;
         let ctx = MockToolContext::new("test-agent", "session-1");
+        let wait_params = json!({
+            "target_agent": "reviewer",
+            "task": "Review synchronously",
+            "completion_mode": "wait"
+        });
+        match tool.execute(wait_params, &ctx).await.unwrap_err() {
+            ToolError::RequiresDelegation { request } => {
+                assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+            }
+            other => panic!("expected RequiresDelegation, got: {other:?}"),
+        }
+
         let params = json!({
             "target_agent": "reviewer",
             "task": "Review independently",
@@ -484,5 +532,64 @@ mod tests {
             json!(["wait", "detach"])
         );
         assert_eq!(params["required"], json!(["target_agent", "task"]));
+    }
+
+    #[test]
+    fn delegate_overlaps_neighbours_while_keeping_act_approval_effect() {
+        use crate::session_policy::{CallConcurrency, CallEffect, SessionPolicy};
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let dispatcher = ToolDispatcher::allow_all(vec![Arc::new(DelegateTool) as Arc<dyn Tool>]);
+        let unnamed = swage_core::ToolCall {
+            call_id: "c1".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check A"}),
+        };
+        let named_a = swage_core::ToolCall {
+            call_id: "c2".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check B", "child": "alice"}),
+        };
+        let named_a_again = swage_core::ToolCall {
+            call_id: "c4".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check D", "child": "alice"}),
+        };
+        let named_b = swage_core::ToolCall {
+            call_id: "c3".into(),
+            name: DELEGATE_TOOL_NAME.into(),
+            arguments: json!({"target_agent": "reviewer", "task": "Check C", "child": "bob"}),
+        };
+
+        assert_eq!(
+            dispatcher.call_concurrency(&unnamed),
+            CallConcurrency::Concurrent
+        );
+        // One helper takes its tasks in order, and different ones overlap.
+        assert!(matches!(
+            dispatcher.call_concurrency(&named_a),
+            CallConcurrency::Scoped(_)
+        ));
+        assert_eq!(
+            dispatcher.call_concurrency(&named_a),
+            dispatcher.call_concurrency(&named_a_again)
+        );
+        assert_ne!(
+            dispatcher.call_concurrency(&named_a),
+            dispatcher.call_concurrency(&named_b)
+        );
+        assert_eq!(DelegateTool.effect(&unnamed.arguments), CallEffect::Act);
+
+        let policy = SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: true,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        };
+        assert!(
+            policy.asks_each_time(&DelegateTool, &unnamed.arguments),
+            "overlapping concurrency must not relax ask_before_changes approval"
+        );
     }
 }

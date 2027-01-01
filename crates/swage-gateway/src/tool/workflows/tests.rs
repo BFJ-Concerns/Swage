@@ -754,40 +754,98 @@ fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_e
         arguments,
     };
 
-    // Joined workflow tools: reads may overlap, changes and acknowledgements may not.
-    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({}))));
-    assert!(dispatcher.only_observes(&call(WORKFLOW_INSPECT, json!({"view": "questions"}))));
-    assert!(!dispatcher.only_observes(&call(
-        WORKFLOW_INSPECT,
-        json!({"acknowledge_run_ids": ["00000000-0000-0000-0000-000000000001"]})
-    )));
-    assert!(!dispatcher.always_observes(WORKFLOW_INSPECT));
-    assert!(dispatcher.only_observes(&call(WORKFLOW_SCRIPTS, json!({"action": "list"}))));
-    assert!(!dispatcher.only_observes(&call(
-        WORKFLOW_SCRIPTS,
-        json!({"action": "save", "name": "s", "source": "x"})
-    )));
-    assert!(!dispatcher.only_observes(&call(
-        WORKFLOW_CONTROL,
-        json!({"action": "stop", "run_id": "00000000-0000-0000-0000-000000000001"})
-    )));
-    assert!(!dispatcher.only_observes(&call(WORKFLOW_RUN, json!({"source": "1"}))));
+    // Joined workflow tools: reads and starting a workflow run may overlap,
+    // while other changes and acknowledgements stay serial.
+    assert!(
+        dispatcher
+            .call_concurrency(&call(WORKFLOW_INSPECT, json!({})))
+            .is_concurrent()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call(WORKFLOW_INSPECT, json!({"view": "questions"})))
+            .is_concurrent()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call(
+                WORKFLOW_INSPECT,
+                json!({"acknowledge_run_ids": ["00000000-0000-0000-0000-000000000001"]})
+            ))
+            .is_serial()
+    );
+    assert!(!dispatcher.always_concurrent(WORKFLOW_INSPECT));
+    assert!(
+        dispatcher
+            .call_concurrency(&call(WORKFLOW_SCRIPTS, json!({"action": "list"})))
+            .is_concurrent()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call(
+                WORKFLOW_SCRIPTS,
+                json!({"action": "save", "name": "s", "source": "x"})
+            ))
+            .is_serial()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call(
+                WORKFLOW_CONTROL,
+                json!({"action": "stop", "run_id": "00000000-0000-0000-0000-000000000001"})
+            ))
+            .is_serial()
+    );
+    // workflow_run changes external state (Act) yet starts an independent run,
+    // so it overlaps neighbouring calls while still waiting for approval when asked.
+    let workflow_run_args = json!({"source": "1"});
+    let workflow_run_tool = dispatcher.registry().get(WORKFLOW_RUN).unwrap();
+    assert_eq!(
+        workflow_run_tool.effect(&workflow_run_args),
+        CallEffect::Act
+    );
+    assert!(dispatcher.always_concurrent(WORKFLOW_RUN));
+    assert!(
+        dispatcher
+            .call_concurrency(&call(WORKFLOW_RUN, workflow_run_args))
+            .is_concurrent()
+    );
 
     // Joined surface tools: reads and library browse may overlap, writes and add may not.
-    assert!(dispatcher.always_observes("surface_read"));
-    assert!(dispatcher.only_observes(&call("surface_read", json!({}))));
-    assert!(dispatcher.only_observes(&call("surface_read", json!({"surface_name": "Notes"}))));
-    assert!(!dispatcher.always_observes("surface_write"));
-    assert!(!dispatcher.only_observes(&call(
-        "surface_write",
-        json!({"action": "create", "title": "T"})
-    )));
-    assert!(!dispatcher.always_observes("surface_library"));
-    assert!(dispatcher.only_observes(&call("surface_library", json!({"action": "list"}))));
-    assert!(!dispatcher.only_observes(&call(
-        "surface_library",
-        json!({"action": "add", "entry_id": "00000000-0000-0000-0000-000000000001"})
-    )));
+    assert!(dispatcher.always_concurrent("surface_read"));
+    assert!(
+        dispatcher
+            .call_concurrency(&call("surface_read", json!({})))
+            .is_concurrent()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call("surface_read", json!({"surface_name": "Notes"})))
+            .is_concurrent()
+    );
+    assert!(!dispatcher.always_concurrent("surface_write"));
+    assert!(
+        dispatcher
+            .call_concurrency(&call(
+                "surface_write",
+                json!({"action": "create", "title": "T"})
+            ))
+            .is_serial()
+    );
+    assert!(!dispatcher.always_concurrent("surface_library"));
+    assert!(
+        dispatcher
+            .call_concurrency(&call("surface_library", json!({"action": "list"})))
+            .is_concurrent()
+    );
+    assert!(
+        dispatcher
+            .call_concurrency(&call(
+                "surface_library",
+                json!({"action": "add", "entry_id": "00000000-0000-0000-0000-000000000001"})
+            ))
+            .is_serial()
+    );
 
     // Skill activation and login keep Observe permission effect, yet stay in reply order.
     for (name, args) in [
@@ -799,8 +857,11 @@ fn joined_workflow_and_surface_tools_and_order_sensitive_reads_declare_overlap_e
     ] {
         let tool = dispatcher.registry().get(name).unwrap();
         assert_eq!(tool.effect(&args), CallEffect::Observe, "{name}");
-        assert!(!dispatcher.always_observes(name), "{name}");
-        assert!(!dispatcher.only_observes(&call(name, args)), "{name}");
+        assert!(!dispatcher.always_concurrent(name), "{name}");
+        assert!(
+            dispatcher.call_concurrency(&call(name, args)).is_serial(),
+            "{name}"
+        );
     }
 }
 

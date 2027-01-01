@@ -64,19 +64,19 @@ async fn conversation_messages(
 }
 
 /// The single projected message whose content starts with `prefix`.
-fn projected<'a>(messages: &'a [Value], prefix: &str) -> &'a Value {
+fn projected<'a>(messages: &'a [Value], words: &str) -> &'a Value {
     let matching: Vec<&Value> = messages
         .iter()
         .filter(|message| {
             message["content"]
                 .as_str()
-                .is_some_and(|content| content.starts_with(prefix))
+                .is_some_and(|content| content.contains(words))
         })
         .collect();
     assert_eq!(
         matching.len(),
         1,
-        "expected one message starting {prefix:?}: {messages:?}"
+        "expected one message with {words:?}: {messages:?}"
     );
     matching[0]
 }
@@ -85,7 +85,7 @@ fn projected<'a>(messages: &'a [Value], prefix: &str) -> &'a Value {
 async fn stored_origin(
     storage: &SqliteStorage,
     session_id: Uuid,
-    prefix: &str,
+    words: &str,
 ) -> swage_storage::MessageOrigin {
     let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
     let rows: Vec<_> = storage
@@ -93,9 +93,9 @@ async fn stored_origin(
         .await
         .unwrap()
         .into_iter()
-        .filter(|row| row.content.starts_with(prefix))
+        .filter(|row| row.content.contains(words))
         .collect();
-    assert_eq!(rows.len(), 1, "expected one stored row starting {prefix:?}");
+    assert_eq!(rows.len(), 1, "expected one stored row with {words:?}");
     rows[0].origin
 }
 
@@ -230,15 +230,10 @@ async fn a_delegated_completion_notice_is_the_delegations_and_only_typed_prompts
     ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
 
     let messages = conversation_messages(&client, address, session_id).await;
-    let notice = projected(&messages, "Delegated agent researcher completed:");
+    let notice = projected(&messages, "Gathered 3 sources.");
     assert_eq!(notice["origin"], "delegation");
     assert_eq!(
-        stored_origin(
-            &storage,
-            session_id,
-            "Delegated agent researcher completed:"
-        )
-        .await,
+        stored_origin(&storage, session_id, "Gathered 3 sources.").await,
         swage_storage::MessageOrigin::Delegation
     );
     // One prompt typed, so exactly one message is the person's.

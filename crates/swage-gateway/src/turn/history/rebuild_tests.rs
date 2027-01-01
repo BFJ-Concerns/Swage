@@ -1372,3 +1372,71 @@ async fn an_ended_retry_begun_on_a_clock_that_stepped_back_replays_after_its_inp
         );
     }
 }
+
+/// A helper's result that starts a turn is what that turn was sent. The
+/// person's message before it keeps the time it was sent at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_result_started_leaves_the_persons_message_its_time() {
+    use swage_storage::MessageOrigin;
+    use swage_storage::store::TurnStore;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let asked = turn_in_state(&storage, thread_id, swage_storage::TurnState::Completed).await;
+    let said = |role, origin, delivered, turn, content: &'static str| {
+        row(&storage, thread_id, turn, role, origin, delivered, content)
+    };
+    said(
+        Role::User,
+        MessageOrigin::User,
+        false,
+        asked.id,
+        "Does it fit?",
+    )
+    .await;
+    said(
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        asked.id,
+        "A helper is on it.",
+    )
+    .await;
+    let found = "Delegated agent researcher completed: 32 millimetres.";
+    let started = storage
+        .create_turn(swage_storage::model::NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: Some(found.into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    began_at(
+        &storage,
+        &started,
+        asked.created_at + chrono::Duration::minutes(20),
+    )
+    .await;
+    said(
+        Role::User,
+        MessageOrigin::Delegation,
+        true,
+        started.id,
+        found,
+    )
+    .await;
+    said(
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        started.id,
+        "It fits.",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(times_in(&rebuilt[0]), time_of(&asked), "{rebuilt:?}");
+}

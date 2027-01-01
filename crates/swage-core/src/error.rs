@@ -362,9 +362,9 @@ pub enum PermissionDeniedReason {
 #[serde(rename_all = "snake_case")]
 pub enum DelegateCompletionMode {
     /// Wait for the child to finish and return its result as the tool output.
-    #[default]
     Wait,
     /// Return once the child has been started; the child continues independently.
+    #[default]
     Detach,
 }
 

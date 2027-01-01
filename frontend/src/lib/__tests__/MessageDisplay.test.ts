@@ -2422,6 +2422,100 @@ describe("authorship of platform-written messages", () => {
     ).toHaveLength(1);
     expect(document.body.querySelectorAll(".message.platform")).toHaveLength(3);
   });
+
+  it("keeps a continued helper's tasks, inherited context and restart separate from results", () => {
+    const brief = (content: string, turn_id: string) => ({
+      ...makeUserRoleMessage("delegation", content), turn_id,
+    });
+    const store = makeConversationStore([
+      brief("Inherited background", "one"),
+      brief("Measure the sample", "one"),
+      { ...makeUserRoleMessage("assistant", "32 mm"), role: "assistant", turn_id: "one" },
+      brief("Check the clearance", "two"),
+      brief("More context", "two"),
+      brief("Continue after the restart", "three"),
+      { ...brief("Nested helper reported back", "three"), helper_result: "during_turn" },
+    ]);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    expect(document.body.textContent).toContain("Check the clearance");
+    const notes = document.body.querySelectorAll(".waiting-note");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].closest(".message")?.textContent).toContain("Nested helper reported back");
+  });
+
+  it("shows when a helper result arrived mid-turn versus started a new turn by itself", () => {
+    const store = makeConversationStore([
+      {
+        ...makeUserRoleMessage("user", "Run two helpers"),
+        turn_id: "turn-1",
+      },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFirst result"),
+        helper_result: "during_turn",
+        turn_id: "turn-1",
+      },
+      {
+        id: "a-1",
+        role: "assistant",
+        origin: "assistant",
+        turn_id: "turn-1",
+        content: "Handled the first result.",
+        timestamp: "2026-03-20T10:01:00Z",
+        turn_state: "completed",
+      },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent reviewer completed:\nSecond result"),
+        helper_result: "started_turn",
+        turn_id: "turn-2",
+      },
+      {
+        id: "a-2",
+        role: "assistant",
+        origin: "assistant",
+        turn_id: "turn-2",
+        content: "Picked up the second result automatically.",
+        timestamp: "2026-03-20T10:02:00Z",
+        turn_state: "completed",
+      },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const notes = [...document.body.querySelectorAll(".waiting-note")].map((node) =>
+      node.textContent?.trim(),
+    );
+    expect(notes).toEqual([
+      "Arrived while this turn was running.",
+      "Started a new turn from this helper’s result.",
+    ]);
+  });
+
+  it("says of a helper's result only that it was sent, where the program tells no more", () => {
+    const store = makeConversationStore([
+      { ...makeUserRoleMessage("user", "Run a helper"), turn_id: "turn-1" },
+      {
+        ...makeUserRoleMessage("delegation", "Delegated agent scout completed:\nFound it"),
+        helper_result: "during_turn",
+        turn_id: "turn-1",
+        steering_sent_to: "Antigravity",
+      },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const note = document.body.querySelector(".waiting-note")?.textContent;
+    expect(note).toContain("Sent to Antigravity");
+    expect(note).toContain("doesn’t confirm whether the model read this result");
+  });
 });
 
 

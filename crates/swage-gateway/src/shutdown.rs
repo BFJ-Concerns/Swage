@@ -15,8 +15,7 @@ use swage_agent::{AgentError, MessageRouter};
 use swage_core::{ApprovalTimeoutPolicy, MessageKind, StorageError};
 use swage_storage::MessageOrigin;
 use swage_storage::model::{
-    ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnEnding,
-    TurnState,
+    ApprovalState, NewQueuedTurnInput, Session, ThreadState, Turn, TurnEnding, TurnState,
 };
 use swage_storage::store::{Storage, TopicStore};
 
@@ -270,17 +269,40 @@ pub async fn shutdown_active_turns(state: &AppState) {
             for thread in state.storage.list_by_session(*session_id).await? {
                 for turn in state.storage.list_turns_by_thread(thread.id).await? {
                     if !turn.state.is_terminal() {
-                        let ending = if sealed.get(&turn.id) == Some(&TurnState::Cancelled) {
-                            TurnEnding::Cancelled
+                        if sealed.get(&turn.id) == Some(&TurnState::Cancelled) {
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Cancelled,
+                                )
+                                .await?;
                         } else if Some(turn.id) == restart_turn {
-                            TurnEnding::Completed
-                        } else {
-                            TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned())
-                        };
-                        state
-                            .storage
-                            .end_turn(thread.id, turn.id, None, Vec::new(), ending)
-                            .await?;
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Completed,
+                                )
+                                .await?;
+                        } else if !state.storage.end_stopped_turn(thread.id, turn.id).await? {
+                            state
+                                .storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned()),
+                                )
+                                .await?;
+                        }
                     }
                 }
             }
@@ -378,7 +400,7 @@ async fn recover_orphaned_turns_with_lifetime(
                     // to: that parent is told it was cut off, and resuming it
                     // on its own would run beside the parent's return to it.
                     let delegating = turn.parent_turn_id.is_none()
-                        && (turn.state == TurnState::Delegating || turn.resume_delegation);
+                        && (turn.waits_for_helper() || turn.resume_delegation);
                     if delegating {
                         delegating_parents.push((session.clone(), turn.clone()));
                     }
@@ -407,16 +429,18 @@ async fn recover_orphaned_turns_with_lifetime(
                         // A turn still open was cut off: it ends interrupted
                         // in one write with its reason, its calls and its
                         // thread, so a failure leaves all of it for the next
-                        // start-up.
-                        storage
-                            .end_turn(
-                                thread.id,
-                                turn.id,
-                                None,
-                                Vec::new(),
-                                TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
-                            )
-                            .await?;
+                        // start-up. One that had been stopped ends as stopped.
+                        if !storage.end_stopped_turn(thread.id, turn.id).await? {
+                            storage
+                                .end_turn(
+                                    thread.id,
+                                    turn.id,
+                                    None,
+                                    Vec::new(),
+                                    TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
+                                )
+                                .await?;
+                        }
                     }
                     // A drain cut off before its turn admitted the queued
                     // messages leaves them unadmitted — whether the turn is
@@ -469,6 +493,7 @@ async fn recover_orphaned_turns_with_lifetime(
             .await?;
         settle_recovered_calls(storage, parent.id, &TurnState::Interrupted).await?;
     }
+    answer_for_helpers(storage, topic_store, router, &lifetime).await?;
 
     Ok(recovered_turns)
 }
@@ -554,69 +579,24 @@ async fn resume_delegating_parent(
             continue;
         }
 
-        let mut payload = match child.state {
-            TurnState::Completed => serde_json::json!({
-                "response": child.assistant_response.as_deref().unwrap_or_default(),
-            }),
-            TurnState::Incomplete => serde_json::json!({
-                "response": child.assistant_response.as_deref().unwrap_or_default(),
-                "incomplete_reason": incomplete_account(storage, &child).await?,
-            }),
-            TurnState::Refused => serde_json::json!({
-                "error": "the delegated agent refused the task",
-                "refused": true,
-                "response": child.assistant_response,
-            }),
-            TurnState::Failed => serde_json::json!({
-                "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
-            }),
-            TurnState::Cancelled => serde_json::json!({
-                "error": swage_agent::STOPPED_DELEGATE,
-                "stopped": true,
-            }),
-            _ => serde_json::json!({
-                "error": "cut off by a gateway restart before completing; its work so far is on its thread",
-            }),
-        };
-        if let Some(structured) = child.structured_output {
-            payload["structured_output"] = structured;
-        }
-        payload["child_session_id"] = serde_json::json!(
-            storage
-                .get(child.thread_id)
-                .await?
-                .map(|thread| thread.session_id)
-        );
-        payload["child_thread_id"] = serde_json::json!(child.thread_id);
-        payload["child_turn_id"] = serde_json::json!(child.id);
-        payload["parent_session_id"] = serde_json::json!(session.id);
-        payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
-        payload["parent_turn_id"] = serde_json::json!(parent.id);
-        let scope = match delegate.topic_id {
-            Some(id) => topic_store
-                .get(id)
-                .await?
-                .ok_or_else(|| {
-                    StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
-                })?
-                .location(),
-            None => swage_core::ScopeLocation::General,
-        };
-        router
-            .send_message(NewAgentMessage {
-                topic_id: delegate.topic_id,
-                lifetime_secs: lifetime(&scope, &child.agent_id),
-                sender_agent_id: child.agent_id,
-                recipient_agent_id: parent.agent_id.clone(),
-                kind: MessageKind::Result,
-                correlation_id: Some(delegate.id),
-                payload,
-            })
-            .await
-            .map_err(|error| match error {
-                AgentError::StorageFailed(error) => error,
-                error => StorageError::QueryFailed(error.to_string()),
-            })?;
+        send_child_outcome(
+            storage,
+            topic_store,
+            router,
+            (session.id, parent),
+            &delegate,
+            child,
+            lifetime,
+        )
+        .await?;
+    }
+
+    // What the person stopped does not go on once Swage opens again.
+    if storage
+        .end_stopped_turn(parent.thread_id, parent.id)
+        .await?
+    {
+        return Ok(());
     }
 
     if parent.attribution.automation_owned {
@@ -685,6 +665,120 @@ async fn resume_delegating_parent(
             },
         )
         .await?;
+    Ok(())
+}
+
+/// Send the outcome of `child`, which `delegate` started for `parent`, as the
+/// result its running would have sent.
+async fn send_child_outcome(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    (parent_session, parent): (uuid::Uuid, &Turn),
+    delegate: &swage_storage::AgentMessage,
+    child: Turn,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+) -> Result<(), StorageError> {
+    let mut payload = match child.state {
+        TurnState::Completed => serde_json::json!({
+            "response": child.assistant_response.as_deref().unwrap_or_default(),
+        }),
+        TurnState::Incomplete => serde_json::json!({
+            "response": child.assistant_response.as_deref().unwrap_or_default(),
+            "incomplete_reason": incomplete_account(storage, &child).await?,
+        }),
+        TurnState::Refused => serde_json::json!({
+            "error": "the delegated agent refused the task",
+            "refused": true,
+            "response": child.assistant_response,
+        }),
+        TurnState::Failed => serde_json::json!({
+            "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
+        }),
+        TurnState::Cancelled => serde_json::json!({
+            "error": swage_agent::STOPPED_DELEGATE,
+            "stopped": true,
+        }),
+        _ => serde_json::json!({
+            "error": "cut off by a gateway restart before completing; its work so far is on its thread",
+        }),
+    };
+    if let Some(structured) = child.structured_output {
+        payload["structured_output"] = structured;
+    }
+    let route = swage_agent::ResultRoute {
+        child_session_id: storage
+            .get(child.thread_id)
+            .await?
+            .map(|thread| thread.session_id),
+        child_thread_id: child.thread_id,
+        child_turn_id: child.id,
+        parent_session_id: Some(parent_session),
+        parent_thread_id: Some(parent.thread_id),
+        parent_turn_id: Some(parent.id),
+    };
+    let scope = match delegate.topic_id {
+        Some(id) => topic_store
+            .get(id)
+            .await?
+            .ok_or_else(|| {
+                StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
+            })?
+            .location(),
+        None => swage_core::ScopeLocation::General,
+    };
+    router
+        .send_message(route.answer(delegate, lifetime(&scope, &child.agent_id), payload))
+        .await
+        .map_err(|error| match error {
+            AgentError::StorageFailed(error) => error,
+            error => StorageError::QueryFailed(error.to_string()),
+        })?;
+    Ok(())
+}
+
+/// Tell each conversation what became of the helpers it had sent off to work
+/// beside it when Swage closed. Every turn has been settled by now.
+async fn answer_for_helpers(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+) -> Result<(), StorageError> {
+    for delegate in storage.list_unanswered_helpers().await? {
+        let Some(child_turn) = delegate.payload["_turn_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        let Some(child) = storage.get_turn(child_turn).await? else {
+            continue;
+        };
+        let Some(parent) = async {
+            match child.parent_turn_id {
+                Some(id) => storage.get_turn(id).await,
+                None => Ok(None),
+            }
+        }
+        .await?
+        else {
+            continue;
+        };
+        let Some(thread) = storage.get(parent.thread_id).await? else {
+            continue;
+        };
+        send_child_outcome(
+            storage,
+            topic_store,
+            router,
+            (thread.session_id, &parent),
+            &delegate,
+            child,
+            lifetime,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -2109,7 +2203,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .create_agent_message(NewAgentMessage {
+            .create_agent_message(swage_storage::NewAgentMessage {
                 topic_id: None,
                 lifetime_secs: 86_400,
                 sender_agent_id: "gateway".into(),

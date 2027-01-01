@@ -10,6 +10,7 @@
 <script lang="ts">
   import ApprovalCard from "./ApprovalCard.svelte";
   import Icon from "./Icon.svelte";
+  import StatusBadge from "./StatusBadge.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
   import { webActionStatus } from "../web-actions";
@@ -26,11 +27,13 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
-  import type { ChosenPermissions, ConversationBranch, Topic } from "../types";
+  import type { ActiveHelperView, ChosenPermissions, ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { takeSessionPage } from "../browser-page";
   import { momentWords } from "../schedule-words";
-  import { modelCallsPath, type Route } from "../router";
+  import { conversationPath, modelCallsPath, type Route } from "../router";
+  import { stopConversationTurn } from "../api/conversations";
+  import { ApiError } from "../api/error";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
   import { listSchedules } from "../api/operator";
@@ -218,6 +221,57 @@
   // value each time a reply adds to it, and that is no change of view.
   const sessionInView = $derived(activeConversation?.id);
   const topicInView = $derived(activeConversation?.topic_id);
+  const activeHelpers = $derived(activeConversation?.active_helpers ?? []);
+  let stoppingHelpers = $state<Record<string, boolean>>({});
+  let helperStopError = $state<string | null>(null);
+
+  function openHelper(event: MouseEvent, childSessionId: string): void {
+    if (!onNavigate || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    onNavigate(conversationPath(childSessionId));
+  }
+
+  // While the agent replies, each helper is stopped as its own conversation
+  // would be, so the reply goes on. With no reply running, the helpers are all
+  // there is to stop, and the conversation's own Stop also holds back an
+  // answer that is just coming in.
+  function stopEveryHelper(): Promise<void> {
+    const conversation = activeConversation && !activeStream?.isStreaming ? activeConversation.id : null;
+    return stopHelpers(activeHelpers, conversation);
+  }
+
+  // Stop each of `helpers` at its own task, or all of them through the
+  // `conversation` they work beside. A helper's conversation may be on to its
+  // next task by now, which goes on.
+  async function stopHelpers(helpers: ActiveHelperView[], conversation: string | null = null): Promise<void> {
+    helperStopError = null;
+    const tasks = helpers.map((helper) => helper.child_turn_id);
+    stoppingHelpers = { ...stoppingHelpers, ...Object.fromEntries(tasks.map((task) => [task, true])) };
+    const stops = conversation
+      ? [{ tasks, stop: () => stopConversationTurn(conversation) }]
+      : helpers.map((helper) => ({
+          tasks: [helper.child_turn_id],
+          stop: () => stopConversationTurn(helper.child_session_id, helper.child_turn_id),
+        }));
+    const outcomes = await Promise.allSettled(stops.map(async ({ tasks, stop }) => {
+      try {
+        await stop();
+      } catch (error) {
+        // One that has just finished has nothing left to stop.
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+      } finally {
+        const next = { ...stoppingHelpers };
+        for (const stopped of tasks) delete next[stopped];
+        stoppingHelpers = next;
+      }
+    }));
+    const failed = outcomes.find((outcome) => outcome.status === "rejected");
+    if (failed) {
+      helperStopError = failed.reason instanceof Error ? failed.reason.message : "Stop did not reach every helper.";
+    }
+  }
 
   $effect(() => {
     // Another session in view never inherits an open menu.
@@ -601,6 +655,58 @@
         </div>
       {/if}
     </div>
+    {#if activeHelpers.length > 0}
+      <aside class="active-helpers" aria-label="Running helpers">
+        <div class="active-helpers-head">
+          <StatusBadge
+            register="in-motion"
+            label={activeHelpers.length === 1 ? "1 helper running" : `${activeHelpers.length} helpers running`}
+          />
+          {#if activeHelpers.length > 1}
+            {@const stoppingAll = activeHelpers.every((helper) => stoppingHelpers[helper.child_turn_id])}
+            <button
+              type="button"
+              class="btn small quiet"
+              disabled={stoppingAll}
+              onclick={stopEveryHelper}
+            >
+              <Icon name="stop" /><span>{stoppingAll ? "Stopping…" : "Stop all"}</span>
+            </button>
+          {/if}
+        </div>
+        <ul class="active-helpers-list">
+          {#each activeHelpers as helper (helper.delegate_message_id)}
+            {@const helperLabel = helper.child_name
+              ? `${helper.child_name} (${helper.target_agent_display_name})`
+              : helper.target_agent_display_name}
+            <li class="active-helper-row">
+              <a
+                class="active-helper-link"
+                href={conversationPath(helper.child_session_id)}
+                onclick={(event) => openHelper(event, helper.child_session_id)}
+              >
+                <span class="active-helper-name">{helperLabel}</span>
+                {#if helper.task_preview}
+                  <span class="active-helper-task">{helper.task_preview}</span>
+                {/if}
+              </a>
+              <button
+                type="button"
+                class="btn small quiet"
+                disabled={Boolean(stoppingHelpers[helper.child_turn_id])}
+                onclick={() => stopHelpers([helper])}
+                aria-label={`Stop ${helperLabel}`}
+              >
+                <Icon name="stop" /><span>{stoppingHelpers[helper.child_turn_id] ? "Stopping…" : "Stop"}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+        {#if helperStopError}
+          <p class="active-helpers-error" role="alert">{helperStopError}</p>
+        {/if}
+      </aside>
+    {/if}
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">
         {ABANDONED} Switch to the main thread or another branch to continue.
@@ -608,7 +714,7 @@
       </p>
     {/if}
     {#if composerShown}
-      <MessageInput {actions} {busySend} connected={connectionStore.status === "connected"} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {inheritedModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <MessageInput {actions} {busySend} connected={connectionStore.status === "connected"} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {inheritedModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} helpersAtWork={activeHelpers.length > 0} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>
@@ -848,6 +954,74 @@
     border: var(--border);
     border-radius: var(--radius);
     color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .active-helpers {
+    margin: var(--space-2) var(--space-5) 0;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .active-helpers-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .active-helpers-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .active-helper-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .active-helper-link {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    color: var(--ink);
+    text-decoration: none;
+    font-size: var(--font-body-sm);
+  }
+
+  .active-helper-link:hover .active-helper-name {
+    text-decoration: underline;
+  }
+
+  .active-helper-name {
+    flex: none;
+    font-weight: 500;
+  }
+
+  .active-helper-task {
+    color: var(--ink-soft);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .active-helpers-error {
+    margin: 0;
+    color: var(--error);
     font-size: var(--font-body-sm);
   }
 

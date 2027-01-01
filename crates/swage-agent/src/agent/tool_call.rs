@@ -91,22 +91,59 @@ fn reason_for_ending(tool: &str, times: usize, all_refused: bool, last: &str) ->
     }
 }
 
+/// Coordinates overlapping calls for a hosted turn using the same
+/// [`CallConcurrency`](swage_tool::session_policy::CallConcurrency) rule as
+/// the native round runner: concurrent calls share a read lock, scoped calls
+/// also hold a per-scope mutex, and serial calls take the write lock alone.
+#[derive(Default)]
+pub(super) struct CallOrder {
+    barrier: tokio::sync::RwLock<()>,
+    scopes:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl CallOrder {
+    pub(super) async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.barrier.write().await
+    }
+
+    fn scope_lock(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut scopes = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(scopes.entry(key.to_owned()).or_default())
+    }
+}
+
 impl Agent {
-    /// Tokio queues readers and writers fairly. A change waits for all
-    /// earlier observations and holds back later calls until it settles.
+    /// Tokio queues readers and writers fairly. A serial call waits for all
+    /// earlier concurrent and scoped calls and holds back later calls until it
+    /// settles; scoped calls sharing a key run in order without blocking other
+    /// scopes or concurrent calls.
     pub(super) async fn call_slot<'a>(
         &self,
-        order: &'a tokio::sync::RwLock<()>,
+        order: &'a CallOrder,
         call: &ToolCall,
     ) -> impl Send + use<'a> {
-        if self
+        use swage_tool::session_policy::CallConcurrency;
+        let concurrency = self
             .tool_dispatcher
             .as_ref()
-            .is_some_and(|dispatcher| dispatcher.only_observes(call))
-        {
-            (Some(order.read().await), None)
-        } else {
-            (None, Some(order.write().await))
+            .map_or(CallConcurrency::Serial, |dispatcher| {
+                dispatcher.call_concurrency(call)
+            });
+        match concurrency {
+            CallConcurrency::Concurrent => (Some(order.barrier.read().await), None, None),
+            CallConcurrency::Scoped(key) => {
+                // The barrier first, so that a serial call after this one also
+                // waits for it while it waits for its scope. Whoever holds the
+                // scope is past the barrier already.
+                let shared = order.barrier.read().await;
+                let scope_lock = order.scope_lock(key.as_ref()).lock_owned().await;
+                (Some(shared), Some(scope_lock), None)
+            }
+            CallConcurrency::Serial => (None, None, Some(order.barrier.write().await)),
         }
     }
 
@@ -423,6 +460,24 @@ impl Agent {
         // PostToolUse hook — informational, fire-and-forget.
         self.dispatch_post_tool_use(&call.name, &call.arguments, &result_value)
             .await;
+
+        // A Stop or a program withdrawing its wait can cross the child's
+        // end hooks or this call's own hooks. Settling an undelivered
+        // answer as given would take it out of the mailbox for good.
+        if dispatch_result.delivered
+            && matches!(
+                call.name.as_str(),
+                swage_tool::delegate::DELEGATE_TOOL_NAME
+                    | swage_tool::delegate::DELEGATE_WAIT_TOOL_NAME
+            )
+        {
+            if let Some(error) = self.required_step_error() {
+                return Err(error);
+            }
+            if cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+        }
 
         // Leak detection on tool result before feeding back to the model.
         let scanned_result = self.scan_output(result_content);

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use swage_core::{MessageStatus, StorageError};
 
-use crate::model::{AgentMessage, NewAgentMessage};
+use crate::model::{AgentMessage, NewAgentMessage, ResultInAnswer};
 use crate::sqlite::SqliteStorage;
 use crate::store::AgentMessageStore;
 
@@ -123,6 +123,70 @@ fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessag
 // Trait implementation
 // ---------------------------------------------------------------------------
 
+/// The results that a call still running is to give in its answer.
+pub(super) fn results_being_answered() -> String {
+    format!(
+        "SELECT g.agent_message_id FROM delegation_answers g
+         JOIN tool_calls c ON c.id = g.tool_call_id AND c.status IS NULL
+         JOIN turns t ON t.id = c.turn_id AND t.state IN {}",
+        super::turn::LIVE_TURN_STATES
+    )
+}
+
+/// Take the results that a call gives in its answer out of the mailbox, in the
+/// write that records the answer. One a program's own call was given is the
+/// program's to give, and goes with the answer of the call that runs it. An
+/// ending without an answer leaves them all waiting.
+pub(super) fn settle_answer(
+    conn: &rusqlite::Connection,
+    tool_call_id: Uuid,
+    status: &str,
+) -> rusqlite::Result<()> {
+    let id = tool_call_id.to_string();
+    // A waiting delegate gives a child's failure as its own error.
+    // A failed wait or enclosing script, in contrast, gave no answers.
+    let child_error = status == "error"
+        && conn.query_row(
+            "SELECT EXISTS (
+             SELECT 1 FROM delegation_answers g
+             JOIN agent_messages a ON a.id = g.agent_message_id
+             JOIN agent_messages d ON d.id = a.correlation_id
+             WHERE g.tool_call_id = ?1 AND json_extract(d.payload, '$.wait_call_id') = ?1
+               AND json_extract(a.payload, '$.error') IS NOT NULL
+         )",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if status == "success" || child_error {
+        let passed_on = conn.execute(
+            "UPDATE delegation_answers SET tool_call_id = parent.id
+             FROM tool_calls own JOIN tool_calls parent
+               ON parent.turn_id = own.turn_id AND parent.call_id = own.parent_call_id
+             WHERE delegation_answers.tool_call_id = ?1 AND own.id = ?1
+               AND parent.status IS NULL",
+            [&id],
+        )?;
+        if passed_on > 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE agent_messages
+             SET status = CASE WHEN given.refused IS NULL THEN 'delivered' ELSE 'failed' END,
+                 failure_reason = given.refused,
+                 delivered_at = CASE WHEN given.refused IS NULL THEN ?2 END
+             FROM delegation_answers given
+             WHERE given.agent_message_id = agent_messages.id AND given.tool_call_id = ?1
+               AND agent_messages.status = 'pending'",
+            params![&id, Utc::now().to_rfc3339()],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM delegation_answers WHERE tool_call_id = ?1",
+        [&id],
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl AgentMessageStore for SqliteStorage {
     async fn create_agent_message(
@@ -144,7 +208,8 @@ impl AgentMessageStore for SqliteStorage {
             let correlation_str = msg.correlation_id.map(|c| c.to_string());
             let kind_str = msg.kind.to_string();
 
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO agent_messages
                     (id, sender_agent_id, recipient_agent_id, kind, correlation_id,
                      payload, status, created_at, topic_id, expires_at_ms)
@@ -161,6 +226,21 @@ impl AgentMessageStore for SqliteStorage {
                     expires_at_ms,
                 ],
             )?;
+
+            // The child writes its result before its end hooks run. Bind
+            // it to the waiting delegate call in the same write, so a poll
+            // during the hooks cannot also send it as a message. A call
+            // that ends without answering releases it like any other wait.
+            if msg.kind == swage_core::MessageKind::Result {
+                tx.execute(
+                    "INSERT INTO delegation_answers (agent_message_id, tool_call_id)
+                     SELECT ?1, c.id FROM agent_messages d
+                     JOIN tool_calls c ON c.id = json_extract(d.payload, '$.wait_call_id')
+                     WHERE d.id = ?2 AND d.kind = 'delegate' AND c.status IS NULL",
+                    params![id.to_string(), correlation_str],
+                )?;
+            }
+            tx.commit()?;
 
             Ok(AgentMessage {
                 id,
@@ -203,13 +283,15 @@ impl AgentMessageStore for SqliteStorage {
     ) -> Result<Vec<AgentMessage>, StorageError> {
         let agent_id = agent_id.to_string();
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
                             payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                      FROM agent_messages
                      WHERE recipient_agent_id = ?1 AND status = 'pending'
+                       AND id NOT IN ({})
                      ORDER BY created_at ASC",
-            )?;
+                results_being_answered()
+            ))?;
 
             let rows = stmt.query_map(params![&agent_id], row_to_agent_message)?;
 
@@ -243,6 +325,11 @@ impl AgentMessageStore for SqliteStorage {
                      SET status = ?1, failure_reason = ?2, delivered_at = ?3
                      WHERE id = ?4 AND status = 'pending'",
                 params![&status_str, &failure_reason, &delivered_at, id.to_string(),],
+            )?;
+            // Whoever took it, a running turn is no longer being offered it.
+            conn.execute(
+                "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
+                [id.to_string()],
             )?;
 
             Ok(rows > 0)
@@ -319,11 +406,181 @@ impl AgentMessageStore for SqliteStorage {
             let rows = conn.execute(
                 "UPDATE agent_messages
                      SET status = 'failed', failure_reason = 'delivery timeout'
-                     WHERE status = 'pending' AND expires_at_ms <= ?1",
+                     WHERE status = 'pending' AND expires_at_ms <= ?1
+                       AND NOT (kind = 'result'
+                                AND json_extract(payload, '$.parent_thread_id') IS NOT NULL)",
                 params![Utc::now().timestamp_millis()],
             )?;
 
             Ok(rows as u64)
+        })
+        .await
+    }
+
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(
+                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
+                 FROM agent_messages
+                 WHERE status = 'pending' AND kind = 'result'
+                   AND json_extract(payload, '$.parent_thread_id') IS NOT NULL
+                 ORDER BY created_at ASC",
+            )?
+            .query_map([], row_to_agent_message)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn last_helper_result(
+        &self,
+        parent_thread_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError> {
+        let name = helper.to_owned();
+        let id = Uuid::parse_str(helper).ok().map(|id| id.to_string());
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "WITH RECURSIVE history(thread_id, before) AS (
+                     SELECT ?1, NULL
+                     UNION ALL
+                     SELECT b.parent_thread_id, MIN(m.created_at, COALESCE(h.before, m.created_at))
+                     FROM history h
+                     JOIN thread_branches b ON b.child_thread_id = h.thread_id
+                     JOIN messages m ON m.id = b.branched_from_message_id
+                 )
+                 SELECT a.id, a.sender_agent_id, a.recipient_agent_id, a.kind, a.correlation_id,
+                        a.payload, a.status, a.failure_reason, a.created_at, a.delivered_at,
+                        a.topic_id, a.expires_at_ms
+                 FROM agent_messages a
+                 JOIN history h ON h.thread_id = json_extract(a.payload, '$.parent_thread_id')
+                 WHERE a.kind = 'result'
+                   AND (h.before IS NULL OR a.delivered_at < h.before)
+                   AND (a.correlation_id = ?2
+                        OR json_extract(a.payload, '$.child_session_id') = ?2
+                        OR json_extract(a.payload, '$.child_name') = ?3)
+                 ORDER BY a.created_at DESC LIMIT 1",
+                params![parent_thread_id.to_string(), id, name],
+                row_to_agent_message,
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn give_results_in_answer(
+        &self,
+        tool_call_id: Uuid,
+        results: Vec<ResultInAnswer>,
+    ) -> Result<crate::model::HelperDeliveries, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let being_answered = results_being_answered();
+            let mut taken = crate::model::HelperDeliveries::default();
+            for ResultInAnswer {
+                message_id,
+                mut refused,
+            } in results
+            {
+                self.mask_option(&mut refused);
+                let id = message_id.to_string();
+                // A transport write and its receipt can be a whole model
+                // request apart. A turn that ended without a receipt leaves
+                // the message available again.
+                let sending: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS (
+                         SELECT 1 FROM delegation_offers o JOIN turns t ON t.id = o.turn_id
+                         WHERE o.agent_message_id = ?1 AND o.sending AND t.state IN {}
+                     )",
+                        super::turn::LIVE_TURN_STATES
+                    ),
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if sending {
+                    taken.in_conversation.push(message_id);
+                    continue;
+                }
+                let added = tx.execute(
+                    &format!(
+                        "INSERT INTO delegation_answers (agent_message_id, tool_call_id, refused)
+                         SELECT a.id, c.id, ?3
+                         FROM agent_messages a
+                         JOIN tool_calls c ON c.id = ?2 AND c.status IS NULL
+                         WHERE a.id = ?1 AND a.kind = 'result' AND a.status = 'pending'
+                           AND a.id NOT IN ({being_answered})
+                         ON CONFLICT (agent_message_id) DO UPDATE
+                             SET tool_call_id = excluded.tool_call_id, refused = excluded.refused"
+                    ),
+                    params![&id, tool_call_id.to_string(), &refused],
+                )?;
+                if added > 0 {
+                    // A running turn is no longer being offered it.
+                    tx.execute(
+                        "DELETE FROM delegation_offers WHERE agent_message_id = ?1",
+                        [&id],
+                    )?;
+                    taken.in_answer.push(message_id);
+                }
+            }
+            tx.commit()?;
+            Ok(taken)
+        })
+        .await
+    }
+
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(
+                "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
+                 FROM agent_messages d
+                 WHERE kind = 'delegate'
+                   AND json_extract(payload, '$.completion_mode') = 'detach'
+                   AND json_extract(payload, '$._turn_id') IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM agent_messages r
+                                   WHERE r.correlation_id = d.id AND r.kind = 'result')
+                 ORDER BY created_at ASC",
+            )?
+            .query_map([], row_to_agent_message)?
+            .collect()
+        })
+        .await
+    }
+
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<crate::model::HelperFailures, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "WITH results AS (
+                     SELECT a.created_at,
+                            COALESCE(t.parent_turn_id, a.id) AS sent_by,
+                            json_extract(a.payload, '$.error') IS NOT NULL AS failed
+                     FROM agent_messages a
+                     LEFT JOIN turns t ON t.id = json_extract(a.payload, '$.child_turn_id')
+                     WHERE a.kind = 'result'
+                       AND json_extract(a.payload, '$.parent_thread_id') = ?1
+                       AND json_extract(a.payload, '$.stopped') IS NOT 1
+                 )
+                 SELECT COUNT(*), COUNT(DISTINCT sent_by) FROM results
+                 WHERE sent_by NOT IN (SELECT sent_by FROM results WHERE NOT failed)
+                   AND created_at > COALESCE(
+                       (SELECT MAX(created_at) FROM results WHERE NOT failed), '')
+                   AND created_at > COALESCE(
+                       (SELECT MAX(created_at) FROM messages
+                        WHERE thread_id = ?1 AND origin = 'user'), '')",
+                [thread_id.to_string()],
+                |row| {
+                    Ok(crate::model::HelperFailures {
+                        helpers: row.get(0)?,
+                        turns: row.get(1)?,
+                    })
+                },
+            )
         })
         .await
     }

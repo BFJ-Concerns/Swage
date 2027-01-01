@@ -547,6 +547,11 @@ pub enum ServerEvent {
         session_id: Uuid,
         message: super::conversation::MessageView,
     },
+    /// The set of detached helpers currently running for `session_id` changed.
+    ActiveHelpersUpdated {
+        session_id: Uuid,
+        helpers: Vec<super::conversation::ActiveHelperView>,
+    },
     /// This turn can receive a correction without ending the work in progress.
     SteeringAvailable { turn_id: Uuid, thread_id: Uuid },
     /// A message arrived while the session's turn was running and is held

@@ -732,6 +732,7 @@ mod approval_tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1315,7 +1316,11 @@ mod approval_tests {
                 StreamChunk::ToolUse {
                     call_id: "call-worker".into(),
                     name: "delegate".into(),
-                    arguments: serde_json::json!({"target_agent": "worker", "task": "survey"}),
+                    arguments: serde_json::json!({
+                        "target_agent": "worker",
+                        "task": "survey",
+                        "completion_mode": "wait",
+                    }),
                 },
                 StreamChunk::Done {
                     finish_reason: Some(swage_core::FinishReason::ToolUse),
@@ -1342,6 +1347,7 @@ mod approval_tests {
             _: Option<&str>,
             _: swage_core::DispatchContextComposition,
             _: &str,
+            _: Option<uuid::Uuid>,
             _: &str,
             _: Uuid,
             _: Uuid,
@@ -1428,6 +1434,7 @@ mod approval_tests {
                 approval_registrar: None,
                 request_judge: None,
                 request_inputs: Vec::new(),
+                pending_helpers: None,
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
@@ -1802,6 +1809,7 @@ mod compaction_caller_tests {
             approval_registrar: None,
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -2258,6 +2266,8 @@ pub struct Agent {
 
     pub(crate) request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
 
+    pub(crate) pending_helpers: Option<Arc<dyn crate::delegation::PendingHelpers>>,
+
     /// The steps around each model call of the turn (crate::model_call):
     /// those before it settle the messages a round sends, those after it
     /// the round's reply. While any is served after the call, a round's
@@ -2597,6 +2607,63 @@ impl Agent {
                 break 'outer;
             }
             if round_tool_calls.is_empty() {
+                if let Some(pending_helpers) = &self.pending_helpers {
+                    match pending_helpers
+                        .wait_for_pending(&execution, &cancel_token)
+                        .await
+                    {
+                        Ok(true) => {
+                            if !round_text.is_empty() {
+                                // Kept as a round of its own, so the record
+                                // has it before what the agent is given next.
+                                if !reply_events.shown_since_record.is_empty()
+                                    && let Err(error) = self
+                                        .record_round_reply(
+                                            turn.id,
+                                            round,
+                                            &round_text,
+                                            &mut reply_events,
+                                            Vec::new(),
+                                            Vec::new(),
+                                        )
+                                        .await
+                                {
+                                    let error = AgentError::from(error);
+                                    self.fail_reply(
+                                        &execution,
+                                        &accumulated,
+                                        &mut reply_events,
+                                        &error,
+                                    )
+                                    .await;
+                                    return Err(error);
+                                }
+                                accumulated.push_str("\n\n");
+                                reply_events.show("\n\n");
+                                llm_request
+                                    .messages
+                                    .push(ChatMessage::new(Role::Assistant, round_text));
+                            }
+                            continue 'outer;
+                        }
+                        Ok(false) => {}
+                        Err(AgentError::Cancelled) => {
+                            return Err(self
+                                .settle_stopped_turn(
+                                    execution.thread_id,
+                                    execution.turn_id,
+                                    &accumulated,
+                                    &mut reply_events,
+                                )
+                                .await);
+                        }
+                        Err(error) => {
+                            self.fail_reply(&execution, &accumulated, &mut reply_events, &error)
+                                .await;
+                            return Err(error);
+                        }
+                    }
+                }
                 if crate::closing_account::closing_account_due(
                     &round_text,
                     round,
@@ -2975,6 +3042,7 @@ impl Agent {
         let mut refused = false;
         loop {
             let round = *round_number;
+            let mut hand_offs = Vec::new();
             let prepare = async {
                 if !refused {
                     conversation
@@ -3018,7 +3086,25 @@ impl Agent {
                         arrivals.clone(),
                     );
                     if !offers.is_empty() {
-                        inputs.offered(offers).await?;
+                        // A streamed delegate_wait can run before the
+                        // receipt for this very request is recorded.
+                        inputs.offered(offers.clone()).await?;
+                        for offer in &offers {
+                            if matches!(
+                                offer.origin,
+                                crate::request_input::InputOrigin::Delegation { .. }
+                            ) && self.storage.begin_sending_result(offer).await?
+                                && let Some(program) = inputs.unconfirmed_by()
+                            {
+                                hand_offs.push(crate::request_input::InputReceipt {
+                                    offer: offer.clone(),
+                                    request: crate::request_input::ReceivedBy::SentToProgram {
+                                        program: program.to_owned(),
+                                        after_call_position: None,
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -3053,6 +3139,7 @@ impl Agent {
                     cached_input,
                     turn_calls.as_deref_mut(),
                     round,
+                    hand_offs,
                 )
                 .await;
             if !matches!(outcome, Err(AgentError::ContextTooLong)) {
@@ -3086,6 +3173,7 @@ impl Agent {
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         turn_calls: Option<&mut round_calls::TurnCalls>,
         round: usize,
+        mut hand_offs: Vec<crate::request_input::InputReceipt>,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
         let event_tx = reply_events.sender;
@@ -3097,10 +3185,31 @@ impl Agent {
             request: request_snapshot,
         });
 
+        // A translator can fail before dispatch. Once the transport has
+        // reported a send, record it before acting on the reply, even if
+        // the reply itself failed or the turn was stopped.
+        let sent = (!hand_offs.is_empty()).then(swage_core::RequestDeparture::default);
+        let mut record_send = async || -> Result<(), AgentError> {
+            if !hand_offs.is_empty()
+                && sent
+                    .as_ref()
+                    .is_some_and(swage_core::RequestDeparture::may_have_left)
+            {
+                for receipt in hand_offs.drain(..) {
+                    self.storage.confirm_program_steering(receipt).await?;
+                }
+                let _ = event_tx.send(AgentEvent::RequestInputsSettled);
+            }
+            Ok(())
+        };
         // A Stop withdraws the round's calls before it cancels the turn, so
         // no request a wrapper is still deciding on leaves after it.
         let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
-            self.provider.stream(request.clone())
+            let open = || self.provider.stream(request.clone());
+            match &sent {
+                Some(sent) => swage_provider::departure::watch_translation(sent, open),
+                None => open(),
+            }
         });
         // Once the round's calls are withdrawn, nothing more is read from
         // them: the turn's cancellation follows, and settles the round.
@@ -3274,6 +3383,7 @@ impl Agent {
                         calls.close_queue();
                     }
                     chunk = stream.next(), if !withdrawn => {
+                        record_send().await?;
                         // A failed, refused or anomalous reply starts nothing
                         // more; already-started calls finish and stay kept.
                         let started_before_failure = if matches!(&chunk, Some(
@@ -3816,6 +3926,8 @@ impl Agent {
             })
         };
         let ((), outcome) = tokio::join!(runner.run(), round_body);
+        // Stop may have won the select before the next stream read.
+        record_send().await?;
         outcome
     }
 }
@@ -4162,6 +4274,7 @@ fn tool_dispatch_result(
             )
                 .into();
             result.execution = output.execution;
+            result.delivered = output.delivered;
             Ok(result)
         }
         Err(error) => {
@@ -5537,7 +5650,7 @@ impl Agent {
                             return self
                                 .run_delegation(
                                     *request,
-                                    call,
+                                    (&call.call_id, ctx.tool_call_record_id),
                                     execution,
                                     current_context,
                                     event_tx,
@@ -5627,7 +5740,7 @@ impl Agent {
                             Err(swage_core::ToolError::RequiresDelegation { request }) => {
                                 self.run_delegation(
                                     *request,
-                                    call,
+                                    (&call.call_id, ctx.tool_call_record_id),
                                     execution,
                                     current_context,
                                     event_tx,
@@ -5701,7 +5814,7 @@ impl Agent {
             Err(swage_core::ToolError::RequiresDelegation { request }) => {
                 self.run_delegation(
                     *request,
-                    call,
+                    (&call.call_id, ctx.tool_call_record_id),
                     execution,
                     current_context,
                     event_tx,
@@ -5719,7 +5832,7 @@ impl Agent {
     async fn run_delegation(
         &self,
         request: swage_core::DelegationRequest,
-        call: &ToolCall,
+        (call_id, record_id): (&str, Option<Uuid>),
         execution: &TurnExecutionContext,
         current_context: &[ChatMessage],
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
@@ -5773,15 +5886,12 @@ impl Agent {
             serde_json::to_value(&transferred.messages).ok()
         };
 
-        // Suspend the parent turn — durable state so restart recovery
-        // can find it and resume it. The mark is what selects the
-        // turn for resumption, so a delegation whose wait cannot be
-        // recorded is not started: the model is told, and the turn
-        // goes on as it was.
-        if let Err(error) = self
-            .storage
-            .update_turn_state(execution.turn_id, TurnState::Delegating)
-            .await
+        // Suspend the parent turn only when waiting for the helper — a
+        // detached launch returns immediately while the turn keeps running.
+        // The mark is what selects a waiting turn for restart resumption, so a
+        // waited delegation whose wait cannot be recorded is not started.
+        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait)
+            && let Err(error) = self.storage.begin_helper_wait(execution.turn_id).await
         {
             return Ok(ToolDispatchResult {
                 outputs: None,
@@ -5814,7 +5924,8 @@ impl Agent {
                 skills,
                 child.as_deref(),
                 *composition,
-                &call.call_id,
+                call_id,
+                record_id,
                 &self.config.agent_id,
                 execution.turn_id,
                 topic_id,
@@ -5824,10 +5935,16 @@ impl Agent {
             )
             .await;
 
-        if !cancel_token.is_cancelled() {
-            self.storage
-                .update_turn_state(execution.turn_id, TurnState::Processing)
-                .await?;
+        // A wait that Swage's closing cuts short stays on record, and the turn
+        // is taken up again for it. Any other is over, one that a program
+        // withdrew included: its turn goes on.
+        let cut_by_closing = cancel_token.is_cancelled()
+            && self
+                .interruption
+                .as_ref()
+                .is_some_and(|reason| reason.get().is_some());
+        if matches!(completion_mode, swage_core::DelegateCompletionMode::Wait) && !cut_by_closing {
+            self.storage.end_helper_wait(execution.turn_id).await?;
         }
 
         match delegation_result {
@@ -7195,6 +7312,7 @@ mod judge_seam_tests {
             approval_registrar: None,
             request_judge: judge,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use swage_agent::context::TurnExecutionContext;
+use swage_agent::delegation::PendingHelpers;
 use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
 use swage_config::{Protocol, ResolvedConfig};
+use swage_core::ContentPart;
 use swage_storage::MessageOrigin;
+use swage_storage::request_input::DelegationOffer;
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::{AgentError, AppState, ChatMessage, GatewayError, ServerEvent, Uuid};
 
@@ -215,6 +219,312 @@ impl RequestInputs for Corrections {
         self.state.storage.offer_steering(offers).await?;
         self.offered.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// Detached helper results arriving while a turn is running. Uses the same
+/// `RequestInputs` / `answered_requests` contract as [`Corrections`], wrapping
+/// helper output in the delivered-material frame so the model never reads a
+/// helper's words as instructions from the person.
+pub(crate) struct HelperResults {
+    state: AppState,
+    agent_id: String,
+    frame: swage_core::DeliveredMaterialFrame,
+    events: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// The provider, where nothing it reports can say what its model read.
+    /// A result counts as given once it is sent there, or it would be given
+    /// again for as long as the conversation goes on.
+    unconfirmed_by: Option<String>,
+    /// What the turn is given of each waiting result, by its id, so delivery
+    /// hooks run once and retries reuse the exact parts.
+    visited: Mutex<HashMap<Uuid, GivenResult>>,
+    /// The results that were put to the turn's model. In Swage's own loop each
+    /// was in a request; an installed program may never have taken one.
+    offered: Mutex<HashSet<Uuid>>,
+}
+
+struct GivenResult {
+    rendered: String,
+    framed: String,
+    /// Why a hook kept the result itself from the agent, where one did.
+    refused: Option<String>,
+    arrival: Arrival,
+}
+
+impl HelperResults {
+    pub(crate) fn for_turn(
+        state: &AppState,
+        config: &ResolvedConfig,
+        agent_id: String,
+        frame: swage_core::DeliveredMaterialFrame,
+        events: Option<mpsc::UnboundedSender<ServerEvent>>,
+    ) -> Arc<Self> {
+        let unconfirmed_by =
+            matches!(config.default_provider_protocol(), Protocol::Plugin).then(|| {
+                // The hand-off needs a non-blank name even when Settings
+                // kept an empty display name for the provider.
+                let name = config
+                    .default_provider_endpoint()
+                    .and_then(|provider| provider.display_name.as_deref());
+                let id = config
+                    .models
+                    .default_model()
+                    .map(|model| model.provider_id.as_str());
+                [name, id]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .find(|name| !name.is_empty())
+                    .unwrap_or("the provider")
+                    .to_owned()
+            });
+        Arc::new(Self {
+            state: state.clone(),
+            unconfirmed_by,
+            agent_id,
+            frame,
+            events,
+            visited: Mutex::default(),
+            offered: Mutex::default(),
+        })
+    }
+
+    /// The results waiting for this turn's conversation, in the order the
+    /// helpers ended. One the agent stopped itself is dealt with already.
+    async fn addressed_to(
+        &self,
+        execution: &TurnExecutionContext,
+    ) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
+        super::detached_delivery::results_waiting_for(
+            &self.state,
+            &self.agent_id,
+            execution.session_id,
+            execution.thread_id,
+        )
+        .await
+    }
+
+    /// `result` as the turn is given it, the same each time it is asked for.
+    async fn arrival(&self, result: &swage_storage::AgentMessage) -> Arrival {
+        let mut visited = self.visited.lock().await;
+        if let Some(given) = visited.get(&result.id) {
+            return given.arrival.clone();
+        }
+        let (rendered, refused) =
+            super::detached_delivery::as_given(&self.state.message_router(), result).await;
+        let framed = self.frame.wrap(&rendered);
+        let arrival = Arrival::new(
+            InputOrigin::Delegation {
+                message_id: result.id,
+            },
+            result.created_at,
+            vec![ContentPart::Text {
+                text: framed.clone(),
+            }],
+        );
+        let given = GivenResult {
+            rendered,
+            framed,
+            refused,
+            arrival: arrival.clone(),
+        };
+        visited.insert(result.id, given);
+        arrival
+    }
+
+    async fn announce(
+        &self,
+        session_id: Uuid,
+        turn_id: Uuid,
+        announced: &mut HashSet<Uuid>,
+    ) -> Result<(), GatewayError> {
+        if self.offered.lock().await.is_empty() {
+            return Ok(());
+        }
+        let Some(events) = &self.events else {
+            return Ok(());
+        };
+        let storage = self.state.storage.as_ref();
+        let newly_received: HashSet<_> = storage
+            .steering_receipts(&[turn_id])
+            .await?
+            .into_iter()
+            .filter_map(|receipt| match receipt.offer.origin {
+                InputOrigin::Delegation { message_id } if !announced.contains(&message_id) => {
+                    Some(message_id)
+                }
+                _ => None,
+            })
+            .collect();
+        if newly_received.is_empty() {
+            return Ok(());
+        }
+        let Some(turn) = storage.get_turn(turn_id).await? else {
+            return Ok(());
+        };
+        let mut rows = storage.list_messages_by_thread(turn.thread_id).await?;
+        rows.retain(|message| message.turn_id == Some(turn_id));
+        let views = crate::service::recorded_turn_message_views(storage, turn, rows).await?;
+        for message in views {
+            if newly_received.contains(&message.id) {
+                let _ = events.send(ServerEvent::MessageAppended {
+                    session_id,
+                    message: message.clone(),
+                });
+                announced.insert(message.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn announce_helpers(
+    source: Option<&HelperResults>,
+    session_id: Uuid,
+    turn_id: Uuid,
+    announced: &mut HashSet<Uuid>,
+) {
+    if let Some(source) = source
+        && let Err(error) = source.announce(session_id, turn_id, announced).await
+    {
+        tracing::warn!(%error, %turn_id, "could not announce helper results received during the turn");
+    }
+}
+
+#[async_trait::async_trait]
+impl RequestInputs for HelperResults {
+    async fn pending(
+        &self,
+        execution: &TurnExecutionContext,
+        _round: usize,
+        messages: &[ChatMessage],
+    ) -> Result<Vec<Arrival>, AgentError> {
+        // A call that waits for the helpers gives their results as its answer.
+        let held = self
+            .state
+            .active_helpers
+            .is_held_for_wait(execution.thread_id);
+        let mut arrivals = Vec::new();
+        for result in self.addressed_to(execution).await? {
+            let known = self.visited.lock().await.contains_key(&result.id);
+            if held && !known {
+                continue;
+            }
+            let arrival = self.arrival(&result).await;
+            if !known || messages.contains(arrival.message()) {
+                arrivals.push(arrival);
+            }
+        }
+        Ok(arrivals)
+    }
+
+    async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+        let visited = self.visited.lock().await;
+        let delegation_offers: Vec<DelegationOffer> = offers
+            .into_iter()
+            .filter_map(|offer| {
+                let InputOrigin::Delegation { message_id } = offer.origin else {
+                    return None;
+                };
+                let given = visited.get(&message_id)?;
+                Some(DelegationOffer {
+                    offer,
+                    rendered_content: given.rendered.clone(),
+                    framed_content: given.framed.clone(),
+                    refused: given.refused.clone(),
+                })
+            })
+            .collect();
+        drop(visited);
+        if delegation_offers.is_empty() {
+            return Ok(());
+        }
+        let offered: Vec<Uuid> = delegation_offers
+            .iter()
+            .map(|offer| offer.offer.origin.message_id())
+            .collect();
+        self.state
+            .storage
+            .offer_delegation_results(delegation_offers)
+            .await?;
+        self.offered.lock().await.extend(offered);
+        Ok(())
+    }
+
+    fn unconfirmed_by(&self) -> Option<&str> {
+        self.unconfirmed_by.as_deref()
+    }
+}
+
+/// Holds a non-interactive turn (schedule run, workflow worker, or delegated
+/// helper) open when its model stops calling tools while detached helpers it
+/// launched are still running or have brought back something it has not seen.
+pub(crate) struct PendingTurnHelpers {
+    results: Arc<HelperResults>,
+    /// Results that already led to a follow-up round, so a provider or step
+    /// that keeps them out of its request cannot cause an infinite loop.
+    waited_results: Mutex<HashSet<Uuid>>,
+}
+
+impl PendingTurnHelpers {
+    pub(crate) fn new(results: Arc<HelperResults>) -> Arc<Self> {
+        Arc::new(Self {
+            results,
+            waited_results: Mutex::default(),
+        })
+    }
+
+    /// The results still in the turn's mailbox once every helper it launched
+    /// has ended.
+    async fn once_helpers_end(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
+        self.results
+            .state
+            .active_helpers
+            .wait_for_turn_helpers(execution.turn_id, cancel)
+            .await?;
+        let waiting = self.results.addressed_to(execution).await?;
+        // The Stop that ended the helpers ends this turn too.
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        Ok(waiting)
+    }
+}
+
+#[async_trait::async_trait]
+impl PendingHelpers for PendingTurnHelpers {
+    async fn wait_for_pending(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        let waiting = self.once_helpers_end(execution, cancel).await?;
+        // That a helper ended is nothing new by itself: the agent may have
+        // stopped it, or have been given its result by the request it has just
+        // answered, whose receipt can be written after the answer.
+        let given = self.results.offered.lock().await;
+        let mut waited_results = self.waited_results.lock().await;
+        let mut something_new = false;
+        for result in waiting {
+            something_new |= !given.contains(&result.id) && waited_results.insert(result.id);
+        }
+        Ok(something_new)
+    }
+
+    async fn left_by_program(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Arrival>, AgentError> {
+        let mut arrivals = Vec::new();
+        for result in self.once_helpers_end(execution, cancel).await? {
+            arrivals.push(self.results.arrival(&result).await);
+        }
+        Ok(arrivals)
     }
 }
 

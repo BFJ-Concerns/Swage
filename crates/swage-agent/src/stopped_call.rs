@@ -97,6 +97,7 @@ mod tests {
             cost: None,
             duration: Duration::ZERO,
             raw: None,
+            delivered: false,
         }
     }
 

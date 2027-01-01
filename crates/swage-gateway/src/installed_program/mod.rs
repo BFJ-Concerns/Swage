@@ -324,7 +324,10 @@ struct ReplySoFar<'a> {
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
     refused: String,
-    /// The current attempt's text as the program sent it.
+    /// The current attempt's replies before this one, each followed by what
+    /// the turn's helpers brought back, as the steps after it left it.
+    earlier: String,
+    /// The current reply's text as the program sent it.
     current: String,
     /// The program's message `current` ends in.
     message: String,
@@ -343,6 +346,8 @@ impl ReplySoFar<'_> {
             self.message = message;
             if !self.current.is_empty() {
                 self.add("\n\n");
+            } else if !self.awaits_steps {
+                self.show_break();
             }
         }
         self.add(text);
@@ -355,16 +360,43 @@ impl ReplySoFar<'_> {
         }
     }
 
-    /// Take `text` for the current attempt's, as the steps after it left it.
+    /// Show where a reply after an earlier one of the attempt begins.
+    fn show_break(&self) {
+        if !self.earlier.is_empty() {
+            self.turn.show("\n\n");
+        }
+    }
+
+    /// Take `text` for the current reply's, as the steps after it left it.
     fn settle(&mut self, text: String) {
         self.current = text;
         self.awaits_steps = false;
+        if !self.current.is_empty() {
+            self.show_break();
+        }
         self.turn.show(&self.current);
+    }
+
+    /// Keep the current reply, which the program goes on from with another.
+    fn answer_again(&mut self) {
+        self.earlier = self.attempt();
+        self.current.clear();
+        self.message.clear();
+    }
+
+    /// The current attempt's whole text.
+    fn attempt(&self) -> String {
+        match (self.earlier.as_str(), self.current.as_str()) {
+            (earlier, "") => earlier.to_owned(),
+            ("", current) => current.to_owned(),
+            (earlier, current) => format!("{earlier}\n\n{current}"),
+        }
     }
 
     /// Give up on the current attempt, keeping its text.
     fn refuse_attempt(&mut self, safe: &str) {
         self.refused.push_str(safe);
+        self.earlier.clear();
         self.current.clear();
         self.message.clear();
     }
@@ -375,9 +407,12 @@ impl ReplySoFar<'_> {
             return None;
         }
         let mut kept = self.refused.clone();
-        if !self.awaits_steps {
-            kept.push_str(&self.turn.safe_reply(&self.current));
-        }
+        let shown = if self.awaits_steps {
+            self.earlier.clone()
+        } else {
+            self.attempt()
+        };
+        kept.push_str(&self.turn.safe_reply(&shown));
         Some(kept)
     }
 }
@@ -394,6 +429,7 @@ pub(crate) async fn run_turn(
         turn,
         round: 0,
         refused: String::new(),
+        earlier: String::new(),
         current: String::new(),
         message: String::new(),
         awaits_steps: request.serves_after(),
@@ -525,7 +561,11 @@ async fn run_model<'a>(
     // The program is handed the turn's context once and makes its own model
     // calls inside it: the steps before the model call see that context
     // once, as round 1.
-    let given = Conversation::asking(turn.context().to_vec(), &request.user_message);
+    let given = Conversation::asking(
+        turn.context().to_vec(),
+        &request.user_message,
+        &turn.config().delivered_material_frame,
+    );
     let (context, history_changed) = match request.model_call_steps.as_ref() {
         Some(steps) => {
             let returned = tokio::select! {
@@ -601,6 +641,7 @@ async fn run_model<'a>(
         request,
         worker,
         has_unconfirmed_input: false,
+        answered: String::new(),
         sent: HashSet::new(),
         place: Place::of(request)?,
         calls: 0,
@@ -609,11 +650,13 @@ async fn run_model<'a>(
         cached: CachedInput::default(),
     };
     let mut attempt = 0;
+    // The results of the turn's helpers that the round's prompt is.
+    let mut helped: Vec<InputOffer> = Vec::new();
     let structured_output = loop {
         reply.awaits_steps = request.serves_after();
         reply.round += 1;
         let round = reply.round;
-        let kept = conversation.is_some() && attempt == 0;
+        let kept = conversation.is_some() && round == 1;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
         match ended {
             Ok(()) => {}
@@ -637,6 +680,20 @@ async fn run_model<'a>(
             Err(Ended::Turn(error)) => return Err(error),
         }
         request.required_step_error()?;
+        // The words it was handed are the round's prompt, which it answered.
+        for offer in helped.drain(..) {
+            storage
+                .confirm_program_steering(InputReceipt {
+                    offer,
+                    request: ReceivedBy::Program {
+                        request_id: work.answered.clone(),
+                        sequence: 0,
+                        after_call_position: None,
+                    },
+                })
+                .await?;
+            turn.send(AgentEvent::RequestInputsSettled);
+        }
         if let Some(steps) = request
             .model_call_steps
             .as_ref()
@@ -660,11 +717,45 @@ async fn run_model<'a>(
                 }
             }
         }
+        // A turn that gives one answer to whoever asked for it takes in what
+        // its helpers bring back, in the program's own conversation.
+        let results = tokio::select! {
+            biased;
+            () = turn.stopped() => return Err(AgentError::Cancelled),
+            results = turn.results_of_helpers() => results?,
+        };
+        if !results.is_empty() && conversation.is_some() {
+            // The program can call delegate_wait while answering this
+            // prompt too. Keep the same claim as for a mid-reply message.
+            let candidates: Vec<_> = results
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(position, result)| result.offer(turn.execution(), round + 1, position))
+                .collect();
+            for source in turn.request_inputs() {
+                source.offered(candidates.clone()).await?;
+            }
+            let mut prompt = Vec::new();
+            for (result, offer) in results.into_iter().zip(candidates) {
+                if storage.begin_sending_result(&offer).await? {
+                    work.sent.insert(offer.origin.message_id());
+                    prompt.push(result.message().text_content());
+                    helped.push(offer);
+                }
+            }
+            if !helped.is_empty() {
+                handed.images.clear();
+                handed.prompt = prompt.join("\n\n");
+                reply.answer_again();
+                continue;
+            }
+        }
 
         let (Some(validator), Some(requirements)) = (&validator, &requirements) else {
             break None;
         };
-        let found = extract_json_values(&reply.current);
+        let found = extract_json_values(&reply.attempt());
         if let Some(value) = found.iter().rfind(|value| validator.is_valid(value)) {
             break Some(value.clone());
         }
@@ -682,7 +773,7 @@ async fn run_model<'a>(
                 message: "the reply holds no JSON value".into(),
             }],
         };
-        let refused = turn.safe_reply(&reply.current);
+        let refused = turn.safe_reply(&reply.attempt());
         reply.refuse_attempt(&refused);
         attempt += 1;
         if attempt > config.max_output_retries {
@@ -721,7 +812,7 @@ async fn run_model<'a>(
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();
-    let response = turn.safe_reply(&reply.current);
+    let response = turn.safe_reply(&reply.attempt());
     storage.update_response(turn_id, &response).await?;
     storage
         .append_message(AppendMessage {
@@ -809,6 +900,8 @@ enum Ended {
 /// The turn's work across the rounds of it.
 struct Work<'a> {
     has_unconfirmed_input: bool,
+    /// The last request the program was handed, by its id in the record.
+    answered: String,
     /// A retry must not offer a message again, even while it is pending.
     sent: HashSet<Uuid>,
     state: &'a AppState,
@@ -986,6 +1079,7 @@ impl Work<'_> {
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
+            storage: &self.state.storage,
             turn,
             previous: &self.sent,
             round,
@@ -1020,47 +1114,46 @@ impl Work<'_> {
             &mut asked,
         );
         let program_loop = async {
-            let mut outcome = {
-                // Dropped with this block where the turn stops first, which
-                // stops the program. What it still waited for leave to do goes
-                // with it.
-                let mut working = self.worker.run(&task);
-                let mut holds_too_much = self.worker.holds_too_much();
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
-                        error = &mut holds_too_much => break Err(Ended::Turn(error)),
-                        Some(heard) = hearing.recv() => {
-                            if let Err(error) = now
-                                .hear(self.state, request, heard, &mut attempt, conversation, reply)
-                                .await
-                            {
-                                break Err(Ended::Turn(error));
-                            }
-                        }
-                        done = &mut working => break done.map_err(|failure| Ended::Program {
-                            failure,
-                            began: false,
-                        }),
+            // Both the driver and the record of what it reports need the
+            // store. Keep polling both: the driver can already be next in
+            // line for the connection when a receipt needs it too.
+            let working = async {
+                let outcome = tokio::select! {
+                    biased;
+                    () = turn.stopped() => Err(Ended::Turn(AgentError::Cancelled)),
+                    error = self.worker.holds_too_much() => Err(Ended::Turn(error)),
+                    done = self.worker.run(&task) => done.map_err(|failure| Ended::Program {
+                        failure,
+                        began: false,
+                    }),
+                };
+                // The driver has stopped. Drain its last reports, including
+                // any input it submitted just as the turn was stopped.
+                drop(task);
+                outcome
+            };
+            let recording = async {
+                let mut result = Ok(());
+                while let Some(heard) = hearing.recv().await {
+                    if let Err(error) = now
+                        .hear(
+                            self.state,
+                            request,
+                            heard,
+                            &mut attempt,
+                            conversation,
+                            reply,
+                        )
+                        .await
+                    {
+                        turn.stop();
+                        result = Err(Ended::Turn(error));
                     }
                 }
+                result
             };
-            while let Ok(heard) = hearing.try_recv() {
-                if let Err(error) = now
-                    .hear(
-                        self.state,
-                        request,
-                        heard,
-                        &mut attempt,
-                        conversation,
-                        reply,
-                    )
-                    .await
-                {
-                    outcome = Err(Ended::Turn(error));
-                }
-            }
+            let (recorded, worked) = tokio::join!(biased; recording, working);
+            let outcome = recorded.and(worked);
             // What is still being served is seen to its end: heard out where the
             // round completed, and stopped where the turn is ending, which it is
             // once a program has failed with anything of it taken up.
@@ -1122,6 +1215,7 @@ impl Work<'_> {
                 details: None,
             });
         }
+        self.answered.clone_from(&attempt.record.id);
         let tool_results = std::mem::take(
             &mut *taken_up
                 .tool_results

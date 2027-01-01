@@ -1064,7 +1064,7 @@ async fn output_limit_marks_a_delegated_reply_and_parent_event_incomplete() {
             StreamChunk::ToolUse {
                 call_id: "child-call".into(),
                 name: "delegate".into(),
-                arguments: json!({"target_agent":"researcher", "task":"Compare"}),
+                arguments: json!({"target_agent":"researcher", "task":"Compare", "completion_mode":"wait"}),
             },
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),
@@ -1313,12 +1313,15 @@ async fn output_limit_marks_the_detached_child_and_parent_notice_incomplete() {
         .unwrap();
     assert_eq!(child_reply["turn_state"], "incomplete");
     assert_eq!(child_reply["content"], "The detached child ends at a");
-    // The parent's open view is told without a new turn.
+    // The parent's open view is told, as the result starts it again.
+    let tells = |event: &Value| {
+        event["message"]["origin"] == "delegation"
+            && (event["type"] == "queued_message_sent" || event["type"] == "message_appended")
+    };
     let mut events = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = crate::support::ws_recv_lenient(&mut stream).await {
-            let is_notice =
-                event["type"] == "message_appended" && event["message"]["origin"] == "delegation";
+            let is_notice = tells(&event);
             events.push(event);
             if is_notice {
                 break;
@@ -1349,7 +1352,7 @@ async fn output_limit_marks_the_detached_child_and_parent_notice_incomplete() {
     assert!(
         events
             .iter()
-            .any(|e| e["type"] == "message_appended" && e["message"]["id"] == notice["id"]),
+            .any(|e| tells(e) && e["message"]["id"] == notice["id"]),
         "parent's notice must reach its open view"
     );
 }
@@ -1440,7 +1443,7 @@ async fn default_delegated_child_discovers_topic_workflows() {
         StreamChunk::ToolUse {
             call_id: "discover-child".into(),
             name: "delegate".into(),
-            arguments: json!({"target_agent": "gateway", "task": "Check workflows"}),
+            arguments: json!({"target_agent": "gateway", "task": "Check workflows", "completion_mode": "wait"}),
         },
         StreamChunk::Done {
             finish_reason: Some(FinishReason::ToolUse),

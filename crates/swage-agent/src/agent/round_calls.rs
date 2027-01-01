@@ -3,11 +3,12 @@
 //! awaits can ever leave a running call undriven while keeping every
 //! task-local on the turn's task intact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use swage_storage::model::ToolCallSettlement;
+use swage_tool::session_policy::CallConcurrency;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +29,7 @@ type RoundFinish = Result<(Vec<ToolCall>, Vec<SettledCall>), CallFailure>;
 
 struct Finished {
     key: u64,
-    observes: bool,
+    concurrency: CallConcurrency,
     call: ToolCall,
     result: Result<SettledCall, AgentError>,
     ending: Vec<ToolCallSettlement>,
@@ -295,8 +296,9 @@ pub(super) struct RoundCallsRunner<'a> {
     ids: swage_core::tool::CallIds,
     slots: BTreeMap<u64, Slot>,
     next_synthetic_index: u64,
-    in_flight_reads: usize,
-    in_flight_write: bool,
+    in_flight_concurrent: usize,
+    in_flight_scoped: HashSet<String>,
+    in_flight_serial: bool,
     running: FuturesUnordered<BoxFuture<'a, Finished>>,
     results: BTreeMap<u64, (ToolCall, SettledCall)>,
     first_error: Option<CallFailure>,
@@ -341,8 +343,9 @@ pub(super) fn open<'a>(
         ids: Default::default(),
         slots: BTreeMap::new(),
         next_synthetic_index: 0,
-        in_flight_reads: 0,
-        in_flight_write: false,
+        in_flight_concurrent: 0,
+        in_flight_scoped: HashSet::new(),
+        in_flight_serial: false,
         running: FuturesUnordered::new(),
         results: BTreeMap::new(),
         first_error: None,
@@ -503,10 +506,12 @@ impl RoundCallsRunner<'_> {
     }
 
     fn start_ready(&mut self) {
-        if self.queue_closed.is_cancelled() || self.stop.is_cancelled() || self.in_flight_write {
+        if self.queue_closed.is_cancelled() || self.stop.is_cancelled() || self.in_flight_serial {
             return;
         }
         let mut gap = false;
+        let mut skipped = false;
+        let mut blocked_scopes: HashSet<String> = HashSet::new();
         let mut to_start = Vec::new();
         for (&key, slot) in &mut self.slots {
             match slot {
@@ -516,43 +521,67 @@ impl RoundCallsRunner<'_> {
                         .agent
                         .tool_dispatcher
                         .as_ref()
-                        .is_some_and(|dispatcher| dispatcher.always_observes(name))
+                        .is_some_and(|dispatcher| dispatcher.always_concurrent(name))
                     {
                         break;
                     }
                     gap = true;
                 }
                 Slot::Complete { call } => {
-                    let observes = self
+                    let concurrency = self
                         .agent
                         .tool_dispatcher
                         .as_ref()
-                        .is_some_and(|dispatcher| dispatcher.only_observes(call));
-                    if observes {
-                        to_start.push((key, call.clone(), true));
-                        *slot = Slot::Running;
-                    } else {
-                        if gap || self.in_flight_reads > 0 || !to_start.is_empty() {
+                        .map_or(CallConcurrency::Serial, |dispatcher| {
+                            dispatcher.call_concurrency(call)
+                        });
+                    match concurrency {
+                        CallConcurrency::Concurrent => {
+                            to_start.push((key, call.clone(), CallConcurrency::Concurrent));
+                            *slot = Slot::Running;
+                        }
+                        CallConcurrency::Scoped(scope) => {
+                            if self.in_flight_scoped.contains(scope.as_ref())
+                                || blocked_scopes.contains(scope.as_ref())
+                            {
+                                blocked_scopes.insert(scope.into_owned());
+                                skipped = true;
+                                continue;
+                            }
+                            blocked_scopes.insert(scope.as_ref().to_owned());
+                            to_start.push((key, call.clone(), CallConcurrency::Scoped(scope)));
+                            *slot = Slot::Running;
+                        }
+                        CallConcurrency::Serial => {
+                            if gap
+                                || skipped
+                                || self.in_flight_concurrent > 0
+                                || !self.in_flight_scoped.is_empty()
+                                || !to_start.is_empty()
+                            {
+                                break;
+                            }
+                            to_start.push((key, call.clone(), CallConcurrency::Serial));
+                            *slot = Slot::Running;
                             break;
                         }
-                        to_start.push((key, call.clone(), false));
-                        *slot = Slot::Running;
-                        break;
                     }
                 }
             }
         }
-        for (key, call, observes) in to_start {
-            if observes {
-                self.in_flight_reads += 1;
-            } else {
-                self.in_flight_write = true;
+        for (key, call, concurrency) in to_start {
+            match &concurrency {
+                CallConcurrency::Concurrent => self.in_flight_concurrent += 1,
+                CallConcurrency::Scoped(scope) => {
+                    self.in_flight_scoped.insert(scope.as_ref().to_owned());
+                }
+                CallConcurrency::Serial => self.in_flight_serial = true,
             }
-            self.spawn_call(key, call, observes);
+            self.spawn_call(key, call, concurrency);
         }
     }
 
-    fn spawn_call(&mut self, key: u64, call: ToolCall, observes: bool) {
+    fn spawn_call(&mut self, key: u64, call: ToolCall, concurrency: CallConcurrency) {
         let Some(turn) = self.turn.as_deref_mut() else {
             return;
         };
@@ -586,7 +615,7 @@ impl RoundCallsRunner<'_> {
                 .await;
             Finished {
                 key,
-                observes,
+                concurrency,
                 call,
                 result,
                 ending: ending.settlements,
@@ -596,10 +625,16 @@ impl RoundCallsRunner<'_> {
     }
 
     fn handle_finished(&mut self, done: Finished) {
-        if done.observes {
-            self.in_flight_reads = self.in_flight_reads.saturating_sub(1);
-        } else {
-            self.in_flight_write = false;
+        match &done.concurrency {
+            CallConcurrency::Concurrent => {
+                self.in_flight_concurrent = self.in_flight_concurrent.saturating_sub(1);
+            }
+            CallConcurrency::Scoped(scope) => {
+                self.in_flight_scoped.remove(scope.as_ref());
+            }
+            CallConcurrency::Serial => {
+                self.in_flight_serial = false;
+            }
         }
         if let Some(slot) = self.slots.get_mut(&done.key) {
             *slot = Slot::Done;

@@ -416,9 +416,12 @@ export async function deleteConversation(id: string): Promise<ConversationDeleti
   return request<ConversationDeletionResponse>("DELETE", `/api/conversations/${encodeURIComponent(id)}`);
 }
 
-/** Stop the conversation's running turn, whichever client holds its connection. */
-export async function cancelConversationTurn(id: string): Promise<void> {
-  return request<void>("POST", `/api/conversations/${encodeURIComponent(id)}/cancel`);
+/** Stop what the conversation is doing, or only the turn named, whichever client holds its connection. */
+export async function cancelConversationTurn(id: string, turnId?: string | null): Promise<void> {
+  const query = new URLSearchParams();
+  if (turnId != null) query.set("turn_id", turnId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<void>("POST", `/api/conversations/${encodeURIComponent(id)}/cancel${suffix}`);
 }
 
 /** List the workflows a topic's sessions can start by name, without their scripts. */

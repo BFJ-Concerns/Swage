@@ -354,7 +354,10 @@ pub(crate) async fn switch(
     if prior != next {
         if next.narrows(prior) && !caller.is_session(session_id) {
             transition
-                .stop_and_drain(crate::session_authority::AuthorityChange::Permissions)
+                .stop_and_drain(
+                    crate::session_authority::AuthorityChange::Permissions,
+                    &state.active_helpers,
+                )
                 .await;
         }
         state
@@ -526,7 +529,10 @@ pub(crate) async fn decide(
         };
         if next.narrows(prior) {
             transition
-                .stop_and_drain(crate::session_authority::AuthorityChange::Permissions)
+                .stop_and_drain(
+                    crate::session_authority::AuthorityChange::Permissions,
+                    &state.active_helpers,
+                )
                 .await;
         }
         (

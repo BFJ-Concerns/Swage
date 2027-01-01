@@ -3555,6 +3555,10 @@ in the original conversation with the original turn's attendance. When
 the continuation runs, it adds the child's outcome to the parent's
 thread as a delegation notice.
 
+A conversation is also told of each helper that was working beside it, and of
+each result that was waiting for it, as
+[Helpers that work beside the agent](#helpers-that-work-beside-the-agent) says.
+
 ## Recovery exports
 
 A recovery export carries part of what you have set up in Swage to a fresh
@@ -3992,6 +3996,7 @@ scope. The child also runs under that agent's configuration files, where
 it has any. It runs on the conversation's model unless its agent names one.
 The call or the agent's definition can mark the work light, so that it runs
 on the Light work model chosen in **Settings → Providers**.
+See [Helpers that work beside the agent](#helpers-that-work-beside-the-agent).
 An agent you stop answers the conversation that asked for its work by saying
 that it was stopped. One that a shutdown or a time limit ends is not called
 stopped.
@@ -4008,6 +4013,57 @@ an active material's ID or a finished tool result's `full_result_ref` as
 `reference`. Each part except the last includes the next call in `follow_up`.
 Rules can grant all three with `reference_read` or keep them separate with
 `docs_read`, `material_read` and `tool_result_read`. Files still use `file_read`.
+
+### Helpers that work beside the agent
+
+An agent can hand work to other agents and carry on with its own. These
+helpers work at the same time as the agent and as each other, eight at once
+for a conversation; any more start as places come free. The agent waits only
+where it cannot go on without an answer: it can ask for a helper's answer
+before it goes on (`completion_mode: "wait"`), wait for one or all of those
+already at work (`delegate_wait`), or stop one (`delegate_stop`). An agent that
+may use `delegate` may use the other two.
+
+A helper's result reaches the agent that sent it. While the agent is working,
+it is given the result before its next request to the model; one run by Codex,
+Claude Code or Antigravity is sent it as it works, as it is a message you
+steer with. Where the program cannot confirm that the model read it, the
+conversation says that it was sent. Once the agent has finished its reply, the
+result starts it again, with the permissions it had, and its reply goes to any
+chat the first one went to. A message of yours that is waiting goes first.
+
+An answer the agent is waiting for is its once that wait has ended. If Swage
+closes or the agent is stopped before then, the results that had come in are
+kept and given later.
+
+Each result says which helper it is from: the agent it runs as, with the name
+it was given or, where it has none, the id of its task.
+
+Each branch of a conversation has its own helpers. A result goes to the branch
+that sent the helper, and an agent on another branch neither waits for that
+helper nor stops it. Two branches can give their helpers the same name, and each
+goes on with its own.
+
+A scheduled run or a workflow's worker gives one answer, so it waits for the
+helpers it sent before it ends.
+
+The conversation shows the helpers at work above the message box, each with a
+link to its own conversation and a **Stop** of its own. **Stop all** ends every
+helper there, and the agent's reply goes on. The conversation's own
+**Stop** ends its helpers too, even when only they are running, and the agent is
+not started again until you write, also where Swage has been closed and opened
+since. A message that was waiting when you pressed it waits for your next one.
+If Swage cannot save that you stopped the work, it says so and keeps trying.
+**Interrupt and send** ends the helpers that
+the interrupted turn sent; any sent earlier work on. Giving the conversation
+narrower permissions ends them all. A turn that ended because a question of its
+went unanswered takes its helpers with it, and they do not start it again. If
+the agent's last five attempts with
+helpers all failed, it is not started again either, and the conversation says so.
+
+A helper that was at work when Swage closed does not go on. When Swage opens
+again its agent is told, and can send another. What the helper had done stays in
+its own conversation.
 
 ### Shell commands
 

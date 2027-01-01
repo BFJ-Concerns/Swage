@@ -130,6 +130,16 @@ const REPLACED: &[(&str, &str)] = &[
 /// can find them.
 const FILE_TOOLS: &[&str] = &["file_read", "file_write", "file_edit"];
 
+/// Tools brought along by `delegate` so an agent that launches helpers can
+/// also wait for or stop them.
+const DELEGATE_CONTROL_TOOLS: &[&str] = &[
+    crate::delegate::DELEGATE_WAIT_TOOL_NAME,
+    crate::delegate::DELEGATE_STOP_TOOL_NAME,
+];
+
+/// Tools whose grant brings companion tools via [`brings`].
+const BRINGER_TOOLS: &[&str] = &["file_read", "file_write", "file_edit", "delegate"];
+
 /// The tool that `name` in a rule means now.
 pub fn current_name(name: &str) -> &str {
     REPLACED
@@ -209,6 +219,8 @@ fn also_does(tool: &str) -> &'static [&'static str] {
 pub fn brings(tool: &str) -> &'static [&'static str] {
     if FILE_TOOLS.contains(&tool) {
         &[READ_ONLY_SHELL, LISTING_SHELL]
+    } else if tool == crate::delegate::DELEGATE_TOOL_NAME {
+        DELEGATE_CONTROL_TOOLS
     } else {
         &[]
     }
@@ -242,7 +254,7 @@ pub fn grants(
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
     allows_name(allow, tool_name, &bundle_contains)
-        || FILE_TOOLS.iter().any(|tool| {
+        || BRINGER_TOOLS.iter().any(|tool| {
             brings(tool).contains(&tool_name)
                 && allows_name(allow, tool, &bundle_contains)
                 && !denies_name(deny, tool, &bundle_contains)
@@ -278,13 +290,19 @@ pub fn withholds(
     tool_name: &str,
     bundle_contains: impl Fn(&str, &str) -> bool,
 ) -> bool {
+    let explicitly_allowed = || {
+        allow.iter().any(|entry| {
+            names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
+        })
+    };
     denies_name(deny, tool_name, &bundle_contains)
         || (also_does(tool_name)
             .iter()
             .any(|name| denies_name(deny, name, &bundle_contains))
-            && !allow.iter().any(|entry| {
-                names_of(tool_name).any(|name| entry == name || bundle_contains(entry, name))
-            }))
+            && !explicitly_allowed())
+        || (DELEGATE_CONTROL_TOOLS.contains(&tool_name)
+            && denies_name(deny, crate::delegate::DELEGATE_TOOL_NAME, &bundle_contains)
+            && !explicitly_allowed())
 }
 
 /// Whether `tool_name` is permitted by `allow`, `deny` and `bundle_contains`:
@@ -899,5 +917,45 @@ mod tests {
                 "{allow:?} without {deny:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_agent_allowed_delegate_has_helper_control_tools_without_extra_approval() {
+        // Allowing `delegate` brings both `delegate_wait` and `delegate_stop`.
+        let allowed = rules(&["delegate"], &[], &[]);
+        assert_eq!(
+            check_permission(&allowed, "delegate_wait").unwrap(),
+            PermissionCheckResult::Allowed
+        );
+        assert_eq!(
+            check_permission(&allowed, "delegate_stop").unwrap(),
+            PermissionCheckResult::Allowed
+        );
+
+        // Requiring approval on `delegate` gates starting a helper, not
+        // waiting on or stopping one already started.
+        let gated = rules(&["delegate"], &[], &["delegate"]);
+        assert!(matches!(
+            check_permission(&gated, "delegate").unwrap(),
+            PermissionCheckResult::RequiresApproval { .. }
+        ));
+        assert_eq!(
+            check_permission(&gated, "delegate_wait").unwrap(),
+            PermissionCheckResult::Allowed
+        );
+        assert_eq!(
+            check_permission(&gated, "delegate_stop").unwrap(),
+            PermissionCheckResult::Allowed
+        );
+
+        // Denying `delegate` withholds helper controls even under `*`.
+        let denied = rules(&["*"], &["delegate"], &[]);
+        assert!(check_permission(&denied, "delegate_wait").is_err());
+        assert!(check_permission(&denied, "delegate_stop").is_err());
+
+        // Without `delegate`, neither control tool is granted.
+        let unrelated = rules(&["file_read"], &[], &[]);
+        assert!(check_permission(&unrelated, "delegate_wait").is_err());
+        assert!(check_permission(&unrelated, "delegate_stop").is_err());
     }
 }

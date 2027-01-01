@@ -698,6 +698,68 @@ pub trait TurnQueueStore: Send + Sync {
         Err(StorageError::QueryFailed("steering is unsupported".into()))
     }
 
+    /// Record candidate helper results offered to a running turn before
+    /// dispatch. Until provider evidence settles a receipt, the underlying
+    /// mailbox Result remains pending.
+    async fn offer_delegation_results(
+        &self,
+        _offers: Vec<crate::request_input::DelegationOffer>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Reserve an offered result just before writing to an installed program.
+    /// False if a wait or another delivery has taken it since it was offered.
+    async fn begin_sending_result(
+        &self,
+        _offer: &crate::request_input::InputOffer,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
+    /// Release only this offer when the program explicitly declines the input.
+    async fn refuse_result_offer(
+        &self,
+        _offer: &crate::request_input::InputOffer,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
+    /// Take a helper's result out of the mailbox as the input that sets its
+    /// conversation going again, both in one write. The input takes the
+    /// result's ID. Empty where the result was taken already, or where the
+    /// work it belongs to has been stopped, which leaves it waiting.
+    /// `refused` is why a hook kept the result from the agent, which the input
+    /// then says.
+    async fn enqueue_helper_result(
+        &self,
+        _result_id: Uuid,
+        _refused: Option<String>,
+        _input: NewQueuedTurnInput,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
+    /// Take a helper's result out of the mailbox as a message of its thread,
+    /// both in one write. `None` where the result was taken already.
+    /// `refused` is as for [`Self::enqueue_helper_result`].
+    async fn append_helper_result(
+        &self,
+        _result_id: Uuid,
+        _refused: Option<String>,
+        _message: crate::model::AppendMessage,
+    ) -> Result<Option<crate::model::Message>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "helper results are unsupported".into(),
+        ))
+    }
+
     /// Record either a confirmed request or a hand-off to a program
     /// that cannot report what its model read.
     async fn confirm_program_steering(
@@ -810,11 +872,32 @@ pub trait TurnQueueStore: Send + Sync {
         options: &crate::model::QueuedTurnOptions,
     ) -> Result<bool, StorageError>;
 
-    /// Take out of every queue the inputs that would go on with work since
-    /// stopped, and return the conversation and id of each.
-    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError>;
+    /// Record that the person stopped a conversation `at` a time, whether or
+    /// not a turn was running in it. No helper sent off before this starts it again, and
+    /// what waits in its queue waits for the next message, also after a
+    /// restart.
+    async fn record_conversation_stopped(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError>;
 
-    /// Cancel a turn before admission and restore the inputs it took.
+    /// End `turn_id`, which Swage closed on, as stopped where the person had
+    /// stopped it or the work it was done for, so that nothing goes on from
+    /// it, and say whether they had.
+    async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError>;
+
+    /// Take out of every queue the inputs that would go on with work since
+    /// stopped. A helper's result among them is kept in its conversation, in
+    /// the same write.
+    async fn take_stopped_continuations(
+        &self,
+    ) -> Result<Vec<crate::model::StoppedContinuation>, StorageError>;
+
+    /// Cancel a turn before admission and restore the inputs it took. A
+    /// helper's result is not put back, which would start the stopped work
+    /// again: the cancelled turn keeps it.
     ///
     /// A separately submitted request keeps its reserved ID in the queue.
     /// Its provisional turn is removed so the next drain can use that ID.
@@ -869,8 +952,10 @@ pub trait TurnQueueStore: Send + Sync {
                 .collect(),
         ))
     }
-    /// Every session with something queued.
-    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError>;
+    /// Every session with something queued that is to run now: not one where
+    /// all of it was there when the person stopped the conversation, which
+    /// waits for their next message.
+    async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError>;
 }
 
 #[async_trait]
@@ -1295,7 +1380,19 @@ pub trait TurnStore: Send + Sync {
     /// `parent_turn_id` — in creation order.
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
+    /// Calls of a turn overlap: one that goes back to `Processing`, as when
+    /// its question closes, leaves the turn `Delegating` while another waits
+    /// for a helper.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Record that a call of the turn waits for a helper's answer from now.
+    /// The turn is `Delegating`, unless a question of it is open: it goes on
+    /// awaiting that. A turn that has ended is left as it is.
+    async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError>;
+    /// Record that a wait [`begin_helper_wait`](Self::begin_helper_wait)
+    /// recorded is over. The turn goes on awaiting a question that is open,
+    /// and is otherwise `Delegating` while another call waits, and
+    /// `Processing` once none does.
+    async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError>;
     /// End a turn cut short of its reply, in one write: its partial
     /// `reply`, when there is one, joins the transcript and becomes the
     /// turn's response; an open turn takes `ending`, with its reason as the
@@ -2642,6 +2739,20 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Record each question `turn_id` asked that is still pending as expired
+    /// for `reason`, and record the Stop at `at` in the same write. When
+    /// `hold_queue` is `true`, messages queued in the turn's conversation
+    /// before `at` wait for the person's next one; pass `false` when the Stop
+    /// is to run a replacement message right away or stops a task that had not
+    /// claimed its conversation.
+    async fn record_turn_stop(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        hold_queue: bool,
+    ) -> Result<u64, StorageError>;
+
+    /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
     /// decision and reason. Returns how many questions were recorded.
     ///
@@ -2652,7 +2763,10 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<u64, StorageError>;
+    ) -> Result<u64, StorageError> {
+        self.record_turn_stop(turn_id, reason, chrono::Utc::now(), true)
+            .await
+    }
 
     /// Mark as Expired any pending approval whose parent turn no longer exists.
     ///
@@ -2792,7 +2906,48 @@ pub trait AgentMessageStore: Send + Sync {
     /// Fail each pending message whose recorded deadline has arrived with
     /// reason "delivery timeout". Sweeps and restart recovery use this same
     /// transition. Returns the number of rows that changed state.
+    ///
+    /// A helper's result addressed to a conversation has no deadline: the
+    /// conversation takes it when it can, however long Swage was closed.
     async fn expire_due_messages(&self) -> Result<u64, StorageError>;
+
+    /// The results waiting for conversations that sent helpers off, oldest
+    /// first, whichever agent they are for.
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError>;
+
+    /// The last result that a helper gave the thread `parent_thread_id`,
+    /// waiting or not, or that had been delivered to the thread it was branched
+    /// from before the message it was branched at. `helper` is its delegation's
+    /// id, its session's id or the name it was given.
+    async fn last_helper_result(
+        &self,
+        parent_thread_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError>;
+
+    /// Keep pending `results` for the answer of the call `tool_call_id`, which
+    /// is still running. Set apart those already being sent to a program.
+    /// No turn is given those held for the call. The write that records
+    /// the call's success takes them out of the mailbox; where the call ends
+    /// any other way, or never does, they wait as before.
+    async fn give_results_in_answer(
+        &self,
+        tool_call_id: Uuid,
+        results: Vec<crate::model::ResultInAnswer>,
+    ) -> Result<crate::model::HelperDeliveries, StorageError>;
+
+    /// The delegations sent off to work beside their conversation whose child
+    /// began and that have no result, oldest first.
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError>;
+
+    /// How the helpers of `thread_id` have failed since the last one that got
+    /// something done, or the person's last message there. One sent together
+    /// with a helper that got something done is no failure, whichever of them
+    /// ended first, and a helper that was stopped counts neither way.
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<crate::model::HelperFailures, StorageError>;
 }
 
 /// Durable schedule and run storage.
@@ -4414,7 +4569,20 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+        async fn end_stopped_turn(&self, _: Uuid, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_conversation_stopped(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn take_stopped_continuations(
+            &self,
+        ) -> Result<Vec<crate::model::StoppedContinuation>, StorageError> {
             unimplemented!()
         }
         async fn queued_api_request(
@@ -4442,7 +4610,7 @@ mod tests {
         ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
             unimplemented!()
         }
-        async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+        async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
     }
@@ -5163,6 +5331,12 @@ mod tests {
         async fn update_turn_state(&self, _: Uuid, _: TurnState) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn begin_helper_wait(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn end_helper_wait(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn fail_turn(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -5691,10 +5865,12 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn record_turn_questions_stopped(
+        async fn record_turn_stop(
             &self,
             _: Uuid,
             _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+            _: bool,
         ) -> Result<u64, StorageError> {
             unimplemented!()
         }
@@ -5881,6 +6057,37 @@ mod tests {
             unimplemented!()
         }
         async fn expire_due_messages(&self) -> Result<u64, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn last_helper_result(
+            &self,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn give_results_in_answer(
+            &self,
+            _: Uuid,
+            _: Vec<crate::model::ResultInAnswer>,
+        ) -> Result<crate::model::HelperDeliveries, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn helper_failures_in_a_row(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<crate::model::HelperFailures, StorageError> {
             unimplemented!()
         }
     }

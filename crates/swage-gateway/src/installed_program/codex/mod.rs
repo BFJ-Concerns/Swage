@@ -875,7 +875,7 @@ impl<'a> Codex<'a> {
                 event = thread.events.recv() => event,
                 Some(candidate) = offers.next(), if thread.steering.ready && !self.turn.is_closing() => {
                     let id = candidate.offer.origin.message_id();
-                    if !self.turn.is_closing() && let Some(answer) = thread.steering.send(&thread.client, &thread.id, &turn_id, candidate) {
+                    if candidate.begin_sending(task).await && let Some(answer) = thread.steering.send(&thread.client, &thread.id, &turn_id, candidate, task.storage).await {
                         task.hear(Heard::InputSent(id));
                         answers.push(answer);
                     }

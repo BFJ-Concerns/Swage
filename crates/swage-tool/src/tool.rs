@@ -182,11 +182,43 @@ pub trait Tool: Send + Sync {
         self.fixed_effect()
     }
 
-    /// Whether even a read must keep its place among the turn's calls.
-    /// A tool may change shared session state, such as the browser's
-    /// current page, without needing permission to act on a site.
-    fn requires_call_order(&self) -> bool {
-        false
+    /// Whether every invocation of this tool can overlap neighbouring calls
+    /// before its arguments arrive. Defaults to `Concurrent` when
+    /// `fixed_effect()` is `Observe`, and `Serial` otherwise. Override to
+    /// `Serial` for an observation that mutates shared session state (such as
+    /// the browser's current page), or to `Concurrent` for a tool whose calls
+    /// always stand on their own.
+    fn fixed_concurrency(&self) -> crate::session_policy::CallConcurrency {
+        if self.fixed_effect() == crate::session_policy::CallEffect::Observe {
+            crate::session_policy::CallConcurrency::Concurrent
+        } else {
+            crate::session_policy::CallConcurrency::Serial
+        }
+    }
+
+    /// Whether this invocation can overlap neighbouring calls in the same
+    /// reply, independent of approval policy ([`Self::effect`]). Defaults to
+    /// `Concurrent` when `fixed_concurrency()` is `Concurrent` or when a
+    /// mixed-effect tool's resolved `effect(params)` is `Observe`; otherwise
+    /// returns `fixed_concurrency()`.
+    fn concurrency(&self, params: &Value) -> crate::session_policy::CallConcurrency {
+        match self.fixed_concurrency() {
+            crate::session_policy::CallConcurrency::Concurrent => {
+                crate::session_policy::CallConcurrency::Concurrent
+            }
+            crate::session_policy::CallConcurrency::Scoped(key) => {
+                crate::session_policy::CallConcurrency::Scoped(key)
+            }
+            crate::session_policy::CallConcurrency::Serial => {
+                if self.fixed_effect() != crate::session_policy::CallEffect::Observe
+                    && self.effect(params) == crate::session_policy::CallEffect::Observe
+                {
+                    crate::session_policy::CallConcurrency::Concurrent
+                } else {
+                    crate::session_policy::CallConcurrency::Serial
+                }
+            }
+        }
     }
 
     /// Rendering hints for this tool's calls. Defaults to none — override
@@ -268,6 +300,13 @@ pub trait Tool: Send + Sync {
     /// calling [`ToolContext::mark_execution_started`] itself. This applies
     /// only to direct execution. A separate worker owns its own handover.
     fn reports_execution_start(&self) -> bool {
+        false
+    }
+
+    /// Whether this tool's output carries material produced elsewhere — such as
+    /// a delegated helper's answer — that must be wrapped in the
+    /// delivered-material frame before reaching the model.
+    fn returns_delivered_material(&self, _result: &Value) -> bool {
         false
     }
 

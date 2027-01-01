@@ -25,6 +25,7 @@ const fn own(grant: &'static Grant, id: &'static str, effect: CallEffect) -> Ope
         id,
         grant,
         effect,
+        concurrency: None,
         action: None,
     }
 }
@@ -36,6 +37,7 @@ const fn wide(id: &'static str, route: &'static str, effect: CallEffect) -> Oper
         id,
         grant: &WIDE,
         effect,
+        concurrency: None,
         action: Some(route),
     }
 }

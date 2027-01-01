@@ -19,6 +19,7 @@ static LOOK: Operation = Operation {
         named_only: false,
     },
     effect: CallEffect::Observe,
+    concurrency: None,
     action: None,
 };
 static PUT: Operation = Operation {
@@ -29,6 +30,7 @@ static PUT: Operation = Operation {
         named_only: false,
     },
     effect: CallEffect::Act,
+    concurrency: None,
     action: Some("put"),
 };
 static LEND: Operation = Operation {
@@ -39,6 +41,7 @@ static LEND: Operation = Operation {
         named_only: true,
     },
     effect: CallEffect::StandIn,
+    concurrency: None,
     action: Some("lend"),
 };
 
@@ -138,11 +141,13 @@ pub(crate) fn dispatcher(permissions: PermissionConfig) -> ToolDispatcher {
 fn only_the_read_operation_can_overlap_another_call() {
     let dispatcher = dispatcher(PermissionConfig::default());
     let may_overlap = |name: &str, arguments| {
-        dispatcher.only_observes(&swage_core::ToolCall {
-            call_id: "c".into(),
-            name: name.into(),
-            arguments,
-        })
+        dispatcher
+            .call_concurrency(&swage_core::ToolCall {
+                call_id: "c".into(),
+                name: name.into(),
+                arguments,
+            })
+            .is_concurrent()
     };
     assert!(may_overlap("cupboard", json!({"action":"look"})));
     assert!(may_overlap("cupboard_list", json!({})));

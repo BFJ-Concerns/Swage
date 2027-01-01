@@ -71,7 +71,10 @@ fn write(notes: &tempfile::TempDir, name: &str) -> Round {
 }
 
 fn delegate(task: &str) -> Round {
-    call("delegate", json!({"target_agent": "gateway", "task": task}))
+    call(
+        "delegate",
+        json!({"target_agent": "gateway", "task": task, "completion_mode": "wait"}),
+    )
 }
 
 impl Gateway {

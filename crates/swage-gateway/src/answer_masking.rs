@@ -51,6 +51,16 @@ pub(crate) fn mask_conversation_created(response: &mut ConversationResponse, sec
     mask_record_text(&mut response.agent_display_name, secrets);
 }
 
+pub(crate) fn mask_active_helper(
+    helper: &mut swage_protocol::client::conversation::ActiveHelperView,
+    secrets: &[String],
+) {
+    mask_record_text(&mut helper.target_agent_id, secrets);
+    mask_record_text(&mut helper.target_agent_display_name, secrets);
+    mask_optional_text(&mut helper.child_name, secrets);
+    mask_record_text(&mut helper.task_preview, secrets);
+}
+
 pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secrets: &[String]) {
     mask_record_text(&mut response.agent_display_name, secrets);
     if let Some(model) = response.inherited_model.as_mut() {
@@ -64,6 +74,9 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
     mask_compactions(&mut response.compactions, secrets);
     for message in &mut response.queued {
         mask_queued_message(message, secrets);
+    }
+    for helper in &mut response.active_helpers {
+        mask_active_helper(helper, secrets);
     }
 }
 
@@ -360,6 +373,7 @@ mod tests {
             model_replay_truncated: Some(false),
         };
         let mut message = MessageView {
+            helper_result: None,
             steer_turn_id: None,
             workflow_run_id: None,
             id: Uuid::new_v4(),

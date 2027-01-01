@@ -115,6 +115,7 @@ export type ConversationSummary = Omit<WireConversationSummary, "selected_model_
 export type ConversationResponse = Omit<WireConversationResponse, "selected_model_id"> & {
   selected_model_id?: string | null;
 };
+export type { ActiveHelperView } from "./protocol/ActiveHelperView";
 export type { QueuedMessageView } from "./protocol/QueuedMessageView";
 import type { PermissionChoice } from "./ways-of-running";
 import type { QueuedMessageView as WireQueuedMessageView } from "./protocol/QueuedMessageView";
@@ -316,6 +317,7 @@ const serverEventKinds = {
   turn_interrupted: true,
   messages_removed: true,
   message_appended: true,
+  active_helpers_updated: true,
 } satisfies Record<KnownServerEventType, true>;
 
 export function isKnownServerEventType(type: string): type is KnownServerEventType {

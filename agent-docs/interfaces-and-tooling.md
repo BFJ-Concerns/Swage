@@ -3523,8 +3523,8 @@ passes through. On the wire they are snake_case, as `awaiting_approval`:
 | `Failed` | An error ended the turn |
 | `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy. The turn that asked for the restart (`restart_gateway`) ends `completed` instead, and the gateway adds "Swage restarted and is running." to its conversation once it is back |
 | `Cancelled` | Stopped by the user, by an agent in another conversation, or by a change to the conversation's permissions; `failure_message` says which |
-| `AwaitingApproval` | Paused for a human approval decision |
-| `Delegating` | Dispatching a child turn |
+| `AwaitingApproval` | A question to the person is open. This is shown also while the turn waits for a child |
+| `Delegating` | Waiting for the answer of one or more children (`completion_mode: "wait"`). A detached child leaves its parent as it is |
 
 An incomplete turn is surfaced through two paths. The `turn_complete`
 WebSocket event carries an `incomplete_reason` string naming the cause
@@ -4326,7 +4326,69 @@ alone does not establish failure.
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. `completion_mode` is `detach` unless the call says `wait`. |
+| `delegate_wait` | `tool/delegate_control.rs` — waits for any or all of the running helpers its thread sent, up to a time limit, and answers with their results. Runs in reply order, so it finds those sent before it in the same reply. Allowed wherever `delegate` is. |
+| `delegate_stop` | `tool/delegate_control.rs` — stops one running helper its thread sent, also in reply order. Allowed wherever `delegate` is. |
+
+How a detached child's result travels (`turn/detached_delivery.rs`). It is an
+`agent_messages` row of kind `result` that names its parent's session and
+thread. Its heading tells helpers of one agent apart by `child` name, or by
+delegation id where there is none. `last_helper_result` finds a finished helper
+by name, session id or delegation id, which is how both tools answer for it:
+one whose result was for the thread, or was in the history it was branched with.
+A name goes back to its child in the same way (`resolve_named_child`): the
+session's `delegated_children` keeps every child a name was given to, recorded
+before the child begins, and a thread's is the latest that one of its own turns
+gave work.
+A result has no deadline, and leaves the mailbox in the write that uses it:
+
+- **A turn is running on the thread.** `HelperResults` (`turn/steering.rs`)
+  offers it through `RequestInputs` before each model request, or, for an
+  installed program, as `installed_program/inputs.rs` polls. The receipt that
+  settles a person's correction settles it (`delegation_offers`,
+  `settle_delegation`). A provider served by a plugin reports nothing to settle
+  it by, so there it counts as sent once the request has left for the plugin.
+- **A `delegate_wait` is waiting.** It gives the results as its answer. They
+  stay in the mailbox while it waits, so a wait that is stopped, or that Swage
+  closes on, has taken none. As it ends, `delegation_answers` keeps them for
+  its call, and `write_call_settlement` takes them out in the write that
+  records the call's success. Any other ending leaves them waiting.
+- **The thread is idle.** `enqueue_helper_result` queues it as the input of a
+  turn that goes on from the one that sent the helper
+  (`resumption::with_helper_result`): its limits, attendance and destinations.
+  Queued input for the thread goes first. It is only recorded
+  (`append_helper_result`) where the last turn or the sending one was stopped,
+  the helper itself was, the conversation was after the sending turn began, the
+  sending turn was a schedule's or was given up on an unanswered question
+  (`leads_on`), its branch was abandoned, or the last `MOST_FAILED_ATTEMPTS`
+  turns that sent helpers had nothing but failures back.
+- **The turn answers to a caller** (a schedule, a workflow, a delegating agent):
+  `PendingTurnHelpers` holds it open until its helpers end. An installed program
+  is then handed their results as the next prompt of its conversation.
+- **Swage was closed.** Startup writes the result of each helper that has none
+  (`shutdown.rs`, `answer_for_helpers`), from the child turn its delegation
+  names (`_turn_id`), and then delivers all that wait
+  (`deliver_waiting_at_startup`). A result that had left the queue for a turn
+  that never admitted it goes back there (`put_back_unreached_results`).
+
+A result that a `MessageReceive` hook blocks travels the same way: the agent is
+given why it was kept from it instead (`as_given`), and the write that records
+that takes the result out of the mailbox as failed.
+
+A Stop of a conversation is an audit event of the session, `stop_requested`,
+written before anything is stopped (`record_conversation_stopped`), so it holds
+over a restart. What the queue holds from before it does not run by itself
+(`sessions_with_queue_to_run`): work that would go on from what was stopped is
+taken out, a helper's result among it recorded in its thread
+(`take_stopped_continuations`), and the person's own messages wait for their
+next one. Startup ends a turn that was stopped, or whose work was, as cancelled
+and never resumes it (`end_stopped_turn`). Where the event cannot be written the
+work is stopped all the same, the caller is answered with an error that says so,
+and the write is tried again until it holds (`keep_recording_stop`).
+
+`POST /api/conversations/{id}/cancel` stops a conversation and its helpers. With
+`turn_id` it stops that turn alone, as the **Stop** beside a helper's task does,
+and answers 409 where the conversation has gone on to another.
 
 ### External
 

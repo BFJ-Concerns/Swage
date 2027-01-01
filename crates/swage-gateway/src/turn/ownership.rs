@@ -118,15 +118,29 @@ enum Slot {
         stop_requested: Option<Cow<'static, str>>,
         /// An accepted interrupt has already reserved the next message.
         interrupted_for_message: bool,
+        /// When the conversation was last stopped while this turn ran.
+        stopped_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Whether new work arrived after that Stop while this turn still held
+        /// the session.
+        arrived_after_stop: bool,
     },
     /// The owner has chosen its terminal state and is delivering it. Stop
-    /// is no longer acknowledged; the session is not yet free.
+    /// no longer changes it; the session is not yet free.
     Ending {
         turn_id: Uuid,
         token: CancellationToken,
         state: TurnState,
         failure: Option<TurnFailure>,
         interrupted_for_message: bool,
+        /// The conversation was stopped since, so its queue stands unless new
+        /// work arrives after it.
+        queue_held: bool,
+        /// When the conversation was last stopped while this turn held the
+        /// session.
+        stopped_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Whether new work arrived after that Stop while this turn still held
+        /// the session.
+        arrived_after_stop: bool,
     },
 }
 
@@ -134,8 +148,12 @@ enum Slot {
 #[derive(Clone, Copy)]
 struct Released {
     turn_id: Uuid,
-    /// Whether its ending handed the session to the queue; a Stop's does not.
+    /// Whether the session goes to the queue: not after a Stop, whether it
+    /// ended the turn or came as the turn was ending, unless new work arrived
+    /// after that Stop.
     drains: bool,
+    /// When the conversation was last stopped on or after this turn.
+    stopped_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone)]
@@ -171,6 +189,21 @@ impl SessionTurns {
         }
     }
 
+    /// Claim this session as `claim` does, once the turn holding it has let it
+    /// go; `None` where `cancel` fires first.
+    pub async fn claim_when_free(&self, cancel: &CancellationToken) -> Option<TurnClaim> {
+        loop {
+            if let Some(claim) = self.claim().await {
+                return Some(claim);
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
     /// The turn holding this session, running or delivering its ending.
     pub async fn holder(&self) -> Option<Uuid> {
         match &*self.slot.lock().await {
@@ -185,11 +218,46 @@ impl SessionTurns {
     /// (`found_holding`) waits, as the queue does, when the session's last
     /// ending was a Stop: it was asked before that Stop. Input that found the
     /// session free starts the drain, which takes whatever stands before it.
+    #[cfg(test)]
     pub async fn claim_arrival(&self, found_holding: Option<Uuid>) -> Option<TurnClaim> {
-        let slot = self.slot.clone().lock_owned().await;
-        match &*slot {
+        self.claim_arrival_at(found_holding, None).await
+    }
+
+    /// As [`Self::claim_arrival`], also telling the session when new work
+    /// (`wakes_after_stop`) arrived so work sent after a Stop still runs once
+    /// the stopped or ending turn lets go, or immediately if it has already
+    /// let go.
+    pub async fn claim_arrival_at(
+        &self,
+        found_holding: Option<Uuid>,
+        wakes_after_stop: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<TurnClaim> {
+        let mut slot = self.slot.clone().lock_owned().await;
+        match &mut *slot {
+            Slot::Running {
+                stopped_at: Some(stopped),
+                arrived_after_stop,
+                ..
+            }
+            | Slot::Ending {
+                stopped_at: Some(stopped),
+                arrived_after_stop,
+                ..
+            } => {
+                if wakes_after_stop.is_some_and(|at| at > *stopped) {
+                    *arrived_after_stop = true;
+                }
+                None
+            }
             Slot::Available(released)
-                if found_holding.is_none() || released.is_none_or(|released| released.drains) =>
+                if found_holding.is_none()
+                    || released.is_none_or(|released| {
+                        released.drains
+                            || released
+                                .stopped_at
+                                .zip(wakes_after_stop)
+                                .is_some_and(|(stopped, at)| at > stopped)
+                    }) =>
             {
                 Some(TurnClaim {
                     session: self.clone(),
@@ -217,15 +285,31 @@ impl SessionTurns {
     }
 
     /// Stop this session's turn as `stop` does, where it is `only` or no turn
-    /// is named.
+    /// is named. A Stop that names none is of the whole conversation: where its
+    /// turn is ending or has just ended, what waits in the queue goes on
+    /// waiting, as it does after a Stop of a running turn.
     pub async fn stop_only(
         &self,
         only: Option<Uuid>,
         reason: Cow<'static, str>,
         record_stop: impl AsyncFnOnce(Uuid),
     ) -> Option<Uuid> {
+        self.stop_only_at(only, reason, chrono::Utc::now(), record_stop)
+            .await
+    }
+
+    /// As [`Self::stop_only`], using `at` as the time of a whole-conversation
+    /// Stop so live arrivals compare against the same instant the store keeps.
+    pub async fn stop_only_at(
+        &self,
+        only: Option<Uuid>,
+        reason: Cow<'static, str>,
+        at: chrono::DateTime<chrono::Utc>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
-        self.stop_locked(&mut slot, only, reason, record_stop).await
+        self.stop_locked(&mut slot, only, reason, at, record_stop)
+            .await
     }
 
     /// Hold the same slot as Stop through acceptance. Nothing can replace
@@ -257,6 +341,7 @@ impl SessionTurns {
             &mut slot,
             Some(target),
             super::STOPPED_BY_PERSON.into(),
+            chrono::Utc::now(),
             record_stop,
         )
         .await;
@@ -268,22 +353,34 @@ impl SessionTurns {
         slot: &mut Slot,
         only: Option<Uuid>,
         reason: Cow<'static, str>,
+        at: chrono::DateTime<chrono::Utc>,
         record_stop: impl AsyncFnOnce(Uuid),
     ) -> Option<Uuid> {
+        let whole_conversation = only.is_none();
         let Slot::Running {
             turn_id,
             token,
             withdrawal,
             stopped,
             stop_requested,
-            ..
+            interrupted_for_message,
+            stopped_at,
+            arrived_after_stop,
         } = slot
         else {
+            if whole_conversation {
+                self.hold_queue(slot, at);
+            }
             return None;
         };
         if only.is_some_and(|only| only != *turn_id) {
             return None;
         }
+        if whole_conversation {
+            *interrupted_for_message = false;
+        }
+        *stopped_at = Some(at);
+        *arrived_after_stop = false;
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = Some(reason);
         stopped.cancel();
@@ -291,6 +388,32 @@ impl SessionTurns {
         record_stop(*turn_id).await;
         token.cancel();
         Some(*turn_id)
+    }
+
+    /// Leave the queue standing when the turn that is ending, or has just
+    /// ended, hands the session on, unless new work arrives after `at`.
+    fn hold_queue(&self, slot: &mut Slot, at: chrono::DateTime<chrono::Utc>) {
+        match slot {
+            Slot::Ending {
+                queue_held,
+                stopped_at,
+                arrived_after_stop,
+                ..
+            } => {
+                *queue_held = true;
+                *stopped_at = Some(at);
+                *arrived_after_stop = false;
+            }
+            Slot::Available(Some(released)) => {
+                let released = Released {
+                    drains: false,
+                    stopped_at: Some(at),
+                    ..*released
+                };
+                self.record_release(slot, released);
+            }
+            Slot::Available(None) | Slot::Running { .. } => {}
+        }
     }
 
     /// Who stopped `turn_id`, where a Stop did, read after that Stop has
@@ -428,12 +551,15 @@ impl SessionTurns {
             Slot::Running {
                 turn_id: running,
                 token,
+                stopped,
                 stop_requested,
                 interrupted_for_message,
+                stopped_at,
+                arrived_after_stop,
                 ..
             } if *running == turn_id => {
                 let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
-                let state = if stop_requested.is_some() || cancelled {
+                let state = if stop_requested.is_some() || stopped.is_cancelled() || cancelled {
                     TurnState::Cancelled
                 } else {
                     proposed
@@ -444,6 +570,10 @@ impl SessionTurns {
                     token: token.clone(),
                     state: state.clone(),
                     failure,
+                    queue_held: false,
+                    stopped_at: (*stopped_at)
+                        .or_else(|| (state == TurnState::Cancelled).then(chrono::Utc::now)),
+                    arrived_after_stop: *arrived_after_stop,
                 };
                 state
             }
@@ -493,6 +623,8 @@ impl TurnClaim {
             stopped,
             stop_requested: None,
             interrupted_for_message: false,
+            stopped_at: None,
+            arrived_after_stop: false,
         };
         OwnedTurn {
             session: self.session,
@@ -564,19 +696,41 @@ impl OwnedTurn {
     pub async fn release(mut self, recorded: TurnState) -> Option<DrainPermission> {
         let mut slot = self.session.slot.lock().await;
         self.released = true;
-        let drains = crate::turn_queue::drains_queue_after(recorded)
-            || matches!(
-                &*slot,
-                Slot::Ending {
-                    interrupted_for_message: true,
-                    ..
-                }
-            );
+        let (for_message, held, stopped_at, arrived_after_stop) = match &*slot {
+            Slot::Ending {
+                interrupted_for_message,
+                queue_held,
+                stopped_at,
+                arrived_after_stop,
+                ..
+            } => (
+                *interrupted_for_message,
+                *queue_held,
+                *stopped_at,
+                *arrived_after_stop,
+            ),
+            Slot::Running {
+                interrupted_for_message,
+                stopped_at,
+                arrived_after_stop,
+                ..
+            } => (
+                *interrupted_for_message,
+                false,
+                *stopped_at,
+                *arrived_after_stop,
+            ),
+            Slot::Available(_) => (false, false, None, false),
+        };
+        let drains = recorded != TurnState::Interrupted
+            && (arrived_after_stop
+                || (!held && (for_message || crate::turn_queue::drains_queue_after(recorded))));
         self.session.record_release(
             &mut slot,
             Released {
                 turn_id: self.turn_id,
                 drains,
+                stopped_at,
             },
         );
         drains.then(|| DrainPermission {
@@ -593,14 +747,25 @@ impl Drop for OwnedTurn {
         }
         let turn_id = self.turn_id;
         let free = move |session: &SessionTurns, slot: &mut Slot| {
-            if let Slot::Running { turn_id: held, .. } | Slot::Ending { turn_id: held, .. } = slot
+            if let Slot::Running {
+                turn_id: held,
+                stopped_at,
+                ..
+            }
+            | Slot::Ending {
+                turn_id: held,
+                stopped_at,
+                ..
+            } = slot
                 && *held == turn_id
             {
+                let stopped_at = *stopped_at;
                 session.record_release(
                     slot,
                     Released {
                         turn_id,
                         drains: false,
+                        stopped_at,
                     },
                 );
             }
@@ -685,10 +850,11 @@ impl DrainPermission {
     }
 
     /// Keep the comparison and the durable drain inside one claim. A newer
-    /// owner invalidates this permission even after that owner has left.
+    /// owner invalidates this permission even after that owner has left, and
+    /// so does a Stop of the conversation since.
     pub async fn claim(self) -> Option<TurnClaim> {
         let slot = self.session.slot.clone().lock_owned().await;
-        matches!(*slot, Slot::Available(Some(released)) if released.turn_id == self.turn_id)
+        matches!(*slot, Slot::Available(Some(released)) if released.turn_id == self.turn_id && released.drains)
             .then_some(TurnClaim {
                 session: self.session,
                 slot,

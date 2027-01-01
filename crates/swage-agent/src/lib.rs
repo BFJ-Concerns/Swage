@@ -47,7 +47,7 @@ pub use delegation::{
     ActiveDelegation, ActiveDelegations, ChildStart, DelegatedAssembly, DelegatedAssemblyError,
     DelegatedChildContinuation, DelegationContextAssembler, DelegationExecutor, DelegationHandler,
     DelegationOutcome, DelegationSnapshotRecorder, DetachedDelegation, ObserveDelegatedEnd,
-    ObserveWrittenResult, STOPPED_DELEGATE, active_delegations,
+    ObserveWrittenResult, ResultRoute, STOPPED_DELEGATE, active_delegations,
 };
 pub use error::AgentError;
 pub use event::{AgentEvent, ProviderRoundOutcome};

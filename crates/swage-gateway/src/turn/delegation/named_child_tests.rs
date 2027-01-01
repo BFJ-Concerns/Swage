@@ -67,6 +67,7 @@ async fn a_child_is_not_sent_a_tool_that_cannot_work_here() {
                 None,
                 DispatchContextComposition::default(),
                 "first",
+                None,
                 "root",
                 fixture.parent_turn,
                 fixture.topic,
@@ -226,6 +227,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool, withheld_on
                 Some("reader"),
                 DispatchContextComposition::default(),
                 call_id,
+                None,
                 "gateway",
                 parent_turn.id,
                 topic.id,
@@ -419,6 +421,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             Some("scout"),
             DispatchContextComposition::default(),
             "delegate-first",
+            None,
             "agent-a",
             parent_turn.id,
             topic.id,
@@ -497,6 +500,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 Some("scout"),
                 DispatchContextComposition::default(),
                 "delegate-concurrent",
+                None,
                 "agent-a",
                 parent_turn.id,
                 topic.id,
@@ -508,7 +512,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         assert!(
             concurrent
                 .err()
-                .is_some_and(|error| error.to_string().contains("sequential")),
+                .is_some_and(|error| error.to_string().contains("scout")),
             "a named child cannot begin another turn while {active_state}"
         );
         assert_eq!(
@@ -539,6 +543,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 skills: Some(vec!["must-not-replace-original-composition-skills".into()]),
             },
             "delegate-second",
+            None,
             "agent-a",
             parent_turn.id,
             topic.id,
@@ -652,6 +657,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             Some("scout"),
             DispatchContextComposition::default(),
             "delegate-third",
+            None,
             "agent-a",
             parent_turn.id,
             topic.id,
@@ -688,11 +694,25 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         .await
         .expect("session query")
         .expect("parent session");
+    let rows =
+        swage_storage::MessageStore::list_messages_by_thread(storage.as_ref(), child_thread.id)
+            .await
+            .unwrap();
+    let mut inputs = 0;
+    for row in rows.into_iter().filter(|row| row.role == Role::User) {
+        let view = crate::service::recorded_message_view(storage.as_ref(), row)
+            .await
+            .unwrap();
+        assert_eq!(view.helper_result, None, "the child received instructions");
+        inputs += 1;
+    }
+    assert_eq!(inputs, 4, "three assignments and the inherited background");
+
     let registered = parent
         .metadata
         .as_ref()
         .and_then(|metadata| metadata.get(DELEGATED_CHILDREN_METADATA_KEY))
-        .and_then(|children| children.get("scout"))
+        .and_then(|children| children["scout"].get(0))
         .expect("the parent records the child it named");
     assert_eq!(registered["agent_id"], "agent-b");
     assert_eq!(registered["session_id"], child_session_id.to_string());
@@ -725,6 +745,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             Some("scout"),
             DispatchContextComposition::default(),
             "delegate-mismatch",
+            None,
             "agent-a",
             parent_turn.id,
             topic.id,
@@ -889,6 +910,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             Some("held"),
             DispatchContextComposition::default(),
             "first",
+            None,
             "root",
             parent_turn,
             topic,
@@ -941,6 +963,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             Some("held"),
             DispatchContextComposition::default(),
             "second",
+            None,
             "root",
             parent_turn,
             topic,
@@ -984,6 +1007,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
                 Some("fresh"),
                 DispatchContextComposition::default(),
                 "fresh",
+                None,
                 "root",
                 parent_turn,
                 topic,
@@ -1030,6 +1054,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             Some("held"),
             DispatchContextComposition::default(),
             "withdrawn",
+            None,
             "root",
             parent_turn,
             topic,
@@ -1127,6 +1152,7 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
             Some("held"),
             DispatchContextComposition::default(),
             message,
+            None,
             "root",
             parent_turn,
             topic,
@@ -1325,6 +1351,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
             Some("prefs"),
             DispatchContextComposition::default(),
             "delegate-prefs",
+            None,
             "root",
             parent_turn,
             topic,
@@ -1431,6 +1458,7 @@ async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provid
             None,
             DispatchContextComposition::default(),
             "call",
+            None,
             "gateway",
             parent_turn.id,
             topic.id,
@@ -1526,6 +1554,7 @@ async fn a_detached_continuation_keeps_whose_message_set_it_going() {
                 Some("reader"),
                 DispatchContextComposition::default(),
                 if sent { "again" } else { "first" },
+                None,
                 "gateway",
                 turn.id,
                 topic.id,
@@ -1616,6 +1645,7 @@ async fn a_continued_child_is_not_sent_again_what_was_taken_away() {
                 Some("reader"),
                 DispatchContextComposition::default(),
                 call_id,
+                None,
                 "root",
                 fixture.parent_turn,
                 fixture.topic,

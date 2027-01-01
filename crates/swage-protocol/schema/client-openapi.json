@@ -77,6 +77,57 @@
         ],
         "type": "object"
       },
+      "ActiveHelperView": {
+        "description": "A detached helper currently running for a conversation.",
+        "properties": {
+          "child_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "child_session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "child_thread_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "child_turn_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "delegate_message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target_agent_display_name": {
+            "type": "string"
+          },
+          "target_agent_id": {
+            "type": "string"
+          },
+          "task_preview": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegate_message_id",
+          "child_session_id",
+          "child_thread_id",
+          "child_turn_id",
+          "target_agent_id",
+          "target_agent_display_name",
+          "task_preview",
+          "started_at"
+        ],
+        "type": "object"
+      },
       "AddressedTurns": {
         "enum": [
           "next_turn",
@@ -2318,6 +2369,20 @@
         ],
         "type": "string"
       },
+      "CancelTurnQuery": {
+        "description": "Which of a conversation's work a Stop is for.",
+        "properties": {
+          "turn_id": {
+            "description": "Stop only this turn. Without it, everything the conversation is doing\nis stopped.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CapabilitySource": {
         "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
@@ -3632,6 +3697,13 @@
       },
       "ConversationDetail": {
         "properties": {
+          "active_helpers": {
+            "description": "Detached helpers currently running for this conversation.",
+            "items": {
+              "$ref": "#/components/schemas/ActiveHelperView"
+            },
+            "type": "array"
+          },
           "agent_display_name": {
             "description": "The display name resolved in the session's topic scope.",
             "type": "string"
@@ -6303,6 +6375,14 @@
           }
         ]
       },
+      "HelperResultDelivery": {
+        "description": "How a helper's answer entered its parent's conversation.",
+        "enum": [
+          "during_turn",
+          "started_turn"
+        ],
+        "type": "string"
+      },
       "HitlConfig": {
         "additionalProperties": false,
         "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -7938,6 +8018,17 @@
               "string",
               "null"
             ]
+          },
+          "helper_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HelperResultDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present only when a receipt or queued input establishes how the result arrived."
           },
           "id": {
             "description": "The message's own identity — what a branch is taken from.",
@@ -15265,6 +15356,31 @@
               "type",
               "session_id",
               "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The set of detached helpers currently running for `session_id` changed.",
+            "properties": {
+              "helpers": {
+                "items": {
+                  "$ref": "#/components/schemas/ActiveHelperView"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "active_helpers_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "helpers"
             ],
             "type": "object"
           },
@@ -24610,6 +24726,15 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "turn_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -24620,7 +24745,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Stop the conversation's running turn, whichever client holds its connection."
+        "summary": "Stop what the conversation is doing, or only the turn named, whichever client holds its connection."
       }
     },
     "/api/conversations/{id}/effort": {

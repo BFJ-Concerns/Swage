@@ -32,8 +32,15 @@ impl Arrival {
     pub fn new(origin: InputOrigin, created_at: DateTime<Utc>, content: Vec<ContentPart>) -> Self {
         let message =
             ChatMessage::recorded_parts(origin.message_id(), created_at, Role::User, content)
-                .with_delivered(matches!(origin, InputOrigin::Board { .. }));
+                .with_delivered(matches!(
+                    origin,
+                    InputOrigin::Board { .. } | InputOrigin::Delegation { .. }
+                ));
         Self { origin, message }
+    }
+
+    pub fn origin(&self) -> &InputOrigin {
+        &self.origin
     }
 
     pub fn message(&self) -> &ChatMessage {
@@ -75,6 +82,12 @@ pub trait RequestInputs: Send + Sync {
     /// and round outcomes are stored. Settle only the matching items with
     /// their [`InputReceipt`]. All others stay pending.
     async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError>;
+
+    /// Where a translator owns the wire format and cannot prove inclusion,
+    /// a sent request can establish the hand-off to this provider only.
+    fn unconfirmed_by(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A still-pending offer may already be in the context the loop kept.

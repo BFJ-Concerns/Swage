@@ -48,9 +48,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use parking_lot::Mutex;
 use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
-use tokio::sync::Mutex;
 
 pub use prepared::{CommittedStore, PreparedStore};
 pub use release_steps::{DataRoot, SkillBundleDigests};
@@ -70,12 +70,28 @@ fn quoted_search_terms(query: &str) -> Vec<String> {
 /// SQLite-backed storage with WAL mode and async-safe connection access.
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
+    /// Wakes tasks waiting for `conn` without reserving a FIFO slot for an
+    /// unpolled future.
+    conn_available: tokio::sync::Notify,
     /// Every registered secret value, masked out of each conversation record
     /// this store writes. The secret store keeps it current.
     secret_values: swage_core::RegisteredSecretValues,
     /// Set only while `store_snapshot` holds `conn` after pre-masking the
     /// snapshot outside the connection lock with the current secret set.
     skip_context_snapshot_trigger: Arc<AtomicBool>,
+}
+
+/// Drops the SQLite connection lock before waking waiting tasks, even on panic.
+struct ConnGuard<'a> {
+    conn: Option<parking_lot::MutexGuard<'a, Connection>>,
+    available: &'a tokio::sync::Notify,
+}
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        self.available.notify_waiters();
+    }
 }
 
 /// Create `path` readable and writable by the account alone, when it does
@@ -213,6 +229,7 @@ impl SqliteStorage {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            conn_available: tokio::sync::Notify::new(),
             secret_values,
             skip_context_snapshot_trigger,
         })
@@ -238,12 +255,37 @@ impl SqliteStorage {
     /// `block_in_place` moves the current task to a blocking thread for the
     /// duration of the closure, preventing the async executor from stalling
     /// while SQLite holds a lock.
-    pub async fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
+    ///
+    /// Uses `try_lock` with a broadcast `Notify` rather than a FIFO async
+    /// mutex so a future polled once and then left unpolled (for example on an
+    /// unselected `tokio::select!` branch) never holds a permit and stalls
+    /// other store operations, while contended polls still yield cleanly.
+    pub fn with_conn<F, T>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T, StorageError>>
     where
         F: FnOnce(&Connection) -> Result<T, rusqlite::Error>,
     {
-        let guard = self.conn.lock().await;
-        tokio::task::block_in_place(|| f(&guard)).map_err(map_rusqlite_error)
+        let mut f = Some(f);
+        async move {
+            tokio::task::coop::consume_budget().await;
+            loop {
+                let notified = self.conn_available.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(guard) = self.conn.try_lock() {
+                    let release = ConnGuard {
+                        conn: Some(guard),
+                        available: &self.conn_available,
+                    };
+                    let conn = release.conn.as_ref().expect("guard holds connection");
+                    let f = f.take().expect("with_conn polled after completion");
+                    return tokio::task::block_in_place(|| f(conn)).map_err(map_rusqlite_error);
+                }
+                notified.await;
+            }
+        }
     }
 }
 
@@ -283,6 +325,43 @@ fn map_rusqlite_error(error: rusqlite::Error) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task can begin one operation on the store and, before that one has
+    /// had its turn, wait for another. Neither holds the other up, nor anyone
+    /// else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operation_left_waiting_does_not_hold_up_the_next() {
+        let storage = std::sync::Arc::new(SqliteStorage::in_memory().unwrap());
+        let (is_held, held) = tokio::sync::oneshot::channel();
+        let busy = tokio::spawn({
+            let storage = std::sync::Arc::clone(&storage);
+            async move {
+                storage
+                    .with_conn(move |_| {
+                        let _ = is_held.send(());
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        held.await.unwrap();
+
+        let mut begun = std::pin::pin!(storage.with_conn(|_| Ok(())));
+        std::future::poll_fn(|cx| {
+            let _ = begun.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            storage.with_conn(|_| Ok(())),
+        )
+        .await
+        .expect("the store is free once the work that held it is done")
+        .unwrap();
+        busy.await.unwrap().unwrap();
+    }
 
     /// Every value scanned for in a test: a registered value must rest in
     /// no column of any row, whichever writer recorded it.

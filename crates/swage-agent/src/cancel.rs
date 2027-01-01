@@ -321,6 +321,37 @@ mod tests {
         async fn expire_due_messages(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
+
+        async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn last_helper_result(
+            &self,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn give_results_in_answer(
+            &self,
+            _: Uuid,
+            _: Vec<swage_storage::model::ResultInAnswer>,
+        ) -> Result<swage_storage::model::HelperDeliveries, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn helper_failures_in_a_row(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<swage_storage::model::HelperFailures, StorageError> {
+            unimplemented!()
+        }
     }
 
     #[async_trait]
@@ -413,6 +444,14 @@ mod tests {
                     self.inner.update_turn_state(id, state).await
                 }
             }
+        }
+
+        async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+            self.inner.begin_helper_wait(turn_id).await
+        }
+
+        async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+            self.inner.end_helper_wait(turn_id).await
         }
 
         async fn find_in_progress_by_agent(

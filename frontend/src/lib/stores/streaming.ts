@@ -314,6 +314,7 @@ export interface StreamingStoreOptions {
       root_thread_id?: string;
       messages: MessageView[];
       queued?: ConversationDetail["queued"];
+      active_helpers?: ConversationDetail["active_helpers"];
     } | null;
     /** The thread the composer sends on; null or absent is the root thread. */
     readonly activeThreadId?: string | null;
@@ -340,6 +341,7 @@ export interface StreamingStoreOptions {
     restoreQueuedMessages?: ConversationStore["restoreQueuedMessages"];
     /** The held messages became the next turn's input. */
     clearQueuedMessages?(conversationId: string, queuedIds: string[]): void;
+    setActiveHelpers?: ConversationStore["setActiveHelpers"];
   };
   /**
    * Stops a conversation's running turn through the gateway's HTTP route,
@@ -1630,6 +1632,10 @@ export function createStreamingStore(
               options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id));
             break;
 
+          case "active_helpers_updated":
+            options?.conversationStore?.setActiveHelpers?.(event.session_id, event.helpers);
+            break;
+
           case "turn_started":
             if (!event.client_id) {
               observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, beganAt(event), recovering);
@@ -1971,7 +1977,9 @@ export function createStreamingStore(
       // connection, and there may be no turn beside it for the gateway to
       // stop: the turn it was sent behind can end while nothing is connected.
       options?.connectionStore?.takeBackMessages?.(conversationId, NOT_SENT_STOPPED);
-      if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
+      // Helpers can be at work with no reply running, and Stop ends them too.
+      const helpersAtWork = Boolean(options?.conversationStore?.activeConversation?.active_helpers?.length);
+      if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId) && !helpersAtWork) return;
       // The reply already has its Stop: this one was for what was sent since.
       if (stream?.stopRequestedState.current) return;
       const generation = stream?.activeTurnGeneration;

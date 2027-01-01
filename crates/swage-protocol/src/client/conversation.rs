@@ -317,6 +317,22 @@ pub struct InheritedModel {
     pub unavailable_reason: Option<String>,
 }
 
+/// A detached helper currently running for a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ActiveHelperView {
+    pub delegate_message_id: Uuid,
+    pub child_session_id: Uuid,
+    pub child_thread_id: Uuid,
+    pub child_turn_id: Uuid,
+    pub target_agent_id: String,
+    pub target_agent_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_name: Option<String>,
+    pub task_preview: String,
+    pub started_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationDetail {
@@ -377,6 +393,10 @@ pub struct ConversationDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub view: Option<Uuid>,
+    /// Detached helpers currently running for this conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub active_helpers: Vec<ActiveHelperView>,
 }
 
 /// A message held behind a running turn: not yet a message of the
@@ -638,9 +658,20 @@ impl ProviderFailure {
     }
 }
 
+/// How a helper's answer entered its parent's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperResultDelivery {
+    DuringTurn,
+    StartedTurn,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// Present only when a receipt or queued input establishes how the result arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_result: Option<HelperResultDelivery>,
     /// The turn the person tried to steer. A different turn took a late correction from the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,

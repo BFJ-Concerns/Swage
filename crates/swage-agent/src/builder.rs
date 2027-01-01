@@ -24,6 +24,7 @@ pub struct AgentBuilder {
     approval_registrar: Option<ApprovalChannelRegistrar>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
     request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
+    pending_helpers: Option<Arc<dyn crate::delegation::PendingHelpers>>,
     model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
     interruption: Option<Arc<std::sync::OnceLock<String>>>,
@@ -47,6 +48,7 @@ impl AgentBuilder {
             approval_registrar: None,
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -107,6 +109,13 @@ impl AgentBuilder {
     /// in registration order, independently of any model-call steps.
     pub fn request_inputs(mut self, inputs: Arc<dyn crate::request_input::RequestInputs>) -> Self {
         self.request_inputs.push(inputs);
+        self
+    }
+
+    /// Hold a non-interactive turn open until any detached helpers it launched
+    /// have finished, feeding their results into the next round.
+    pub fn pending_helpers(mut self, helpers: Arc<dyn crate::delegation::PendingHelpers>) -> Self {
+        self.pending_helpers = Some(helpers);
         self
     }
 
@@ -215,6 +224,7 @@ impl AgentBuilder {
             approval_registrar: self.approval_registrar,
             request_judge: self.request_judge,
             request_inputs: self.request_inputs,
+            pending_helpers: self.pending_helpers,
             model_call_steps: self.model_call_steps,
             required_step_failure: self.required_step_failure,
             interruption: self.interruption,

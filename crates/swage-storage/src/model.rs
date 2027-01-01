@@ -2005,10 +2005,22 @@ pub struct Turn {
     pub provider_failure: Option<swage_protocol::client::conversation::ProviderFailure>,
     /// How the turn was started and who continues it after a restart.
     pub attribution: TurnAttribution,
-    /// A graceful shutdown interrupted this turn while it was delegating.
+    /// A graceful shutdown interrupted this turn while it was waiting for a
+    /// helper.
     pub resume_delegation: bool,
+    /// How many of the turn's calls wait for a helper's answer now.
+    pub waited_helpers: u32,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl Turn {
+    /// Whether the turn is open and waits for a helper's answer. A question
+    /// open meanwhile is what its state tells of.
+    pub fn waits_for_helper(&self) -> bool {
+        self.state == TurnState::Delegating
+            || (self.state == TurnState::AwaitingApproval && self.waited_helpers > 0)
+    }
 }
 
 /// A surface: an agent-run tab on a topic, assembled from module instances.
@@ -2259,7 +2271,9 @@ pub enum QueuedInputAdmission {
     Discarded,
     /// The turn ended before its admission decided, as a turn cut off by a
     /// gateway that stopped does: the rows stay in the transcript only, as
-    /// they were recorded, and their accounts say they were not admitted.
+    /// they were recorded, and their accounts say they were not admitted. A
+    /// helper's result, which nobody can send again, goes back in the queue,
+    /// or is kept in the conversation where its work was stopped.
     Unreached,
 }
 
@@ -3507,6 +3521,22 @@ pub struct StoredRememberedAnswer {
 // Agent messages — inter-agent communication
 // ---------------------------------------------------------------------------
 
+/// A helper's result that a call gives in its answer.
+#[derive(Debug, Clone)]
+pub struct ResultInAnswer {
+    pub message_id: Uuid,
+    /// Why a hook kept the result from the agent, which is told this instead.
+    pub refused: Option<String>,
+}
+
+/// Which of a wait's results it can give, and which are already on their
+/// way to the agent as messages in the conversation.
+#[derive(Default, Debug)]
+pub struct HelperDeliveries {
+    pub in_answer: Vec<Uuid>,
+    pub in_conversation: Vec<Uuid>,
+}
+
 /// A persisted inter-agent message — one row in the `agent_messages` table.
 ///
 /// Created by the sending agent and held in the storage layer until the
@@ -3973,6 +4003,14 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
+/// Helpers of one conversation that failed one after another.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelperFailures {
+    pub helpers: u32,
+    /// The turns that sent them. Several sent together are one attempt.
+    pub turns: u32,
+}
+
 /// Settings kept with an input through queueing, admission and recovery.
 /// Authorised delivery routing captured for one schedule when its work began,
 /// carried with resumed work across waits, schedule edits, restarts, and
@@ -3993,6 +4031,10 @@ pub struct QueuedTurnOptions {
     /// Only this turn may take the input before an ordinary queue drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_turn_id: Option<Uuid>,
+    /// Delivered material (such as a helper's Result waking an idle
+    /// conversation) rather than instructions written by the person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
@@ -4206,6 +4248,15 @@ pub struct DrainedTurnQueue {
     pub messages: Vec<Message>,
     /// The inputs corresponding, in order, to the recorded messages.
     pub inputs: Vec<QueuedTurnInput>,
+}
+
+/// What a queue held that would have gone on with work since stopped.
+#[derive(Debug)]
+pub struct StoppedContinuation {
+    pub session_id: Uuid,
+    pub queued_id: Uuid,
+    /// The helper's result it held, as its conversation now keeps it.
+    pub kept: Option<Message>,
 }
 
 /// What a cancelled admission returned to the conversation's queue.
@@ -5373,6 +5424,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
@@ -5436,6 +5488,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
         assert_eq!(turn_with_cost.cost_microcents, Some(42));
 
@@ -5474,6 +5527,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
         assert!(
@@ -5514,6 +5568,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");
@@ -5552,6 +5607,7 @@ mod tests {
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
+            waited_helpers: 0,
         };
 
         let json = serde_json::to_string(&turn).expect("serialisation should succeed");

@@ -280,6 +280,9 @@ CREATE TABLE turns (
     reply_pending      TEXT CHECK (reply_pending IN ('all', 'refused')),
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    -- How many calls of the turn wait for a helper's answer now. The turn is
+    -- 'delegating' while any does, except while a question of it is open.
+    waited_helpers     INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
     -- The turn's whole cost, and what is known of it: the total is absent
     -- where any call of the turn has no known price.
@@ -2023,6 +2026,37 @@ CREATE TABLE steering_receipts (
     request TEXT NOT NULL CHECK (json_valid(request))
 );
 CREATE INDEX idx_steering_receipts_turn ON steering_receipts(turn_id, round, position);
+
+-- Candidate detached helper results offered to a running turn before dispatch.
+-- Settled atomically with claiming the agent_messages row when provider
+-- evidence proves the result reached the model. `refused` is why a hook kept
+-- the result from the agent, whose content here is then that notice.
+CREATE TABLE delegation_offers (
+    agent_message_id TEXT NOT NULL REFERENCES agent_messages(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    rendered_content TEXT NOT NULL,
+    framed_content TEXT NOT NULL,
+    -- The program may have this message, but has yet to report a receipt.
+    sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1)),
+    preview_count INTEGER,
+    refused TEXT,
+    PRIMARY KEY (agent_message_id, turn_id, round)
+);
+CREATE INDEX idx_delegation_offers_turn ON delegation_offers(turn_id, round, position);
+
+-- Helper results that a running call gives in its answer. Each stays pending
+-- in agent_messages until the write that records the answer takes it out, so
+-- one whose call never answers is given later. A row means nothing once its
+-- call has ended. `refused` is why a hook kept the result from the agent,
+-- which is then told that instead.
+CREATE TABLE delegation_answers (
+    agent_message_id TEXT NOT NULL PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
+    tool_call_id TEXT NOT NULL REFERENCES tool_calls(id) ON DELETE CASCADE,
+    refused TEXT
+);
+CREATE INDEX idx_delegation_answers_call ON delegation_answers(tool_call_id);
 
 -- The reasoning each provider round returned, in the provider's own form, so
 -- that later requests can send it back to the model that produced it. Kept

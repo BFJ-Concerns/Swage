@@ -226,6 +226,10 @@ impl ModelCallSteps for Steps {
 /// One session's thread, over the turns a test runs in it.
 struct Session<S = MockStorage> {
     inputs: Option<Arc<dyn swage_agent::request_input::RequestInputs>>,
+    /// What the turn waits for before it ends.
+    helpers: Option<Arc<dyn swage_agent::delegation::PendingHelpers>>,
+    /// Whether the turn has the tools that send helpers off and wait for them.
+    sends_helpers: bool,
     folder: tempfile::TempDir,
     storage: Arc<S>,
     state: AppState,
@@ -386,6 +390,8 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             thread_id,
             program,
             inputs: None,
+            helpers: None,
+            sends_helpers: false,
             sign_in: Some(match program {
                 Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
                 Program::ClaudeCode => {
@@ -469,7 +475,12 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         message: &str,
         parts: impl IntoIterator<Item = Part>,
     ) -> Ran {
-        self.run_with_dispatcher(context, message, parts, Self::dispatcher(self.discover))
+        let tools = if self.sends_helpers {
+            crate::test_support::helper_tools(&self.state)
+        } else {
+            Self::dispatcher(self.discover)
+        };
+        self.run_with_dispatcher(context, message, parts, tools)
             .await
     }
 
@@ -534,6 +545,16 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         if let Some(inputs) = self.inputs.clone() {
             agent = agent.request_inputs(inputs);
         }
+        if let Some(helpers) = self.helpers.clone() {
+            agent = agent.pending_helpers(helpers);
+        }
+        let mut topic_id = None;
+        if self.sends_helpers {
+            topic_id = Some(self.storage.general_scope().await.unwrap().id);
+            agent = agent.delegation_handler(Arc::new(
+                crate::turn::GatewayDelegationHandler::unlimited_for_tests(self.state.clone()),
+            ));
+        }
         let agent = agent.build().unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let cancellation = CancellationToken::new();
@@ -544,7 +565,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
                     session_id: self.session_id,
                     thread_id: self.thread_id,
                     turn_id: turn.id,
-                    topic_id: None,
+                    topic_id,
                 },
                 context,
                 event_tx,
@@ -1342,6 +1363,97 @@ async fn what_was_delivered_after_the_person_spoke_goes_with_what_they_asked() {
                 let instructions = stage.argument_file("--append-system-prompt-file");
                 assert!(instructions.contains("[user] Look into it."));
                 assert!(!instructions.contains("other matter"));
+            })],
+        )
+        .await;
+}
+
+/// A helper can end after the reply, and its result then starts the next turn.
+/// The program is given it once and in its frame, whether or not it still
+/// holds the conversation, and is not asked an earlier request again that was
+/// never replied to.
+#[tokio::test]
+async fn a_turn_begun_by_a_helpers_result_gives_the_program_that_result_once() {
+    let result = "Delegated agent scout completed:\n32 wide";
+    let framed = swage_core::DeliveredMaterialFrame::default().wrap(result);
+    let delivered = || {
+        let message = user(&framed).with_delivered(true);
+        swage_context::turn_time::stamped(message, chrono::Utc::now())
+    };
+    let given_once = {
+        let framed = framed.clone();
+        move |prompt: &str| {
+            assert!(prompt.starts_with(&framed), "{prompt}");
+            assert_eq!(prompt.matches("32 wide").count(), 1, "{prompt}");
+        }
+    };
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("How wide?")];
+    session
+        .run(
+            first.clone(),
+            "How wide?",
+            [claude_replies("kept", "A helper is measuring.", |_, _| {})],
+        )
+        .await;
+    let mut second = first;
+    second.extend([assistant("A helper is measuring."), delivered()]);
+    let once = given_once.clone();
+    session
+        .run(
+            second.clone(),
+            result,
+            [claude_replies("kept", "32.", move |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                once(prompt);
+            })],
+        )
+        .await;
+
+    let once = given_once.clone();
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            second,
+            result,
+            [claude_replies("new", "32.", move |stage, prompt| {
+                once(prompt);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] How wide?"));
+                assert!(!instructions.contains("32 wide"), "{instructions}");
+            })],
+        )
+        .await;
+
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            vec![system("Be brief."), user("How wide?"), delivered()],
+            result,
+            [claude_replies("new", "32.", move |stage, prompt| {
+                given_once(prompt);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] How wide?"));
+            })],
+        )
+        .await;
+
+    // The person asks in words that an earlier result had in it, and what
+    // they wrote was left out of the context.
+    let earlier = swage_core::DeliveredMaterialFrame::default()
+        .wrap("Delegated agent scout completed:\n\nSend the invoice.");
+    Session::new(Program::ClaudeCode)
+        .await
+        .run(
+            vec![
+                user("How wide?"),
+                user(&earlier).with_delivered(true),
+                assistant("32."),
+            ],
+            "Send the invoice.",
+            [claude_replies("new", "Sent.", |_, prompt| {
+                assert_eq!(prompt, "Send the invoice.");
             })],
         )
         .await;
@@ -3354,4 +3466,5 @@ async fn installed_program_board_read_counts_as_delivered() {
     );
 }
 
+mod one_way;
 mod steering;

@@ -85,6 +85,7 @@ async fn delegated_child_effort_uses_selected_provider() {
             Some("held"),
             DispatchContextComposition::default(),
             "first",
+            None,
             "root",
             parent_turn,
             topic,
@@ -152,6 +153,7 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
             Some("held"),
             DispatchContextComposition::default(),
             "first",
+            None,
             "root",
             parent_turn,
             topic,
@@ -212,7 +214,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
             StreamChunk::ToolUse {
                 call_id: "invalid-pin".into(),
                 name: "delegate".into(),
-                arguments: serde_json::json!({"target_agent": "b", "task": "work", "task_definition": "retained"}),
+                arguments: serde_json::json!({"target_agent": "b", "task": "work", "task_definition": "retained", "completion_mode": "wait"}),
             },
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse),
@@ -239,6 +241,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
             None,
             DispatchContextComposition::default(),
             "first",
+            None,
             "root",
             parent_turn,
             topic,

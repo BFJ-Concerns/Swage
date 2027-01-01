@@ -290,7 +290,7 @@ async function handle(request, response) {
   } else if (lastText === "refuse this turn") {
     await textResponse(response, ["Recorded refusal from the provider."], 30, "refusal");
   } else if (lastText === "wait for an incomplete child") {
-    await toolResponse(response, "wait-child", "delegate", { target_agent: "gateway", task: "child reaches output limit" });
+    await toolResponse(response, "wait-child", "delegate", { target_agent: "gateway", task: "child reaches output limit", completion_mode: "wait" });
   } else if (handedOn && hasToolResult(body.messages.slice(asked + 1), "hand-on")) {
     await textResponse(response, ["The delegated agent has answered."]);
   } else if (handedOn) {

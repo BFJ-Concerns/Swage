@@ -17,6 +17,7 @@ import {
 } from "../stores/drafts";
 import { createStreamingStore, withConversationAutoCreate } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
+import { ApiError } from "../api/error";
 import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
@@ -106,6 +107,7 @@ describe("MessageInput", () => {
       followDefault?: boolean;
       openChannel?: () => WorkSurfaceChannel;
       closed?: string | null;
+      helpersAtWork?: boolean;
     } = {},
   ): StreamingStore {
     const resolvedStore = store ?? makeStreamingStore();
@@ -1623,6 +1625,18 @@ describe("MessageInput", () => {
     });
 
     expect(store.cancelTurn).toHaveBeenCalledOnce();
+  });
+
+  it("offers Stop beside Send while only helpers are at work", async () => {
+    const store = mountComponent(makeStreamingStore(false), { helpersAtWork: true });
+    expect(button("Send")).toBeDefined();
+
+    // They can finish as Stop is pressed, which is no failure of it.
+    vi.mocked(store.cancelTurn).mockRejectedValue(new ApiError(409, null, "Nothing is running in this conversation to stop."));
+    flushSync(() => button("Stop")!.click());
+    expect(store.cancelTurn).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(button("Stop")?.disabled).toBe(false));
+    expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("offers Queue alongside Stop when a running turn has a text draft", () => {

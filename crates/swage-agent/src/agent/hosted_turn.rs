@@ -43,7 +43,7 @@ use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::tool_call::{CallEnding, IdenticalFailures};
+use super::tool_call::{CallEnding, CallOrder, IdenticalFailures};
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentToolContext, ChatMessage, NewToolCall,
     PreToolUseOutcome, ReplyEvents, ToolCall, ToolDispatcher, TurnApprovalScope,
@@ -148,7 +148,7 @@ pub struct HostedTurn {
     /// queued call or new question starts while Stop is being recorded.
     withdrawal: CancellationToken,
     progress: Mutex<Progress>,
-    order: tokio::sync::RwLock<()>,
+    order: CallOrder,
     /// How many calls the turn has made, the program's own included.
     calls: AtomicU32,
     /// A program can be doing something itself while calling a session tool.
@@ -236,6 +236,21 @@ impl HostedTurn {
     /// The same sources the agent loop consults before each model request.
     pub fn request_inputs(&self) -> impl Iterator<Item = &dyn crate::request_input::RequestInputs> {
         self.agent.request_inputs.iter().map(AsRef::as_ref)
+    }
+
+    /// What the turn's helpers bring back after the program has replied, for
+    /// a turn whose one answer has to take them in: waits until each has
+    /// ended. Includes a result the program was offered while it replied and
+    /// is not known to have taken. Empty where the turn ends without them.
+    pub async fn results_of_helpers(
+        &self,
+    ) -> Result<Vec<crate::request_input::Arrival>, AgentError> {
+        let Some(helpers) = &self.agent.pending_helpers else {
+            return Ok(Vec::new());
+        };
+        helpers
+            .left_by_program(&self.execution, &self.cancel_token)
+            .await
     }
 
     pub fn context(&self) -> &[ChatMessage] {
@@ -1084,6 +1099,42 @@ mod tests {
         }
     }
 
+    /// Notes when each of its calls begins and ends. A call that is given a
+    /// `key` overlaps any but one of the same key; one given none runs alone.
+    #[derive(Default)]
+    struct Noted(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Tool for Noted {
+        fn name(&self) -> &str {
+            "noted"
+        }
+        fn description(&self) -> &str {
+            "test double"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn concurrency(&self, params: &Value) -> swage_tool::session_policy::CallConcurrency {
+            use swage_tool::session_policy::CallConcurrency;
+            match params["key"].as_str() {
+                Some(key) => CallConcurrency::Scoped(key.to_owned().into()),
+                None => CallConcurrency::Serial,
+            }
+        }
+        async fn execute(
+            &self,
+            params: Value,
+            _: &dyn ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            let call = params["call"].as_str().unwrap();
+            self.0.lock().unwrap().push(format!("{call} begins"));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.0.lock().unwrap().push(format!("{call} ends"));
+            Ok(json!({}))
+        }
+    }
+
     struct Hosted {
         turn: HostedTurn,
         storage: Arc<SqliteStorage>,
@@ -1095,13 +1146,14 @@ mod tests {
     /// A turn granted `leaky`, asked about where `asks`, whose every question
     /// is given `answer`.
     async fn hosted(asks: bool, answer: ApprovalDecisionValue) -> Hosted {
-        hosted_with_route(asks, answer, None).await
+        hosted_with(asks, answer, None, None).await
     }
 
-    async fn hosted_with_route(
+    async fn hosted_with(
         asks: bool,
         answer: ApprovalDecisionValue,
         route: Option<swage_tool::registry::CallRoute>,
+        tool: Option<Arc<dyn Tool>>,
     ) -> Hosted {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         storage
@@ -1136,13 +1188,16 @@ mod tests {
             .unwrap();
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry.register(Arc::new(Leaky)).unwrap();
+        if let Some(tool) = tool {
+            registry.register(tool).unwrap();
+        }
         if let Some(route) = route {
             registry.set_call_route(route).unwrap();
         }
         let dispatcher = ToolDispatcher::new(
             Arc::new(registry),
             PermissionConfig {
-                allow: vec!["leaky".into()],
+                allow: vec!["leaky".into(), "noted".into()],
                 require_approval: asks
                     .then(|| RequireApprovalEntry {
                         tool_name: "leaky".into(),
@@ -1191,6 +1246,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1250,7 +1306,7 @@ mod tests {
             },
         };
         let mut hosted =
-            hosted_with_route(true, ApprovalDecisionValue::Rejected, Some(route)).await;
+            hosted_with(true, ApprovalDecisionValue::Rejected, Some(route), None).await;
         let call = ToolCall {
             call_id: "program-id".into(),
             name: "indirect".into(),
@@ -1738,6 +1794,35 @@ mod tests {
         );
     }
 
+    /// A call that runs alone waits for each one before it, among them one that
+    /// was itself waiting its turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_runs_alone_waits_for_every_earlier_one() {
+        let noted = Arc::new(Noted::default());
+        let tool = Some(noted.clone() as Arc<dyn Tool>);
+        let hosted = hosted_with(false, ApprovalDecisionValue::Approved, None, tool).await;
+        let call = |id: &str, key: Option<&str>| ToolCall {
+            call_id: id.into(),
+            name: "noted".into(),
+            arguments: json!({"call": id, "key": key}),
+        };
+        let calls = [
+            call("first", Some("scout")),
+            call("second", Some("scout")),
+            call("alone", None),
+            call("after", Some("scout")),
+        ];
+        let calls = calls
+            .iter()
+            .map(|call| hosted.turn.call_tool(call, 1, std::future::pending()));
+        futures::future::try_join_all(calls).await.unwrap();
+        let expected: Vec<_> = ["first", "second", "alone", "after"]
+            .iter()
+            .flat_map(|call| [format!("{call} begins"), format!("{call} ends")])
+            .collect();
+        assert_eq!(*noted.0.lock().unwrap(), expected);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn withdrawing_a_queued_hosted_call_before_it_runs_marks_it_unexecuted() {
         let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
@@ -1831,6 +1916,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            pending_helpers: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

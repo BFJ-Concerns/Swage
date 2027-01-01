@@ -30,7 +30,9 @@ pub use swage_protocol::client::conversation::{
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
-use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
+use swage_protocol::client::conversation::{
+    HelperResultDelivery, InheritedModel, TurnState as WireTurnState,
+};
 use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 
 /// Facts of a thread that the wire leaves out and an agent's reading needs,
@@ -109,6 +111,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        helper_result: None,
         steer_turn_id: None,
         workflow_run_id: message.workflow_run_id,
         id: message.id,
@@ -430,6 +433,7 @@ struct TurnAccounts {
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
     steering_sent_to: HashMap<Uuid, String>,
+    helper_results: HashMap<Uuid, HelperResultDelivery>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -462,6 +466,10 @@ impl TurnAccounts {
             steering_targets: storage.queued_steering_targets(&requests).await?,
             ..Self::default()
         };
+        // A task and its inherited background have the same author as
+        // an answer. Only a receipt or a delivered input taken from the
+        // queue tells us how an answer reached this turn.
+        let mut possible_starts = std::collections::HashSet::new();
         let mut submitted_inputs = HashMap::new();
         let mut replies = HashMap::<Uuid, Vec<_>>::new();
         for message in messages.iter() {
@@ -471,16 +479,23 @@ impl TurnAccounts {
                         accounts.steering_targets.insert(message.id, turn_id);
                     }
                     let previous = previous_input.insert(turn_id, message.id);
-                    if let Some((place, sent_to)) = places.get(&message.id) {
-                        if let Some(owner) = previous {
-                            boundaries.entry(turn_id).or_default().push((*place, owner));
-                        }
-                        if let Some(program) = sent_to {
-                            accounts
-                                .steering_sent_to
-                                .insert(message.id, program.clone());
-                        }
+                    if let (Some((place, _)), Some(owner)) = (places.get(&message.id), previous) {
+                        boundaries.entry(turn_id).or_default().push((*place, owner));
                     }
+                }
+                if message.origin == swage_storage::MessageOrigin::Delegation && message.delivered {
+                    if places.contains_key(&message.id) {
+                        accounts
+                            .helper_results
+                            .insert(message.id, HelperResultDelivery::DuringTurn);
+                    } else {
+                        possible_starts.insert(turn_id);
+                    }
+                }
+                if let Some((_, Some(program))) = places.get(&message.id) {
+                    accounts
+                        .steering_sent_to
+                        .insert(message.id, program.clone());
                 }
                 accounts.last_message.insert(turn_id, message.id);
                 if message.role == Role::Assistant {
@@ -495,6 +510,22 @@ impl TurnAccounts {
         for turn in turns {
             tokio::task::consume_budget().await;
             let turn_id = turn.id;
+            if possible_starts.contains(&turn_id) {
+                for input in storage.turn_input_accounts(turn_id).await? {
+                    if input.source.origin == swage_storage::MessageOrigin::Delegation
+                        && input
+                            .source
+                            .queue
+                            .as_ref()
+                            .and_then(|queue| queue.turn_options.as_ref())
+                            .is_some_and(|options| options.delivered)
+                    {
+                        accounts
+                            .helper_results
+                            .insert(input.message_id, HelperResultDelivery::StartedTurn);
+                    }
+                }
+            }
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 let boundaries = boundaries.get(&turn_id).map_or(&[][..], Vec::as_slice);
                 if let Some(names) = loaded.remove(&turn_id)
@@ -628,6 +659,7 @@ impl TurnAccounts {
             );
         }
         let mut view = message_view_of_parts(message, turn_state, parts)?;
+        view.helper_result = self.helper_results.get(&view.id).copied();
         view.steering_sent_to = self.steering_sent_to.get(&view.id).cloned();
         if let Some(failure) = turn_id
             .filter(|_| is_last)
@@ -1139,6 +1171,7 @@ impl ConversationService {
             // What the gateway's sockets know, which its route adds.
             arriving: Vec::new(),
             view: None,
+            active_helpers: Vec::new(),
         };
         Ok((detail, provenance))
     }

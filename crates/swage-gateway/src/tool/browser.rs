@@ -84,8 +84,8 @@ impl BrowserNavigateTool {
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
-    fn requires_call_order(&self) -> bool {
-        true
+    fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     /// Browsing is reading: the site itself is decided by its allowance.
@@ -509,8 +509,8 @@ impl BrowserSnapshotTool {
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
-    fn requires_call_order(&self) -> bool {
-        true
+    fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     fn fixed_effect(&self) -> swage_tool::session_policy::CallEffect {
@@ -561,8 +561,8 @@ struct BrowserActTool {
 
 #[async_trait]
 impl Tool for BrowserActTool {
-    fn requires_call_order(&self) -> bool {
-        true
+    fn concurrency(&self, _params: &Value) -> swage_tool::session_policy::CallConcurrency {
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     fn name(&self) -> &str {
@@ -728,8 +728,8 @@ struct BrowserHandOverTool {
 
 #[async_trait]
 impl Tool for BrowserHandOverTool {
-    fn requires_call_order(&self) -> bool {
-        true
+    fn fixed_concurrency(&self) -> swage_tool::session_policy::CallConcurrency {
+        swage_tool::session_policy::CallConcurrency::Serial
     }
 
     /// The agent reads the page. What is done on it is done by the person.
@@ -1077,13 +1077,13 @@ mod tests {
         ] {
             let tool = dispatcher.registry().get(name).unwrap();
             assert_eq!(tool.effect(&arguments), CallEffect::Observe, "{name}");
-            assert!(!dispatcher.always_observes(name), "{name}");
+            assert!(!dispatcher.always_concurrent(name), "{name}");
             let call = swage_core::ToolCall {
                 call_id: "page".into(),
                 name: name.into(),
                 arguments,
             };
-            assert!(!dispatcher.only_observes(&call), "{name}");
+            assert!(dispatcher.call_concurrency(&call).is_serial(), "{name}");
         }
     }
 

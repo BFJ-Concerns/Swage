@@ -1,4 +1,5 @@
-//! Taking work up again once something it left with the person is settled.
+//! Taking work up again once something it left with the person is settled, or
+//! a helper it sent off has ended.
 //!
 //! A turn that asks the person for a login, or for a yes that nothing waits
 //! for, ends without it. The word of their answer is then queued as a message
@@ -9,6 +10,9 @@
 //! Work a conversation handed on, to a helper or to a workflow's worker, ends
 //! with the task it was given. What such work asked for is taken up by the
 //! conversation that handed it on, in the turn's own branch.
+//!
+//! A helper's result starts its conversation again in the same way, as the
+//! turn that sent the helper would have gone on.
 //!
 //! A turn the person stopped stays stopped. What it asked for is settled
 //! without starting it again, and what already goes on from it stops with it.
@@ -168,6 +172,17 @@ async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>,
     Ok(schedules)
 }
 
+/// Whether `turn_id` goes on with a schedule's work, as after a question it
+/// left was answered. Its reply is then the schedule's one answer.
+pub(crate) async fn goes_on_for_a_schedule(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<bool, GatewayError> {
+    let sources = state.storage.admitted_queued_sources(turn_id).await?;
+    let carried = QueuedTurnOptions::carried_on(&sources.unwrap_or_default());
+    Ok(!carried.resume_schedules.is_empty())
+}
+
 async fn schedule_routing_of_turn(
     state: &AppState,
     turn_id: Uuid,
@@ -245,13 +260,99 @@ pub(crate) async fn take_up(
         asked_at,
         word,
     } = answered;
+    let Some(mut going_on) =
+        going_on(state, conversation, asked_in, schedules, schedule_routing).await?
+    else {
+        return Ok(());
+    };
+    if going_on.options.resume_schedules.is_empty() {
+        let chats: Vec<_> = asked_at.into_iter().map(ReplyDestination::linked).collect();
+        for target in crate::channel_gateway::stored_destinations(&chats)? {
+            if !going_on.delivery_targets.contains(&target) {
+                going_on.delivery_targets.push(target);
+            }
+        }
+    }
+    let receipt = NewAuditEvent {
+        id: format!("answer-queued-{id}"),
+        session_id: Some(conversation),
+        entity_kind: kind.into(),
+        entity_id: id.to_string(),
+        event_kind: "answer_queued".into(),
+        summary: "Queued the word of the person's answer".into(),
+        metadata: serde_json::json!({ "turn_id": asked_in, "queued_id": id }),
+    };
+    let input = going_on.input(conversation, MessageOrigin::Platform, word.to_owned());
+    let found_holding = state.turn_ownership.session(conversation).holder().await;
+    let state = state.clone();
+    tokio::spawn(async move {
+        crate::turn_queue::queue_arrival(
+            &state,
+            conversation,
+            found_holding,
+            state.storage.enqueue_turn_input_once(id, input, receipt),
+        )
+        .await
+    })
+    .await
+    .map_err(|error| {
+        GatewayError::RuntimeError(format!("queueing the answer failed: {error}"))
+    })??;
+    Ok(())
+}
+
+/// How work goes on from an earlier turn: in which branch, under which Stops
+/// and limits, whether a person attends it and who hears the reply.
+struct GoingOn {
+    thread: Thread,
+    options: QueuedTurnOptions,
+    attended: bool,
+    delivery_targets: Vec<serde_json::Value>,
+    limits: Limits,
+}
+
+impl GoingOn {
+    fn input(
+        self,
+        conversation: Uuid,
+        origin: MessageOrigin,
+        content: String,
+    ) -> NewQueuedTurnInput {
+        NewQueuedTurnInput {
+            session_id: conversation,
+            thread_id: self.thread.id,
+            origin,
+            content,
+            attended: self.attended,
+            turn_options: Some(self.options),
+            delivery_targets: self.delivery_targets,
+            own_turn: false,
+            client_id: None,
+            requested_model: None,
+            skill_names: Vec::new(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            channel_message_ids: Vec::new(),
+            limits_handed_on: self.limits.stored(),
+        }
+    }
+}
+
+/// `None` where the work was stopped or its record is gone.
+async fn going_on(
+    state: &AppState,
+    conversation: Uuid,
+    asked_in: Option<Uuid>,
+    schedules: &[Uuid],
+    schedule_routing: Option<&[ResumedScheduleRouting]>,
+) -> Result<Option<GoingOn>, GatewayError> {
     let Some(AskingPlace {
         thread,
         turn,
         mut options,
     }) = asking_place(state, conversation, asked_in).await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     options.resume_schedules.extend_from_slice(schedules);
     if let Some(entries) = schedule_routing {
@@ -262,7 +363,7 @@ pub(crate) async fn take_up(
         }
     }
     let limits = limits_of(state, turn.as_ref(), schedules).await?;
-    let (attended, mut delivery_targets) = match turn {
+    let (attended, delivery_targets) = match turn {
         Some(turn) => {
             options
                 .resume_schedules
@@ -286,56 +387,57 @@ pub(crate) async fn take_up(
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
-    if options.resume_schedules.is_empty() {
-        let chats: Vec<_> = asked_at.into_iter().map(ReplyDestination::linked).collect();
-        for target in crate::channel_gateway::stored_destinations(&chats)? {
-            if !delivery_targets.contains(&target) {
-                delivery_targets.push(target);
-            }
+    Ok(Some(GoingOn {
+        thread,
+        options,
+        attended,
+        delivery_targets,
+        limits,
+    }))
+}
+
+/// The input with which `conversation` takes up `result`, that of a helper
+/// `sent_by` sent off: `None` where that turn's work was stopped.
+pub(crate) async fn with_helper_result(
+    state: &AppState,
+    conversation: Uuid,
+    sent_by: Uuid,
+    result: String,
+) -> Result<Option<NewQueuedTurnInput>, GatewayError> {
+    // The main thread did not send for it, so an abandoned branch keeps its
+    // own helpers' results.
+    let storage = state.storage.as_ref();
+    let Some(sender) = storage.get_turn(sent_by).await? else {
+        return Ok(None);
+    };
+    let sent_from = ThreadStore::get(storage, sender.thread_id).await?;
+    if sent_from.is_none_or(|thread| thread.state == ThreadState::Abandoned) {
+        return Ok(None);
+    }
+    let Some(mut going_on) = going_on(state, conversation, Some(sent_by), &[], None).await? else {
+        return Ok(None);
+    };
+    // One helper can lead to the next for as long as the work takes. A turn
+    // that has ended can no longer be stopped, so only the last is kept.
+    let mut behind = Vec::new();
+    for id in std::mem::take(&mut going_on.options.resume_turns) {
+        if id == sent_by
+            || state
+                .storage
+                .get_turn(id)
+                .await?
+                .is_some_and(|turn| !turn.state.is_terminal())
+        {
+            behind.push(id);
         }
     }
-    let receipt = NewAuditEvent {
-        id: format!("answer-queued-{id}"),
-        session_id: Some(conversation),
-        entity_kind: kind.into(),
-        entity_id: id.to_string(),
-        event_kind: "answer_queued".into(),
-        summary: "Queued the word of the person's answer".into(),
-        metadata: serde_json::json!({ "turn_id": asked_in, "queued_id": id }),
-    };
-    let input = NewQueuedTurnInput {
-        session_id: conversation,
-        thread_id: thread.id,
-        origin: MessageOrigin::Platform,
-        content: word.to_owned(),
-        attended,
-        turn_options: Some(options),
-        delivery_targets,
-        own_turn: false,
-        client_id: None,
-        requested_model: None,
-        skill_names: Vec::new(),
-        attachments: Vec::new(),
-        schedule_run_id: None,
-        channel_message_ids: Vec::new(),
-        limits_handed_on: limits.stored(),
-    };
-    let found_holding = state.turn_ownership.session(conversation).holder().await;
-    let state = state.clone();
-    tokio::spawn(async move {
-        crate::turn_queue::queue_arrival(
-            &state,
-            conversation,
-            found_holding,
-            state.storage.enqueue_turn_input_once(id, input, receipt),
-        )
-        .await
-    })
-    .await
-    .map_err(|error| {
-        GatewayError::RuntimeError(format!("queueing the answer failed: {error}"))
-    })??;
-    Ok(())
+    going_on.options.resume_turns = behind;
+    going_on.options.delivered = true;
+    Ok(Some(going_on.input(
+        conversation,
+        MessageOrigin::Delegation,
+        result,
+    )))
 }
 
 /// The thread of `conversation` that the work which asked in `asked_in` is in:

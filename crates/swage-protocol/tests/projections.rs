@@ -230,6 +230,7 @@ fn typescript_bindings_are_regenerated() {
     client::turn::SubmitTurnResponse::export_all(&cfg).expect("export submit turn response");
     client::conversation::RecentSessionsQuery::export_all(&cfg)
         .expect("export recent session filters");
+    client::turn::CancelTurnQuery::export_all(&cfg).expect("export stop target");
     client::turn::TurnListQuery::export_all(&cfg).expect("export turn filters");
     client::turn::TurnListResponse::export_all(&cfg).expect("export turn listing");
     client::turn::TurnPollResponse::export_all(&cfg).expect("export turn polling");

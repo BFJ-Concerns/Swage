@@ -824,6 +824,94 @@ impl InMemoryDb {
         msgs
     }
 
+    /// Whether the conversation was stopped at or after `since`.
+    fn stopped_since(&self, session_id: Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
+        self.audit_events.iter().any(|event| {
+            event.entity_kind == "session"
+                && event.entity_id == session_id.to_string()
+                && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= since
+        })
+    }
+
+    /// Stop events that reached `turn` (on `turn` itself or its conversation)
+    /// at or after `turn.created_at`.
+    fn stop_events_reaching_turn<'a>(
+        &'a self,
+        turn: &'a swage_storage::Turn,
+    ) -> impl Iterator<Item = &'a swage_storage::AuditEvent> + 'a {
+        let session = self
+            .threads
+            .get(&turn.thread_id)
+            .map(|thread| thread.session_id.to_string());
+        let turn_id = turn.id.to_string();
+        let created_at = turn.created_at;
+        self.audit_events.iter().filter(move |event| {
+            event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= created_at
+                && ((event.entity_kind == "session"
+                    && session.as_deref() == Some(event.entity_id.as_str()))
+                    || (event.entity_kind == "turn" && event.entity_id == turn_id))
+        })
+    }
+
+    /// Whether the conversation's queue is held by a Stop at or after `since`.
+    fn queue_stopped_since(&self, session_id: Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
+        let session = session_id.to_string();
+        let direct = self.audit_events.iter().any(|event| {
+            event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= since
+                && ((event.entity_kind == "session" && event.entity_id == session)
+                    || (event.entity_kind == "turn"
+                        && event.session_id == Some(session_id)
+                        && event.metadata["hold_queue"] != false))
+        });
+        if direct {
+            return true;
+        }
+        self.turns.values().any(|leaf| {
+            if leaf.parent_turn_id.is_none()
+                || (leaf.state != swage_storage::TurnState::Cancelled && leaf.state.is_terminal())
+                || self
+                    .threads
+                    .get(&leaf.thread_id)
+                    .is_none_or(|thread| thread.session_id != session_id)
+            {
+                return false;
+            }
+            let leaf_id = leaf.id.to_string();
+            let opted_out = self.audit_events.iter().any(|event| {
+                event.entity_kind == "turn"
+                    && event.entity_id == leaf_id
+                    && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                    && event.metadata["hold_queue"] == false
+            });
+            if opted_out {
+                return false;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = leaf.parent_turn_id;
+            while let Some(anc_id) = cursor {
+                if !seen.insert(anc_id) {
+                    break;
+                }
+                let Some(anc) = self.turns.get(&anc_id) else {
+                    break;
+                };
+                if self.stop_events_reaching_turn(anc).any(|event| {
+                    event.created_at >= since
+                        && leaf
+                            .completed_at
+                            .is_none_or(|done| done >= event.created_at)
+                }) {
+                    return true;
+                }
+                cursor = anc.parent_turn_id;
+            }
+            false
+        })
+    }
+
     fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
         let mut queued: Vec<_> = self
             .turn_queue
@@ -988,6 +1076,7 @@ impl InMemoryDb {
             failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
             attribution: Default::default(),
             resume_delegation: false,
+            waited_helpers: 0,
             created_at: parent.created_at,
             completed_at: parent.completed_at.filter(|_| keeps_turn_outcome),
             step_failure_notices: kept_notices
@@ -1299,6 +1388,10 @@ impl MockStorage {
     /// record while the trail stays writable for what reports the loss.
     pub(crate) fn fail_audit_writes_of(&self, event_kind: &'static str) {
         *self.fail_audit_writes_of_kind.lock().unwrap() = Some(event_kind);
+    }
+
+    pub(crate) fn allow_audit_writes_of_every_kind(&self) {
+        *self.fail_audit_writes_of_kind.lock().unwrap() = None;
     }
 
     pub(crate) fn fail_workflow_attempt_writes(&self) {
@@ -3653,11 +3746,39 @@ impl MockStorage {
             branch_source_turn_id: None,
             attribution,
             resume_delegation: false,
+            waited_helpers: 0,
         };
         let mut db = self.db.lock().await;
         db.turns.insert(t.id, t.clone());
         db.turns_written.push(t.id);
         Ok(t)
+    }
+}
+
+impl MockStorage {
+    async fn record_helper_wait(
+        &self,
+        turn_id: Uuid,
+        waits: impl Fn(u32) -> u32 + Send,
+    ) -> Result<(), StorageError> {
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn state write failure".into(),
+            ));
+        }
+        if let Some(turn) = self.db.lock().await.turns.get_mut(&turn_id)
+            && !turn.state.is_terminal()
+        {
+            turn.waited_helpers = waits(turn.waited_helpers);
+            if turn.state != TurnState::AwaitingApproval {
+                turn.state = match turn.waited_helpers {
+                    0 => TurnState::Processing,
+                    _ => TurnState::Delegating,
+                };
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3789,9 +3910,21 @@ impl TurnStore for MockStorage {
                     structured_output: turn.structured_output.clone(),
                 });
             }
-            turn.state = state;
+            turn.state = match state {
+                TurnState::Processing if turn.waited_helpers > 0 => TurnState::Delegating,
+                state => state,
+            };
         }
         Ok(())
+    }
+
+    async fn begin_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(turn_id, |waits| waits + 1).await
+    }
+
+    async fn end_helper_wait(&self, turn_id: Uuid) -> Result<(), StorageError> {
+        self.record_helper_wait(turn_id, |waits| waits.saturating_sub(1))
+            .await
     }
 
     async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
@@ -5415,37 +5548,45 @@ impl ApprovalStore for MockStorage {
         Ok(())
     }
 
-    async fn record_turn_questions_stopped(
+    async fn record_turn_stop(
         &self,
         turn_id: Uuid,
         reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        hold_queue: bool,
     ) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
-        let mut recorded = 0;
-        for approval in db.approvals.values_mut().filter(|approval| {
-            approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
-                && approval.state == ApprovalState::Pending
-        }) {
-            approval.decided_at = Some(chrono::Utc::now());
-            approval.state = ApprovalState::Expired;
-            approval.decision_reason = Some(reason.to_owned());
-            recorded += 1;
-        }
         let session_id = db
             .turns
             .get(&turn_id)
             .and_then(|turn| db.threads.get(&turn.thread_id))
             .map(|thread| thread.session_id);
-        db.audit_events.push(swage_storage::AuditEvent {
+        let metadata = if hold_queue {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "hold_queue": false })
+        };
+        let stop = swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
             session_id,
             entity_kind: "turn".into(),
             entity_id: turn_id.to_string(),
             event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
             summary: reason.to_owned(),
-            metadata: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-        });
+            metadata,
+        };
+        let stop = self.prepare_audit_event(stop, at)?;
+        let mut recorded = 0;
+        for approval in db.approvals.values_mut().filter(|approval| {
+            approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+                && approval.state == ApprovalState::Pending
+        }) {
+            approval.decided_at = Some(at);
+            approval.state = ApprovalState::Expired;
+            approval.decision_reason = Some(reason.to_owned());
+            recorded += 1;
+        }
+        db.audit_events.push(stop);
         Ok(recorded)
     }
 
@@ -6334,6 +6475,60 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(vec![enqueue_mock_turn_input(&mut db, input, id)])
     }
 
+    async fn enqueue_helper_result(
+        &self,
+        result_id: Uuid,
+        refused: Option<String>,
+        input: swage_storage::NewQueuedTurnInput,
+    ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
+        if !swage_storage::store::AgentMessageStore::update_agent_message_status(
+            self,
+            result_id,
+            match refused {
+                Some(_) => swage_core::MessageStatus::Failed,
+                None => swage_core::MessageStatus::Delivered,
+            },
+            refused.as_deref(),
+        )
+        .await?
+        {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            self.enqueue_reserved_turn_input(result_id, input).await?,
+        ])
+    }
+
+    async fn append_helper_result(
+        &self,
+        result_id: Uuid,
+        refused: Option<String>,
+        message: AppendMessage,
+    ) -> Result<Option<Message>, StorageError> {
+        let waiting = self
+            .db
+            .lock()
+            .await
+            .agent_messages
+            .get(&result_id)
+            .is_some_and(|result| result.status == swage_core::MessageStatus::Pending);
+        if !waiting {
+            return Ok(None);
+        }
+        let row = swage_storage::MessageStore::append_message(self, message).await?;
+        swage_storage::store::AgentMessageStore::update_agent_message_status(
+            self,
+            result_id,
+            match refused {
+                Some(_) => swage_core::MessageStatus::Failed,
+                None => swage_core::MessageStatus::Delivered,
+            },
+            refused.as_deref(),
+        )
+        .await?;
+        Ok(Some(row))
+    }
+
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
@@ -6344,7 +6539,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let thread_id = input.thread_id;
         let mut db = self.db.lock().await;
         let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
-            (parent.state == TurnState::Delegating || parent.resume_delegation)
+            (parent.waits_for_helper() || parent.resume_delegation)
                 && parent.parent_turn_id.is_none()
                 && parent.thread_id == input.thread_id
         }) && db
@@ -6439,8 +6634,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     && stops.contains(&event.event_kind.as_str())
             })
         };
+        let conversation_stopped = |id: &Uuid| {
+            let Some(turn) = db.turns.get(id) else {
+                return false;
+            };
+            let conversation = db
+                .threads
+                .get(&turn.thread_id)
+                .map(|thread| thread.session_id);
+            conversation.is_some_and(|session| db.stopped_since(session, turn.created_at))
+        };
         let turns = options.resume_turns.iter().any(|id| {
             asked("turn", *id, &[swage_storage::TURN_STOP_REQUESTED])
+                || (options.delivered && conversation_stopped(id))
                 || db
                     .turns
                     .get(id)
@@ -6457,7 +6663,58 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(turns || runs)
     }
 
-    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+    async fn record_conversation_stopped(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        let stop = swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "session".into(),
+            entity_id: session_id.to_string(),
+            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
+            summary: reason.to_owned(),
+            metadata: serde_json::json!({}),
+        };
+        let stop = self.prepare_audit_event(stop, at)?;
+        self.db.lock().await.audit_events.push(stop);
+        Ok(())
+    }
+
+    async fn end_stopped_turn(&self, thread_id: Uuid, turn_id: Uuid) -> Result<bool, StorageError> {
+        let stopped = {
+            let db = self.db.lock().await;
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(turn_id);
+            let mut hit = false;
+            while let Some(id) = cursor {
+                if !seen.insert(id) {
+                    break;
+                }
+                let Some(turn) = db.turns.get(&id) else {
+                    break;
+                };
+                if db.stop_events_reaching_turn(turn).next().is_some() {
+                    hit = true;
+                    break;
+                }
+                cursor = turn.parent_turn_id;
+            }
+            hit
+        };
+        if stopped {
+            let ending = swage_storage::model::TurnEnding::Cancelled;
+            self.end_turn(thread_id, turn_id, None, Vec::new(), ending)
+                .await?;
+        }
+        Ok(stopped)
+    }
+
+    async fn take_stopped_continuations(
+        &self,
+    ) -> Result<Vec<swage_storage::model::StoppedContinuation>, StorageError> {
         let waiting = self.db.lock().await.turn_queue.clone();
         let mut taken = Vec::new();
         for item in waiting {
@@ -6469,7 +6726,26 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     .await
                     .turn_queue
                     .retain(|queued| queued.id != item.id);
-                taken.push((item.session_id, item.id));
+                let kept = if options.delivered {
+                    let row = swage_storage::fixtures::append_message(
+                        item.thread_id,
+                        Role::User,
+                        item.content.clone(),
+                    );
+                    let row = AppendMessage {
+                        origin: item.origin,
+                        delivered: true,
+                        ..row
+                    };
+                    Some(swage_storage::MessageStore::append_message(self, row).await?)
+                } else {
+                    None
+                };
+                taken.push(swage_storage::model::StoppedContinuation {
+                    session_id: item.session_id,
+                    queued_id: item.id,
+                    kept,
+                });
             }
         }
         Ok(taken)
@@ -6510,9 +6786,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             ));
         }
         let mut queued = self.list_queued_turn_inputs(session_id).await?;
-        let Some(first) = queued.first() else {
+        if queued.is_empty() {
             return Ok(None);
-        };
+        }
+        {
+            let db = self.db.lock().await;
+            if !queued
+                .iter()
+                .any(|item| !db.queue_stopped_since(item.session_id, item.created_at))
+            {
+                return Ok(None);
+            }
+        }
+        let first = &queued[0];
         let thread_id = first.thread_id;
         let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
         let group_len = swage_storage::QueuedTurnInput::group_len(&queued);
@@ -6611,11 +6897,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }))
     }
 
-    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+    async fn sessions_with_queue_to_run(&self) -> Result<Vec<Uuid>, StorageError> {
         let db = self.db.lock().await;
         let mut sessions: Vec<Uuid> = db
             .turn_queue
             .iter()
+            .filter(|queued| !db.queue_stopped_since(queued.session_id, queued.created_at))
             .map(|queued| queued.session_id)
             .collect();
         sessions.sort();
@@ -7410,7 +7697,8 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         let mut db = self.db.lock().await;
         let mut expired = 0;
         for message in db.agent_messages.values_mut() {
-            if message.status != swage_core::MessageStatus::Pending {
+            if message.status != swage_core::MessageStatus::Pending || is_addressed_result(message)
+            {
                 continue;
             }
             if message
@@ -7425,6 +7713,135 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         }
         Ok(expired)
     }
+
+    async fn list_waiting_helper_results(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        let db = self.db.lock().await;
+        let mut waiting: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.status == swage_core::MessageStatus::Pending && is_addressed_result(message)
+            })
+            .cloned()
+            .collect();
+        waiting.sort_by_key(|message| message.created_at);
+        Ok(waiting)
+    }
+
+    async fn last_helper_result(
+        &self,
+        parent_thread_id: Uuid,
+        helper: &str,
+    ) -> Result<Option<AgentMessage>, StorageError> {
+        let id = Uuid::parse_str(helper).ok();
+        let db = self.db.lock().await;
+        Ok(db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Result
+                    && message.payload["parent_thread_id"] == parent_thread_id.to_string()
+                    && (message.payload["child_name"] == helper
+                        || id.is_some_and(|id| {
+                            message.correlation_id == Some(id)
+                                || message.payload["child_session_id"] == id.to_string()
+                        }))
+            })
+            .max_by_key(|message| message.created_at)
+            .cloned())
+    }
+
+    async fn give_results_in_answer(
+        &self,
+        _: Uuid,
+        _: Vec<swage_storage::model::ResultInAnswer>,
+    ) -> Result<swage_storage::model::HelperDeliveries, StorageError> {
+        unimplemented!()
+    }
+
+    async fn list_unanswered_helpers(&self) -> Result<Vec<AgentMessage>, StorageError> {
+        let db = self.db.lock().await;
+        let mut unanswered: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Delegate
+                    && message.payload["completion_mode"] == "detach"
+                    && message.payload["_turn_id"].is_string()
+                    && !db.agent_messages.values().any(|answer| {
+                        answer.kind == swage_core::MessageKind::Result
+                            && answer.correlation_id == Some(message.id)
+                    })
+            })
+            .cloned()
+            .collect();
+        unanswered.sort_by_key(|message| message.created_at);
+        Ok(unanswered)
+    }
+
+    async fn helper_failures_in_a_row(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<swage_storage::model::HelperFailures, StorageError> {
+        let db = self.db.lock().await;
+        let mut results: Vec<_> = db
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Result
+                    && message.payload["parent_thread_id"] == thread_id.to_string()
+                    && message.payload["stopped"] != true
+            })
+            .collect();
+        results.sort_by_key(|message| std::cmp::Reverse(message.created_at));
+        let written = db
+            .messages
+            .iter()
+            .filter(|message| {
+                message.thread_id == thread_id
+                    && message.origin == swage_storage::MessageOrigin::User
+            })
+            .map(|message| message.created_at)
+            .max();
+        let sent_by = |result: &AgentMessage| {
+            result.payload["child_turn_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|child| db.turns.get(&child)?.parent_turn_id)
+                .unwrap_or(result.id)
+        };
+        let failed = |result: &AgentMessage| result.payload.get("error").is_some();
+        let got_something_done: std::collections::HashSet<_> = results
+            .iter()
+            .filter(|result| !failed(result))
+            .map(|result| sent_by(result))
+            .collect();
+        let mut turns = std::collections::HashSet::new();
+        let mut helpers = 0;
+        for result in results {
+            let sender = sent_by(result);
+            if written.is_some_and(|written| result.created_at <= written) {
+                break;
+            }
+            if got_something_done.contains(&sender) {
+                if failed(result) {
+                    continue;
+                }
+                break;
+            }
+            turns.insert(sender);
+            helpers += 1;
+        }
+        Ok(swage_storage::model::HelperFailures {
+            helpers,
+            turns: turns.len() as u32,
+        })
+    }
+}
+
+fn is_addressed_result(message: &AgentMessage) -> bool {
+    message.kind == swage_core::MessageKind::Result
+        && message.payload["parent_thread_id"].is_string()
 }
 
 #[cfg(test)]

@@ -438,6 +438,17 @@ async fn run_external_delegate(
     );
 
     let stopped = tokio_util::sync::CancellationToken::new();
+    // The sender gets one completion. Collect the delegate's own
+    // helpers in this turn, before that completion is written.
+    let helper_results = crate::turn::steering::HelperResults::for_turn(
+        &state,
+        &target_resolved,
+        delegate_msg.recipient_agent_id.clone(),
+        target_agent_config.delivered_material_frame.clone(),
+        None,
+    );
+    let pending_helpers =
+        crate::turn::steering::PendingTurnHelpers::new(Arc::clone(&helper_results));
     let executor = DelegationExecutor {
         admission: Some(crate::turn::admit_delegation(
             state.clone(),
@@ -485,6 +496,9 @@ async fn run_external_delegate(
         stopped: Some(stopped.clone()),
         // The sender is told by the completion delivered below.
         result_written: None,
+        concurrency_slot: None,
+        request_inputs: vec![helper_results],
+        pending_helpers: Some(pending_helpers),
         session_preset,
         limits_handed_on: limits.stored(),
     };
@@ -522,6 +536,7 @@ async fn run_external_delegate(
         cause,
         child_events_rx,
         started_rx,
+        None,
         None,
         Box::pin(execution),
     )

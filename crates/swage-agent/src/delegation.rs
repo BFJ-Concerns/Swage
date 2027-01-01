@@ -35,6 +35,54 @@ use crate::message::TurnRequest;
 use crate::router::MessageRouter;
 use crate::schema_contract::resolve_delegation_schema;
 
+/// The child that answers a delegation, and the conversation that waits for it.
+pub struct ResultRoute {
+    pub child_session_id: Option<Uuid>,
+    pub child_thread_id: Uuid,
+    pub child_turn_id: Uuid,
+    pub parent_session_id: Option<Uuid>,
+    pub parent_thread_id: Option<Uuid>,
+    pub parent_turn_id: Option<Uuid>,
+}
+
+impl ResultRoute {
+    /// The Result that answers `delegate` with `payload`, which says what came
+    /// of the task. Every Result is made here, whether the child sends it or
+    /// the next start of Swage does in its place, so both find their
+    /// conversation and are known by the name the child was given.
+    pub fn answer(
+        &self,
+        delegate: &AgentMessage,
+        lifetime_secs: u64,
+        mut payload: serde_json::Value,
+    ) -> NewAgentMessage {
+        payload["child_session_id"] = serde_json::json!(self.child_session_id);
+        payload["child_thread_id"] = serde_json::json!(self.child_thread_id);
+        payload["child_turn_id"] = serde_json::json!(self.child_turn_id);
+        if let Some(parent_session_id) = self.parent_session_id {
+            payload["parent_session_id"] = serde_json::json!(parent_session_id);
+            if let Some(thread_id) = self.parent_thread_id {
+                payload["parent_thread_id"] = serde_json::json!(thread_id);
+            }
+            if let Some(turn_id) = self.parent_turn_id {
+                payload["parent_turn_id"] = serde_json::json!(turn_id);
+            }
+        }
+        if let Some(child_name) = delegate.payload.get("child_name") {
+            payload["child_name"] = child_name.clone();
+        }
+        NewAgentMessage {
+            topic_id: delegate.topic_id,
+            lifetime_secs,
+            sender_agent_id: delegate.recipient_agent_id.clone(),
+            recipient_agent_id: delegate.sender_agent_id.clone(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload,
+        }
+    }
+}
+
 /// In-flight delegation metadata — keyed by delegate message ID.
 /// Shared between `DelegationExecutor` (registers/deregisters) and
 /// `handle_cancel` / `handle_shutdown` (looks up tokens to cancel precisely).
@@ -157,6 +205,17 @@ pub struct DelegationExecutor {
     /// hooks are: a caller that does not wait for the child tells the parent
     /// here, however long those hooks take.
     pub result_written: Option<ObserveWrittenResult>,
+    /// Acquires a concurrency slot after the child turn is registered and
+    /// before context assembly or model calls begin, holding it until the
+    /// child finishes. When the slot limit is full, the child waits instead
+    /// of being refused.
+    pub concurrency_slot: Option<AcquireDelegationSlot>,
+    /// Mid-turn input sources attached to the child agent (for example,
+    /// results arriving from sub-helpers the child itself launched).
+    pub request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
+    /// Holds the child's turn open while any detached sub-helpers it launched
+    /// are still working, so its own Result does not go out before they finish.
+    pub pending_helpers: Option<Arc<dyn PendingHelpers>>,
     /// How freely the child's own conversation runs, which its session keeps.
     /// The turn itself runs under `target_config`, which the limits its work
     /// came with may hold to less.
@@ -169,6 +228,45 @@ pub struct DelegationExecutor {
 /// Runs once a child's Result is written.
 pub type ObserveWrittenResult =
     Arc<dyn Fn(&AgentMessage) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// Acquires a concurrency slot for a child turn after registration.
+pub type AcquireDelegationSlot = Arc<
+    dyn Fn(
+            CancellationToken,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Box<dyn std::any::Any + Send + Sync>, AgentError>,
+        > + Send
+        + Sync,
+>;
+
+/// Coordinates a turn whose final answer must wait for any detached helpers
+/// that turn launched (schedules, workflow workers, delegated helpers).
+#[async_trait::async_trait]
+pub trait PendingHelpers: Send + Sync {
+    /// Wait until this turn's detached helpers have finished (respecting
+    /// `cancel`), and return `Ok(true)` where they brought back something its
+    /// model has not been given, so the agent loop runs another round to take
+    /// it in. Return `Ok(false)` where there is nothing new.
+    ///
+    /// Only for a loop that makes the model's requests itself. It asks once a
+    /// request has been answered, so every result it offered was in one.
+    async fn wait_for_pending(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError>;
+
+    /// Wait as [`Self::wait_for_pending`] does, for a program that makes its
+    /// own requests, and return every result that still waits for this turn.
+    /// An offer to a program proves nothing: it can refuse the result, or end
+    /// its reply without reading it. Only a receipt takes a result out.
+    async fn left_by_program(
+        &self,
+        execution: &TurnExecutionContext,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<crate::request_input::Arrival>, AgentError>;
+}
 
 /// Opaque admission held for the child turn and available to its tool dispatcher.
 pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
@@ -442,9 +540,9 @@ impl DelegationExecutor {
         // Annotate the delegate message with the child thread_id so the
         // fallback cancel path (when the active registry has no entry) can
         // scope interruption to the correct thread.
+        let mut annotated = delegate_msg.payload.clone();
         {
-            let mut payload = delegate_msg.payload.clone();
-            if let Some(obj) = payload.as_object_mut() {
+            if let Some(obj) = annotated.as_object_mut() {
                 obj.insert(
                     "_thread_id".to_string(),
                     serde_json::Value::String(thread.id.to_string()),
@@ -456,7 +554,7 @@ impl DelegationExecutor {
             // turns for the target agent instead of scoping to this thread.
             if let Err(e) = self
                 .storage
-                .update_agent_message_payload(delegate_msg.id, payload)
+                .update_agent_message_payload(delegate_msg.id, annotated.clone())
                 .await
             {
                 tracing::warn!(
@@ -513,6 +611,19 @@ impl DelegationExecutor {
             )
             .await?;
         let turn_id = turn.id;
+        // And with the turn that does the task: a named child's thread holds
+        // one for each it was sent, and what came of this one is told after a
+        // restart from this turn alone.
+        if let Some(payload) = annotated.as_object_mut() {
+            payload.insert("_turn_id".to_owned(), turn_id.to_string().into());
+            if let Err(error) = self
+                .storage
+                .update_agent_message_payload(delegate_msg.id, annotated)
+                .await
+            {
+                tracing::warn!(delegate_id = %delegate_msg.id, %turn_id, %error, "could not keep which turn does a delegated task; a restart could not tell its sender how it ended");
+            }
+        }
         if let Some(isolation) = &self.execution_isolation {
             self.storage
                 .record_turn_isolation(turn_id, isolation)
@@ -566,16 +677,20 @@ impl DelegationExecutor {
 
         // Everything from here to the agent's own run can fail before the
         // child does any work — its context, its assembly, an output schema
-        // that does not compile. Such a failure settles as a failed run does:
-        // the turn records why before it is marked failed and the sender gets
-        // that failure as its Result.
+        // that does not compile, or cancellation while waiting for a
+        // concurrency slot. Such a failure settles as a failed or cancelled
+        // run does: the turn records why and the sender gets that Result.
         let message_lifetime_secs = target_config.message_lifetime_secs;
         let model = target_config.model_id.clone();
         let wording = self.context_assembler.failure_explanation();
         // Whatever ends the child after its assembly began, the observers the
         // assembly resolved are told of the ending the turn settles in.
         let mut observe_end = None;
+        let mut _concurrency_permit: Option<Box<dyn std::any::Any + Send + Sync>> = None;
         let prepared = async {
+            if let Some(acquire) = &self.concurrency_slot {
+                _concurrency_permit = Some(acquire(cancel_token.clone()).await?);
+            }
             // The child's own thread records everything this turn was told, so
             // a later delegation that returns to it rebuilds the original
             // inherited background as well as both halves of every task
@@ -671,6 +786,12 @@ impl DelegationExecutor {
             }
             if let Some(ref delegation_handler) = self.delegation_handler {
                 builder = builder.delegation_handler(delegation_handler.clone());
+            }
+            for inputs in &self.request_inputs {
+                builder = builder.request_inputs(Arc::clone(inputs));
+            }
+            if let Some(ref pending_helpers) = self.pending_helpers {
+                builder = builder.pending_helpers(Arc::clone(pending_helpers));
             }
 
             if let Some(ref interruption) = self.interruption {
@@ -776,12 +897,20 @@ impl DelegationExecutor {
             Err(error) => {
                 // Cancelled, the preparation ends with whatever error it met
                 // on the way; the turn was cut short and did not fail.
-                let cancelled = cancel_token.is_cancelled()
-                    && self
-                        .interruption
-                        .as_ref()
-                        .is_none_or(|reason| reason.get().is_none());
-                let ended = if cancelled {
+                let cancelled = cancel_token.is_cancelled();
+                let interruption = self.interruption.as_ref().and_then(|reason| reason.get());
+                let ended = if let Some(reason) = interruption.filter(|_| cancelled) {
+                    self.storage
+                        .end_turn(
+                            thread.id,
+                            turn_id,
+                            None,
+                            Vec::new(),
+                            swage_storage::model::TurnEnding::ShutDown(reason.clone()),
+                        )
+                        .await
+                        .map(|_| ())
+                } else if cancelled {
                     self.storage
                         .update_turn_state(turn_id, TurnState::Cancelled)
                         .await
@@ -816,25 +945,19 @@ impl DelegationExecutor {
         //    Both name the child that produced them, so the delegating side
         //    can come back to this child later and the record says which
         //    child answered.
-        let send_result = |mut payload: serde_json::Value| NewAgentMessage {
-            topic_id: delegate_msg.topic_id,
-            lifetime_secs: message_lifetime_secs,
-            sender_agent_id: delegate_msg.recipient_agent_id.clone(),
-            recipient_agent_id: delegate_msg.sender_agent_id.clone(),
-            kind: MessageKind::Result,
-            correlation_id: Some(delegate_msg.id),
-            payload: {
-                payload["child_session_id"] = serde_json::json!(session.id);
-                payload["child_thread_id"] = serde_json::json!(thread.id);
-                payload["child_turn_id"] = serde_json::json!(turn_id);
-                if let Some(parent_session_id) = sender_session_id {
-                    payload["parent_session_id"] = serde_json::json!(parent_session_id);
-                    if let Some(thread_id) = delegate_msg.payload.get("parent_thread_id") {
-                        payload["parent_thread_id"] = thread_id.clone();
-                    }
-                }
-                payload
-            },
+        let send_result = |payload: serde_json::Value| {
+            ResultRoute {
+                child_session_id: Some(session.id),
+                child_thread_id: thread.id,
+                child_turn_id: turn_id,
+                parent_session_id: sender_session_id,
+                parent_thread_id: delegate_msg
+                    .payload
+                    .get("parent_thread_id")
+                    .and_then(|id| serde_json::from_value(id.clone()).ok()),
+                parent_turn_id: sender_turn_id,
+            }
+            .answer(delegate_msg, message_lifetime_secs, payload)
         };
 
         // The Result is written, and its observer told, before the child's
@@ -1109,6 +1232,7 @@ pub trait DelegationHandler: Send + Sync {
         child: Option<&str>,
         composition: DispatchContextComposition,
         delegate_call_id: &str,
+        delegate_record_id: Option<uuid::Uuid>,
         sender_agent_id: &str,
         sender_turn_id: Uuid,
         topic_id: Uuid,
@@ -1381,6 +1505,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1547,6 +1674,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1643,6 +1773,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1781,6 +1914,9 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };
@@ -1904,6 +2040,9 @@ mod tests {
             interruption: None,
             stopped: Some(stopped.clone()),
             result_written: None,
+            concurrency_slot: None,
+            request_inputs: Vec::new(),
+            pending_helpers: None,
             session_preset: Default::default(),
             limits_handed_on: None,
         };

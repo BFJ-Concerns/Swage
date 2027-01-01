@@ -779,6 +779,9 @@ async fn run_admitted(
             if !stopping.is_cancelled() {
                 crate::telegram::drain_pending_link_commands(&state).await;
                 outstanding_replies.deliver(&state).await;
+                if let Err(error) = crate::turn::deliver_waiting_at_startup(&state).await {
+                    warn!(%error, "helpers' results could not be delivered at startup");
+                }
                 match crate::turn_queue::drain_queues_at_startup(&state).await {
                     Ok(0) => {}
                     Ok(count) => info!(count, "draining turn queues left by the previous process"),
@@ -1738,6 +1741,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool::for_config(config)),
         Arc::new(swage_tool::delegate::DelegateTool),
+        Arc::new(crate::tool::delegate_control::DelegateWaitTool),
+        Arc::new(crate::tool::delegate_control::DelegateStopTool),
         Arc::new(SurfaceReadTool),
         Arc::new(SurfaceWriteTool),
         Arc::new(SurfaceLibraryTool),

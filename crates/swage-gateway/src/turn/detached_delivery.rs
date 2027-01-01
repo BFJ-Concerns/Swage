@@ -1,6 +1,7 @@
 //! Delivery of completed detached delegations into the parent's thread.
 
 use swage_agent::AgentError;
+use swage_core::MessageStatus;
 use swage_storage::MessageOrigin;
 
 use std::sync::Arc;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use swage_storage::store::ThreadStore;
 
 use super::{AppState, GatewayError, Uuid};
-use crate::service::{PlatformMessage, append_platform_message};
+use crate::heap_future;
+use crate::service::{PlatformMessage, append_helper_result};
 
 /// When a delivery is made. Wherever it is made, a child's notice is
 /// attached to the first of the thread's turns that ended after the child
@@ -16,13 +18,20 @@ use crate::service::{PlatformMessage, append_platform_message};
 /// child that ended after every ended turn depends on the point.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DeliveryPoint {
-    /// A turn of the thread beginning or ending: a child that ended after
-    /// every ended turn is attached to this one.
+    /// A turn of the thread beginning (or a non-interactive turn ending):
+    /// unclaimed results are attached directly to this turn so its model reads
+    /// them (or its transcript records them).
     Turn(Uuid),
-    /// A result arriving: a child that ended after every ended turn waits
-    /// for the turn running on the thread to end, and stands on its own
-    /// where none runs.
-    Arrival,
+    /// A result arriving on an idle thread, or left unclaimed as a turn lets
+    /// go of its conversation. A direct conversation that was not stopped is
+    /// started again with it, without the person having to write.
+    Arrival {
+        /// The turn currently releasing ownership of the session, if any.
+        holding_turn: Option<Uuid>,
+        /// Whether that turn was stopped, in which case results are recorded
+        /// without starting another.
+        stopped: bool,
+    },
 }
 
 /// Deliveries into each thread, one at a time, so a result arriving as a
@@ -84,8 +93,9 @@ impl ThreadDeliveries {
 /// carries Tool-role rows only when they answer a recorded tool call
 /// (providers reject orphaned tool results), so a platform-delivered
 /// notification rides the same role a channel or scheduled message would,
-/// with the recorded origin naming its real sender. Record the result before
-/// claiming it so a failed write leaves it available for the next delivery.
+/// with the recorded origin naming its real sender. A result is recorded, or
+/// queued as what starts the conversation again, in the write that takes it
+/// from the mailbox, so it is given once wherever Swage stops.
 /// If a delivery hook blocks a result, the thread records the refusal without
 /// exposing the child's output.
 pub(super) async fn deliver_detached_results(
@@ -98,7 +108,7 @@ pub(super) async fn deliver_detached_results(
     let gate = state.thread_deliveries.gate(thread_id);
     let delivered = {
         let _one_at_a_time = gate.lock().await;
-        deliver_waiting(state, session_id, agent_id, thread_id, point).await
+        heap_future::build(|| deliver_waiting(state, session_id, agent_id, thread_id, point)).await
     };
     state.thread_deliveries.release(thread_id, gate);
     delivered
@@ -110,6 +120,15 @@ pub(crate) async fn deliver_on_arrival(
     state: &AppState,
     thread_id: Uuid,
 ) -> Result<(), GatewayError> {
+    deliver_on_arrival_at(state, thread_id, None, false).await
+}
+
+async fn deliver_on_arrival_at(
+    state: &AppState,
+    thread_id: Uuid,
+    holding_turn: Option<Uuid>,
+    stopped: bool,
+) -> Result<(), GatewayError> {
     let Some(thread) = ThreadStore::get(state.storage.as_ref(), thread_id).await? else {
         return Ok(());
     };
@@ -118,7 +137,10 @@ pub(crate) async fn deliver_on_arrival(
         thread.session_id,
         &thread.agent_id,
         thread_id,
-        DeliveryPoint::Arrival,
+        DeliveryPoint::Arrival {
+            holding_turn,
+            stopped,
+        },
     )
     .await
 }
@@ -132,6 +154,8 @@ pub(super) async fn deliver_as_turn_lets_go(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
+    holding_turn: Option<Uuid>,
+    stopped: bool,
 ) {
     let threads = match thread_id {
         Some(thread_id) => vec![thread_id],
@@ -145,7 +169,7 @@ pub(super) async fn deliver_as_turn_lets_go(
         },
     };
     for thread_id in threads {
-        if let Err(error) = deliver_on_arrival(state, thread_id).await {
+        if let Err(error) = deliver_on_arrival_at(state, thread_id, holding_turn, stopped).await {
             state.thread_deliveries.workflow_notice_missed();
             tracing::warn!(%error, %thread_id, "could not deliver what waited for the turn; it is tried again");
         }
@@ -236,6 +260,15 @@ async fn deliver_waiting(
     thread_id: Uuid,
     point: DeliveryPoint,
 ) -> Result<(), GatewayError> {
+    // Read before the turns: one write takes a message from the queue and
+    // begins its turn, so a message that waited is found here or there.
+    let message_waits = matches!(point, DeliveryPoint::Arrival { .. })
+        && state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await?
+            .iter()
+            .any(|input| input.thread_id == thread_id);
     // Read under the thread's gate: a turn that begins or ends after this
     // read makes its own delivery once the gate is free.
     let turns = state.storage.list_turns_by_thread(thread_id).await?;
@@ -271,16 +304,88 @@ async fn deliver_waiting(
         }
         // Arrival delivers only what names this thread: an unaddressed
         // Result waits for whichever of the agent's sessions turns next.
-        DeliveryPoint::Arrival => {
+        DeliveryPoint::Arrival { .. } => {
             named(result, "parent_session_id").as_deref() == Some(here_session.as_str())
                 && named(result, "parent_thread_id").as_deref() == Some(here_thread.as_str())
         }
     };
     let router = state.message_router();
-    for result in pending_results
+    let candidates: Vec<_> = pending_results
         .iter()
         .filter(|result| addressed_here(result))
-    {
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut start_again = false;
+    if let DeliveryPoint::Arrival { stopped, .. } = point {
+        // The running turn is given them before its next request. Once Swage
+        // is closing, the next start gives them.
+        if turn_running
+            || state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let rests_stopped = stopped
+            || turns
+                .last()
+                .is_some_and(|turn| turn.state == swage_storage::TurnState::Cancelled);
+        let is_direct = state
+            .storage
+            .get_session(session_id)
+            .await?
+            .is_some_and(|session| super::is_person_conversation(&session.origin));
+        start_again = is_direct && !rests_stopped;
+        // A message that waits here starts a turn of its own, which begins
+        // with them. Nothing goes ahead of what a person has written.
+        if start_again && message_waits {
+            return Ok(());
+        }
+    }
+
+    for result in candidates {
+        // The agent was told of this ending as it stopped the helper.
+        if is_told_of(state, result) {
+            swage_agent::mailbox::claim_result(&state.storage, result.id)
+                .await
+                .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
+            continue;
+        }
+
+        let (mut content, refused) = as_given(&router, result).await;
+
+        if let DeliveryPoint::Arrival { holding_turn, .. } = point
+            && start_again
+            && result.payload["stopped"] != true
+        {
+            let failed_in_a_row = if result.payload.get("error").is_some() {
+                state.storage.helper_failures_in_a_row(thread_id).await?
+            } else {
+                Default::default()
+            };
+            if failed_in_a_row.turns >= MOST_FAILED_ATTEMPTS {
+                content.push_str(&format!(
+                    "\n\nThe last {} helpers failed one after another, so the agent was not started again. Send a message to go on.",
+                    failed_in_a_row.helpers
+                ));
+            } else if start_with(
+                state,
+                session_id,
+                result,
+                &content,
+                refused.clone(),
+                holding_turn,
+            )
+            .await?
+            {
+                // What else waits is given to the turn this starts.
+                return Ok(());
+            }
+        }
+
         let reply = child_ended_at(state, result).await.and_then(|child_ended| {
             turns.iter().find(|turn| {
                 turn.state.is_terminal()
@@ -289,40 +394,165 @@ async fn deliver_waiting(
                         .is_some_and(|turn_ended| turn_ended >= child_ended)
             })
         });
-        let turn_id = match (reply, point) {
-            (Some(reply), _) => Some(reply.id),
-            (None, DeliveryPoint::Turn(turn_id)) => Some(turn_id),
-            (None, DeliveryPoint::Arrival) if turn_running => continue,
-            (None, DeliveryPoint::Arrival) => None,
+        let begun = match point {
+            DeliveryPoint::Turn(turn_id) => Some(turn_id),
+            DeliveryPoint::Arrival { .. } => None,
         };
-        let content = match router.check_delivery(result).await {
-            Ok(()) => render_delegation_result(result),
-            Err(AgentError::HookBlocked { reason, .. }) => format!(
-                "Delegated agent {}'s result was blocked before delivery ({reason}).",
-                result.sender_agent_id
-            ),
-            Err(error) => return Err(GatewayError::WebSocketError(error.to_string())),
+        let message = PlatformMessage {
+            session_id,
+            thread_id,
+            turn_id: reply.map(|reply| reply.id).or(begun),
+            agent_id: agent_id.to_owned(),
+            origin: MessageOrigin::Delegation,
+            content,
         };
-        append_platform_message(
-            state,
-            PlatformMessage {
-                session_id,
-                thread_id,
-                turn_id,
-                agent_id: agent_id.to_owned(),
-                origin: MessageOrigin::Delegation,
-                content,
-            },
-        )
-        .await?;
-        // A blocked Result is already failed by the router and no longer
-        // pending; the claim is a no-op for it and marks a passed one
-        // delivered.
-        swage_agent::mailbox::claim_result(&state.storage, result.id)
-            .await
-            .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
+        append_helper_result(state, result.id, refused, message).await?;
     }
     Ok(())
+}
+
+/// Turns in a row whose helpers all failed before a result no longer starts
+/// the conversation again. Helpers that get something done never count.
+const MOST_FAILED_ATTEMPTS: u32 = 5;
+
+/// Start the conversation again with a helper's result, as the turn that sent
+/// the helper would have gone on. Says whether it did: not where that turn's
+/// work is not to go on ([`leads_on`]), or was stopped, or its record is gone.
+async fn start_with(
+    state: &AppState,
+    session_id: Uuid,
+    result: &swage_storage::model::AgentMessage,
+    content: &str,
+    refused: Option<String>,
+    holding_turn: Option<Uuid>,
+) -> Result<bool, GatewayError> {
+    let Some(sent_by) = sent_by(state, result).await? else {
+        return Ok(false);
+    };
+    if !leads_on(state, &sent_by).await? {
+        return Ok(false);
+    }
+    let Some(input) =
+        crate::resumption::with_helper_result(state, session_id, sent_by.id, content.to_owned())
+            .await?
+    else {
+        return Ok(false);
+    };
+    let (state, result_id) = (state.clone(), result.id);
+    let queued = tokio::spawn(async move {
+        let persist = state
+            .storage
+            .enqueue_helper_result(result_id, refused, input);
+        crate::turn_queue::queue_arrival(&state, session_id, holding_turn, persist).await
+    })
+    .await
+    .map_err(|error| {
+        GatewayError::RuntimeError(format!("queueing a helper's result failed: {error}"))
+    })??;
+    Ok(!queued.is_empty())
+}
+
+/// The turn that sent off the helper `result` is from.
+async fn sent_by(
+    state: &AppState,
+    result: &swage_storage::model::AgentMessage,
+) -> Result<Option<swage_storage::Turn>, GatewayError> {
+    let Some(child) = result.payload["child_turn_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return Ok(None);
+    };
+    let sender = state
+        .storage
+        .get_turn(child)
+        .await?
+        .and_then(|turn| turn.parent_turn_id);
+    match sender {
+        Some(sender) => Ok(state.storage.get_turn(sender).await?),
+        None => Ok(None),
+    }
+}
+
+/// Whether a helper's result may start its conversation again after `sender`,
+/// the turn that sent it. A schedule's turn gave the one answer its run has.
+/// One that ended because nobody answered its question was given up, where one
+/// that Swage closed on goes on.
+async fn leads_on(state: &AppState, sender: &swage_storage::Turn) -> Result<bool, GatewayError> {
+    use crate::shutdown::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON};
+    if sender.attribution.automation_owned {
+        return Ok(false);
+    }
+    if sender.state == swage_storage::TurnState::Interrupted {
+        return Ok(matches!(
+            sender.failure_message.as_deref(),
+            Some(TURN_SHUTDOWN_REASON | TURN_RECOVERY_REASON)
+        ));
+    }
+    Ok(!crate::resumption::goes_on_for_a_schedule(state, sender.id).await?)
+}
+
+/// Deliver the results that waited while Swage was closed, those of the
+/// helpers its closing cut off among them.
+pub(crate) async fn deliver_waiting_at_startup(state: &AppState) -> Result<(), GatewayError> {
+    let threads: std::collections::BTreeSet<Uuid> = state
+        .storage
+        .list_waiting_helper_results()
+        .await?
+        .iter()
+        .filter_map(|result| {
+            result.payload["parent_thread_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .collect();
+    for thread_id in threads {
+        if let Err(error) = deliver_on_arrival(state, thread_id).await {
+            tracing::warn!(%error, %thread_id, "a helper's result could not be delivered at startup; the conversation's next turn delivers it");
+        }
+    }
+    Ok(())
+}
+
+/// Whether the agent stopped the helper `result` is from, and so was told how
+/// it ended by the call that stopped it. One that had ended before the stop
+/// reached it was not stopped, and what it found is still to be given.
+fn is_told_of(state: &AppState, result: &swage_storage::model::AgentMessage) -> bool {
+    result.payload["stopped"] == true
+        && result
+            .correlation_id
+            .is_some_and(|delegate_id| state.active_helpers.is_stopped_by_parent_agent(delegate_id))
+}
+
+/// What the agent is given of `result`, and why a hook kept the result itself
+/// from it, where one did. The result stays in the mailbox: whatever records
+/// this takes it out in the same write.
+pub(super) async fn as_given(
+    router: &swage_agent::MessageRouter,
+    result: &swage_storage::model::AgentMessage,
+) -> (String, Option<String>) {
+    match router.delivery_refusal(result).await {
+        Some((_, reason)) => (blocked_result_notice(result, &reason), Some(reason)),
+        None => (render_delegation_result(result), None),
+    }
+}
+
+fn blocked_result_notice(result: &swage_storage::model::AgentMessage, reason: &str) -> String {
+    format!(
+        "The result of delegated agent {} was blocked before delivery ({reason}).",
+        which_helper(result)
+    )
+}
+
+/// The helper `result` is from, told apart from others of the same agent: by
+/// the name it was given, or by the id the call that sent it returned.
+fn which_helper(result: &swage_storage::model::AgentMessage) -> String {
+    let agent = &result.sender_agent_id;
+    match (result.payload["child_name"].as_str(), result.correlation_id) {
+        (Some(name), _) => format!("{agent} (child {name:?})"),
+        (None, Some(id)) => format!("{agent} (task {id})"),
+        (None, None) => agent.clone(),
+    }
 }
 
 /// When the child that sent `result` ended: the ending of the child turn
@@ -365,6 +595,106 @@ async fn child_ended_at(
     })
 }
 
+/// The results waiting for the conversation `thread_id` of `session_id`, in the
+/// order the helpers ended. One the agent stopped itself is dealt with already.
+pub(crate) async fn results_waiting_for(
+    state: &AppState,
+    agent_id: &str,
+    session_id: Uuid,
+    thread_id: Uuid,
+) -> Result<Vec<swage_storage::AgentMessage>, AgentError> {
+    let (session, thread) = (session_id.to_string(), thread_id.to_string());
+    let mut waiting = swage_agent::mailbox::pending_results(&state.storage, agent_id).await?;
+    waiting.retain(|result| {
+        result.payload["parent_session_id"] == session.as_str()
+            && result.payload["parent_thread_id"] == thread.as_str()
+            && !is_told_of(state, result)
+    });
+    Ok(waiting)
+}
+
+/// The paths taken by the helpers that had finished when a wait answered.
+#[derive(Default)]
+pub(crate) struct WaitAnswer {
+    pub(crate) results: Vec<(swage_storage::AgentMessage, String)>,
+    pub(crate) in_conversation: Vec<swage_storage::AgentMessage>,
+}
+
+/// Give `results`, which wait for `thread_id`, in the answer of the call
+/// `call_id`, each with the text the agent is given. Those taken elsewhere
+/// since are left out. They stay in the mailbox until the call's answer is
+/// recorded, so none is lost where Swage closes or the call is stopped first.
+pub(crate) async fn give_in_answer(
+    state: &AppState,
+    thread_id: Uuid,
+    call_id: Option<Uuid>,
+    results: Vec<swage_storage::AgentMessage>,
+) -> Result<WaitAnswer, AgentError> {
+    let gate = state.thread_deliveries.gate(thread_id);
+    let given = {
+        let _one_at_a_time = gate.lock().await;
+        let router = state.message_router();
+        let mut offered = Vec::with_capacity(results.len());
+        for result in results {
+            let (text, refused) = as_given(&router, &result).await;
+            offered.push((result, text, refused));
+        }
+        take_for_answer(state, call_id, &offered)
+            .await
+            .map(|taken| {
+                let mut answer = WaitAnswer::default();
+                for (result, text, _) in offered {
+                    if taken.in_answer.contains(&result.id) {
+                        answer.results.push((result, text));
+                    } else if taken.in_conversation.contains(&result.id) {
+                        answer.in_conversation.push(result);
+                    }
+                }
+                answer
+            })
+    };
+    state.thread_deliveries.release(thread_id, gate);
+    given
+}
+
+async fn take_for_answer(
+    state: &AppState,
+    call_id: Option<Uuid>,
+    offered: &[(swage_storage::AgentMessage, String, Option<String>)],
+) -> Result<swage_storage::model::HelperDeliveries, AgentError> {
+    if let Some(call_id) = call_id {
+        let results = offered
+            .iter()
+            .map(
+                |(result, _, refused)| swage_storage::model::ResultInAnswer {
+                    message_id: result.id,
+                    refused: refused.clone(),
+                },
+            )
+            .collect();
+        return Ok(state
+            .storage
+            .give_results_in_answer(call_id, results)
+            .await?);
+    }
+    // A call that keeps no record has no later write to take them out.
+    let mut taken = swage_storage::model::HelperDeliveries::default();
+    for (result, _, refused) in offered {
+        let status = match refused {
+            Some(_) => MessageStatus::Failed,
+            None => MessageStatus::Delivered,
+        };
+        if state
+            .storage
+            .update_agent_message_status(result.id, status, refused.as_deref())
+            .await?
+        {
+            taken.in_answer.push(result.id);
+        }
+    }
+    Ok(taken)
+}
+
 /// Render a completed delegation's Result message as thread content.
 ///
 /// Reads the payload the delegation path writes — `response` with optional
@@ -372,8 +702,8 @@ async fn child_ended_at(
 /// `stopped` where it did not fail of itself — and falls back to
 /// the raw JSON for any other shape, so an unrecognised payload is still
 /// delivered rather than dropped.
-pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
-    let sender = &result.sender_agent_id;
+pub(crate) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
+    let sender = which_helper(result);
     let text_of = |key: &str| result.payload.get(key).and_then(|v| v.as_str());
     // A fate is read from the payload's error first: a refusal or a
     // failure may carry the text the child produced, and that text does

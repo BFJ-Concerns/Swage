@@ -24,6 +24,7 @@ rusqlite = { workspace = true, features = ["backup"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
+parking_lot = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }

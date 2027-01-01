@@ -1626,7 +1626,10 @@ async fn stopped_queued_schedule_waits_for_restoration_before_accounting() {
     let state = AppState::for_test(
         storage.clone(),
         storage.clone(),
-        Arc::new(MockProvider::new(vec![text_round("restored reply")])),
+        Arc::new(MockProvider::new(vec![
+            text_round("restored reply"),
+            text_round("follow-up reply"),
+        ])),
         swage_config::ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         Some(Arc::new(hooks)),
@@ -1755,6 +1758,36 @@ async fn stopped_queued_schedule_waits_for_restoration_before_accounting() {
             .id,
         queued_id
     );
+
+    // After Stop, the restored schedule waits until the person writes again.
+    assert!(
+        swage_gateway::turn_queue::drain_queue(&state, session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    state
+        .storage
+        .enqueue_turn_input(swage_storage::model::NewQueuedTurnInput {
+            session_id,
+            thread_id,
+            origin: swage_storage::MessageOrigin::User,
+            content: "go on".into(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            attended: true,
+            client_id: None,
+            delivery_targets: Vec::new(),
+            requested_model: None,
+            own_turn: false,
+            turn_options: None,
+            skill_names: Vec::new(),
+            channel_message_ids: Vec::new(),
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap();
 
     let finished = swage_gateway::turn_queue::drain_queue(&state, session_id)
         .await

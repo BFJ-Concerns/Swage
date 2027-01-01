@@ -15,6 +15,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
+use crate::turn::ActiveHelpers;
+
 type SessionGate = AsyncMutex<Vec<RunningWork>>;
 
 #[derive(Default)]
@@ -30,7 +32,7 @@ pub(crate) enum AuthorityChange {
 
 /// A delegated turn inherits cancellation from its starter. Retain just
 /// the cause, so a detached child never holds its starter's gate open.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityStop {
     own: Arc<OnceLock<AuthorityChange>>,
     starter: Option<Arc<AuthorityStop>>,
@@ -42,6 +44,12 @@ impl AuthorityStop {
             starter: Some(Arc::new(self.clone())),
             ..Self::default()
         }
+    }
+
+    /// Record what stopped this work after its admission had ended. The first
+    /// cause stands.
+    pub(crate) fn stopped_by(&self, change: AuthorityChange) {
+        self.own.get_or_init(|| change);
     }
 
     pub(crate) fn permission_message(&self) -> Option<&'static str> {
@@ -114,6 +122,7 @@ impl SessionAuthority {
 
     pub(crate) async fn transition(&self, session: Uuid) -> SessionTransition {
         SessionTransition {
+            session,
             running: self.gate(session).lock_owned().await,
         }
     }
@@ -145,16 +154,23 @@ impl Admission {
 
 #[must_use = "hold the transition while reading and changing the session's authority"]
 pub(crate) struct SessionTransition {
+    session: Uuid,
     running: OwnedMutexGuard<Vec<RunningWork>>,
 }
 
 impl SessionTransition {
     /// Cancel every admitted execution, including those still configuring
     /// themselves, and wait for each to end. New admissions wait at the
-    /// gate. A cancelled caller leaves the registrations intact for the next
+    /// gate. The `helpers` working beside the session are stopped too, those
+    /// whose sender has ended among them, but not waited for: one of them may
+    /// be what asked for the change. A cancelled caller leaves the registrations intact for the next
     /// transition to drain. Returns how many were still running and were
     /// stopped.
-    pub(crate) async fn stop_and_drain(&mut self, change: AuthorityChange) -> usize {
+    pub(crate) async fn stop_and_drain(
+        &mut self,
+        change: AuthorityChange,
+        helpers: &ActiveHelpers,
+    ) -> usize {
         let mut stopped = 0;
         for work in self
             .running
@@ -172,7 +188,8 @@ impl SessionTransition {
             work.ended.cancelled().await;
         }
         self.running.clear();
-        stopped
+        // Whatever could send off another has ended.
+        stopped + helpers.stop_with_session(self.session, change)
     }
 }
 
@@ -200,7 +217,7 @@ mod tests {
         authority
             .transition(session)
             .await
-            .stop_and_drain(AuthorityChange::Permissions)
+            .stop_and_drain(AuthorityChange::Permissions, &ActiveHelpers::default())
             .await;
         assert_eq!(
             starter.permission_message(),
@@ -237,7 +254,7 @@ mod tests {
         authority
             .transition(session)
             .await
-            .stop_and_drain(AuthorityChange::Removal)
+            .stop_and_drain(AuthorityChange::Removal, &ActiveHelpers::default())
             .await;
 
         assert!(stops.iter().all(CancellationToken::is_cancelled));
@@ -251,7 +268,8 @@ mod tests {
         let admission = authority.admit(session, stop.clone()).await;
         stop.cancel();
         let mut transition = authority.transition(session).await;
-        let drain = transition.stop_and_drain(AuthorityChange::Permissions);
+        let helpers = ActiveHelpers::default();
+        let drain = transition.stop_and_drain(AuthorityChange::Permissions, &helpers);
         tokio::pin!(drain);
         assert!(futures::poll!(&mut drain).is_pending());
         assert_eq!(admission.stopped_by(), None);

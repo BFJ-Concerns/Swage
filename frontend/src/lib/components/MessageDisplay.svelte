@@ -960,6 +960,15 @@
             {/if}
           {/if}
         {:else}
+          {#if message.helper_result}
+            <p class="waiting-note" role="status">
+              {message.helper_result === "started_turn"
+                ? "Started a new turn from this helper’s result."
+                : message.steering_sent_to
+                  ? `Sent to ${message.steering_sent_to} while it worked. It doesn’t confirm whether the model read this result. Swage won’t send it again.`
+                  : "Arrived while this turn was running."}
+            </p>
+          {/if}
           <!-- A reply is drawn as it happened: each passage, and between
                passages the calls made there, folded into one line. What a
                call left to open stands under its run, never inside it. -->

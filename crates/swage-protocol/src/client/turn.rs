@@ -222,6 +222,15 @@ pub struct TurnListQuery {
     pub agent_id: Option<String>,
 }
 
+/// Which of a conversation's work a Stop is for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct CancelTurnQuery {
+    /// Stop only this turn. Without it, everything the conversation is doing
+    /// is stopped.
+    pub turn_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct TurnListResponse {
     pub turns: Vec<TurnPollResponse>,

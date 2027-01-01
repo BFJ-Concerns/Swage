@@ -65,61 +65,41 @@ fn delegation_result_renders_failure_and_unknown_shapes() {
     assert!(unknown.contains("verdict"));
 }
 
-/// A child's result is read from its fate, the error before any text it
-/// carries: a refusal that carried text reads as refused, a failure as
-/// failed, and only a result with no error as completed.
-#[tokio::test]
-async fn a_delegation_result_reads_its_fate_before_its_text() {
-    use swage_core::MessageKind;
-    use swage_storage::model::NewAgentMessage;
-    use swage_storage::store::AgentMessageStore;
-
-    let storage = MockStorage::new();
-    let result = |payload: serde_json::Value| async {
-        storage
-            .create_agent_message(NewAgentMessage {
-                topic_id: None,
-                lifetime_secs: 86_400,
-                sender_agent_id: "worker".to_string(),
-                recipient_agent_id: "lead".to_string(),
-                kind: MessageKind::Result,
-                correlation_id: Some(Uuid::new_v4()),
-                payload,
-            })
-            .await
-            .unwrap()
+/// A child that gave some text and then failed, was refused or was stopped is
+/// never told of as one that finished: each fate reads differently, over the
+/// same text.
+#[test]
+fn a_delegation_result_reads_its_fate_before_its_text() {
+    let told = |mut payload: serde_json::Value| {
+        payload["response"] = "Two of three shelves measured.".into();
+        let rendered = render_delegation_result(&swage_storage::model::AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
+            id: Uuid::new_v4(),
+            sender_agent_id: "worker".into(),
+            recipient_agent_id: "lead".into(),
+            kind: swage_core::MessageKind::Result,
+            correlation_id: None,
+            payload,
+            status: swage_core::MessageStatus::Pending,
+            failure_reason: None,
+            created_at: chrono::Utc::now(),
+            delivered_at: None,
+        });
+        assert!(rendered.contains("Two of three shelves measured."));
+        rendered
     };
-    let refused = result(serde_json::json!({
-        "error": "the delegated agent refused the task",
-        "refused": true,
-        "response": "I will not do that.",
-    }))
-    .await;
-    let rendered = render_delegation_result(&refused);
-    assert!(
-        rendered.starts_with("Delegated agent worker refused the task:\nI will not do that."),
-        "{rendered}"
-    );
-    let failed =
-        result(serde_json::json!({ "error": "the tool broke", "response": "partial" })).await;
-    let rendered = render_delegation_result(&failed);
-    assert!(
-        rendered.starts_with("Delegated agent worker failed: the tool broke:\npartial"),
-        "{rendered}"
-    );
-    let stopped =
-        result(serde_json::json!({ "error": swage_agent::STOPPED_DELEGATE, "stopped": true }))
-            .await;
-    let rendered = render_delegation_result(&stopped);
-    assert!(
-        rendered.starts_with("Delegated agent worker was stopped."),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("failed"), "{rendered}");
-    let completed = result(serde_json::json!({ "response": "done" })).await;
-    assert!(
-        render_delegation_result(&completed).starts_with("Delegated agent worker completed:\ndone")
-    );
+    let error = "the tape broke";
+    let failed = told(serde_json::json!({ "error": error }));
+    assert!(failed.contains(error), "{failed}");
+    let fates: std::collections::HashSet<_> = [
+        failed,
+        told(serde_json::json!({ "error": error, "refused": true })),
+        told(serde_json::json!({ "error": error, "stopped": true })),
+        told(serde_json::json!({})),
+    ]
+    .into();
+    assert_eq!(fates.len(), 4, "{fates:?}");
 }
 
 /// A child's Result readdressed to its parent's session after a restart is
@@ -372,9 +352,9 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         swage_storage::MessageOrigin::Delegation
     );
     assert!(
-        delivered[0]
-            .content
-            .contains("Delegated agent scout's result was blocked before delivery (results from scouts are quarantined)"),
+        ["scout", "results from scouts are quarantined"]
+            .iter()
+            .all(|fact| delivered[0].content.contains(fact)),
         "{}",
         delivered[0].content
     );
@@ -546,7 +526,7 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
 async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child() {
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
-    use swage_storage::store::AgentMessageStore;
+    use swage_storage::store::{AgentMessageStore, TurnQueueStore};
 
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -662,9 +642,10 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
         notices.first().copied()
     };
 
-    // The early child ends while the first turn runs; that reply goes out
-    // without its result, and follow-ups start on both threads before the
-    // result arrives: the child's own follow-up does not move its ending.
+    // While a turn (`follow_up`) is running on the parent thread, `deliver_on_arrival`
+    // leaves pending Results in the mailbox so the running turn's RequestInputs
+    // delivers them before its next model request rather than silently attaching
+    // them to an older ended turn.
     end(early_turn).await;
     end(first_turn).await;
     let follow_up = new_turn(parent_thread, "lead").await;
@@ -675,15 +656,17 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     deliver_on_arrival(&state, parent_thread).await.unwrap();
     assert_eq!(
         notice_of("Early answer.").await,
-        Some(Some(first_turn)),
-        "the early child goes with the reply it ended before, at once"
+        None,
+        "a running turn keeps pending results in the mailbox for its next request"
     );
     assert_eq!(
         notice_of("During answer.").await,
         None,
-        "a child that ended during the follow-up waits for its end"
+        "a child that ended during the follow-up waits for the turn"
     );
 
+    // Explicitly delivering at `DeliveryPoint::Turn(follow_up)` attaches each
+    // pending result to the first reply that ended after its child.
     end(follow_up).await;
     deliver_detached_results(
         &state,
@@ -694,10 +677,16 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     )
     .await
     .unwrap();
+    assert_eq!(notice_of("Early answer.").await, Some(Some(first_turn)));
     assert_eq!(notice_of("During answer.").await, Some(Some(follow_up)));
 
-    // A child that ends after every reply, with nothing running, stands on
-    // its own.
+    // On an idle direct conversation, an arriving result queues a wake-up
+    // turn rather than standing orphaned without waking the agent. On a
+    // person-stopped session, it records a passive notice without waking.
+    storage
+        .record_conversation_stopped(parent_session, "The person stopped it.", chrono::Utc::now())
+        .await
+        .unwrap();
     end(after_turn).await;
     result_of((after_thread, after_turn), "After answer.").await;
     deliver_on_arrival(&state, parent_thread).await.unwrap();

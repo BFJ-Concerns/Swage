@@ -77,12 +77,13 @@ export async function deleteConversation(id: string): Promise<ConversationDeleti
 }
 
 /**
- * Stop the conversation's running turn. Reaches the turn whichever client
- * holds the conversation's socket; throws with the gateway's reason when
- * nothing is running there or the gateway cannot be reached.
+ * Stop what the conversation is doing, or with `turnId` only that turn.
+ * Reaches the turn whichever client holds the conversation's socket; throws
+ * with the gateway's reason when nothing is running there, the stop could not
+ * be saved or the gateway cannot be reached.
  */
-export async function stopConversationTurn(id: string): Promise<void> {
-  await generated.cancelConversationTurn(id);
+export async function stopConversationTurn(id: string, turnId?: string): Promise<void> {
+  await generated.cancelConversationTurn(id, turnId);
 }
 
 /** The effort the conversation's next turn asks for; null leaves it to the model's default. */
