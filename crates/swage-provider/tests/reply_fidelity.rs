@@ -3115,6 +3115,51 @@ async fn what_is_said_of_two_open_calls_has_to_be_true_of_both() {
         ));
     }
 
+    // The place that one id needs, or that needs it, turns out to have
+    // another, whatever the event was that said so and however little else.
+    let wrapped = vec![open_at(one), delta(b, "{}"), close_at(one), done(b, IN)];
+    let inside = vec![
+        delta(one, "{"),
+        delta(b, r#""x":{}"#),
+        delta(one, "}"),
+        done(one, IN),
+    ];
+    let mut needs = Vec::new();
+    for said in [wrapped, inside] {
+        // The call at the place has gone out by then, or not.
+        let mut sent = said.clone();
+        sent.push(closed_by_place(1, "b", IN));
+        needs.extend([said, sent]);
+    }
+    for said in needs {
+        for (id, lost) in [("item_d", Lost::AtOnce), ("item_b", Lost::Never)] {
+            let both = &json!({"item_id":id,"output_index":1});
+            let item = json!({"type":"function_call","id":id,"call_id":"b","name":"write"});
+            for event in [
+                done(both, IN),
+                done(both, " "),
+                delta(both, ""),
+                delta(both, " "),
+                json!({"type":"response.output_item.added","output_index":1,"item":item}),
+                json!({"type":"response.output_item.done","output_index":1,"item":closed_by_place(1, "b", IN)["item"],"item_id":id}),
+            ] {
+                let mut said = said.clone();
+                said.push(event);
+                cases.push((said, lost, [(id, IN), ("item_c", "{}")]));
+            }
+            // Only a reasoning item has a summary, so none is of item_b.
+            if lost == Lost::AtOnce {
+                for kind in ["part.added", "part.done", "text.delta", "text.done"] {
+                    let mut event = both.clone();
+                    event["type"] = json!(format!("response.reasoning_summary_{kind}"));
+                    let mut said = said.clone();
+                    said.push(event);
+                    cases.push((said, lost, [(id, IN), ("item_c", "{}")]));
+                }
+            }
+        }
+    }
+
     for (said, lost, [first, second]) in cases {
         for (opens_named, item_done) in [(true, true), (true, false), (false, true), (false, false)]
         {

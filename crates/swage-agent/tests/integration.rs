@@ -7148,9 +7148,11 @@ mod concurrent_calls {
         let by_place = |fragment: &str| json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":fragment});
         let done = |id: &str, arguments: &str| json!({"type":"response.function_call_arguments.done","item_id":id,"arguments":arguments});
         let same = r#"{ "page": 2 }"#;
-        for (first, id, differs, agrees) in [
-            (vec![by_id("item_2", whole)], "item_2", "{}", same),
-            (vec![done("item_2", whole)], "item_2", "{}", same),
+        // The last word before the gap, where it contradicts and where not.
+        let either = |id: &str, differs: &str, agrees: &str| [done(id, differs), done(id, agrees)];
+        for (first, [differs, agrees]) in [
+            (vec![by_id("item_2", whole)], either("item_2", "{}", same)),
+            (vec![done("item_2", whole)], either("item_2", "{}", same)),
             // Two calls that both need the pieces at the one place.
             (
                 vec![
@@ -7160,12 +7162,27 @@ mod concurrent_calls {
                     by_place("}"),
                     done("item_2", whole),
                 ],
-                "item_3",
-                whole,
-                "2",
+                either("item_3", whole, "2"),
+            ),
+            // The place whose pieces one id needs turns out to have another,
+            // after the call there has gone out.
+            (
+                vec![
+                    by_place(r#"{"page":"#),
+                    by_id("item_2", "2"),
+                    by_place("}"),
+                    done("item_2", whole),
+                    json!({"type":"response.output_item.done","output_index":2,"item":
+                        {"type":"function_call","call_id":"page-2","name":"fetch","arguments":whole}}),
+                ],
+                ["item_9", "item_2"].map(|id| {
+                    let mut tied = done(id, whole);
+                    tied["output_index"] = json!(2);
+                    tied
+                }),
             ),
         ] {
-            for (second, agrees) in [(differs, false), (agrees, true)] {
+            for (second, agrees) in [(&differs, false), (&agrees, true)] {
                 for by_item in [true, false] {
                     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
                     let (config, reply) = streamed_reply_server();
@@ -7194,7 +7211,7 @@ mod concurrent_calls {
                     let calls = [
                         item(0, "page-1", "fetch", r#"{"page":1}"#),
                         item(1, "change", "counting", "{}"),
-                        item(2, "page-2", "fetch", second),
+                        item(2, "page-2", "fetch", second["arguments"].as_str().unwrap()),
                     ];
                     reply.send(frame(finished(0, calls[0].clone()))).unwrap();
                     reply.send(frame(finished(1, calls[1].clone()))).unwrap();
@@ -7208,7 +7225,7 @@ mod concurrent_calls {
                     reply
                         .send(
                             first.iter().cloned().map(frame).collect::<String>()
-                                + &frame(done(id, second))
+                                + &frame(second.clone())
                                 + &frame(
                                     json!({"type":"response.output_text.delta","delta":"One moment."}),
                                 ),
@@ -7250,6 +7267,12 @@ mod concurrent_calls {
                         }));
                     }
                     drop(reply);
+                    // The last fetch runs too, where its call has gone out.
+                    tokio::spawn(async move {
+                        while let Some(page) = pages.recv().await {
+                            let _ = page.release.send(());
+                        }
+                    });
                     let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
                         .await
                         .expect("the turn ends with its reply")

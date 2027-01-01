@@ -490,6 +490,13 @@ struct OutputPositions {
 }
 
 impl OutputPositions {
+    fn item_id(payload: &Value) -> Option<&str> {
+        payload["item_id"]
+            .as_str()
+            .or_else(|| payload["item"]["id"].as_str())
+            .filter(|id| !id.is_empty())
+    }
+
     fn is_unnamed(&self, index: u64) -> bool {
         !self.by_index.contains_key(&index)
     }
@@ -581,10 +588,7 @@ impl OutputPositions {
         done: bool,
         tools: Option<&crate::provider::ToolBlocks>,
     ) -> Result<Option<u64>, String> {
-        let id = payload["item_id"]
-            .as_str()
-            .or_else(|| payload["item"]["id"].as_str())
-            .filter(|id| !id.is_empty());
+        let id = Self::item_id(payload);
         let explicit = payload["output_index"].as_u64();
         let index = match (explicit, id) {
             (Some(idx), Some(id)) => {
@@ -1049,6 +1053,14 @@ impl SeenOutput {
         }
     }
 
+    fn args_of_another_kind(index: u64) -> StreamChunk {
+        StreamChunk::Error {
+            message: format!(
+                "Responses stream sent tool arguments for non-function item at index {index}"
+            ),
+        }
+    }
+
     /// Hold what came under an item's id against the call already sent for it.
     fn check_against_sent(&mut self, index: u64, buffered: StreamedArgs) -> Result<(), String> {
         let args = self.placed_args.entry(index).or_default();
@@ -1057,6 +1069,23 @@ impl SeenOutput {
             Some(fault) => Err(self.fault_at(index, fault)),
             None => Ok(()),
         }
+    }
+
+    /// The place of an event's item, with what had come under its id before
+    /// the two were known to go together.
+    fn place(
+        &mut self,
+        payload: &Value,
+        opening: bool,
+        done: bool,
+    ) -> Result<Option<(u64, Option<StreamedArgs>)>, String> {
+        let index = self
+            .positions
+            .resolve(payload, opening, done, Some(&self.tools))?;
+        Ok(index.map(|index| {
+            let id = OutputPositions::item_id(payload);
+            (index, id.and_then(|id| self.unplaced_args.remove(id)))
+        }))
     }
 
     fn finish_item(&mut self, index: u64, buffered: Option<StreamedArgs>, call: &ToolCall) {
@@ -1155,11 +1184,8 @@ impl SeenOutput {
                 .as_str()
                 .unwrap_or("unknown")
                 .to_owned();
-            let index = match self
-                .positions
-                .resolve(payload, true, false, Some(&self.tools))
-            {
-                Ok(Some(index)) => index,
+            let (index, buffered) = match self.place(payload, true, false) {
+                Ok(Some(placed)) => placed,
                 Ok(None) => return Vec::new(),
                 Err(message) => return vec![StreamChunk::Error { message }],
             };
@@ -1170,17 +1196,8 @@ impl SeenOutput {
                     ),
                 }];
             }
-            if let Some(id) = payload["item"]["id"].as_str().filter(|s| !s.is_empty())
-                && self
-                    .unplaced_args
-                    .remove(id)
-                    .is_some_and(|b| b.has_content())
-            {
-                return vec![StreamChunk::Error {
-                    message: format!(
-                        "Responses stream sent tool arguments for non-function item '{id}' at index {index}"
-                    ),
-                }];
+            if buffered.is_some_and(|args| args.has_content()) {
+                return vec![Self::args_of_another_kind(index)];
             }
             if let Some(prev) = self.item_types.get(&index)
                 && *prev != item_type
@@ -1198,9 +1215,7 @@ impl SeenOutput {
         }
         let item = if opening { &payload["item"] } else { payload };
         if item["status"] == "incomplete" {
-            let _ = self
-                .positions
-                .resolve(payload, opening, false, Some(&self.tools));
+            let _ = self.place(payload, opening, false);
             return Vec::new();
         }
         // Whichever call they turn out to be for, the reply cannot be read.
@@ -1209,11 +1224,8 @@ impl SeenOutput {
         {
             self.note_finished(args);
         }
-        let index = match self
-            .positions
-            .resolve(payload, opening, false, Some(&self.tools))
-        {
-            Ok(Some(index)) => index,
+        let (index, buffered) = match self.place(payload, opening, false) {
+            Ok(Some(placed)) => placed,
             Ok(None) => {
                 // Reject malformed argument fields even before the item binds.
                 if kind == "response.function_call_arguments.delta"
@@ -1266,13 +1278,6 @@ impl SeenOutput {
             }];
         }
         self.item_types.insert(index, "function_call".to_owned());
-
-        // Reconcile any arguments previously buffered under this item_id.
-        let bound_id = payload["item_id"]
-            .as_str()
-            .or_else(|| payload["item"]["id"].as_str())
-            .filter(|s| !s.is_empty());
-        let buffered = bound_id.and_then(|id| self.unplaced_args.remove(id));
 
         if let Some(emitted) = self.tools.emitted(index).cloned() {
             let placed = buffered.is_some();
@@ -1636,10 +1641,10 @@ impl SeenOutput {
     }
 
     fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
-        let item = self
-            .positions
-            .resolve(payload, false, false, Some(&self.tools))
-            .ok()??;
+        let (item, buffered) = self.place(payload, false, false).ok()??;
+        if buffered.is_some_and(|args| args.has_content()) {
+            return Some(Self::args_of_another_kind(item));
+        }
         if let Some(index) = payload["summary_index"].as_u64() {
             self.current_part.insert(item, index);
         }
@@ -2135,15 +2140,28 @@ impl ResponsesProvider {
         }
     }
 
-    /// Parse one typed SSE event into stream chunks.
-    ///
-    /// The first complete arguments release a named call. Servers that
-    /// only send a completed item can still supply the whole call there.
+    /// Parse one typed SSE event into stream chunks. Any event can tell which
+    /// id a place has, and with that rule out the only way the arguments so
+    /// far could be right, so they are judged after each, whatever it was of.
     fn parse_stream_event_chunks(
         provider: &str,
         event: &SseEvent,
         seen: &mut SeenOutput,
     ) -> Vec<StreamChunk> {
+        let chunks = Self::read_event(provider, event, seen);
+        // The reply's end judges them itself, with the rest of its outcome.
+        if !chunks.iter().any(settles)
+            && !seen.calls_closed()
+            && let Some(message) = seen.contradiction()
+        {
+            return vec![StreamChunk::Error { message }];
+        }
+        chunks
+    }
+
+    /// The first complete arguments release a named call. Servers that
+    /// only send a completed item can still supply the whole call there.
+    fn read_event(provider: &str, event: &SseEvent, seen: &mut SeenOutput) -> Vec<StreamChunk> {
         let Some(kind) = event.event_type.as_deref() else {
             return Vec::new();
         };
@@ -2208,19 +2226,11 @@ impl ResponsesProvider {
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let index =
-                        match seen
-                            .positions
-                            .resolve(&payload, false, true, Some(&seen.tools))
-                        {
-                            Ok(Some(index)) => index,
-                            Ok(None) => return Vec::new(),
-                            Err(message) => return vec![StreamChunk::Error { message }],
-                        };
-                    let buffered = item["id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .and_then(|id| seen.unplaced_args.remove(id));
+                    let (index, buffered) = match seen.place(&payload, false, true) {
+                        Ok(Some(placed)) => placed,
+                        Ok(None) => return Vec::new(),
+                        Err(message) => return vec![StreamChunk::Error { message }],
+                    };
                     if item_type != "function_call" {
                         if seen.tools.get(index).is_some() {
                             return vec![StreamChunk::Error {
@@ -2229,12 +2239,8 @@ impl ResponsesProvider {
                                 ),
                             }];
                         }
-                        if buffered.as_ref().is_some_and(StreamedArgs::has_content) {
-                            return vec![StreamChunk::Error {
-                                message: format!(
-                                    "Responses stream sent tool arguments for non-function item at index {index}"
-                                ),
-                            }];
+                        if buffered.is_some_and(|args| args.has_content()) {
+                            return vec![SeenOutput::args_of_another_kind(index)];
                         }
                         if let Some(prev) = seen.item_types.get(&index)
                             && prev != item_type
@@ -2820,6 +2826,14 @@ impl LlmProvider for ResponsesProvider {
     }
 }
 
+/// Whether a chunk is the outcome of the reply, after which none is read.
+fn settles(chunk: &StreamChunk) -> bool {
+    matches!(
+        chunk,
+        StreamChunk::Done { .. } | StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+    )
+}
+
 struct StreamEnd {
     saw_output: bool,
     terminal: StreamChunk,
@@ -2901,12 +2915,7 @@ async fn forward_responses_stream(
             let _ = tx.send(chunk);
         }
         for chunk in chunks {
-            let settles = matches!(
-                chunk,
-                StreamChunk::Done { .. }
-                    | StreamChunk::Error { .. }
-                    | StreamChunk::ProviderFailure(_)
-            );
+            let settles = settles(&chunk);
             let Some(chunk) = output.observe(chunk) else {
                 break 'events Some(output.anomaly("Responses"));
             };
