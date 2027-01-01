@@ -2943,6 +2943,263 @@ async fn contradicting_arguments_close_waiting_calls_as_they_arrive() {
     }
 }
 
+/// Two calls can be open at once, each said in pieces at its place and under
+/// its id. An id is of one place only, so two that need the same one cannot
+/// both be right, and that shows before either is tied to a place. Nothing
+/// can be added to arguments already finished, whichever way each was said;
+/// where the two ways are not yet known to be of one call, that shows once
+/// its item ties them.
+#[tokio::test]
+async fn what_is_said_of_two_open_calls_has_to_be_true_of_both() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Lost {
+        AtOnce,
+        WithItsItem,
+        Never,
+    }
+    let delta = |said: &Value, fragment: &str| {
+        let mut event = said.clone();
+        event["type"] = json!("response.function_call_arguments.delta");
+        event["delta"] = json!(fragment);
+        event
+    };
+    let done = |said: &Value, arguments: &str| {
+        let mut event = said.clone();
+        event["type"] = json!("response.function_call_arguments.done");
+        event["arguments"] = json!(arguments);
+        event
+    };
+    let item = |id: &str, call_id: &str, arguments: &str| json!({"type":"function_call","id":id,"call_id":call_id,"name":"write","arguments":arguments});
+    let closed_by_place = |index: u64, call_id: &str, arguments: &str| json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","call_id":call_id,"name":"write","arguments":arguments}});
+    let (one, two) = (&json!({"output_index":1}), &json!({"output_index":2}));
+    let (b, c) = (&json!({"item_id":"item_b"}), &json!({"item_id":"item_c"}));
+    const IN: &str = r#"{"x":{}}"#;
+    const MORE: &str = r#"{"page":"#;
+    let open_at = |place: &Value| delta(place, r#"{"x":"#);
+    let close_at = |place: &Value| delta(place, "}");
+
+    // What is said before the gap, when it fails the reply, and what the
+    // items say after the gap: the id and arguments at each place.
+    let mut cases = vec![
+        // Both ids need the one place whose pieces go round theirs.
+        (
+            vec![
+                open_at(one),
+                delta(b, "{}"),
+                delta(c, "{}"),
+                close_at(one),
+                done(b, IN),
+                done(c, IN),
+            ],
+            Lost::AtOnce,
+            [("item_b", IN), ("item_c", IN)],
+        ),
+        // One of them is whole without it.
+        (
+            vec![
+                open_at(one),
+                delta(b, "{}"),
+                delta(c, "{}"),
+                close_at(one),
+                done(b, IN),
+                done(c, "{}"),
+            ],
+            Lost::Never,
+            [("item_b", IN), ("item_c", "{}")],
+        ),
+        // There is a place for each.
+        (
+            vec![
+                open_at(one),
+                open_at(two),
+                delta(b, "{}"),
+                delta(c, "{}"),
+                close_at(one),
+                close_at(two),
+                done(b, IN),
+                done(c, IN),
+            ],
+            Lost::Never,
+            [("item_b", IN), ("item_c", IN)],
+        ),
+        // The first id fits either place, and the second only the first.
+        (
+            vec![
+                open_at(one),
+                delta(c, "{}"),
+                open_at(two),
+                delta(b, "{}"),
+                close_at(one),
+                close_at(two),
+                done(b, IN),
+                done(c, IN),
+            ],
+            Lost::Never,
+            [("item_c", IN), ("item_b", IN)],
+        ),
+        // Both places need the one id whose piece goes inside theirs.
+        (
+            vec![
+                delta(one, "{"),
+                delta(two, "{"),
+                delta(b, r#""x":{}"#),
+                delta(one, "}"),
+                delta(two, "}"),
+                done(one, IN),
+                done(two, IN),
+            ],
+            Lost::AtOnce,
+            [("item_b", IN), ("item_c", IN)],
+        ),
+        (
+            vec![
+                delta(one, "{"),
+                delta(two, "{"),
+                delta(b, r#""x":{}"#),
+                delta(one, "}"),
+                delta(two, "}"),
+                done(one, IN),
+                done(two, "{}"),
+            ],
+            Lost::Never,
+            [("item_b", IN), ("item_c", "{}")],
+        ),
+        // The item at a place can finish before its id is known.
+        (
+            vec![delta(b, "{}"), closed_by_place(1, "b", "{}")],
+            Lost::Never,
+            [("item_b", "{}"), ("item_c", "{}")],
+        ),
+        (
+            vec![
+                delta(one, "{"),
+                delta(b, r#""x":{}"#),
+                delta(one, "}"),
+                closed_by_place(1, "b", IN),
+            ],
+            Lost::Never,
+            [("item_b", IN), ("item_c", "{}")],
+        ),
+        (
+            vec![closed_by_place(1, "b", "{}"), delta(b, MORE)],
+            Lost::WithItsItem,
+            [("item_b", "{}"), ("item_c", "{}")],
+        ),
+    ];
+    for (first, then) in [(b, one), (one, b)] {
+        for (said, lost) in [
+            (
+                vec![done(first, "{}"), delta(then, MORE)],
+                Lost::WithItsItem,
+            ),
+            (
+                vec![done(first, "{}"), delta(then, "{}")],
+                Lost::WithItsItem,
+            ),
+            // Finished again, the same, does not make room for more.
+            (
+                vec![done(first, "{}"), delta(then, MORE), done(then, "{}")],
+                Lost::WithItsItem,
+            ),
+            (vec![delta(then, MORE), done(first, "{}")], Lost::Never),
+            (vec![done(first, "{}"), delta(then, " ")], Lost::Never),
+        ] {
+            cases.push((said, lost, [("item_b", "{}"), ("item_c", "{}")]));
+        }
+        // What follows is of the other call.
+        let other = if then == one { two } else { c };
+        cases.push((
+            vec![done(first, "{}"), delta(other, MORE), delta(other, "1}")],
+            Lost::Never,
+            [("item_b", "{}"), ("item_c", r#"{"page":1}"#)],
+        ));
+    }
+
+    for (said, lost, [first, second]) in cases {
+        for (opens_named, item_done) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let opened = |index: u64| {
+                let mut item = json!({"type":"function_call"});
+                if opens_named {
+                    item["name"] = json!("write");
+                    item["call_id"] = json!(if index == 1 { "b" } else { "c" });
+                }
+                json!({"type":"response.output_item.added","output_index":index,"item":item})
+            };
+            let items = [
+                item("item_a", "a", "{}"),
+                item(first.0, "b", first.1),
+                item(second.0, "c", second.1),
+            ];
+            let ends = |index: usize| json!({"type":"response.output_item.done","output_index":index,"item":items[index]});
+            let mut frames = vec![ends(0), opened(1), opened(2)];
+            frames.extend(said.iter().cloned());
+            frames.push(
+                json!({"type":"response.output_text.delta","output_index":3,"delta":"More."}),
+            );
+            if item_done {
+                frames.extend([ends(1), ends(2)]);
+            }
+            frames.push(json!({"type":"response.completed","response":{"status":"completed","output":items}}));
+            let (config, endpoint) = server("text/event-stream", events(&frames, true));
+            let chunks: Vec<_> = ResponsesProvider::from_config(config)
+                .stream(request())
+                .collect()
+                .await;
+            endpoint.join().unwrap();
+            let context = format!("{lost:?} {frames:#?} {chunks:#?}");
+            let text = chunks
+                .iter()
+                .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }));
+            let closed = chunks
+                .iter()
+                .position(|chunk| *chunk == StreamChunk::ToolCallsClosed);
+            assert_eq!(text.is_none(), lost == Lost::AtOnce, "{context}");
+            if lost == Lost::Never {
+                assert!(
+                    closed.is_none_or(|closed| closed > text.unwrap()),
+                    "{context}"
+                );
+                assert!(
+                    matches!(
+                        chunks.last(),
+                        Some(StreamChunk::Done {
+                            finish_reason: Some(FinishReason::ToolUse)
+                        })
+                    ),
+                    "{context}"
+                );
+                let mut calls = delivered_calls(&chunks);
+                calls.sort_by_key(|(id, _)| *id);
+                let read = |arguments: &str| serde_json::from_str::<Value>(arguments).unwrap();
+                assert_eq!(
+                    calls,
+                    [
+                        ("a", json!({})),
+                        ("b", read(first.1)),
+                        ("c", read(second.1))
+                    ],
+                    "{context}"
+                );
+            } else {
+                assert!(closed.is_some(), "{context}");
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                    "{context}"
+                );
+                // A call whole before the gap has gone out already.
+                let after = text.unwrap_or(chunks.len());
+                assert!(
+                    !chunks[after..]
+                        .iter()
+                        .any(|chunk| matches!(chunk, StreamChunk::ToolUseAt { .. })),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
 /// A server may say that a call's arguments are finished without repeating
 /// them, whether or not it has said by then which item it means. The call is
 /// whole in its pieces or its item, and nothing waiting is lost.

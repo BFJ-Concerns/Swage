@@ -7144,10 +7144,28 @@ mod concurrent_calls {
         };
         let finished = |index: u64, item: serde_json::Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
         let whole = r#"{"page":2}"#;
-        let delta = json!({"type":"response.function_call_arguments.delta","item_id":"item_2","delta":whole});
-        let done = |arguments: &str| json!({"type":"response.function_call_arguments.done","item_id":"item_2","arguments":arguments});
-        for first in [delta, done(whole)] {
-            for (second, agrees) in [("{}", false), (r#"{ "page": 2 }"#, true)] {
+        let by_id = |id: &str, fragment: &str| json!({"type":"response.function_call_arguments.delta","item_id":id,"delta":fragment});
+        let by_place = |fragment: &str| json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":fragment});
+        let done = |id: &str, arguments: &str| json!({"type":"response.function_call_arguments.done","item_id":id,"arguments":arguments});
+        let same = r#"{ "page": 2 }"#;
+        for (first, id, differs, agrees) in [
+            (vec![by_id("item_2", whole)], "item_2", "{}", same),
+            (vec![done("item_2", whole)], "item_2", "{}", same),
+            // Two calls that both need the pieces at the one place.
+            (
+                vec![
+                    by_place(r#"{"page":"#),
+                    by_id("item_2", "2"),
+                    by_id("item_3", "2"),
+                    by_place("}"),
+                    done("item_2", whole),
+                ],
+                "item_3",
+                whole,
+                "2",
+            ),
+        ] {
+            for (second, agrees) in [(differs, false), (agrees, true)] {
                 for by_item in [true, false] {
                     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
                     let (config, reply) = streamed_reply_server();
@@ -7189,8 +7207,8 @@ mod concurrent_calls {
                     let page = next_page(&mut pages).await;
                     reply
                         .send(
-                            frame(first.clone())
-                                + &frame(done(second))
+                            first.iter().cloned().map(frame).collect::<String>()
+                                + &frame(done(id, second))
                                 + &frame(
                                     json!({"type":"response.output_text.delta","delta":"One moment."}),
                                 ),
