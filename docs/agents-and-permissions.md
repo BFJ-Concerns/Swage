@@ -190,13 +190,13 @@ with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`; under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
-**Actions that always ask**, which still waits under **Gets what it needs**
+`require_approval`, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). The `workflow` and
 `workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits when the tool is on **Actions that
-always ask** or `require_approval` (in any session that reviews calls), or — for a
-call that changes or acts, rather than a read-only observation such as
-`file_read` — whenever **Ask me before it changes anything** is on. **No
+has the tool, making the call still waits when the tool is on `require_approval`,
+or needs something on **Actions that always ask** (in any session that reviews
+calls), or — for a call that changes or acts, rather than a read-only observation
+such as `file_read` — whenever **Ask me before it changes anything** is on. **No
 limits** and skipping questions pass over **Actions that always ask** and
 `require_approval`, while `deny` and **Ask me before it changes anything**
 (for calls that change or act) still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
@@ -1184,14 +1184,14 @@ with questions enabled, Swage asks before the agent gets a non-denied tool
 outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
 short list**, **No limits** or [skipping questions](#skipping-questions), the
 agent gets any non-denied tool by name without asking (unless that tool is on
-**Actions that always ask**, which still waits under **Gets what it needs**
+`require_approval`, which still waits under **Gets what it needs**
 and **No limits, but asks about the short list**). The `workflow` and
 `workflow_question` grants always need naming in the rules. Once the agent
-has the tool, making the call still waits if the tool is on **Actions that
-always ask** or `require_approval` and the session reviews calls, or — for a call
-that changes or acts, rather than a read-only observation such as `file_read`
-— whenever **Ask me before it changes anything** is on. **No limits** and
-skipping questions pass over **Actions that always ask** and
+has the tool, making the call still waits if the tool is on `require_approval`,
+or needs something on **Actions that always ask**, and the session reviews calls,
+or — for a call that changes or acts, rather than a read-only observation such as
+`file_read` — whenever **Ask me before it changes anything** is on. **No limits**
+and skipping questions pass over **Actions that always ask** and
 `require_approval`, while `deny` and **Ask me before it changes anything**
 (for calls that change or act) still hold under every preset.
 

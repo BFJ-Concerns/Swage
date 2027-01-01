@@ -282,7 +282,7 @@ impl SecretManager {
                      New value."
                 )));
             }
-            Place::Taken => {
+            Place::Taken if replaces => {
                 return Err(GatewayError::ValidationError(format!(
                     "Your password store already has an entry where \"{name}\" would be saved, \
                      so nothing was saved. Your commands look up logins by name instead of \
@@ -290,6 +290,17 @@ impl SecretManager {
                      Switching all three commands in Settings → Logins to SWAGE_LOGIN_ID lets \
                      Swage replace logins saved afterwards here, while existing logins saved \
                      under the old commands keep working but no longer offer New value."
+                )));
+            }
+            Place::Taken => {
+                return Err(GatewayError::ValidationError(format!(
+                    "Your password store already has an entry where \"{name}\" would be saved, \
+                     so this new login was not created. Your commands look up logins by name \
+                     instead of SWAGE_LOGIN_ID, and updating the entry in your password store \
+                     will not add it to Swage. Save it under another name, or switch all three \
+                     commands in Settings → Logins to SWAGE_LOGIN_ID so new logins save by ID \
+                     (existing logins saved under the old commands keep working but no longer \
+                     offer New value)."
                 )));
             }
         }
