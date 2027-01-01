@@ -167,15 +167,21 @@
 //!   shown its beginning or its size alone), `turn_failed` (the turn that
 //!   carried it failed, stopped, refused or ended incomplete), `unconfirmed`
 //!   (a handover without proof of receipt) or `missed`, with `missed_because`.
-//!   A post is given to a worker once: with the next request its model makes
-//!   in a turn already under way, or else at the opening of its next turn.
+//!   A post is given to a worker with the next request its model makes in a
+//!   turn already under way, or else at the opening of its next turn, and
+//!   again until a request that carried it is answered. So the text tells
+//!   whoever sent a `waiting` post that it needs no repeating and that the
+//!   worker can be given it twice.
 //!   One that is `waiting` has `at_work` true where its worker has a turn
 //!   under way that takes what is sent to it as it works, and the field is
 //!   otherwise left out: for a worker with no turn under way, and for one
 //!   whose installed program takes nothing in during a turn. It is not kept
-//!   and goes by the moment of the call, and a turn can end before its model
-//!   makes another request, so the text promises only that the post goes
-//!   with the next request if there is one, and waits on if there is not.
+//!   and goes by the moment of the call. The model may have the post in a
+//!   request it has yet to answer, and a turn can end before its model makes
+//!   another request, so the text promises neither that the model has the
+//!   post nor that it has not: only that the post goes with the next request
+//!   if the model lacks it and makes one, and is given at the next turn if
+//!   the turn ends first.
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
 //!   member answers, and `cannot_answer` true where it has not answered and
 //!   could not post if it were given a turn as the list is made, which is
@@ -767,8 +773,9 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
 
 /// What became of a post for a member it went to, as a `status` among
 /// `recipients` says it. Both tools give the list, so it is written once.
-const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and no request to that worker's model has \
-     carried it yet), `in_inbox` (in the person's inbox, which does not say they have read it), \
+const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and nothing shows yet that that worker's \
+     model has it: it may not have been given to the worker, or the model may have it and not \
+     have said or done anything since), `in_inbox` (in the person's inbox, which does not say they have read it), \
      `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
      beginning or only its size, with the id to read it by), `turn_failed` (the turn that \
      carried it failed, stopped, refused or ended incomplete, as `turn_state` says), \
@@ -776,14 +783,22 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and no request to that wo
      the model received it, so it will not be sent again automatically) or `missed` (it will not arrive, and `missed_because` \
      says why)";
 
-/// What `at_work` says of a worker among `recipients` that a post still waits
-/// for. Both tools give the list, so it is written once. It keeps apart the
-/// post that is about to be read and the one that waits on the script.
-const RECIPIENT_AT_WORK: &str = " A worker whose `status` is `waiting` has `at_work` true where \
-     it has a turn under way that can still take the post: the post goes to it with the next \
-     request its model makes in that turn, and waits on for its next turn only if the turn \
-     ends first. The field is left out for a worker with no turn under way, and for one that \
-     can take nothing in while it works: either gets the post as its next turn begins.";
+/// What becomes of a post that is `waiting`, and what `at_work` says of a
+/// worker among `recipients` that one still waits for. Both tools give the
+/// list, so it is written once. It tells the sender that the post needs no
+/// repeating, and keeps apart the worker that can take the post in its
+/// present turn and the one whose post waits on the script.
+const RECIPIENT_AT_WORK: &str = " What shows that a post arrived is that the worker's model \
+     said something or called a tool after being given it. Until then the post stays `waiting`: \
+     it is kept, and given to the worker again wherever it may not have arrived, so it needs no \
+     second sending, and a worker can be given the same post twice, as where its turn stopped \
+     before its model had done either. A worker whose \
+     `status` is `waiting` has `at_work` true where it has a turn under way that can take the \
+     post as it works. That does not say whether its model has the post yet: it may be in a \
+     request the model has still to respond to, and otherwise goes with the next request the \
+     model makes in that turn. Where the turn ends first, the worker is given the post as its \
+     next turn begins. The field is left out for a worker with no turn under way, and for one \
+     that can take nothing in while it works: either is given the post as its next turn begins.";
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
@@ -895,8 +910,7 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
         " A member the post asks has `needs_answer` true and `answer_post_id`, the `post_id` of \
          that member's answer, null until there is one. An entry of the `asked` list has the \
          `recipients` its question asks. A question stays open for each member asked until \
-         that member answers it. One that is `waiting` has not been lost and needs no second \
-         asking.",
+         that member answers it.",
     );
     text.push_str(RECIPIENT_CANNOT_ANSWER);
     text.push_str(
@@ -1430,11 +1444,12 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         " Each member asked answers a question once, and a second answer is refused, so the \
          whole answer goes in the one post and anything further in an ordinary reply or \
          message. Only a member the question asks can answer it this way.\n\n\
-         A post is given once to each worker it is sent to, and when depends on that \
-         worker. One with a turn under way that can take a post in as it works is given it \
-         with the next request its model makes, so that a correction, a question or an \
-         answer can still change what it is doing. Where that turn ends before its model \
-         makes another request, the post waits for the worker's next turn. A worker with no \
+         When a worker is given a post depends on that worker. One with a turn under way \
+         that can take a post in as it works is given it with the next request its model \
+         makes, so that a correction, a question or an answer can still change what it is \
+         doing. Where that turn ends before its model makes another request, or before its \
+         model has said or done anything after being given the post, the worker is given it \
+         as its next turn begins. A worker with no \
          turn under way is given it as its next turn begins, and so is one run by a program \
          that takes nothing in during a turn. Whether a worker is given a turn for what \
          waits is for the run's script to decide. So nothing promises when a post is read \

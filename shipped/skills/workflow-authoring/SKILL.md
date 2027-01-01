@@ -496,7 +496,8 @@ on is the same whoever opened the discussion:
   unless they are one of the two. The script is sent nothing, so it cannot
   be named, asked or written to.
 - **The board starts no turn.** A worker reads and posts during the turns the
-  script gives it, and a post sent to it is given to it once. Where the
+  script gives it, and is given each post sent to it once, or a second time
+  where a turn stopped before its model could act on the post. Where the
   worker is in a turn and can take a post in as it works, the post joins the
   next request its model makes, after the results of whatever it was doing.
   So members whose turns overlap can ask, answer and correct one another as
