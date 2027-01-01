@@ -848,6 +848,9 @@ struct SeenOutput {
     tool_call: bool,
     refused: bool,
     incomplete: bool,
+    /// Why a call's finished arguments cannot be read. The reply's end
+    /// reports it, unless the output limit turns out to have cut them off.
+    unreadable: Option<String>,
     error: Option<Value>,
     positions: OutputPositions,
     summaries: std::collections::BTreeSet<(u64, u64)>,
@@ -856,7 +859,20 @@ struct SeenOutput {
 
 impl SeenOutput {
     fn calls_closed(&self) -> bool {
-        self.refused || self.incomplete
+        self.refused || self.incomplete || self.unreadable.is_some()
+    }
+
+    /// Note finished arguments that are not JSON. Nothing can follow them:
+    /// their fragments are only progress, which this event replaces, so those
+    /// are not judged. Some servers leave the event empty and give the
+    /// arguments with the item.
+    fn note_finished(&mut self, arguments: &str) {
+        if !arguments.trim().is_empty()
+            && let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(arguments)
+        {
+            self.unreadable
+                .get_or_insert_with(|| format!("invalid Responses tool arguments: {error}"));
+        }
     }
 
     fn observe_item(&mut self, item: &Value) {
@@ -1088,6 +1104,7 @@ impl SeenOutput {
                     } else if kind == "response.function_call_arguments.done"
                         && let Some(args) = payload["arguments"].as_str()
                     {
+                        self.note_finished(args);
                         self.unplaced_args
                             .entry(id.to_owned())
                             .or_default()
@@ -1194,6 +1211,12 @@ impl SeenOutput {
                             "Responses stream sent non-string arguments in function_call_arguments.done at index {index}"
                         ),
                     }];
+                }
+                if kind == "response.function_call_arguments.done" {
+                    self.note_finished(item["arguments"].as_str().unwrap_or_default());
+                    if self.unreadable.is_some() {
+                        return chunks;
+                    }
                 }
                 if let Some(raw_args) = item.get("arguments")
                     && !raw_args.is_null()
@@ -2260,7 +2283,7 @@ impl ResponsesProvider {
                 // A failed response still reports what it spent; the counts
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
-                let mut output_error: Option<String> = None;
+                let mut output_error = seen.unreadable.take().filter(|_| allow_calls);
                 let mut final_calls: Vec<(u64, ToolCall)> = Vec::new();
                 let mut claimed_tool_indices = std::collections::BTreeSet::new();
                 let mut non_tool_positions: Vec<(u64, String)> = Vec::new();
@@ -2796,7 +2819,10 @@ async fn forward_responses_stream(
         // Close before forwarding even the accounting for this event. A
         // failure before any calls must still be free to retry.
         if !queue_closed
-            && (seen.calls_closed() || chunks.iter().any(|chunk| output.closes_queue(chunk)))
+            && (seen.refused
+                || seen.incomplete
+                || (seen.unreadable.is_some() && output.sent_tool_calls)
+                || chunks.iter().any(|chunk| output.closes_queue(chunk)))
         {
             queue_closed = true;
             let _ = tx.send(StreamChunk::ToolCallsClosed);

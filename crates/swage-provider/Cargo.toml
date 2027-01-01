@@ -14,6 +14,10 @@ swage-config = { path = "../swage-config" }
 swage-protocol = { path = "../swage-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Reads a call's arguments a fragment at a time, so that text no later
+# fragment can mend is known as it arrives. serde_json starts again from the
+# beginning each time.
+actson = "2.1.1"
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

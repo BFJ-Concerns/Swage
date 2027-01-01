@@ -21,8 +21,8 @@ use swage_core::{
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
-    CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
-    complete_object, settled_arguments, spawn_stream_forwarder,
+    ArgumentReader, CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness,
+    ProviderConfig, complete_object, settled_arguments, spawn_stream_forwarder,
 };
 use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
@@ -2042,6 +2042,7 @@ struct AccumulatingToolCall {
     id: String,
     name: String,
     arguments: String,
+    reader: ArgumentReader,
     sent: bool,
 }
 
@@ -2068,6 +2069,9 @@ impl ToolCallAccumulator {
         let func = tc.function.as_ref()?;
         let fragment = func.arguments.as_deref().unwrap_or_default();
         entry.arguments.push_str(fragment);
+        if !entry.sent {
+            self.unreadable |= entry.reader.read(fragment, &entry.arguments).is_some();
+        }
         let name = func
             .name
             .as_ref()

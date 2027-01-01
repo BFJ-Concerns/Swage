@@ -30,7 +30,8 @@ pub(crate) fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCa
 /// Streamed arguments that nothing further can change: a whole object, or
 /// text that went wrong and that no later fragment can mend. `None` while
 /// they may only be unfinished. Read at a closing brace alone, so that long
-/// arguments are not parsed again for every fragment.
+/// arguments are not parsed again for every fragment; what goes wrong before
+/// one is [`ArgumentReader`]'s to notice.
 pub(crate) fn settled_arguments(json: &str) -> Option<serde_json::Result<serde_json::Value>> {
     if !json.trim_end().ends_with('}') {
         return None;
@@ -38,6 +39,56 @@ pub(crate) fn settled_arguments(json: &str) -> Option<serde_json::Result<serde_j
     match serde_json::from_str(json) {
         Err(error) if error.is_eof() => None,
         read => Some(read),
+    }
+}
+
+/// Follows one call's arguments as their fragments arrive, reading each byte
+/// once however long they grow.
+pub(crate) struct ArgumentReader {
+    parser: actson::JsonParser<actson::feeder::PushJsonFeeder>,
+    /// The text has parted from JSON, and there is nothing more to follow.
+    lost: bool,
+}
+
+impl Default for ArgumentReader {
+    fn default() -> Self {
+        Self {
+            parser: actson::JsonParser::new(Default::default()),
+            lost: false,
+        }
+    }
+}
+
+impl ArgumentReader {
+    /// Read the next `fragment`, with which the arguments are `so_far`.
+    /// Gives what is wrong with them as soon as no later fragment could make
+    /// them valid. Text that may only be unfinished gives nothing.
+    pub fn read(&mut self, fragment: &str, so_far: &str) -> Option<serde_json::Error> {
+        if self.lost || !self.departs_from_json(fragment) {
+            return None;
+        }
+        self.lost = true;
+        // The whole text is judged by what will read the finished arguments,
+        // so the two can't disagree over a call that would have been valid.
+        serde_json::from_str::<serde::de::IgnoredAny>(so_far)
+            .err()
+            .filter(|error| !error.is_eof())
+    }
+
+    fn departs_from_json(&mut self, fragment: &str) -> bool {
+        let mut rest = fragment.as_bytes();
+        while !rest.is_empty() {
+            let taken = self.parser.feeder.push_bytes(rest);
+            rest = &rest[taken..];
+            loop {
+                match self.parser.next_event() {
+                    Ok(Some(actson::JsonEvent::NeedMoreInput) | None) => break,
+                    Ok(Some(_)) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1258,6 +1309,45 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every beginning of valid arguments may still be finished, wherever a
+    /// fragment ends, and text that parts from them is known at the character
+    /// that does it.
+    #[test]
+    fn arguments_are_lost_at_the_character_nothing_can_follow() {
+        let whole =
+            r#" {"path":"notes ]}\n\"é\ud83d\ude00","n":[-1.5e+3,0,{"a":null}, true],"o":{}} "#;
+        let pages = format!("1{}", "0".repeat(400));
+        for valid in [whole, "{}", &format!("{{\"n\":{pages}e-400}}")] {
+            serde_json::from_str::<serde_json::Value>(valid).unwrap();
+            let mut reader = ArgumentReader::default();
+            for (at, next) in valid.char_indices() {
+                let end = at + next.len_utf8();
+                assert!(
+                    reader.read(&valid[at..end], &valid[..end]).is_none(),
+                    "{}",
+                    &valid[..end]
+                );
+            }
+        }
+        for (start, wrong) in [
+            (r#"{"page":"#, "]"),
+            (r#"{"page":1"#, "]"),
+            (r#"{"page""#, ","),
+            (r#"{"#, "p"),
+            (r#"{"page":1}"#, "{"),
+            (r#"{"page":"a"#, "\n"),
+            ("", "]"),
+        ] {
+            let mut reader = ArgumentReader::default();
+            assert!(reader.read(start, start).is_none(), "{start}");
+            let so_far = format!("{start}{wrong}");
+            assert!(reader.read(wrong, &so_far).is_some(), "{so_far}");
+        }
+        // Long text is read in one piece as well as many.
+        let long = format!("{{\"text\":\"{}\"]", "a".repeat(5000));
+        assert!(ArgumentReader::default().read(&long, &long).is_some());
+    }
 
     #[test]
     fn whitespace_delta_does_not_commit_the_attempt() {

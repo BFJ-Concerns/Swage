@@ -18,8 +18,8 @@ use swage_core::{
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin, settled_arguments,
-    spawn_stream_forwarder, stream_ended_early,
+    ArgumentReader, CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
+    settled_arguments, spawn_stream_forwarder, stream_ended_early,
 };
 use swage_config::effort_control::{
     anthropic_effort_capability as model_effort_capability, matches_anthropic_model_id,
@@ -1054,6 +1054,8 @@ struct ToolUseAccumulator {
     /// Tool block indexes already closed by `content_block_stop`.
     closed: std::collections::BTreeSet<u32>,
     tools: crate::provider::ToolBlocks,
+    /// How far each block's streamed arguments have been read.
+    readers: std::collections::BTreeMap<u32, ArgumentReader>,
     /// Why a tool_use block's arguments cannot be read, known when they go
     /// wrong or when the block closes on them unfinished. It is reported once
     /// the stream ends, unless the stop reason shows the output limit cut the
@@ -1072,6 +1074,7 @@ impl ToolUseAccumulator {
             inputs: Default::default(),
             closed: Default::default(),
             tools: Default::default(),
+            readers: Default::default(),
             unparsed: None,
         }
     }
@@ -1219,7 +1222,13 @@ impl ToolUseAccumulator {
                         }
                         let pending = self.tools.pending(index.into())?;
                         pending.arguments.push_str(&fragment);
-                        if let Some(Err(error)) = settled_arguments(&pending.arguments) {
+                        let wrong = self
+                            .readers
+                            .entry(index)
+                            .or_default()
+                            .read(&fragment, &pending.arguments)
+                            .or_else(|| settled_arguments(&pending.arguments)?.err());
+                        if let Some(error) = wrong {
                             self.unparsed = Some(unreadable_arguments(&error));
                         }
                         return Some(StreamChunk::ToolPreparing {
@@ -1239,6 +1248,7 @@ impl ToolUseAccumulator {
                 let stop = serde_json::from_str::<Stop>(&event.data).ok()?;
                 let index = self.block_index(stop.index)?;
                 let input = self.inputs.remove(&index)?;
+                self.readers.remove(&index);
                 self.closed.insert(index);
                 let pending = self.tools.pending(index.into())?;
                 let arguments = if pending.arguments.is_empty() {

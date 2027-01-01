@@ -2541,7 +2541,7 @@ async fn no_call_follows_one_whose_arguments_cannot_be_read() {
     for first in [false, true] {
         let before: &[&str] = if first { &["a"] } else { &[] };
         // The bad call's arguments stop short, or go wrong part-way.
-        for bad in ["{\"page\":", "{\"page\":}"] {
+        for bad in ["{\"page\":", "{\"page\":}", "{\"page\":]"] {
             let block = |index: u32, id: &str, arguments: &str| {
                 [
                     json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"write","input":{}}}),
@@ -2586,9 +2586,15 @@ async fn no_call_follows_one_whose_arguments_cannot_be_read() {
 
 /// A call waiting its turn loses it when a later call's arguments go wrong,
 /// not when the provider comes to the end of that call or of the reply.
+/// Arguments that are only unfinished take nothing from it.
 #[tokio::test]
 async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
-    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, frames: &[Value], named: bool) {
+    async fn check<P: LlmProvider>(
+        build: fn(ProviderConfig) -> P,
+        frames: &[Value],
+        named: bool,
+        lost: bool,
+    ) {
         let (config, endpoint) = server("text/event-stream", events(frames, named));
         let chunks: Vec<_> = build(config).stream(request()).collect().await;
         endpoint.join().unwrap();
@@ -2596,40 +2602,145 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
             .iter()
             .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }))
             .unwrap();
-        assert!(
+        assert_eq!(
             chunks[..text].contains(&StreamChunk::ToolCallsClosed),
+            lost,
+            "{frames:?} {chunks:?}"
+        );
+        assert_eq!(
+            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+            lost,
             "{chunks:?}"
         );
+        let given = if lost { 1 } else { 2 };
+        assert_eq!(delivered_calls(&chunks).len(), given, "{chunks:?}");
     }
-    let block = |index: u32, id: &str, arguments: &str| {
-        [
-            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"write","input":{}}}),
-            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}}),
-        ]
-    };
-    let mut frames = block(0, "a", "{}").to_vec();
-    frames.push(json!({"type":"content_block_stop","index":0}));
-    frames.extend(block(1, "b", "{\"page\":}"));
-    frames.push(
-        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
-    );
-    frames.push(json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"More."}}));
-    frames.push(json!({"type":"content_block_stop","index":1}));
-    frames.push(json!({"type":"message_stop"}));
-    check(AnthropicProvider::from_config, &frames, true).await;
+    // The arguments as they have come when the reply goes on to something
+    // else, and what would finish them, had they not gone wrong.
+    for (arrived, rest) in [
+        (r#"{"page":}"#, None),
+        (r#"{"page":]"#, None),
+        (r#"{"page":1,,"#, None),
+        ("page", None),
+        (r#"{"page":1]"#, None),
+        (r#"{"page":"\x"#, None),
+        (r#"{"page":"#, Some("1}")),
+        (r#"{"page":"]"#, Some(r#""}"#)),
+        (r#"{"page":"a}"#, Some(r#""}"#)),
+        (r#"{"page":"\u00"#, Some(r#"e9"}"#)),
+        (r#"{"page":tr"#, Some("ue}")),
+        (r#"{"page":-"#, Some("1}")),
+        (r#"{"page":[1,{"a":2}"#, Some("]}")),
+    ] {
+        let lost = rest.is_none();
+        let rest = rest.unwrap_or_default();
+        // Once whole, and once a character at a time.
+        for pieces in [
+            vec![arrived.to_owned()],
+            arrived.chars().map(String::from).collect(),
+        ] {
+            let delta = |arguments: &str| json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":arguments}});
+            let mut frames = vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"write","input":{}}}),
+            ];
+            frames.extend(pieces.iter().map(|piece| delta(piece)));
+            frames.push(json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}));
+            frames.push(json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"More."}}));
+            frames.push(delta(rest));
+            frames.push(json!({"type":"content_block_stop","index":1}));
+            frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+            frames.push(json!({"type":"message_stop"}));
+            check(AnthropicProvider::from_config, &frames, true, lost).await;
 
-    let call = |index: usize, id: &str, arguments: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"function":{"name":"write","arguments":arguments}}]}}]});
-    check(
-        OpenAiProvider::from_config,
-        &[
-            call(0, "a", "{}"),
-            call(1, "b", "{\"page\":}"),
-            json!({"choices":[{"delta":{"content":"More."}}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-        ],
-        false,
-    )
-    .await;
+            let call = |index: usize, id: &str, arguments: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"function":{"name":"write","arguments":arguments}}]}}]});
+            let mut frames = vec![call(0, "a", "{}")];
+            frames.extend(pieces.iter().map(|piece| call(1, "b", piece)));
+            frames.push(json!({"choices":[{"delta":{"content":"More."}}]}));
+            frames.push(call(1, "b", rest));
+            frames.push(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+            check(OpenAiProvider::from_config, &frames, false, lost).await;
+        }
+
+        // Responses says when a call's arguments are finished. Until then
+        // they are progress, and its last word on them replaces it.
+        let item = |index: u32, id: &str, arguments: &str| json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,"name":"write","arguments":arguments});
+        let whole = format!("{arrived}{rest}");
+        for bound in [true, false] {
+            let mut finished = json!({"type":"response.function_call_arguments.done","item_id":"item_1","arguments":whole});
+            let mut opened = item(1, "b", "");
+            if bound {
+                finished["output_index"] = json!(1);
+            } else {
+                opened.as_object_mut().unwrap().remove("id");
+            }
+            let frames = [
+                json!({"type":"response.output_item.done","output_index":0,"item":item(0, "a", "{}")}),
+                json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+                finished,
+                json!({"type":"response.output_text.delta","output_index":2,"delta":"More."}),
+                json!({"type":"response.output_item.done","output_index":1,"item":item(1, "b", &whole)}),
+                json!({"type":"response.completed","response":{"status":"completed"}}),
+            ];
+            check(ResponsesProvider::from_config, &frames, true, lost).await;
+        }
+    }
+}
+
+/// Arguments cut off by the output limit are not the provider's mistake,
+/// even where the cut leaves text that could never have been finished.
+#[tokio::test]
+async fn the_output_limit_stays_the_reason_when_it_leaves_unreadable_arguments() {
+    async fn check<P: LlmProvider>(build: fn(ProviderConfig) -> P, frames: &[Value], named: bool) {
+        let (config, endpoint) = server("text/event-stream", events(frames, named));
+        let chunks: Vec<_> = build(config).stream(request()).collect().await;
+        endpoint.join().unwrap();
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Length)
+                })
+            ),
+            "{chunks:?}"
+        );
+        assert!(delivered_calls(&chunks).is_empty(), "{chunks:?}");
+    }
+    for arguments in [r#"{"page":]"#, r#"{"page":"#] {
+        check(
+            AnthropicProvider::from_config,
+            &[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+                json!({"type":"message_stop"}),
+            ],
+            true,
+        )
+        .await;
+        check(
+            OpenAiProvider::from_config,
+            &[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":arguments}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            ],
+            false,
+        )
+        .await;
+        check(
+            ResponsesProvider::from_config,
+            &[
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"a","name":"write"}}),
+                json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":arguments}),
+                json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+            ],
+            true,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
