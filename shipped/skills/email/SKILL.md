@@ -156,19 +156,27 @@ what you do next:
 
 A message that may have gone is sent again only when the person says so,
 because a second send could reach the recipient twice. Running the same command
-with a longer time limit is a second send. First look in `-m sent`. The copy is
-filed there only after the message has gone, so a copy to the same recipient
-with the same subject, dated when you sent, shows that it went. Finding none
-shows nothing either way: filing the copy can fail, or be cut off with the
-command, after the message has gone. With no copy there, tell the person who
-the message was for, that it may or may not have reached them, and in everyday
-words why that can't be settled, including that their Sent folder doesn't show
-it. Ask whether to send it again and risk a second copy, or leave it. When they
-say to send again, do so without a further question.
+with a longer time limit is a second send.
 
-Answer from the earlier conversation in the same way when the person asks later
-whether a message went, for instance after they pressed Stop or Swage
-restarted: a send command with no receipt after it may have gone.
+Before you tell them, look in `-m sent` if the account can read mail. The copy
+is filed there only after the message has gone. So if a copy there is to the
+same recipient with the same subject, dated when you sent, read it: if it
+carries your text, the message went, and you can say so. Finding none shows
+nothing either way, because filing the copy can fail, or be cut off with the
+command, after the message has gone.
+
+If that didn't settle it, tell the person who the message was for, that it may
+or may not have reached them, and in everyday words why that can't be settled,
+including that finding no copy in their Sent folder doesn't mean it failed, or
+that you couldn't look there. Ask whether to send it again and risk a second
+copy, or leave it. When they say to send again, do so without a further
+question.
+
+When the person asks later whether a message went, for instance after they
+pressed Stop or Swage restarted, sort what the earlier conversation shows in
+the same way: a receipt or an error recorded there means what it meant then. A
+send command with no result after it, or with a result that was cut off, may
+have gone.
 
 If the person asks for a draft, use `--save drafts` in place of `--send`.
 
@@ -201,5 +209,5 @@ site saying that the message was sent, or that it could not be, settles it as a
 receipt does. If you never saw that page, or it says neither, the message may
 have gone, so don't click Send again. Look in the site's Sent folder, where
 finding the message shows that it went and not finding it shows nothing, since
-a site may file it only later. If it isn't there, do as *Send* says for a
-message that may have gone.
+a site may file it only later. If it isn't there, tell the person and ask, as
+*Send* says for a message that may have gone.
