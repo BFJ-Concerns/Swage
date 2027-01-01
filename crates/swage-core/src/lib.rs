@@ -75,7 +75,7 @@ pub use model_images::{
 };
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{
-    CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
+    CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse, OrderedCall,
     ProviderContentBlockWitness, ProviderResponseWitness, ReportedHeldText, RequestDeparture,
     StreamChunk, TokenCount, TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
     UnusableSummary,

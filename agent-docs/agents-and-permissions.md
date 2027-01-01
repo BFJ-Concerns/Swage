@@ -1422,7 +1422,9 @@ it is a call's error or part of the result of a command that was stopped
 does next (`swage_tool::run_access::about_refused`), which for a question left
 with the person is what it does meanwhile. A question a tool put itself
 (`ToolContext::ask`) and left with the person ends the call as
-`ToolError::WaitsForYes`, whose words reach the model whole.
+`ToolError::WaitsForYes`, whose words reach the model whole. One the person said
+no to ends it as `ToolError::Declined`, which says what they were asked and
+whether the call may have done part of its work, and is recorded as `rejected`.
 
 For a folder, a yes for `once` lasts until the turn ends, even if another
 refusal prevents the command from running. For a login named by the command,
@@ -2590,7 +2592,10 @@ context's size, a diagnosis of the older history written by models replaces
 it. With `context.diagnose_failures = false` only the usual compaction
 threshold applies. Otherwise Swage counts failures since the last
 successful tool call across the six most recent turns in
-`TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state:
+`TurnState::Completed`, `Refused`, `Incomplete`, `Failed`, `Interrupted` or
+`Cancelled` state. A call refused before it ran counts as failed unless the
+person refused it, and a call cut short does not count
+(`repeated_failures::attempt`):
 
 - 3 failures of the identical tool call (same tool, same arguments), or
 - at least 5 failed tool calls and failed turns combined.

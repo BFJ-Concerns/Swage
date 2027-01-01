@@ -2400,10 +2400,12 @@ budget. A script's assembly gets a warning in the report if over budget.
 When a session's calls or turns keep failing, Swage has models work out what
 went wrong and carries the session on from their account in place of the older
 messages, however small the context still is. Such a repeated failure is
-called a wall. Swage finds one in the six most recent completed, incomplete,
-failed or interrupted turns. A successful tool call, including an edit or
-a passing check, starts both counts afresh. Swage looks for either of
-these patterns since the last success:
+called a wall. Swage finds one in the six most recent turns that have ended,
+those you stopped and those a model refused included. A successful tool call,
+including an edit or a passing check, starts both counts afresh. A call that
+was refused before it ran counts as a failed one, unless it was you who said
+no to it. A call cut short does not count. Swage looks for either of these
+patterns since the last success:
 
 - three failures of the identical tool call (same tool, same arguments)
   even with other failures in between, or

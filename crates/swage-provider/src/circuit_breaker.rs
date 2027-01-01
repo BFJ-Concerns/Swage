@@ -444,6 +444,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                     drop(unsettled.take());
                                 }
                                 StreamChunk::Delta { .. }
+                                | StreamChunk::ToolCallsClosed
                                 | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
@@ -458,6 +459,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::ProviderRequestRefused { .. }
                                 | StreamChunk::ProviderRequestHeld(_)
                                 | StreamChunk::ToolPreparing { .. }
+                                | StreamChunk::ToolOrder { .. }
                                 | StreamChunk::ToolUseAt { .. }
                                 | StreamChunk::ToolUse { .. } => {}
                             }

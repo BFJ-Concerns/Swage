@@ -17,7 +17,9 @@
 //!   as a folder outside the session's, is settled in [`HostedTurn::settling`].
 //! - **What the program does itself**, asked about or not, is recorded and
 //!   shown as the session's calls are, through [`HostedTurn::began_itself`]
-//!   and [`HostedTurn::did_itself`].
+//!   and [`HostedTurn::did_itself`]. [`HostedTurn::answered`] notes what the
+//!   program was told of an action, since some report one they were refused
+//!   as one that failed.
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
@@ -29,16 +31,19 @@
 //!
 //! Observations can run together. Changes and reviews wait for earlier
 //! calls, and only one question at a time owns the turn's waiting state.
-//! The program can meanwhile be doing something itself.
+//! The program can meanwhile be doing something itself, and an open question
+//! holds back neither the record of it nor the limit on repeated failures.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use swage_core::StorageError;
-use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+use swage_protocol::client::conversation::{
+    ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
+};
 use swage_protocol::client::question::AlsoOpens;
-use swage_storage::store::CANCELLED_TOOL_STATUS;
+use swage_storage::store::{CANCELLED_TOOL_STATUS, INTERRUPTED_TOOL_STATUS};
 use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +56,7 @@ use super::{
     extract_tool_result_metadata, tool_result_reference,
 };
 use crate::approval::ApprovalGateOutcome;
+use crate::repeated_failures::attempt;
 
 /// What a call or an action comes to once nobody waits for it.
 pub const NO_LONGER_WANTED: &str = "the program no longer wanted it";
@@ -147,10 +153,18 @@ pub struct HostedTurn {
     /// Cancelled when Stop is accepted (before `cancel_token` fires), so no
     /// queued call or new question starts while Stop is being recorded.
     withdrawal: CancellationToken,
-    progress: Mutex<Progress>,
+    /// What the turn's calls share: what they may do unasked, and whether the
+    /// turn is over.
+    scope: TurnApprovalScope,
+    /// The same, for an action the program asks leave for. A question about
+    /// one holds this for as long as the person takes, so nothing the
+    /// program goes on to report may need it.
+    asking: Mutex<TurnApprovalScope>,
+    /// Never held over anything that waits.
+    progress: std::sync::Mutex<Progress>,
     order: tokio::sync::RwLock<()>,
-    /// How many calls the turn has made, the program's own included.
-    calls: AtomicU32,
+    /// The program's own calls included.
+    places: CallPlaces,
     /// A program can be doing something itself while calling a session tool.
     open_ids: std::sync::Mutex<swage_core::tool::CallIds>,
     /// What the program is doing itself, by its own id for it.
@@ -160,20 +174,146 @@ pub struct HostedTurn {
 /// Something the program has begun itself, the record open for it, and since
 /// when.
 struct Begun {
+    position: i32,
     call: OwnCall,
     record: Uuid,
     since: Instant,
 }
 
+/// Who refused an action the program asked leave for. The program reports a
+/// policy refusal and the person's no in the same words, and may report
+/// either as an action that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedBy {
+    Person,
+    Swage,
+}
+
+#[derive(Default)]
 struct Progress {
-    approval_scope: TurnApprovalScope,
-    /// Calls of the session's tools that keep failing the same way.
+    /// By the program's ids, before the record disambiguates them.
+    refused: HashMap<String, RefusedBy>,
+    /// Includes work the program carried out itself.
     failures: IdenticalFailures,
     /// Calls the turn ended on, whose records its ending settles.
     ending_calls: Vec<swage_storage::model::ToolCallSettlement>,
     /// `ToolEnd` events for interrupted calls whose settlements wait for
     /// `end_turn` to commit.
     deferred_ends: Vec<AgentEvent>,
+}
+
+/// The places of a turn's calls among one another, in the order the program
+/// made them. What a program says waits in more than one queue, and a question
+/// to the person holds one of them up, so the order the turn takes things up
+/// in is not theirs. Whoever hears the program gives each call its place on
+/// hearing of it.
+#[derive(Clone, Default)]
+pub struct CallPlaces(Arc<std::sync::Mutex<Places>>);
+
+#[derive(Default)]
+struct Places {
+    /// How many have been given.
+    given: i32,
+    /// What the program does itself and the turn has yet to take up the end
+    /// of, by its own ids. A program can use an id again before then.
+    own: HashMap<String, VecDeque<OwnPlace>>,
+}
+
+struct OwnPlace {
+    position: i32,
+    said: Said,
+}
+
+/// The last thing a program said of what it does itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Said {
+    Asked,
+    Began,
+    Ended,
+}
+
+impl CallPlaces {
+    fn places(&self) -> std::sync::MutexGuard<'_, Places> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The place of a call of one of the session's tools, for
+    /// [`HostedTurn::call_tool`].
+    pub fn next(&self) -> i32 {
+        self.places().next()
+    }
+
+    /// The program asks leave for the action it calls `id`. It may say that
+    /// the action began only once it has an answer, and of one it was refused
+    /// only how that ended.
+    pub fn asked(&self, id: &str) {
+        self.places().said(id, Said::Asked);
+    }
+
+    /// The program says that it has begun the action it calls `id`.
+    pub fn began(&self, id: &str) {
+        self.places().said(id, Said::Began);
+    }
+
+    /// The program says how the action it calls `id` ended.
+    pub fn ended(&self, id: &str) {
+        self.places().said(id, Said::Ended);
+    }
+
+    /// The place of the action the program calls `id`, whose beginning the
+    /// turn takes up.
+    fn of_own(&self, id: &str) -> i32 {
+        let mut places = self.places();
+        let first = places.own.get(id).and_then(VecDeque::front);
+        match first.map(|own| own.position) {
+            Some(position) => position,
+            None => places.next(),
+        }
+    }
+
+    /// The turn has taken up the end of the action the program calls `id`.
+    fn settled(&self, id: &str) {
+        let mut places = self.places();
+        if let Some(own) = places.own.get_mut(id) {
+            own.pop_front();
+            if own.is_empty() {
+                places.own.remove(id);
+            }
+        }
+    }
+}
+
+impl Places {
+    fn next(&mut self) -> i32 {
+        let position = self.given;
+        self.given = position.saturating_add(1);
+        position
+    }
+
+    fn said(&mut self, id: &str, said: Said) {
+        let position = self.given;
+        let own = self.own.entry(id.to_owned()).or_default();
+        match own.back_mut() {
+            // Asked about while it goes on.
+            Some(last) if last.said == Said::Began && said == Said::Asked => return,
+            Some(last) if last.said < said || last.said == Said::Began => {
+                last.said = said;
+                return;
+            }
+            // Asked about again before it began, it is made again.
+            Some(last) if last.said == Said::Asked => last.position = position,
+            _ => own.push_back(OwnPlace { position, said }),
+        }
+        self.given = position.saturating_add(1);
+    }
+}
+
+struct CallResult {
+    call: ToolCall,
+    outcome: ToolOutcome,
+    content: String,
 }
 
 impl HostedTurn {
@@ -184,12 +324,7 @@ impl HostedTurn {
         event_tx: mpsc::UnboundedSender<AgentEvent>,
         cancel_token: CancellationToken,
     ) -> Self {
-        let progress = Mutex::new(Progress {
-            approval_scope: agent.starting_approval_scope(),
-            failures: IdenticalFailures::default(),
-            ending_calls: Vec::new(),
-            deferred_ends: Vec::new(),
-        });
+        let asking = agent.starting_approval_scope();
         let cancel_token = cancel_token.child_token();
         let withdrawal = cancel_token.child_token();
         Self {
@@ -201,9 +336,11 @@ impl HostedTurn {
             // stopping whatever else the caller's token reaches.
             cancel_token,
             withdrawal,
-            progress,
+            scope: asking.for_call(),
+            asking: Mutex::new(asking),
+            progress: Default::default(),
             order: Default::default(),
-            calls: AtomicU32::new(0),
+            places: CallPlaces::default(),
             open_ids: Default::default(),
             own_calls: std::sync::Mutex::default(),
         }
@@ -212,17 +349,15 @@ impl HostedTurn {
     /// Attach the turn's Stop-acceptance withdrawal token so queued calls
     /// and new questions close as soon as Stop is accepted.
     pub fn with_withdrawal(mut self, withdrawal: CancellationToken) -> Self {
-        self.progress
-            .get_mut()
-            .approval_scope
-            .set_round_closed(&withdrawal);
+        self.scope.set_round_closed(&withdrawal);
+        self.asking.get_mut().set_round_closed(&withdrawal);
         self.withdrawal = withdrawal;
         self
     }
 
-    /// The place of the turn's next call among its calls.
-    fn next_position(&self) -> i32 {
-        i32::try_from(self.calls.fetch_add(1, Ordering::Relaxed)).unwrap_or(i32::MAX)
+    /// Where whoever hears the program gives its calls their places.
+    pub fn places(&self) -> &CallPlaces {
+        &self.places
     }
 
     pub fn execution(&self) -> &TurnExecutionContext {
@@ -290,7 +425,40 @@ impl HostedTurn {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Run a call the program's model made of one of the session's tools.
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count how the call at `position` ended. A call still going, the
+    /// program's own included, holds back no other's result.
+    fn count(&self, position: i32, result: CallResult) -> Result<(), AgentError> {
+        // A program can still report results while it is stopping.
+        // The record keeps them, but the turn already has its ending.
+        if self.is_closing() || self.scope.is_closed() {
+            return Ok(());
+        }
+        let counted = self.progress().failures.note(
+            position,
+            &result.call,
+            result.outcome,
+            &result.content,
+            self.config(),
+        );
+        counted.inspect_err(|error| self.end_on(error))
+    }
+
+    /// Close the turn to further calls and questions, for `error`.
+    fn end_on(&self, error: &AgentError) {
+        if !matches!(error, AgentError::Cancelled) {
+            let _ = self.scope.call_interruption.set(error.to_string());
+        }
+        self.scope.close();
+    }
+
+    /// Run a call the program's model made of one of the session's tools, at
+    /// the `position` it was given when the model asked for it.
     ///
     /// Once `withdrawn` resolves nobody waits for the result any more: the
     /// call is stopped, and a question about it is taken back from the
@@ -299,6 +467,7 @@ impl HostedTurn {
     /// and again is one.
     pub async fn call_tool(
         &self,
+        position: i32,
         call: &ToolCall,
         round: usize,
         withdrawn: impl Future<Output = ()>,
@@ -324,15 +493,10 @@ impl HostedTurn {
         }
         self.open_ids().claim(&mut call.call_id);
         let call = &call;
-        let position = self.next_position();
-        let mut scope = self
-            .progress
-            .lock()
-            .await
-            .approval_scope
-            .for_call_under(&self.withdrawal);
+        let mut scope = self.scope.for_call_under(&self.withdrawal);
         let mut ending = CallEnding::default();
         let wanted = self.cancel_token.child_token();
+        let mut unwanted = false;
         let ran = {
             let mut running = std::pin::pin!(self.agent.run_tool_call(
                 call,
@@ -349,6 +513,7 @@ impl HostedTurn {
                 biased;
                 ran = &mut running => ran,
                 () = withdrawn => {
+                    unwanted = true;
                     wanted.cancel();
                     // Seen to its end, so its record says what it did.
                     running.await
@@ -356,7 +521,10 @@ impl HostedTurn {
             }
         };
         let settled = match ran {
-            Err(AgentError::Cancelled) if !self.is_stopped() => {
+            // A turn that is ending stops the call for its own reason.
+            Err(AgentError::Cancelled)
+                if unwanted && !self.is_closing() && !self.scope.is_closed() =>
+            {
                 self.settle_withdrawn(
                     &mut scope,
                     ending.settlements,
@@ -374,8 +542,8 @@ impl HostedTurn {
                 });
             }
             Err(error) => {
-                let mut progress = self.progress.lock().await;
-                progress.approval_scope.close();
+                self.end_on(&error);
+                let mut progress = self.progress();
                 progress.ending_calls.extend(ending.settlements);
                 progress.deferred_ends.extend(ending.events);
                 return Err(error);
@@ -383,11 +551,14 @@ impl HostedTurn {
             Ok(settled) => settled,
         };
         self.open_ids().release(&call.call_id);
-        self.progress
-            .lock()
-            .await
-            .failures
-            .note(call, &settled, &self.agent.config)?;
+        if let Some(outcome) = settled.outcome {
+            let result = CallResult {
+                call: call.clone(),
+                outcome,
+                content: settled.content.clone(),
+            };
+            self.count(position, result)?;
+        }
         let (mut content, mut images) = (settled.content, settled.images);
         self.agent.load_carried_images(&mut content, &mut images);
         Ok(HostedToolResult {
@@ -409,7 +580,13 @@ impl HostedTurn {
         position: i32,
     ) -> Result<(), AgentError> {
         self.take_question_back(scope).await?;
-        for did in ending {
+        // What the turn's ending would say of a call that never began is not
+        // why this one did not run.
+        let ran = ending.iter().any(|did| {
+            did.execution
+                .is_none_or(|execution| execution.completion != ToolCompletion::NotRun)
+        });
+        for did in ending.into_iter().filter(|_| ran) {
             self.agent
                 .storage
                 .update_tool_call_result(
@@ -425,11 +602,12 @@ impl HostedTurn {
                 )
                 .await?;
         }
-        for event in deferred_ends {
-            self.send(event);
-        }
-        // One stopped at its question never ran, and nothing has said so.
         let turn_id = self.execution.turn_id;
+        if ran {
+            self.agent
+                .show_call_ends(turn_id, deferred_ends, &self.event_tx)
+                .await;
+        }
         let recorded = self.agent.storage.list_tool_calls_by_turn(turn_id).await?;
         let Some(open) = recorded
             .iter()
@@ -438,7 +616,8 @@ impl HostedTurn {
             return Ok(());
         };
         let execution = ToolExecution::cancelled(false);
-        self.agent
+        let settled = self
+            .agent
             .storage
             .update_tool_call_result(
                 open.id,
@@ -452,6 +631,9 @@ impl HostedTurn {
                 None,
             )
             .await?;
+        if !settled {
+            return Ok(());
+        }
         self.send(AgentEvent::ToolEnd {
             admitted_as: None,
             execution: Some(execution),
@@ -460,6 +642,7 @@ impl HostedTurn {
             result: Value::String(NO_LONGER_WANTED.to_owned()),
             status: CANCELLED_TOOL_STATUS.to_owned(),
             duration_ms: Some(0),
+            parent_call_id: None,
         });
         Ok(())
     }
@@ -492,6 +675,7 @@ impl HostedTurn {
         let program_id = call.id.clone();
         let mut call = call.clone();
         self.open_ids().claim(&mut call.id);
+        let position = self.places.of_own(&program_id);
         let record = self
             .agent
             .storage
@@ -509,14 +693,22 @@ impl HostedTurn {
                 truncated: false,
                 total_bytes: None,
                 provider_round: i32::try_from(round).unwrap_or(i32::MAX),
-                position: self.next_position(),
+                position,
                 parent_call_id: None,
                 display_summary: call.summary.clone(),
             })
-            .await?;
+            .await;
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                self.open_ids().release(&call.id);
+                return Err(error);
+            }
+        };
         self.own_calls().insert(
             program_id,
             Begun {
+                position,
                 call: call.clone(),
                 record: record.id,
                 since: Instant::now(),
@@ -549,42 +741,90 @@ impl HostedTurn {
                 execution: ToolExecution::cancelled(true),
                 duration_ms: None,
             };
-            settled = settled.and(self.settle_own(begun, end).await);
+            settled = settled.and(self.settle_own(begun, end, None).await.map(|_| ()));
         }
         settled
     }
 
+    /// Note what the program was told of the action it calls `id`: whether it
+    /// may go ahead. One that may not has not run, however the program then
+    /// reports it.
+    pub fn answered(&self, id: &str, allowed: bool) {
+        let refused = &mut self.progress().refused;
+        if allowed {
+            refused.remove(id);
+        } else {
+            refused.entry(id.to_owned()).or_insert(RefusedBy::Swage);
+        }
+    }
+
+    /// Keep that the person was the one to say no, where they were.
+    fn keep_decision(&self, id: &str, scope: &mut TurnApprovalScope) {
+        if std::mem::take(&mut scope.declined_by_person) {
+            self.progress()
+                .refused
+                .insert(id.to_owned(), RefusedBy::Person);
+        }
+    }
+
     /// Record and show how `call`, which the program made itself, ended.
-    /// One it was never said to have begun is recorded whole. An error says
-    /// the record lacks it.
+    /// One it was never said to have begun is recorded whole. The result
+    /// can end a run of identical failures, just like a session tool's.
     pub async fn did_itself(
         &self,
         call: &OwnCall,
         round: usize,
         end: OwnCallEnd,
-    ) -> Result<(), StorageError> {
-        self.began_itself(call, round).await?;
-        let begun = self.own_calls().remove(&call.id);
-        match begun {
-            Some(begun) => self.settle_own(begun, end).await,
+    ) -> Result<(), AgentError> {
+        let recorded = self.began_itself(call, round).await;
+        self.places.settled(&call.id);
+        recorded?;
+        let Some(begun) = self.own_calls().remove(&call.id) else {
+            return Ok(());
+        };
+        let position = begun.position;
+        let refused = self.progress().refused.remove(&call.id);
+        match self.settle_own(begun, end, refused).await? {
+            Some(result) => self.count(position, result),
             None => Ok(()),
         }
     }
 
-    async fn settle_own(&self, begun: Begun, end: OwnCallEnd) -> Result<(), StorageError> {
+    async fn settle_own(
+        &self,
+        begun: Begun,
+        mut end: OwnCallEnd,
+        refused: Option<RefusedBy>,
+    ) -> Result<Option<CallResult>, StorageError> {
         let Begun {
             call,
             record,
             since,
+            ..
         } = begun;
         let duration_ms = end
             .duration_ms
             .unwrap_or_else(|| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (is_error, status) = match end.execution.outcome {
             ToolOutcome::Succeeded => (false, "success"),
-            ToolOutcome::Rejected => (true, "rejected"),
+            // Some programs report an action refused before it could run as
+            // one that failed.
+            ToolOutcome::Failed | ToolOutcome::Refused | ToolOutcome::Cancelled
+                if let Some(by) = refused =>
+            {
+                end.execution = ToolExecution::refused();
+                let status = match by {
+                    RefusedBy::Person => "rejected",
+                    RefusedBy::Swage => "error",
+                };
+                (true, status)
+            }
+            ToolOutcome::Rejected | ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
+            // Nothing says that it stopped, nor how it went.
+            ToolOutcome::Cancelled if end.execution.stage == ToolExecutionStage::Unknown => {
+                (true, INTERRUPTED_TOOL_STATUS)
+            }
             ToolOutcome::Cancelled => (true, CANCELLED_TOOL_STATUS),
-            ToolOutcome::Failed | ToolOutcome::Refused => (true, "error"),
         };
         let result = match &end.result {
             Value::String(text) => text.clone(),
@@ -611,6 +851,11 @@ impl HostedTurn {
                 None,
             )
             .await;
+        self.open_ids().release(&call.id);
+        // The turn's ending had already settled it, and it shows that one.
+        if matches!(settled, Ok(false)) {
+            return Ok(None);
+        }
         self.send(AgentEvent::ToolEnd {
             admitted_as: None,
             execution: Some(end.execution),
@@ -619,9 +864,20 @@ impl HostedTurn {
             result: end.result,
             status: status.to_owned(),
             duration_ms: Some(duration_ms),
+            parent_call_id: None,
         });
-        self.open_ids().release(&call.id);
-        settled
+        settled?;
+        Ok(
+            attempt(status, Some(end.execution)).map(|outcome| CallResult {
+                call: ToolCall {
+                    call_id: call.id,
+                    name: call.tool,
+                    arguments: call.arguments,
+                },
+                outcome,
+                content: model_result,
+            }),
+        )
     }
 
     /// Decide an action the program asks leave to carry out itself, asking
@@ -661,7 +917,7 @@ impl HostedTurn {
         };
         match reviewed {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(&mut self.progress.lock().await.approval_scope)
+                self.take_question_back(&mut *self.asking.lock().await)
                     .await?;
                 Ok(ActionReview::declined(NO_LONGER_WANTED))
             }
@@ -674,7 +930,7 @@ impl HostedTurn {
         parts: Vec<ProposedAction>,
         wanted: &CancellationToken,
     ) -> Result<ActionReview, AgentError> {
-        let progress = &mut *self.progress.lock().await;
+        let scope = &mut *self.asking.lock().await;
         if wanted.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -709,10 +965,7 @@ impl HostedTurn {
         for (part, question) in weighed {
             let tool = part.tool.clone();
             let review = match question {
-                Some(question) => {
-                    self.ask(progress, dispatcher, part, question, wanted)
-                        .await?
-                }
+                Some(question) => self.ask(scope, dispatcher, part, question, wanted).await?,
                 None => ActionReview::Allowed("granted to the session without a question".into()),
             };
             match review {
@@ -755,10 +1008,9 @@ impl HostedTurn {
         if self.is_closing() {
             return Err(AgentError::Cancelled);
         }
-        let progress = &mut *self.progress.lock().await;
+        let scope = &mut *self.asking.lock().await;
         let wanted = self.cancel_token.child_token();
         let settled = {
-            let scope = &mut progress.approval_scope;
             let (questions, mut asked) = crate::tool_questions::channel();
             let mut ctx = self.action_context(call_id);
             ctx.questions = Some(questions);
@@ -795,10 +1047,10 @@ impl HostedTurn {
                 }
             }
         };
+        self.keep_decision(call_id, scope);
         match settled {
             Err(AgentError::Cancelled) if !self.is_stopped() => {
-                self.take_question_back(&mut progress.approval_scope)
-                    .await?;
+                self.take_question_back(scope).await?;
                 Ok(None)
             }
             settled => settled.map(Some),
@@ -871,7 +1123,7 @@ impl HostedTurn {
     /// gave already covers it.
     async fn ask(
         &self,
-        progress: &mut Progress,
+        scope: &mut TurnApprovalScope,
         dispatcher: &ToolDispatcher,
         action: ProposedAction,
         question: OpenQuestion,
@@ -895,15 +1147,10 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        progress
-            .approval_scope
-            .follow_what_was_taken_back(Some(dispatcher))
-            .await;
+        scope.follow_what_was_taken_back(Some(dispatcher)).await;
         // The review the dispatcher pauses a call for and one a hook asks for
         // are passed alike, and neither for a call asked about every time.
-        if progress.approval_scope.allows(&subject)
-            && !dispatcher.asks_each_time(&subject, &tool, &arguments)
-        {
+        if scope.allows(&subject) && !dispatcher.asks_each_time(&subject, &tool, &arguments) {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();
@@ -946,10 +1193,11 @@ impl HostedTurn {
                 timer,
                 &self.event_tx,
                 wanted,
-                &mut progress.approval_scope,
+                scope,
             )
-            .await?;
-        match outcome {
+            .await;
+        self.keep_decision(&id, scope);
+        match outcome? {
             ApprovalGateOutcome::Approved { login_marks, .. } => {
                 admission.allow(login_marks);
                 Ok(ActionReview::Allowed("allowed by the person".into()))
@@ -991,7 +1239,7 @@ impl HostedTurn {
         } = self.execution;
         let _slot = self.order.write().await;
         let (calls, deferred_ends) = {
-            let mut progress = self.progress.lock().await;
+            let mut progress = self.progress();
             (
                 std::mem::take(&mut progress.ending_calls),
                 std::mem::take(&mut progress.deferred_ends),
@@ -1014,8 +1262,10 @@ impl HostedTurn {
             .agent
             .end_turn_with_reply(thread_id, turn_id, kept, calls, ending, &mut views)
             .await;
-        for event in deferred_ends {
-            self.send(event);
+        if ended.is_some() {
+            self.agent
+                .show_call_ends(turn_id, deferred_ends, &self.event_tx)
+                .await;
         }
         ended
     }
@@ -1041,8 +1291,6 @@ impl HostedTurn {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use async_trait::async_trait;
     use serde_json::json;
     use swage_storage::model::{NewSession, NewThread, NewTurn, TurnEnding};
@@ -1081,6 +1329,19 @@ mod tests {
             _: &dyn ToolContext,
         ) -> Result<Value, swage_core::ToolError> {
             Ok(json!({ "output": format!("token {SECRET} ends") }))
+        }
+    }
+
+    impl HostedTurn {
+        /// A call taken up as soon as it is made.
+        async fn call_now(
+            &self,
+            call: &ToolCall,
+            round: usize,
+            withdrawn: impl Future<Output = ()>,
+        ) -> Result<HostedToolResult, AgentError> {
+            self.call_tool(self.places().next(), call, round, withdrawn)
+                .await
         }
     }
 
@@ -1258,7 +1519,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 0, std::future::pending())
+            .call_now(&call, 0, std::future::pending())
             .await
             .unwrap();
         assert!(result.is_error);
@@ -1291,7 +1552,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 0, std::future::pending())
+            .call_now(&call, 0, std::future::pending())
             .await
             .unwrap();
         assert!(!result.is_error);
@@ -1470,7 +1731,7 @@ mod tests {
         let gone = CancellationToken::new();
         let ends = gone.clone();
         let (result, asked) =
-            tokio::join!(turn.call_tool(&call, 1, gone.cancelled_owned()), async {
+            tokio::join!(turn.call_now(&call, 1, gone.cancelled_owned()), async {
                 loop {
                     if let AgentEvent::ApprovalRequired { approval_id, .. } =
                         events.recv().await.unwrap()
@@ -1568,6 +1829,657 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_programs_own_success_starts_a_fresh_attempt() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let repair = OwnCall {
+            id: "repair".into(),
+            tool: "shell".into(),
+            arguments: json!({}),
+            summary: None,
+        };
+        for i in 0..4 {
+            if i == 1 {
+                hosted.turn.began_itself(&repair, 1).await.unwrap();
+            }
+            // The refusal after it finishes first but belongs after the
+            // repair, so it still counts once the repair succeeds.
+            if i == 2 {
+                hosted
+                    .turn
+                    .did_itself(
+                        &repair,
+                        1,
+                        OwnCallEnd {
+                            result: json!("done"),
+                            execution: ToolExecution::succeeded(),
+                            duration_ms: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let result = hosted
+                .turn
+                .call_now(
+                    &ToolCall {
+                        call_id: i.to_string(),
+                        name: "no_such_tool".into(),
+                        arguments: json!({}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await;
+            if i == 3 {
+                assert!(matches!(result, Err(AgentError::RepeatedToolFailure(_))));
+            } else {
+                assert!(result.unwrap().is_error);
+            }
+        }
+    }
+
+    fn own_command(id: &str, line: &str) -> OwnCall {
+        OwnCall {
+            id: id.into(),
+            tool: "shell".into(),
+            arguments: json!({"command": line}),
+            summary: None,
+        }
+    }
+
+    fn own_end(execution: ToolExecution) -> OwnCallEnd {
+        OwnCallEnd {
+            result: json!("its output"),
+            execution,
+            duration_ms: None,
+        }
+    }
+
+    /// The program may work on beside a question about one of its actions:
+    /// what it reports is recorded, and it can take the question back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_question_holds_back_nothing_else_the_program_reports() {
+        let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
+        // Nobody answers.
+        hosted.turn.agent.approval_registrar = Some(Arc::new(|_, sender| {
+            tokio::spawn(async move {
+                let _held = sender;
+                std::future::pending::<()>().await;
+            });
+            crate::approval::ApprovalChannelRegistration::default()
+        }));
+        let Hosted {
+            turn,
+            storage,
+            mut events,
+            ..
+        } = hosted;
+        let build = own_command("build", "make");
+        turn.began_itself(&build, 1).await.unwrap();
+        let gone = CancellationToken::new();
+        let (review, ()) = tokio::join!(
+            turn.review(vec![proposal("leaky")], gone.cancelled()),
+            async {
+                while !matches!(
+                    events.recv().await,
+                    Some(AgentEvent::ApprovalRequired { .. })
+                ) {}
+                let test = own_command("test", "make test");
+                let reported = async {
+                    turn.did_itself(&build, 1, own_end(ToolExecution::succeeded()))
+                        .await?;
+                    turn.did_itself(&test, 1, own_end(ToolExecution::failed()))
+                        .await
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), reported)
+                    .await
+                    .expect("an open question holds back nothing else")
+                    .unwrap();
+                gone.cancel();
+            }
+        );
+        assert!(
+            matches!(review, Ok(ActionReview::Declined(_))),
+            "{review:?}"
+        );
+        assert!(!turn.is_closing(), "the turn goes on");
+        let calls = storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let ended: Vec<_> = calls
+            .iter()
+            .map(|call| (call.call_id.as_str(), call.status.as_deref()))
+            .collect();
+        assert_eq!(ended, [("build", Some("success")), ("test", Some("error"))]);
+    }
+
+    /// A server left running beside the same failure again and again holds
+    /// off no limit, and its record still says it was cut short.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfinished_command_does_not_hold_off_the_limit() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        let turn = &hosted.turn;
+        turn.began_itself(&own_command("server", "make serve"), 1)
+            .await
+            .unwrap();
+        for n in 1..=3 {
+            let ended = turn
+                .did_itself(
+                    &own_command(&n.to_string(), "make test"),
+                    1,
+                    own_end(ToolExecution::failed()),
+                )
+                .await;
+            if n < 3 {
+                ended.unwrap();
+            } else {
+                assert!(
+                    matches!(ended, Err(AgentError::RepeatedToolFailure(_))),
+                    "{ended:?}"
+                );
+            }
+        }
+        turn.stop();
+        turn.end_short(None, TurnEnding::Interrupted("it kept failing".into()))
+            .await;
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert_eq!(calls[0].call_id, "server");
+        assert_eq!(calls[0].status.as_deref(), Some("interrupted"));
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call.status.as_deref() == Some("error")),
+            "{calls:?}"
+        );
+    }
+
+    /// Some programs report an action they were refused as one that failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_swage_refuses_counts_as_refused_however_it_is_reported() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        // Refused, then let go ahead when asked for again: it ran and failed.
+        turn.answered("allowed later", false);
+        turn.answered("allowed later", true);
+        turn.did_itself(
+            &own_command("allowed later", "make"),
+            1,
+            own_end(ToolExecution::failed()),
+        )
+        .await
+        .unwrap();
+        for n in 1..=3 {
+            let id = n.to_string();
+            turn.answered(&id, false);
+            let ended = turn
+                .did_itself(
+                    &own_command(&id, "deploy"),
+                    1,
+                    own_end(ToolExecution::failed()),
+                )
+                .await;
+            // The person is there, whom a command that ran and failed would
+            // leave to stop it.
+            if n < 3 {
+                ended.unwrap();
+            } else {
+                assert!(
+                    matches!(ended, Err(AgentError::RepeatedToolFailure(_))),
+                    "{ended:?}"
+                );
+            }
+        }
+        let executions: Vec<_> = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|call| call.execution.unwrap())
+            .collect();
+        assert_eq!(
+            executions,
+            [
+                ToolExecution::failed(),
+                ToolExecution::refused(),
+                ToolExecution::refused(),
+                ToolExecution::refused(),
+            ]
+        );
+    }
+
+    /// The program tells of an action it was refused only when it likes, by
+    /// which time a later one may have succeeded. It is still the earlier of
+    /// the two, in the record and to the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_keeps_the_place_it_was_asked_for_in() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        let turn = &hosted.turn;
+        for id in ["1", "2", "3"] {
+            turn.places().asked(id);
+            turn.answered(id, false);
+        }
+        turn.did_itself(
+            &own_command("repair", "make repair"),
+            1,
+            own_end(ToolExecution::succeeded()),
+        )
+        .await
+        .unwrap();
+        for id in ["1", "2", "3"] {
+            turn.did_itself(
+                &own_command(id, "rm -r /"),
+                1,
+                own_end(ToolExecution::failed()),
+            )
+            .await
+            .expect("the success came after them all");
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let order: Vec<_> = calls.iter().map(|call| call.call_id.as_str()).collect();
+        assert_eq!(order, ["1", "2", "3", "repair"]);
+    }
+
+    /// A program can give a second action the id of one whose end the turn
+    /// has yet to take up. Each keeps its own place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_id_used_again_does_not_take_the_earlier_place() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        for id in ["same", "between", "same"] {
+            turn.places().asked(id);
+            turn.places().began(id);
+            turn.places().ended(id);
+        }
+        for (id, line) in [("same", "first"), ("same", "third"), ("between", "second")] {
+            turn.did_itself(
+                &own_command(id, line),
+                1,
+                own_end(ToolExecution::succeeded()),
+            )
+            .await
+            .unwrap();
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let order: Vec<_> = calls
+            .iter()
+            .map(|call| serde_json::from_str::<Value>(&call.arguments).unwrap()["command"].clone())
+            .collect();
+        assert_eq!(order, ["first", "second", "third"]);
+    }
+
+    /// A call of a session tool can wait behind others for its turn to run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_keeps_the_place_it_was_asked_for_in_while_it_waits_to_run() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        let busy = turn.order.write().await;
+        let waits = ToolCall {
+            call_id: "waits".into(),
+            name: "leaky".into(),
+            arguments: json!({}),
+        };
+        let mut called = std::pin::pin!(turn.call_now(&waits, 1, std::future::pending()));
+        assert!(futures::poll!(called.as_mut()).is_pending());
+        turn.did_itself(
+            &own_command("later", "make"),
+            1,
+            own_end(ToolExecution::succeeded()),
+        )
+        .await
+        .unwrap();
+        drop(busy);
+        called.await.unwrap();
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let order: Vec<_> = calls.iter().map(|call| call.call_id.as_str()).collect();
+        assert_eq!(order, ["waits", "later"]);
+    }
+
+    /// Another call's question ran out of time while this one waited to ask
+    /// its own. The program still wanted it, so its record gives the reason
+    /// the turn ended, and that it never ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_waiting_to_ask_is_recorded_with_the_reason_its_turn_ended() {
+        let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        let _asking = turn.scope.question.clone().lock_owned().await;
+        let call = ToolCall {
+            call_id: "waits".into(),
+            name: "leaky".into(),
+            arguments: json!({}),
+        };
+        let mut called = std::pin::pin!(turn.call_now(&call, 1, std::future::pending()));
+        let turn_id = turn.execution().turn_id;
+        let recorded = async || {
+            let calls = hosted.storage.list_tool_calls_by_turn(turn_id).await;
+            calls.unwrap().pop()
+        };
+        while recorded().await.is_none() {
+            assert!(futures::poll!(called.as_mut()).is_pending());
+        }
+        let ended = AgentError::ApprovalTimedOut;
+        turn.end_on(&ended);
+        assert!(matches!(called.await, Err(AgentError::Cancelled)));
+        turn.stop();
+        turn.end_short(
+            None,
+            swage_storage::model::TurnEnding::Interrupted(ended.to_string()),
+        )
+        .await
+        .unwrap();
+        let call = recorded().await.unwrap();
+        assert_eq!(call.status.as_deref(), Some(INTERRUPTED_TOOL_STATUS));
+        assert_eq!(call.execution, Some(ToolExecution::cancelled(false)));
+        let result = call.result.unwrap();
+        assert!(result.contains(&ended.to_string()), "{result}");
+        assert!(
+            std::iter::from_fn(|| hosted.events.try_recv().ok()).any(|event| matches!(event,
+                AgentEvent::ToolEnd { result: shown, .. } if shown == result.as_str()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declining_a_question_is_not_an_agent_failure() {
+        let hosted = hosted(true, ApprovalDecisionValue::Rejected).await;
+        for i in 0..4 {
+            let result = hosted
+                .turn
+                .call_now(
+                    &ToolCall {
+                        call_id: i.to_string(),
+                        name: "leaky".into(),
+                        arguments: json!({"amount":1}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap();
+            assert!(result.is_error);
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.status.as_deref() == Some("rejected")),
+            "{calls:?}"
+        );
+    }
+
+    /// A browser can ask before handing over a page, or after a click.
+    /// It can also finish without opening a declined site, or fail for a
+    /// reason of its own, which is not the person's no.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declining_a_running_tools_question_preserves_what_ran() {
+        use swage_core::ToolError;
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_tool::question::ToolQuestion;
+
+        struct Visit;
+        #[async_trait]
+        impl Tool for Visit {
+            fn name(&self) -> &str {
+                "visit"
+            }
+            fn description(&self) -> &str {
+                "Open a page."
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                params: Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                let hand_over = params["action"] == "hand_over";
+                let subject = if hand_over {
+                    QuestionSubject::SignIn {
+                        site: "shop.example".into(),
+                        session_id: ctx.session_id().parse().expect("session id"),
+                    }
+                } else {
+                    QuestionSubject::Site {
+                        host: "shop.example".into(),
+                    }
+                };
+                let declined = ctx
+                    .ask(ToolQuestion {
+                        subject,
+                        tool_name: self.name().into(),
+                        arguments: params.clone(),
+                        prompt: "Continue?".into(),
+                        context: None,
+                        timeout_secs: None,
+                        timeout_policy: None,
+                        hook_name: None,
+                        under_way: None,
+                        gone: None,
+                    })
+                    .await
+                    .expect_err("the person says no");
+                match params["action"].as_str() {
+                    Some("hand_over") => Err(declined.before_execution()),
+                    Some("click") => Err(declined.after_execution()),
+                    // Goes on without the site, and fails at something else.
+                    Some("print") => Err(ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: "No printer".into(),
+                    }
+                    .after_execution()),
+                    _ => Ok(json!({"page":"shop"})),
+                }
+            }
+        }
+        let mut hosted = hosted(false, ApprovalDecisionValue::Rejected).await;
+        let visit = Arc::new(Visit) as Arc<dyn Tool>;
+        hosted.turn.agent.tool_dispatcher = Some(ToolDispatcher::allow_all([visit]));
+        let actions = [
+            "hand_over",
+            "hand_over",
+            "hand_over",
+            "click",
+            "print",
+            "snapshot",
+        ];
+        for (id, action) in actions.into_iter().enumerate() {
+            let result = hosted
+                .turn
+                .call_now(
+                    &ToolCall {
+                        call_id: id.to_string(),
+                        name: "visit".into(),
+                        arguments: json!({"action":action}),
+                    },
+                    1,
+                    std::future::pending(),
+                )
+                .await
+                .expect("a personal decline does not end the turn");
+            assert_eq!(result.is_error, action != "snapshot");
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .expect("tool records");
+        let outcomes: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c.status.as_deref().expect("status"),
+                    c.execution.expect("execution"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::refused()),
+                ("rejected", ToolExecution::failed()),
+                ("error", ToolExecution::failed()),
+                ("success", ToolExecution::succeeded()),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_reporting_its_last_failure_after_stop_keeps_the_result() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        for n in 1..=3 {
+            let call = OwnCall {
+                id: n.to_string(),
+                tool: "shell".into(),
+                arguments: json!({"command":"make"}),
+                summary: None,
+            };
+            hosted.turn.began_itself(&call, 1).await.unwrap();
+            if n == 3 {
+                hosted.turn.stop();
+            }
+            hosted
+                .turn
+                .did_itself(
+                    &call,
+                    1,
+                    OwnCallEnd {
+                        result: json!("no target"),
+                        execution: ToolExecution::failed(),
+                        duration_ms: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.status.as_deref() == Some("error"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_programs_declined_actions_are_distinct_from_automatic_refusals() {
+        let hosted = hosted(true, ApprovalDecisionValue::Rejected).await;
+        // The program uses the same arguments either way. An automatic
+        // refusal still counts, and a person's no neither counts nor resets.
+        for n in 0..6 {
+            let mut action = proposal("leaky");
+            action.id = n.to_string();
+            let call = OwnCall {
+                id: action.id.clone(),
+                tool: action.tool.clone(),
+                arguments: action.arguments.clone(),
+                summary: None,
+            };
+            if n % 2 == 0 {
+                let answer = hosted
+                    .turn
+                    .review(vec![action], std::future::pending())
+                    .await
+                    .unwrap();
+                assert!(matches!(answer, ActionReview::Declined(_)));
+            }
+            let result = hosted
+                .turn
+                .did_itself(
+                    &call,
+                    1,
+                    OwnCallEnd {
+                        result: json!({"status":"declined"}),
+                        execution: ToolExecution::refused(),
+                        duration_ms: None,
+                    },
+                )
+                .await;
+            if n == 5 {
+                assert!(matches!(result, Err(AgentError::RepeatedToolFailure(_))));
+            } else {
+                result.unwrap();
+            }
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        let statuses: Vec<_> = calls
+            .iter()
+            .map(|call| call.status.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "rejected", "error", "rejected", "error", "rejected", "error"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_failures_by_the_program_itself_end_unattended_work() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
+        for i in 1..=3 {
+            let result = hosted
+                .turn
+                .did_itself(
+                    &OwnCall {
+                        id: i.to_string(),
+                        tool: "shell".into(),
+                        arguments: json!({"command":"make"}),
+                        summary: None,
+                    },
+                    1,
+                    OwnCallEnd {
+                        result: json!("no target"),
+                        execution: ToolExecution::failed(),
+                        duration_ms: None,
+                    },
+                )
+                .await;
+            if i == 3 {
+                assert!(
+                    matches!(result, Err(AgentError::RepeatedToolFailure(why)) if why.contains("no target"))
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_same_call_refused_again_and_again_ends_the_turn() {
         let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
         let call = |id: &str, arguments: Value| ToolCall {
@@ -1578,7 +2490,7 @@ mod tests {
         for id in ["1", "2"] {
             let refused = hosted
                 .turn
-                .call_tool(
+                .call_now(
                     &call(id, json!({"a": 1, "b": 2})),
                     1,
                     std::future::pending(),
@@ -1589,11 +2501,11 @@ mod tests {
         }
         // Another call is counted by itself.
         let other = call("3", json!({"a": 2}));
-        let other = hosted.turn.call_tool(&other, 1, std::future::pending());
+        let other = hosted.turn.call_now(&other, 1, std::future::pending());
         assert!(other.await.is_ok());
         let ended = hosted
             .turn
-            .call_tool(
+            .call_now(
                 &call("4", json!({"b": 2, "a": 1})),
                 1,
                 std::future::pending(),
@@ -1713,6 +2625,66 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_call_is_not_announced_as_ended_when_its_ending_write_fails() {
+        struct Wait(tokio::sync::Notify);
+        #[async_trait]
+        impl Tool for Wait {
+            fn name(&self) -> &str {
+                "wait"
+            }
+            fn description(&self) -> &str {
+                "Wait."
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> Result<Value, swage_core::ToolError> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let waits = Arc::new(Wait(tokio::sync::Notify::new()));
+        hosted.turn.agent.tool_dispatcher =
+            Some(ToolDispatcher::allow_all([waits.clone() as Arc<dyn Tool>]));
+        hosted
+            .storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuses BEFORE UPDATE ON tool_calls
+             WHEN NEW.status IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let call = ToolCall {
+            call_id: "waiting".into(),
+            name: "wait".into(),
+            arguments: json!({}),
+        };
+        let (result, ()) = tokio::join!(
+            hosted.turn.call_now(&call, 1, std::future::pending()),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), waits.0.notified())
+                    .await
+                    .unwrap();
+                hosted.turn.stop();
+            }
+        );
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let ended = hosted.turn.end_short(None, TurnEnding::Cancelled).await;
+        assert_eq!(ended, None);
+        assert!(
+            !std::iter::from_fn(|| hosted.events.try_recv().ok())
+                .any(|e| matches!(e, AgentEvent::ToolEnd { .. }))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepting_stop_closes_the_queue_on_hosted_turns() {
         let withdrawal = CancellationToken::new();
         let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
@@ -1724,7 +2696,7 @@ mod tests {
             arguments: json!({}),
         };
         assert!(matches!(
-            turn.call_tool(&call, 1, std::future::pending()).await,
+            turn.call_now(&call, 1, std::future::pending()).await,
             Err(AgentError::Cancelled)
         ));
         let recorded = hosted
@@ -1752,7 +2724,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 1, gone.cancelled())
+            .call_now(&call, 1, gone.cancelled())
             .await
             .unwrap();
         assert!(result.is_error);
@@ -1862,7 +2834,7 @@ mod tests {
         let first_withdraw = withdraw_first.clone();
         let first = tokio::spawn(async move {
             first_turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: "call-1".into(),
                         name: "leaky".into(),
@@ -1883,7 +2855,7 @@ mod tests {
         let second_turn = Arc::clone(&hosted_turn);
         let second = tokio::spawn(async move {
             second_turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: "call-2".into(),
                         name: "leaky".into(),

@@ -20,12 +20,12 @@ use serde_json::{Value, json};
 use swage_agent::HostedToolResult;
 use swage_core::ToolCall;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::program::{Failure, Task};
-use super::requests::Asked;
+use super::requests::Asks;
 
 /// What the program knows the tools' server by. Its model may see the name
 /// beside each tool's.
@@ -55,7 +55,7 @@ impl Drop for ToolLink {
 /// The turn's end of the link: where calls go, and results waiting for the
 /// call they answer.
 struct Calls {
-    asks: mpsc::UnboundedSender<Asked>,
+    asks: Asks,
     ready: Mutex<Vec<ReadyResult>>,
 }
 
@@ -75,10 +75,7 @@ struct Served {
 impl ToolLink {
     /// Serve `tools`, given as the turn's dispatcher defines them, sending
     /// each call to `asks`.
-    pub(super) async fn open(
-        tools: Vec<Value>,
-        asks: mpsc::UnboundedSender<Asked>,
-    ) -> std::io::Result<Self> {
+    pub(super) async fn open(tools: Vec<Value>, asks: Asks) -> std::io::Result<Self> {
         let tools = Arc::new(
             tools
                 .into_iter()
@@ -139,27 +136,24 @@ impl ToolLink {
     /// long it waits for leave to make one, is given leave once the result
     /// is there: a tool may work, or wait on the person, for as long as it
     /// needs. Whether the turn answered.
-    pub(super) async fn run_ahead(&self, call: ToolCall) -> bool {
+    pub(super) fn run_ahead(&self, call: ToolCall) -> impl Future<Output = bool> + use<'_> {
         let (tool, arguments) = (call.name.clone(), call.arguments.clone());
-        let Some(result) = self.calls.ask(call).await else {
-            return false;
-        };
-        self.calls.ready.lock().await.push(ReadyResult {
-            tool,
-            arguments,
-            result,
-        });
-        true
+        let answered = self.calls.asks.call(call);
+        async move {
+            let Ok(result) = answered.await else {
+                return false;
+            };
+            self.calls.ready.lock().await.push(ReadyResult {
+                tool,
+                arguments,
+                result,
+            });
+            true
+        }
     }
 }
 
 impl Calls {
-    async fn ask(&self, call: ToolCall) -> Option<HostedToolResult> {
-        let (answer, answered) = oneshot::channel();
-        self.asks.send(Asked::Call { call, answer }).ok()?;
-        answered.await.ok()
-    }
-
     async fn take_ready(&self, call: &ToolCall) -> Option<HostedToolResult> {
         let mut ready = self.ready.lock().await;
         // A program may write the arguments another way in the call than
@@ -221,7 +215,7 @@ async fn serve(State(served): State<Served>, headers: HeaderMap, body: Bytes) ->
             };
             let result = match served.calls.take_ready(&call).await {
                 Some(result) => Some(result),
-                None => served.calls.ask(call).await,
+                None => served.calls.asks.call(call).await.ok(),
             };
             // A turn that is ending answers no more calls.
             let Some(result) = result else {

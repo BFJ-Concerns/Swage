@@ -712,12 +712,15 @@ async fn run_model<'a>(
     // Before the turn reads as completed: what is still going is stopped with
     // it.
     let mut calls = CallsOf::the(request);
+    let mut recorded = Ok(());
     for heard in worker.rest().await {
         if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
             work.own_calls.insert(call.id.clone());
         }
-        record_work(state, request, &mut calls, reply.round, heard).await?;
+        // One that ends the turn leaves the rest to be told all the same.
+        recorded = recorded.and(record_work(state, request, &mut calls, reply.round, heard).await);
     }
+    recorded?;
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();
@@ -956,7 +959,7 @@ impl Work<'_> {
             .dispatcher()
             .map(ToolDispatcher::tool_definitions)
             .unwrap_or_default();
-        let (asks, mut asked) = mpsc::unbounded_channel();
+        let (asks, mut asked) = requests::Asks::of(turn);
         let effort = match request.effort.as_ref().map(|effort| &effort.control) {
             Some(EffortControl::Level { level }) => Some(*level),
             // No program is given another control (`Protocol::carries_effort`).
@@ -1058,7 +1061,12 @@ impl Work<'_> {
                     )
                     .await
                 {
-                    outcome = Err(Ended::Turn(error));
+                    // A result sent in the same poll as the program's
+                    // failure can reach the repetition limit. The program
+                    // has already ended, so retain the original cause.
+                    if outcome.is_ok() || !matches!(error, AgentError::RepeatedToolFailure(_)) {
+                        outcome = Err(Ended::Turn(error));
+                    }
                 }
             }
             // What is still being served is seen to its end: heard out where the
@@ -1392,8 +1400,12 @@ async fn record_work(
         }
         Heard::Did { call, end, item } => {
             note(state, request, &call.tool, item).await?;
-            let recorded = request.turn.did_itself(&call, round, end).await;
-            in_the_record(state, request, "tool_call", recorded).await
+            match request.turn.did_itself(&call, round, end).await {
+                Err(AgentError::StorageFailed(error)) => {
+                    in_the_record(state, request, "tool_call", Err(error)).await
+                }
+                result => result,
+            }
         }
         Heard::Noted { kind, item } => note(state, request, &kind, item).await,
         Heard::Untold { what, why } => lacks(state, request, what, &why).await.map_err(|_| {

@@ -111,21 +111,22 @@ async fn attended_turn_prompts_and_records_rejected_granted_tool_call() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let expected_feedback =
-        "The user denied this tool call. It did not run, and no approval is pending.";
     let stored_model_result = calls[0]
         .model_result
         .as_deref()
         .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok());
+    let told = stored_model_result
+        .as_ref()
+        .and_then(|result| result["preview"].as_str())
+        .expect("what the model was told is on the record");
     assert_eq!(
-        (
-            stored_model_result
-                .as_ref()
-                .and_then(|result| result["preview"].as_str()),
-            model_feedback,
-        ),
-        (Some(expected_feedback), vec![(expected_feedback, true)]),
-        "the stored model result and the next provider request must expose the final user denial"
+        model_feedback,
+        [(told, true)],
+        "the next request carries what the record holds"
+    );
+    assert!(
+        told.contains(swage_tool::person_said_no::WHAT_FOLLOWS),
+        "the no reads as final: {told}"
     );
 }
 

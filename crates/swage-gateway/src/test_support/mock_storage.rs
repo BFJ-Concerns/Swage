@@ -4721,7 +4721,7 @@ impl ToolCallStore for MockStorage {
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         if self.fail_tool_call_settlement.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
                 "tool-call settlement refused by the test".into(),
@@ -4733,6 +4733,9 @@ impl ToolCallStore for MockStorage {
             .iter_mut()
             .find(|tc| tc.id == id)
             .ok_or_else(|| StorageError::QueryFailed(format!("no tool call with id {id}")))?;
+        if tc.status.is_some() {
+            return Ok(false);
+        }
         tc.result = Some(result.to_string());
         tc.model_result = Some(model_result.to_string());
         tc.status = Some(status.to_string());
@@ -4742,7 +4745,7 @@ impl ToolCallStore for MockStorage {
         tc.execution = execution;
         tc.admitted_as = admitted_as;
         db.tool_call_settled_at.insert(id, chrono::Utc::now());
-        Ok(())
+        Ok(true)
     }
 
     async fn record_tool_call_handover(

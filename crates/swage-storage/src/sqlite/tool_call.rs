@@ -12,12 +12,13 @@ use crate::sqlite::SqliteStorage;
 use crate::store::ToolCallStore;
 
 /// Write one started call's result, stamped now, with `mask` taking
-/// registered secret values out of what it keeps.
+/// registered secret values out of what it keeps. Returns whether it did: a
+/// call that has an ending keeps it, whoever comes second.
 pub(super) fn write_call_settlement(
     conn: &rusqlite::Connection,
     settlement: &crate::model::ToolCallSettlement,
     mask: &dyn Fn(&mut String),
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut result = settlement.result.clone();
     let mut model_result = settlement.model_result.clone();
     mask(&mut result);
@@ -36,7 +37,7 @@ pub(super) fn write_call_settlement(
         "UPDATE tool_calls
          SET result=?1, model_result=?2, status=?3, duration_ms=?4, truncated=?5,
              total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10, settled_at=?11
-         WHERE id=?7",
+         WHERE id=?7 AND status IS NULL",
         params![
             &result,
             &model_result,
@@ -55,10 +56,14 @@ pub(super) fn write_call_settlement(
             Utc::now().to_rfc3339(),
         ],
     )?;
-    if updated != 1 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+    if updated == 1 {
+        return Ok(true);
     }
-    Ok(())
+    conn.query_row(
+        "SELECT 1 FROM tool_calls WHERE id=?1",
+        params![settlement.id.to_string()],
+        |_| Ok(false),
+    )
 }
 
 /// Settle every started call of `turn_id` that has no recorded result with
@@ -338,7 +343,7 @@ impl ToolCallStore for SqliteStorage {
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let settlement = crate::model::ToolCallSettlement {
             id,
             result: result.to_owned(),
@@ -1100,20 +1105,21 @@ mod tests {
         assert_eq!(event.metadata["arguments"], r#"{"cmd":"ls"}"#);
         assert_eq!(event.metadata["result"], "{\"ok\":true}");
 
-        // Settling the same row again with the same status is not a second
-        // event; a changed status is.
-        storage
-            .update_tool_call_result(
-                record.id, "{}", "{}", "success", 13, false, None, None, None,
-            )
-            .await
-            .unwrap();
+        // The ending it has is the one it keeps, whatever arrives later.
+        for status in ["success", "interrupted"] {
+            let written = storage
+                .update_tool_call_result(
+                    record.id, "late", "late", status, 13, false, None, None, None,
+                )
+                .await
+                .unwrap();
+            assert!(!written, "a second ending is not written");
+        }
         assert_eq!(tool_call_events(&storage).await.len(), 1);
-        storage
-            .update_tool_call_result(record.id, "{}", "{}", "error", 14, false, None, None, None)
-            .await
-            .unwrap();
-        assert_eq!(tool_call_events(&storage).await.len(), 2);
+        let kept = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(kept[0].status.as_deref(), Some("success"));
+        assert_eq!(kept[0].result.as_deref(), Some("{\"ok\":true}"));
+        assert_eq!(kept[0].duration_ms, Some(12));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3,10 +3,12 @@
 //! awaits can ever leave a running call undriven while keeping every
 //! task-local on the turn's task intact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::ProviderRoundOutcome;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use swage_core::{OrderedCall, StreamChunk};
 use swage_storage::model::ToolCallSettlement;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -28,6 +30,7 @@ type RoundFinish = Result<(Vec<ToolCall>, Vec<SettledCall>), CallFailure>;
 
 struct Finished {
     key: u64,
+    position: i32,
     observes: bool,
     call: ToolCall,
     result: Result<SettledCall, AgentError>,
@@ -44,6 +47,7 @@ enum Slot {
 
 enum CallCommand {
     Receive {
+        received: oneshot::Sender<()>,
         provider_index: Option<u64>,
         earlier: Vec<(u64, String)>,
         call: ToolCall,
@@ -53,15 +57,15 @@ enum CallCommand {
         index: u64,
         name: String,
     },
-    CloseQueue,
+    Ordered {
+        calls: Vec<OrderedCall>,
+        held: bool,
+    },
     TakeForSteps {
         reply: oneshot::Sender<Vec<ToolCall>>,
     },
     StartDirect {
         calls: Vec<ToolCall>,
-    },
-    WaitStarted {
-        reply: oneshot::Sender<Result<usize, CallFailure>>,
     },
     FinishRound {
         reply: oneshot::Sender<RoundFinish>,
@@ -73,7 +77,6 @@ enum CallCommand {
 }
 
 enum PendingWait {
-    Started(oneshot::Sender<Result<usize, CallFailure>>),
     FinishRound(oneshot::Sender<RoundFinish>),
     Interrupt {
         initial: CallFailure,
@@ -85,25 +88,33 @@ enum PendingWait {
 /// round settlement with [`RoundCallsRunner`].
 pub(super) struct RoundCallsHandle {
     cmd_tx: mpsc::UnboundedSender<CallCommand>,
+    call_interruption: Arc<std::sync::OnceLock<String>>,
+    turn_ending: CancellationToken,
     queue_closed: CancellationToken,
+    reply_closed: CancellationToken,
     stop: CancellationToken,
     error_notify: Arc<Notify>,
 }
 
 impl RoundCallsHandle {
-    pub fn receive(
+    pub async fn receive(
         &self,
         provider_index: Option<u64>,
         earlier: Vec<(u64, String)>,
         call: ToolCall,
         held: bool,
     ) {
+        // Let the runner take the call before reading another buffered
+        // frame. Wait for admission to be considered, never for execution.
+        let (received, ready) = oneshot::channel();
         let _ = self.cmd_tx.send(CallCommand::Receive {
+            received,
             provider_index,
             earlier,
             call,
             held,
         });
+        let _ = ready.await;
     }
 
     pub fn named(&self, index: u64, name: &str) {
@@ -113,38 +124,56 @@ impl RoundCallsHandle {
         });
     }
 
-    /// Synchronously prevent any further queued calls or questions from
-    /// starting (e.g. as soon as Stop is accepted).
-    pub fn close_queue(&self) {
-        self.queue_closed.cancel();
-        let _ = self.cmd_tx.send(CallCommand::CloseQueue);
+    /// Take the order of the calls so far from the provider.
+    pub fn ordered(&self, calls: Vec<OrderedCall>, held: bool) {
+        let _ = self.cmd_tx.send(CallCommand::Ordered { calls, held });
     }
 
-    /// Close the queue in FIFO order after any earlier received calls have
-    /// been admitted (e.g. on an output limit or content filter cut-off).
-    pub fn close_queue_after_pending(&self) {
-        let _ = self.cmd_tx.send(CallCommand::CloseQueue);
+    /// Close admission as soon as the provider rules out further work,
+    /// without cancelling calls that already crossed the execution boundary.
+    /// The provider's account counts requests, including calls that never ran.
+    pub fn provider_outcome(
+        &self,
+        chunk: Option<&StreamChunk>,
+        tool_calls: u32,
+    ) -> Option<ProviderRoundOutcome> {
+        let outcome = match chunk {
+            Some(
+                StreamChunk::Error { message }
+                | StreamChunk::ProviderClientUnavailable { message }
+                | StreamChunk::ProviderRedirected { message }
+                | StreamChunk::ProviderCallStopped { message, .. },
+            ) => Some(ProviderRoundOutcome::Failed {
+                message: message.clone(),
+            }),
+            Some(StreamChunk::ProviderFailure(error)) => Some(ProviderRoundOutcome::Failed {
+                message: error.to_string(),
+            }),
+            Some(StreamChunk::ProviderAnomaly { message }) => Some(ProviderRoundOutcome::Failed {
+                message: format!("provider response anomaly: {message}"),
+            }),
+            Some(StreamChunk::ToolCallsClosed) => None,
+            Some(StreamChunk::Done { .. }) | None => {
+                Some(ProviderRoundOutcome::Responded { tool_calls })
+            }
+            _ => return None,
+        };
+        if chunk.is_some_and(StreamChunk::cuts_off_tool_calls) {
+            self.turn_ending.cancel();
+            self.reply_closed.cancel();
+        } else if chunk.is_none() {
+            // A bare stream end closes this queue, but the results of
+            // calls already running can still lead to another round.
+            self.queue_closed.cancel();
+            self.reply_closed.cancel();
+        }
+        outcome
     }
 
     /// Resolves when any running call produces an interrupting error while
     /// the stream loop is still active.
     pub async fn error_occurred(&self) {
         self.error_notify.notified().await;
-    }
-
-    /// Close the queue after all previously sent calls are processed and
-    /// wait for already-started calls to finish. Returns how many calls
-    /// actually executed, or an interrupting failure from one of them.
-    pub async fn wait_started(&self) -> Result<usize, CallFailure> {
-        let (reply, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(CallCommand::WaitStarted { reply })
-            .is_err()
-        {
-            return Ok(0);
-        }
-        rx.await.unwrap_or(Ok(0))
     }
 
     /// Drain held calls in provider order for `steps_after`.
@@ -190,6 +219,9 @@ impl RoundCallsHandle {
         partial: &str,
         views: &mut ReplyEvents<'_>,
     ) -> AgentError {
+        if !matches!(initial.0, AgentError::Cancelled) {
+            let _ = self.call_interruption.set(initial.0.to_string());
+        }
         self.queue_closed.cancel();
         self.stop.cancel();
         let (reply, rx) = oneshot::channel();
@@ -237,10 +269,12 @@ async fn settle_interrupted(
                 views,
             )
             .await;
-        for event in deferred_ends {
-            let _ = views.sender.send(event);
+        if result.is_some() {
+            agent
+                .show_call_ends(execution.turn_id, deferred_ends, views.sender)
+                .await;
         }
-        return result;
+        return AgentError::Cancelled;
     }
     let reply = agent.terminal_reply(execution, partial).await;
     let mut event = None;
@@ -262,7 +296,7 @@ async fn settle_interrupted(
         event = Some(failure);
         reason
     };
-    agent
+    if agent
         .end_turn_with_reply(
             execution.thread_id,
             execution.turn_id,
@@ -271,9 +305,12 @@ async fn settle_interrupted(
             reason,
             views,
         )
-        .await;
-    for end_event in deferred_ends {
-        let _ = views.sender.send(end_event);
+        .await
+        .is_some()
+    {
+        agent
+            .show_call_ends(execution.turn_id, deferred_ends, views.sender)
+            .await;
     }
     if let Some(event) = event {
         let _ = views.sender.send(event);
@@ -289,16 +326,23 @@ pub(super) struct RoundCallsRunner<'a> {
     round: usize,
     turn: Option<&'a mut TurnCalls>,
     base_position: i32,
-    max_position: i32,
+    /// The places among the turn's calls that this round's have taken.
+    positions: BTreeSet<i32>,
+    turn_ending: CancellationToken,
     queue_closed: CancellationToken,
+    reply_closed: CancellationToken,
     stop: CancellationToken,
     ids: swage_core::tool::CallIds,
+    /// The round's calls, each under the index that its preview has.
     slots: BTreeMap<u64, Slot>,
+    /// Where the calls stand in the reply, where that is not their indexes.
+    places: BTreeMap<u64, u64>,
     next_synthetic_index: u64,
     in_flight_reads: usize,
     in_flight_write: bool,
     running: FuturesUnordered<BoxFuture<'a, Finished>>,
-    results: BTreeMap<u64, (ToolCall, SettledCall)>,
+    /// What has finished, by its place among the turn's calls.
+    results: BTreeMap<i32, (ToolCall, SettledCall)>,
     first_error: Option<CallFailure>,
     pending_wait: Option<PendingWait>,
     cmd_rx: mpsc::UnboundedReceiver<CallCommand>,
@@ -316,14 +360,22 @@ pub(super) fn open<'a>(
     cancel: &CancellationToken,
     withdrawal: &CancellationToken,
 ) -> (RoundCallsHandle, RoundCallsRunner<'a>) {
-    let queue_closed = withdrawal.child_token();
+    let turn_ending = withdrawal.child_token();
+    let queue_closed = turn_ending.child_token();
     let stop = cancel.child_token();
+    let reply_closed = CancellationToken::new();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let error_notify = Arc::new(Notify::new());
     let base_position = turn.as_ref().map_or(0, |t| t.position);
     let handle = RoundCallsHandle {
         cmd_tx,
+        call_interruption: turn
+            .as_ref()
+            .map(|turn| turn.approval.call_interruption.clone())
+            .unwrap_or_default(),
+        turn_ending: turn_ending.clone(),
         queue_closed: queue_closed.clone(),
+        reply_closed: reply_closed.clone(),
         stop: stop.clone(),
         error_notify: Arc::clone(&error_notify),
     };
@@ -335,11 +387,14 @@ pub(super) fn open<'a>(
         round,
         turn,
         base_position,
-        max_position: base_position,
+        positions: BTreeSet::new(),
+        turn_ending,
         queue_closed,
+        reply_closed,
         stop,
         ids: Default::default(),
         slots: BTreeMap::new(),
+        places: BTreeMap::new(),
         next_synthetic_index: 0,
         in_flight_reads: 0,
         in_flight_write: false,
@@ -383,20 +438,24 @@ impl RoundCallsRunner<'_> {
     fn handle_command(&mut self, cmd: CallCommand) {
         match cmd {
             CallCommand::Receive {
+                received,
                 provider_index,
                 earlier,
                 call,
                 held,
-            } => self.receive(provider_index, earlier, call, held),
-            CallCommand::Named { index, name } => self.named(index, &name),
-            CallCommand::CloseQueue => {
-                self.queue_closed.cancel();
+            } => {
+                self.receive(provider_index, earlier, call, held);
+                let _ = received.send(());
             }
+            CallCommand::Named { index, name } => self.named(index, &name),
+            CallCommand::Ordered { calls, held } => self.ordered(calls, held),
             CallCommand::TakeForSteps { reply } => {
-                let calls = std::mem::take(&mut self.slots)
-                    .into_values()
-                    .filter_map(|slot| match slot {
-                        Slot::Complete { call } => Some(call),
+                let order = self.in_order();
+                let mut slots = std::mem::take(&mut self.slots);
+                let calls = order
+                    .into_iter()
+                    .filter_map(|key| match slots.remove(&key) {
+                        Some(Slot::Complete { call }) => Some(call),
                         _ => None,
                     })
                     .collect();
@@ -404,19 +463,19 @@ impl RoundCallsRunner<'_> {
             }
             CallCommand::StartDirect { calls } => {
                 self.slots.clear();
+                self.places.clear();
                 self.next_synthetic_index = 0;
                 for (index, call) in calls.into_iter().enumerate() {
                     self.slots.insert(index as u64, Slot::Complete { call });
                 }
                 self.start_ready();
             }
-            CallCommand::WaitStarted { reply } => {
-                self.queue_closed.cancel();
-                self.pending_wait = Some(PendingWait::Started(reply));
-                self.try_resolve_wait();
-            }
             CallCommand::FinishRound { reply } => {
                 self.pending_wait = Some(PendingWait::FinishRound(reply));
+                // Nothing more comes of a call the reply began and left. It
+                // must not keep the whole ones after it from their turn.
+                self.slots
+                    .retain(|_, slot| !matches!(slot, Slot::Preparing { .. }));
                 self.start_ready();
                 self.try_resolve_wait();
             }
@@ -442,18 +501,7 @@ impl RoundCallsRunner<'_> {
         let mut call = self.agent.resolve_call(&call).unwrap_or(call);
         self.ids.claim(&mut call.call_id);
         for (earlier_index, name) in earlier {
-            self.next_synthetic_index = self
-                .next_synthetic_index
-                .max(earlier_index.saturating_add(1));
-            match self.slots.get_mut(&earlier_index) {
-                Some(Slot::Preparing { name: prev }) if prev.is_empty() && !name.is_empty() => {
-                    *prev = name;
-                }
-                Some(_) => {}
-                None => {
-                    self.slots.insert(earlier_index, Slot::Preparing { name });
-                }
-            }
+            self.expect(earlier_index, name);
         }
         let key = match provider_index {
             Some(index) => {
@@ -502,13 +550,57 @@ impl RoundCallsRunner<'_> {
         }
     }
 
+    /// What was still to come and is not among `calls` was no call of its own.
+    fn ordered(&mut self, calls: Vec<OrderedCall>, held: bool) {
+        if self.turn.is_none() {
+            return;
+        }
+        self.places = calls.iter().map(|call| (call.index, call.place)).collect();
+        let places = &self.places;
+        self.slots.retain(|key, slot| {
+            !matches!(slot, Slot::Preparing { .. }) || places.contains_key(key)
+        });
+        for call in calls {
+            self.expect(call.index, call.name);
+        }
+        if !held {
+            self.start_ready();
+        }
+    }
+
+    /// Keep the turn of a call that is still to come.
+    fn expect(&mut self, index: u64, name: String) {
+        self.next_synthetic_index = self.next_synthetic_index.max(index.saturating_add(1));
+        match self.slots.get_mut(&index) {
+            Some(Slot::Preparing { name: known }) if known.is_empty() => *known = name,
+            Some(_) => {}
+            None => {
+                self.slots.insert(index, Slot::Preparing { name });
+            }
+        }
+    }
+
+    fn place_of(&self, key: u64) -> u64 {
+        self.places.get(&key).copied().unwrap_or(key)
+    }
+
+    /// The calls in the order that the reply has them.
+    fn in_order(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.slots.keys().copied().collect();
+        keys.sort_by_key(|&key| self.place_of(key));
+        keys
+    }
+
     fn start_ready(&mut self) {
         if self.queue_closed.is_cancelled() || self.stop.is_cancelled() || self.in_flight_write {
             return;
         }
         let mut gap = false;
         let mut to_start = Vec::new();
-        for (&key, slot) in &mut self.slots {
+        for key in self.in_order() {
+            let Some(slot) = self.slots.get_mut(&key) else {
+                continue;
+            };
             match slot {
                 Slot::Running | Slot::Done => continue,
                 Slot::Preparing { name } => {
@@ -553,14 +645,12 @@ impl RoundCallsRunner<'_> {
     }
 
     fn spawn_call(&mut self, key: u64, call: ToolCall, observes: bool) {
+        let position = self.take_position(key);
         let Some(turn) = self.turn.as_deref_mut() else {
             return;
         };
-        let position = self
-            .base_position
-            .saturating_add(i32::try_from(key).unwrap_or(i32::MAX));
-        self.max_position = self.max_position.max(position.saturating_add(1));
         let mut scope = turn.approval.for_call_under(&self.queue_closed);
+        scope.reply_closed = self.reply_closed.clone();
         let stop = self.stop.clone();
         let (agent, execution, messages, events, round) = (
             self.agent,
@@ -586,6 +676,7 @@ impl RoundCallsRunner<'_> {
                 .await;
             Finished {
                 key,
+                position,
                 observes,
                 call,
                 result,
@@ -593,6 +684,40 @@ impl RoundCallsRunner<'_> {
                 deferred_ends: ending.events,
             }
         }));
+    }
+
+    /// Count how the call at `position` ended towards the limit on a call that
+    /// keeps failing. A call still running holds back no other's count: each
+    /// takes its place among the turn's calls whenever it finishes.
+    fn count(&mut self, position: i32) -> Result<(), AgentError> {
+        // The limit prevents another attempt. Once the turn is ending,
+        // keep running calls' results without replacing its cause.
+        if self.turn_ending.is_cancelled() || self.stop.is_cancelled() {
+            return Ok(());
+        }
+        let Some(turn) = self.turn.as_deref_mut() else {
+            return Ok(());
+        };
+        let Some((call, result)) = self.results.get_mut(&position) else {
+            return Ok(());
+        };
+        let Some(outcome) = result.outcome.take() else {
+            return Ok(());
+        };
+        turn.failures
+            .note(position, call, outcome, &result.content, &self.agent.config)
+    }
+
+    /// Give the call at `key` its place among the turn's calls as it starts.
+    /// One that started before the reply told of a call ahead of it can have
+    /// that place already. Then this takes the next, as it ran after it.
+    fn take_position(&mut self, key: u64) -> i32 {
+        let place = i32::try_from(self.place_of(key)).unwrap_or(i32::MAX);
+        let mut position = self.base_position.saturating_add(place);
+        while !self.positions.insert(position) && position < i32::MAX {
+            position += 1;
+        }
+        position
     }
 
     fn handle_finished(&mut self, done: Finished) {
@@ -604,19 +729,18 @@ impl RoundCallsRunner<'_> {
         if let Some(slot) = self.slots.get_mut(&done.key) {
             *slot = Slot::Done;
         }
-        let result = done.result.and_then(|result| {
-            if let Some(turn) = self.turn.as_deref_mut() {
-                turn.failures
-                    .note(&done.call, &result, &self.agent.config)?;
-            }
-            Ok(result)
+        let result = done.result.and_then(|settled| {
+            self.results.insert(done.position, (done.call, settled));
+            self.count(done.position)
         });
         match result {
-            Ok(settled) => {
-                self.results.insert(done.key, (done.call, settled));
-                self.start_ready();
-            }
+            Ok(()) => self.start_ready(),
             Err(error) => {
+                if !matches!(error, AgentError::Cancelled)
+                    && let Some(turn) = &self.turn
+                {
+                    let _ = turn.approval.call_interruption.set(error.to_string());
+                }
                 self.queue_closed.cancel();
                 self.stop.cancel();
                 if let Some((prev_err, prev_ending, prev_ends)) = &mut self.first_error {
@@ -639,19 +763,6 @@ impl RoundCallsRunner<'_> {
     fn try_resolve_wait(&mut self) {
         match self.pending_wait.take() {
             None => {}
-            Some(PendingWait::Started(reply)) => {
-                if !self.running.is_empty() {
-                    self.pending_wait = Some(PendingWait::Started(reply));
-                    return;
-                }
-                if let Some(failure) = self.first_error.take() {
-                    if let Err(Err(failure)) = reply.send(Err(failure)) {
-                        self.first_error = Some(failure);
-                    }
-                } else {
-                    let _ = reply.send(Ok(self.results.len()));
-                }
-            }
             Some(PendingWait::FinishRound(reply)) => {
                 if let Some(failure) = self.first_error.take() {
                     if let Err(Err(failure)) = reply.send(Err(failure)) {
@@ -664,7 +775,10 @@ impl RoundCallsRunner<'_> {
                     return;
                 }
                 if let Some(turn) = self.turn.as_deref_mut() {
-                    turn.position = self.max_position;
+                    turn.position = self
+                        .positions
+                        .last()
+                        .map_or(self.base_position, |last| last.saturating_add(1));
                 }
                 let results = std::mem::take(&mut self.results);
                 let mut calls = Vec::with_capacity(results.len());

@@ -849,10 +849,10 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
     for lacked in &refusal.lacks {
         let next = match (lacked.because, lacked.standing) {
             (Some(RefusedBecause::Declined), _) => {
-                "The person was asked for what is marked `declined` and said no. Do not ask again \
-                 or reach it another way. Do what does not need it, and tell them what that \
-                 leaves undone."
-                    .to_owned()
+                format!(
+                    "The person was asked for what is marked `declined` and said no. {}",
+                    crate::person_said_no::WHAT_FOLLOWS
+                )
             }
             (Some(RefusedBecause::Unanswered), _) => {
                 "The person was asked for what is marked `unanswered`, and the question closed \

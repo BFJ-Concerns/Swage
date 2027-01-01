@@ -222,6 +222,13 @@ pub enum FinishReason {
     Unknown,
 }
 
+impl FinishReason {
+    /// Once this outcome is known, no further calls from the reply may start.
+    pub fn cuts_off_tool_calls(&self) -> bool {
+        matches!(self, Self::Length | Self::ContentFilter | Self::Refusal)
+    }
+}
+
 /// A specific invocation of a tool by the model.
 ///
 /// `call_id` is assigned by the provider and used to correlate this call

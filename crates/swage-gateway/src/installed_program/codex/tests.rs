@@ -2589,6 +2589,66 @@ async fn codex_s_command_and_patch_go_on_by_the_person_s_answers() {
     }
 }
 
+/// Codex confirms a person's no by reporting the item as declined. The
+/// next request is still the person's to decide, even on the third no.
+#[tokio::test]
+async fn declining_the_same_codex_command_and_patch_does_not_end_the_turn() {
+    let changes =
+        json!([{"path":"/work/notes.md","kind":{"type":"update","move_path":null},"diff":"@@"}]);
+    let mut steps = vec![opening(), turn_sending(asks_to_run("1", "make"))];
+    for n in 1..=3 {
+        let command = json!({"id":format!("item-{n}"),"type":"commandExecution","command":"make","cwd":"/work","status":"declined"});
+        let patch_id = format!("patch-{n}");
+        let mut patch =
+            json!({"id":patch_id,"type":"fileChange","changes":changes,"status":"inProgress"});
+        steps.push(answered(&n.to_string(), "decline", vec![
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":command}}),
+            json!({"jsonrpc":"2.0","method":"item/started","params":{"item":patch}}),
+            json!({"jsonrpc":"2.0","id":patch_id,"method":"item/fileChange/requestApproval","params":{"itemId":patch_id}}),
+        ]));
+        patch["status"] = "declined".into();
+        let mut then =
+            vec![json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":patch}})];
+        then.extend(if n == 3 {
+            successful_turn_notifications()
+        } else {
+            asks_to_run(&(n + 1).to_string(), "make")
+        });
+        steps.push(answered(&patch_id, "decline", then));
+    }
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        answers: vec![(ApprovalDecisionValue::Rejected, AnswerScope::Once); 6],
+        ..Scripted::new(json!({"keepOpen":true,"steps":steps}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.result.as_ref().unwrap().response, "done");
+    assert_eq!(ran.questions().len(), 6);
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.status.as_deref() == Some("rejected")
+                && call
+                    .execution
+                    .is_some_and(|e| e.completion == ToolCompletion::NotRun)),
+        "{calls:?}"
+    );
+    assert_eq!(
+        ran.events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolEnd { status, .. } if status == "rejected"))
+            .count(),
+        6
+    );
+}
+
 /// An answer the person asked to be remembered covers the next command,
 /// and is about the shell: a patch is still asked about.
 #[tokio::test]
@@ -2645,6 +2705,36 @@ async fn questions_that_arrive_together_are_put_one_at_a_time() {
         ran.result.expect("the turn completes").response,
         "working, done"
     );
+}
+
+/// What Codex asked for before a command that went well is no part of the
+/// failures after it, though the command was over while the request still
+/// waited behind a question.
+#[tokio::test]
+async fn codexs_calls_count_in_the_order_it_made_them() {
+    let missing = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":"item/tool/call","params":{"tool":"missing","callId":id,"arguments":{}}});
+    let refused = |id: &str, then: Vec<Value>| json!({"receive":{"id":id,"result":{"success":false}},"send":then});
+    let mut together = asks_to_run("make", "make");
+    together.push(missing("1"));
+    together.push(
+        json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+            "id":"ls","type":"commandExecution","command":"ls","status":"completed","exitCode":0}}}),
+    );
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+        ..Scripted::new(json!({"keepOpen":true,"steps":[
+            opening(),
+            turn_sending(together),
+            answered("make", "accept", vec![]),
+            refused("1", vec![missing("2")]),
+            refused("2", vec![missing("3")]),
+            refused("3", successful_turn_notifications()),
+        ]}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.result.expect("the turn completes").response, "done");
 }
 
 /// Nobody answers while an unattended turn runs: Codex works inside its sandbox
@@ -4251,8 +4341,16 @@ async fn a_command_codex_would_not_stop_is_shown_as_one_that_may_go_on() {
     ran.result.as_ref().expect("the turn completes");
     let (call, _) = one_command(&ran).await;
     let execution = call.execution.unwrap();
-    assert_eq!(execution.outcome, ToolOutcome::Failed);
+    assert_eq!(
+        call.status.as_deref(),
+        Some(swage_storage::store::INTERRUPTED_TOOL_STATUS)
+    );
     assert_eq!(execution.completion, ToolCompletion::Unknown);
+    assert_eq!(
+        swage_agent::repeated_failures::attempt(call.status.as_deref().unwrap(), call.execution),
+        None,
+        "nothing says that it failed"
+    );
     let result = call.result.unwrap();
     assert!(result.contains("may still be running"), "{result}");
     let kept = ran.recorded("installed_program_not_stopped").await;
@@ -4309,6 +4407,65 @@ async fn a_command_that_fails_while_codex_refuses_to_stop_it_is_not_shown_as_can
         Some(swage_storage::store::CANCELLED_TOOL_STATUS)
     );
     assert_eq!(call.execution.unwrap().outcome, ToolOutcome::Failed);
+}
+
+/// Codex tells how several commands failed only as its turn is being ended,
+/// and an early one of them reaches the limit on a call that keeps failing.
+/// The turn ends for that, with what Codex said of them all on its record.
+#[tokio::test]
+async fn what_codex_tells_past_the_limit_is_recorded_all_the_same() {
+    let ids = ["1", "2", "3", "4", "5"];
+    let command = |id: &str, status: &str, exit_code: Option<i32>| {
+        json!({"id":id,"type":"commandExecution","command":"make","status":status,
+            "exitCode":exit_code})
+    };
+    let mut events: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            json!({"jsonrpc":"2.0","method":"item/started","params":{
+                "item":command(id, "inProgress", None)}})
+        })
+        .collect();
+    events.extend(successful_turn_notifications());
+    let refuses = json!({
+        "receive":{"method":"thread/backgroundTerminals/clean"},
+        "send":[{"jsonrpc":"2.0","id":"$request_id","error":{"code":-32603,"message":"busy"}}]
+    });
+    let mut first = refuses.clone();
+    first["send"].as_array_mut().unwrap().splice(
+        0..0,
+        ids.iter().map(|id| {
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{
+                "item":command(id, "failed", Some(2))}})
+        }),
+    );
+    let mut steps = vec![opening(), turn_sending(events), first];
+    steps.extend(vec![refuses; 3]);
+    let scripted = Scripted::new(json!({"steps":steps}));
+    let ran = Scripted {
+        config: AgentConfig {
+            approval_prompts_enabled: false,
+            ..scripted.config.clone()
+        },
+        ..scripted
+    }
+    .run()
+    .await;
+    assert!(
+        matches!(ran.result, Err(AgentError::RepeatedToolFailure(_))),
+        "{:?}",
+        ran.result
+    );
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), ids.len());
+    for call in calls {
+        assert_eq!(call.status.as_deref(), Some("error"), "{call:?}");
+        assert_eq!(call.execution.unwrap().outcome, ToolOutcome::Failed);
+    }
 }
 
 /// The reply is whole, and the turn still waits for Codex to stop a command:

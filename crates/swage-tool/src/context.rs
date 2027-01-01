@@ -53,16 +53,22 @@ struct NestedCallWatch {
 /// What a nested call's side has told its caller of the call itself.
 #[derive(Debug, Default)]
 struct NestedCallStanding {
-    record_id: Option<uuid::Uuid>,
+    call_id: Option<String>,
+    stop: Option<crate::call_stop::CallStop>,
     finished: bool,
 }
 
 /// A nested call left without a result, for its turn's ending to settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfinishedNestedCall {
-    pub record_id: uuid::Uuid,
-    /// What it had done, as [`CallProgress::cut_short_account`] tells it.
-    pub account: String,
+    /// The id its record has, once that is there.
+    pub call_id: String,
+    /// What it had done, as [`CallProgress::cut_short_account`] tells it;
+    /// none where it had reported nothing, as a call still waiting for a yes
+    /// to start has not.
+    pub account: Option<String>,
+    /// How far it had got ([`NestedCallProgress::cut_short_execution`]).
+    pub execution: Option<swage_protocol::client::conversation::ToolExecution>,
 }
 
 /// A nested call's side of its registration: its own [`CallProgress`], and
@@ -80,9 +86,25 @@ impl NestedCallProgress {
         &self.progress
     }
 
-    /// Name the call's record, once it has one.
-    pub fn recorded_as(&self, record_id: uuid::Uuid) {
-        self.standing().record_id = Some(record_id);
+    /// Name the call, before its record is made: a turn that ends meanwhile
+    /// then finds the record, and can say how far the call had got.
+    pub fn raised_as(&self, call_id: impl Into<String>) {
+        self.standing().call_id = Some(call_id.into());
+    }
+
+    /// Name the call's own stop, which hears how far the call has got.
+    pub fn stops_with(&self, stop: &crate::call_stop::CallStop) {
+        self.standing().stop = Some(stop.clone());
+    }
+
+    /// How far the call had got, for one cut short, where its stop was named
+    /// ([`stops_with`](Self::stops_with)). None where that is not known: what
+    /// a call says it had done outweighs having no word that it started.
+    pub fn cut_short_execution(
+        &self,
+    ) -> Option<swage_protocol::client::conversation::ToolExecution> {
+        let stop = self.standing().stop.clone();
+        how_far(stop.as_ref(), &self.progress)
     }
 
     /// The call finished and its record holds its result, so what it
@@ -98,21 +120,39 @@ impl NestedCallProgress {
     }
 }
 
+fn how_far(
+    stop: Option<&crate::call_stop::CallStop>,
+    progress: &CallProgress,
+) -> Option<swage_protocol::client::conversation::ToolExecution> {
+    use swage_protocol::client::conversation::ToolCompletion;
+    stop.map(crate::call_stop::CallStop::interrupted_execution)
+        .filter(|execution| {
+            execution.completion != ToolCompletion::NotRun || progress.cut_short_account().is_none()
+        })
+}
+
 impl NestedCallWatch {
-    /// The call's tool, progress and record, unless it has finished.
-    fn unfinished(&self) -> Option<(String, CallProgress, Option<uuid::Uuid>)> {
+    /// The call, unless it has finished.
+    fn unfinished(&self) -> Option<UnfinishedWatch> {
         let standing = self
             .standing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (!standing.finished).then(|| {
-            (
-                self.tool_name.clone(),
-                self.progress.clone(),
-                standing.record_id,
-            )
+        (!standing.finished).then(|| UnfinishedWatch {
+            tool_name: self.tool_name.clone(),
+            progress: self.progress.clone(),
+            call_id: standing.call_id.clone(),
+            stop: standing.stop.clone(),
         })
     }
+}
+
+/// A registered nested call that has not finished, as it stands now.
+struct UnfinishedWatch {
+    tool_name: String,
+    progress: CallProgress,
+    call_id: Option<String>,
+    stop: Option<crate::call_stop::CallStop>,
 }
 
 impl CallProgress {
@@ -194,37 +234,38 @@ impl CallProgress {
     /// latest report, then what each call it ran and left unfinished had
     /// reported, named by tool. None where nothing reported anything.
     pub fn cut_short_account(&self) -> Option<String> {
-        let parts: Vec<String> =
-            self.account()
-                .into_iter()
-                .chain(self.unfinished_nested().into_iter().filter_map(
-                    |(tool_name, progress, _)| {
-                        progress
-                            .cut_short_account()
-                            .map(|account| format!("{tool_name} {account}"))
-                    },
-                ))
-                .collect();
+        let parts: Vec<String> = self
+            .account()
+            .into_iter()
+            .chain(self.unfinished_nested().into_iter().filter_map(|call| {
+                call.progress
+                    .cut_short_account()
+                    .map(|account| format!("{} {account}", call.tool_name))
+            }))
+            .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// Every unfinished call under this one, at any depth, that has a record
-    /// and reported something: what a turn's ending settles them with where
-    /// they were left to it ([`settle_nested_with_turn`](Self::settle_nested_with_turn)).
+    /// Every unfinished call under this one, at any depth, that was named
+    /// ([`NestedCallProgress::raised_as`]): what its turn settles it with
+    /// where it has not settled itself.
     pub fn unfinished_nested_calls(&self) -> Vec<UnfinishedNestedCall> {
         self.unfinished_nested()
             .into_iter()
-            .flat_map(|(_, progress, record_id)| {
-                record_id
-                    .zip(progress.cut_short_account())
-                    .map(|(record_id, account)| UnfinishedNestedCall { record_id, account })
+            .flat_map(|call| {
+                call.call_id
+                    .map(|call_id| UnfinishedNestedCall {
+                        call_id,
+                        account: call.progress.cut_short_account(),
+                        execution: how_far(call.stop.as_ref(), &call.progress),
+                    })
                     .into_iter()
-                    .chain(progress.unfinished_nested_calls())
+                    .chain(call.progress.unfinished_nested_calls())
             })
             .collect()
     }
 
-    fn unfinished_nested(&self) -> Vec<(String, CallProgress, Option<uuid::Uuid>)> {
+    fn unfinished_nested(&self) -> Vec<UnfinishedWatch> {
         self.nested
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -421,11 +462,12 @@ impl dyn ToolContext + '_ {
         question: crate::question::ToolQuestion,
     ) -> Result<(AnswerScope, Option<u32>), swage_core::ToolError> {
         let name = question.tool_name.clone();
+        let subject = question.subject.clone();
         let answer = match self.questions() {
             Some(gate) => gate.ask_with_marks(question).await,
             None => Err(crate::question::QuestionError::Unavailable),
         };
-        answer.map_err(|error| error.into_tool_error(name))
+        answer.map_err(|error| error.into_tool_error(name, &subject))
     }
 }
 

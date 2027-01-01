@@ -138,10 +138,80 @@ async fn rejected_and_interrupted_calls_are_not_walls() {
             .map(|degradation| degradation.signal),
         Some(WallSignal::RepeatedFailingCall {
             tool: "file_read".to_string(),
-            failures: 3,
+            failures: errors(3),
         }),
         "failed executions of the same call are"
     );
+}
+
+/// `count` calls that all ran and ended in an error.
+pub(super) fn errors(count: usize) -> Failures {
+    Failures { count, not_run: 0 }
+}
+
+/// The limit on a running turn counts a call Swage refuses, so the replay
+/// that explains the failures later counts it too.
+#[tokio::test]
+async fn calls_swage_refused_count_beside_those_that_failed() {
+    let storage = Arc::new(MockStorage::new());
+    let (_state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let thread_id = seed_history(&storage, session_id, 2).await;
+    let deploy = serde_json::json!({"command": "deploy"});
+    seed_finished_turn(
+        &storage,
+        thread_id,
+        TurnState::Completed,
+        &[
+            ("shell", deploy.clone(), "blocked"),
+            ("shell", deploy.clone(), "rejected"),
+            ("shell", deploy.clone(), "refused"),
+            ("shell", deploy.clone(), "error"),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(
+        recent_degradation(storage.as_ref(), thread_id)
+            .await
+            .map(|degradation| degradation.signal),
+        Some(WallSignal::RepeatedFailingCall {
+            tool: "shell".to_string(),
+            failures: Failures {
+                count: 3,
+                not_run: 2,
+            },
+        }),
+        "the person's no is the one call of the four that counts nothing"
+    );
+}
+
+/// A call that worked is a fresh start wherever its turn ended, so no later
+/// account says that nothing succeeded between the failures around it.
+#[tokio::test]
+async fn a_success_in_a_stopped_or_refused_turn_starts_the_count_afresh() {
+    for state in [TurnState::Cancelled, TurnState::Refused] {
+        let storage = Arc::new(MockStorage::new());
+        let (_state, session_id) =
+            make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+        let thread_id = seed_history(&storage, session_id, 2).await;
+        let check = |status| [("shell", serde_json::json!({"command": "make test"}), status)];
+        for (state, status) in [
+            (TurnState::Completed, "error"),
+            (TurnState::Completed, "error"),
+            (state.clone(), "success"),
+            (TurnState::Completed, "error"),
+        ] {
+            seed_finished_turn(&storage, thread_id, state, &check(status), false).await;
+        }
+        assert_eq!(
+            recent_degradation(storage.as_ref(), thread_id)
+                .await
+                .map(|degradation| degradation.signal),
+            None,
+            "{state:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -208,9 +278,130 @@ async fn repairing_tests_keeps_history_until_a_new_loop_starts() {
         diagnosis.signal,
         WallSignal::RepeatedFailingCall {
             tool: "shell".into(),
-            failures: 3
+            failures: errors(3)
         }
     );
+}
+
+#[tokio::test]
+async fn a_diagnosis_sent_and_saved_after_a_repair_counts_only_later_failures() {
+    for repeated in [true, false] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider::default());
+        let (state, session) = make_state_with_provider_and_root(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            Arc::clone(&storage),
+            None,
+        )
+        .await;
+        let thread = seed_history(&storage, session, 8).await;
+        let read = |n, status| {
+            (
+                "file_read",
+                serde_json::json!({"path": format!("private-note-{n}")}),
+                status,
+            )
+        };
+        seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Failed,
+            &[read(0, "blocked")],
+            false,
+        )
+        .await;
+        let (turn, first) = seed_finished_turn(
+            &storage,
+            thread,
+            TurnState::Completed,
+            &[
+                read(0, "error"),
+                read(0, "success"),
+                read(0, "error"),
+                read(0, "rejected"),
+                read(0, "cancelled"),
+                read(0, "interrupted"),
+            ],
+            false,
+        )
+        .await;
+        // A nested call succeeded, but the read that asked for it failed.
+        storage
+            .create_tool_call(swage_storage::NewToolCall {
+                execution: None,
+                turn_id: turn,
+                agent_id: "gateway".into(),
+                call_id: "nested".into(),
+                parent_call_id: Some("call-2".into()),
+                tool: "file_stat".into(),
+                arguments: "{}".into(),
+                result: Some("exists".into()),
+                model_result: None,
+                status: Some("success".into()),
+                duration_ms: Some(1),
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: 6,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        let (more, expected) = if repeated {
+            (
+                vec![read(0, "error"); 2],
+                WallSignal::RepeatedFailingCall {
+                    tool: "file_read".into(),
+                    failures: errors(3),
+                },
+            )
+        } else {
+            (
+                (1..=4)
+                    .map(|n| read(n, if n == 4 { "blocked" } else { "error" }))
+                    .collect(),
+                WallSignal::RepeatedFailures {
+                    // Nothing from before the success, whichever way it ended.
+                    failed_calls: Failures {
+                        count: 5,
+                        not_run: 1,
+                    },
+                    failed_turns: 0,
+                },
+            )
+        };
+        let (_, later) =
+            seed_finished_turn(&storage, thread, TurnState::Completed, &more, false).await;
+        let mut evidence = vec![format!("tool_call:{}", first[2])];
+        evidence.extend(later.iter().map(|id| format!("tool_call:{id}")));
+        evidence.sort();
+        assert_eq!(
+            recent_degradation(storage.as_ref(), thread)
+                .await
+                .unwrap()
+                .signal,
+            expected
+        );
+
+        run_continue_turn(&state, session).await;
+        let records = only_snapshot_records(&*storage.db.lock().await);
+        let diagnosis = &records[0]["diagnosis"];
+        assert_eq!(diagnosis["walls"], serde_json::json!(evidence));
+        let signal = diagnosis["signal"].as_str().unwrap();
+        assert!(!signal.is_empty() && !signal.contains("private-note"));
+        let requests = provider.asked.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request
+                    .messages
+                    .iter()
+                    .any(|message| message.text_content().contains(signal)))
+                .count(),
+            1,
+            "only the diagnosis writer needs the recorded failures"
+        );
+    }
 }
 
 #[tokio::test]
@@ -328,6 +519,17 @@ fn streamed_text(provider: &SummarisingCapturingProvider) -> String {
 
 #[tokio::test]
 async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again() {
+    carries_the_previous_diagnosis_again(false).await;
+}
+
+/// A turn stopped before its context was put together ran on no diagnosis,
+/// and does not hide the one before it.
+#[tokio::test]
+async fn a_turn_stopped_at_its_start_leaves_the_previous_diagnosis_to_be_carried() {
+    carries_the_previous_diagnosis_again(true).await;
+}
+
+async fn carries_the_previous_diagnosis_again(stopped_since: bool) {
     let storage = Arc::new(MockStorage::new());
     let provider = Arc::new(SummarisingCapturingProvider::default());
     let (state, session_id) = make_state_with_provider_and_root(
@@ -348,6 +550,10 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     )
     .await;
     seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6, true).await;
+
+    if stopped_since {
+        seed_finished_turn(&storage, thread_id, TurnState::Cancelled, &[], false).await;
+    }
 
     run_continue_turn(&state, session_id).await;
 
@@ -737,20 +943,12 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
         false,
     )
     .await;
-    storage
-        .update_tool_call_result(
-            calls[0],
-            "FIXTURE_WRITTEN_AND_VALIDATED",
-            "FIXTURE_WRITTEN_AND_VALIDATED",
-            "success",
-            1,
-            false,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    for call in &mut storage.db.lock().await.tool_calls {
+        if call.id == calls[0] {
+            call.result = Some("FIXTURE_WRITTEN_AND_VALIDATED".into());
+            call.model_result = call.result.clone();
+        }
+    }
     storage
         .append_message(AppendMessage {
             turn_id: Some(validated_turn),

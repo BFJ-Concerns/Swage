@@ -18,6 +18,7 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::argument_reader::ArgumentReader;
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
@@ -1802,9 +1803,6 @@ impl OpenAiProvider {
                     chunks.push(progress);
                 }
             }
-            if !*refused {
-                tool_acc.send_ready(&mut chunks);
-            }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
                     FinishReason::Refusal
@@ -1813,11 +1811,11 @@ impl OpenAiProvider {
                 };
 
                 // A limit or filter can cut off a call mid-arguments.
-                let calls = match finish {
-                    FinishReason::Refusal | FinishReason::Length | FinishReason::ContentFilter => {
-                        Ok(Vec::new())
-                    }
-                    _ => tool_acc.take(),
+                // Validate the entire final frame before releasing its calls.
+                let calls = if finish.cuts_off_tool_calls() {
+                    Ok(Vec::new())
+                } else {
+                    tool_acc.take()
                 };
                 let terminal = match calls {
                     Ok(calls) => {
@@ -1839,6 +1837,9 @@ impl OpenAiProvider {
                 return chunks;
             }
 
+            if !*refused {
+                tool_acc.send_ready(&mut chunks);
+            }
             chunks.extend(usage);
             return chunks;
         }
@@ -2032,6 +2033,9 @@ fn reply_pieces(pieces: Vec<ReplyPiece>) -> impl Iterator<Item = StreamChunk> {
 /// arguments string. This accumulator gathers them into complete ToolCalls.
 struct ToolCallAccumulator {
     calls: Vec<AccumulatingToolCall>,
+    /// A call's arguments went wrong and no later fragment can mend them, so
+    /// the reply cannot end as one whose calls may run. The finish says why.
+    unreadable: bool,
 }
 
 #[derive(Default)]
@@ -2039,12 +2043,16 @@ struct AccumulatingToolCall {
     id: String,
     name: String,
     arguments: String,
+    reader: ArgumentReader,
     sent: bool,
 }
 
 impl ToolCallAccumulator {
     fn new() -> Self {
-        Self { calls: Vec::new() }
+        Self {
+            calls: Vec::new(),
+            unreadable: false,
+        }
     }
 
     /// Report the name once, even if the provider repeats it on every fragment.
@@ -2062,6 +2070,9 @@ impl ToolCallAccumulator {
         let func = tc.function.as_ref()?;
         let fragment = func.arguments.as_deref().unwrap_or_default();
         entry.arguments.push_str(fragment);
+        if !entry.sent {
+            self.unreadable |= entry.reader.read(&entry.arguments).is_some();
+        }
         let name = func
             .name
             .as_ref()
@@ -2085,7 +2096,11 @@ impl ToolCallAccumulator {
     /// A closed argument object can finish before an earlier one. In
     /// that case tell the turn which names are still ahead of the call,
     /// so it can decide whether running it now preserves effect order.
+    /// Once one call is unreadable none is sent.
     fn send_ready(&mut self, chunks: &mut Vec<StreamChunk>) {
+        if self.unreadable {
+            return;
+        }
         let mut gap = false;
         for index in 0..self.calls.len() {
             let entry = &mut self.calls[index];
@@ -2294,6 +2309,9 @@ impl LlmProvider for OpenAiProvider {
             let mut read_on = crate::http::ReadOn::default();
             let terminal = 'events: loop {
                 let next = read_on.next(&mut sse_stream).await;
+                let was_refused = refused;
+                let was_unreadable = tool_acc.unreadable;
+                let mut account = None;
                 let chunks = match next {
                     // The provider's last word: the rest of the body is
                     // read in settling the reply, and a later failure to
@@ -2321,18 +2339,14 @@ impl LlmProvider for OpenAiProvider {
                                     &model,
                                     model_key.as_deref(),
                                 ));
-                                let witness = swage_core::ProviderResponseWitness {
-                                    model: serving_model.clone(),
-                                    http_status: metadata.status,
-                                    request_id: metadata.request_id.clone(),
-                                    ..Default::default()
-                                };
-                                if tx
-                                    .send(StreamChunk::ProviderResponseWitness(witness))
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                account = Some(StreamChunk::ProviderResponseWitness(
+                                    swage_core::ProviderResponseWitness {
+                                        model: serving_model.clone(),
+                                        http_status: metadata.status,
+                                        request_id: metadata.request_id.clone(),
+                                        ..Default::default()
+                                    },
+                                ));
                             }
                             if let Some(error) = &chunk.error {
                                 if finish.is_none() {
@@ -2368,7 +2382,24 @@ impl LlmProvider for OpenAiProvider {
                     }
                 };
 
-                for chunk in chunks {
+                // Done waits for late accounting, and a failure for what its
+                // own frame reports. Admission waits for neither. After the
+                // finish only a wrapper's stop undoes the reply.
+                let known = if finish.is_some() {
+                    output.sent_tool_calls
+                        && chunks
+                            .iter()
+                            .any(|chunk| matches!(chunk, StreamChunk::ProviderCallStopped { .. }))
+                } else {
+                    (refused && !was_refused)
+                        || (output.sent_tool_calls
+                            && (ended || (tool_acc.unreadable && !was_unreadable)))
+                        || chunks.iter().any(|chunk| output.closes_queue(chunk))
+                };
+                if known {
+                    let _ = tx.send(StreamChunk::ToolCallsClosed);
+                }
+                for chunk in account.into_iter().chain(chunks) {
                     match chunk {
                         StreamChunk::Done { .. } => {
                             finish = Some(chunk);

@@ -903,6 +903,7 @@ impl<'a> Codex<'a> {
                         task,
                         &thread.client,
                         &self.limits,
+                        &thread.id,
                         request,
                         item.as_ref(),
                     ));

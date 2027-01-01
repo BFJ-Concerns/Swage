@@ -776,13 +776,22 @@ pub(crate) fn wrapped_reply(response: &reqwest::Response) -> Option<WrappedReply
 /// comes; a read that fails or runs out of time leaves the provider's word
 /// as it was, so a reply the endpoint finished is never sent again for what
 /// followed it.
+///
+/// `account` is what the adapter has left to tell of the reply. Where the
+/// reply failed after calls of it were sent, those still waiting lose their
+/// place before that is told and before the rest is read. A failure before
+/// any call has no queue to close, and may still be retried.
 pub(crate) async fn end_reply(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+    account: Option<StreamChunk>,
     terminal: StreamChunk,
     wrapped: Option<&WrappedReply>,
+    sent_tool_calls: bool,
 ) {
-    let _ = tx.send(settle_reply(events, terminal, wrapped, None).await);
+    ReadOn::default()
+        .end(tx, events, account, terminal, wrapped, sent_tool_calls)
+        .await;
 }
 
 /// [`end_reply`] for an adapter that read on past its provider's last word
@@ -889,9 +898,17 @@ impl ReadOn {
         self,
         tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
         events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+        account: Option<StreamChunk>,
         terminal: StreamChunk,
         wrapped: Option<&WrappedReply>,
+        sent_tool_calls: bool,
     ) {
+        if sent_tool_calls && terminal.fails_reply() {
+            let _ = tx.send(StreamChunk::ToolCallsClosed);
+        }
+        if let Some(account) = account {
+            let _ = tx.send(account);
+        }
         let _ = tx.send(self.settle(events, terminal, wrapped).await);
     }
 }
@@ -1327,10 +1344,12 @@ mod tests {
             end_reply(
                 &tx,
                 futures::stream::pending(),
+                None,
                 StreamChunk::Done {
                     finish_reason: None,
                 },
                 None,
+                false,
             ),
         )
         .await
@@ -1439,8 +1458,10 @@ mod tests {
         end_reply(
             &tx,
             futures::stream::iter(events),
+            None,
             terminal,
             Some(&WrappedReply::default()),
+            false,
         )
         .await;
         rx.try_recv().expect("settled")
@@ -1499,7 +1520,7 @@ mod tests {
                 Err(stop())
             }));
             let wrapped = WrappedReply::default();
-            end_reply(&tx, deciding, done(), Some(&wrapped)).await;
+            end_reply(&tx, deciding, None, done(), Some(&wrapped), false).await;
             assert!(wrapped.is_closed());
             let settled = rx.try_recv().unwrap();
             assert_eq!(
@@ -1531,7 +1552,9 @@ mod tests {
                 "the bound passed"
             );
             let wrapped = WrappedReply::default();
-            read_on.end(&tx, deciding, done(), Some(&wrapped)).await;
+            read_on
+                .end(&tx, deciding, None, done(), Some(&wrapped), false)
+                .await;
             assert!(wrapped.is_closed());
             let settled = rx.try_recv().unwrap();
             assert_eq!(
@@ -1549,7 +1572,15 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let started = tokio::time::Instant::now();
         let wrapped = WrappedReply::default();
-        end_reply(&tx, futures::stream::pending(), done(), Some(&wrapped)).await;
+        end_reply(
+            &tx,
+            futures::stream::pending(),
+            None,
+            done(),
+            Some(&wrapped),
+            false,
+        )
+        .await;
         assert_eq!(started.elapsed(), WRAPPED_END_LIMIT + CLOSING_LIMIT);
         assert!(wrapped.is_closed());
         assert!(matches!(rx.try_recv(), Ok(StreamChunk::Done { .. })));
@@ -1563,10 +1594,12 @@ mod tests {
             end_reply(
                 &tx,
                 futures::stream::pending(),
+                None,
                 StreamChunk::Error {
                     message: "already failed".into(),
                 },
                 wrapped.then(WrappedReply::default).as_ref(),
+                false,
             )
             .await;
             assert_eq!(

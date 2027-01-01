@@ -2155,8 +2155,6 @@ What an installed program cannot do:
   a new conversation of its own for that turn and the next.
 - A step placed after the model call sees the finished reply. The program's own
   conversation keeps the model's words as they were.
-- The limit on a call that keeps failing the same way counts calls of the
-  session's tools, and not what the program does itself.
 - The tokens of a Codex model call you stop partway are not counted, since
   Codex reports a call only when it ends. Those taken by agents Codex starts
   are left out of the turn's tokens, and are in its cost.
@@ -3459,11 +3457,13 @@ rows, both live and after reload.
 
 A turn whose agent asks for the same call, with the same arguments, that is
 refused each time without running is **Failed** once that has happened
-three times by default, and its explanation names the tool and the last refusal. A
-call that ran and failed counts the same way only in a turn nobody attends,
-such as a scheduled or delegated one: in a conversation you are in, a
-command that fails, a test run among them, can fairly be run again once the
-work it checks has changed, and you can stop the turn. A successful tool
+three times by default, and its explanation names the tool and the last refusal.
+Saying no to a call yourself does not count, and what an installed program
+does itself counts as its calls do. A call that ran and failed counts the
+same way only in a turn nobody attends, such as a scheduled or delegated
+one: in a conversation you are in, a command that fails, a test run among
+them, can fairly be run again once the work it checks has changed, and you
+can stop the turn. A successful tool
 call, including an edit or a passing test run, starts the count afresh.
 Alternating between failing commands still counts towards each command’s
 limit. Set

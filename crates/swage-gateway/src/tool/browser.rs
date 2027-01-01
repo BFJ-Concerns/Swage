@@ -477,6 +477,7 @@ async fn with_site_decisions<T>(
             let answering = tokio::spawn(async move {
                 match asked.await {
                     Ok(()) => request.answer(Ok(())),
+                    Err(QuestionError::Rejected) => request.declined(),
                     Err(QuestionError::Expired | QuestionError::Gone) => request.unanswered(),
                     Err(waiting @ QuestionError::Waiting) => {
                         request.left_waiting(waiting.to_string());
@@ -821,7 +822,13 @@ impl Tool for BrowserHandOverTool {
         };
         person.ask(question).await.map_err(|error| {
             refused(match error {
-                QuestionError::Rejected => hand_over_definition::NOT_DONE,
+                QuestionError::Rejected => {
+                    return ToolError::Declined {
+                        name: self.name().into(),
+                        told: hand_over_definition::NOT_DONE.into(),
+                    }
+                    .before_execution();
+                }
                 QuestionError::Expired | QuestionError::Waiting => hand_over_definition::UNANSWERED,
                 QuestionError::Gone => hand_over_definition::PAGE_GONE,
                 QuestionError::Unavailable | QuestionError::UnsupportedSubject => {

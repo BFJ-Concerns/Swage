@@ -362,6 +362,24 @@ impl GenerateContentResponse {
         })
     }
 
+    fn finish_reason(&self) -> Option<Result<FinishReason, ProviderError>> {
+        if self
+            .prompt_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.block_reason.is_some())
+        {
+            return Some(Ok(FinishReason::ContentFilter));
+        }
+        let candidate = self.candidates.first()?;
+        if candidate.safety_ratings.iter().any(|rating| rating.blocked) {
+            return Some(Ok(FinishReason::ContentFilter));
+        }
+        candidate
+            .finish_reason
+            .as_deref()
+            .map(|reason| GoogleProvider::parse_finish_reason(Some(reason)))
+    }
+
     /// The provider's own words on why the reply stopped: the prompt's
     /// block, or the first candidate's finish message and blocking
     /// categories.
@@ -1017,13 +1035,35 @@ impl GoogleProvider {
     }
 
     /// Parse the Gemini finish reason string.
-    fn parse_finish_reason(reason: Option<&str>) -> FinishReason {
+    fn parse_finish_reason(reason: Option<&str>) -> Result<FinishReason, ProviderError> {
         match reason {
-            Some("STOP") => FinishReason::Stop,
-            Some("MAX_TOKENS") => FinishReason::Length,
-            Some("SAFETY") => FinishReason::ContentFilter,
-            Some("RECITATION") => FinishReason::ContentFilter,
-            _ => FinishReason::Unknown,
+            Some("STOP") => Ok(FinishReason::Stop),
+            Some("MAX_TOKENS" | "CONTINUATION") => Ok(FinishReason::Length),
+            Some("PUP_LIMITED_DISABLED") => Ok(FinishReason::Refusal),
+            Some(
+                "SAFETY"
+                | "ESCALATION"
+                | "LANGUAGE"
+                | "RECITATION"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION",
+            ) => Ok(FinishReason::ContentFilter),
+            Some(
+                failure @ ("MALFORMED_FUNCTION_CALL"
+                | "MALFORMED_RESPONSE"
+                | "TOO_MANY_TOOL_CALLS"
+                | "UNEXPECTED_TOOL_CALL"
+                | "MISSING_THOUGHT_SIGNATURE"
+                | "IMAGE_OTHER"
+                | "NO_IMAGE"),
+            ) => Err(ProviderError::InvalidResponse(format!(
+                "Gemini could not complete the reply ({failure})"
+            ))),
+            _ => Ok(FinishReason::Unknown),
         }
     }
 
@@ -1063,7 +1103,13 @@ impl GoogleProvider {
             }
         }
 
-        let finish_reason = Self::parse_finish_reason(candidate.finish_reason.as_deref());
+        let finish_reason = response
+            .finish_reason()
+            .transpose()?
+            .unwrap_or(FinishReason::Unknown);
+        if finish_reason == FinishReason::Refusal {
+            tool_calls.clear();
+        }
 
         // Gemini uses STOP for a successful reply that includes tool calls.
         let finish_reason = if !tool_calls.is_empty() && finish_reason == FinishReason::Stop {
@@ -1087,7 +1133,7 @@ struct GeminiStream {
     /// whole, so each can be placed from the response's end.
     signed_text: Vec<(String, String, usize)>,
     call_ids: swage_core::tool::CallIds,
-    finish_reason: Option<FinishReason>,
+    finish_reason: Option<Result<FinishReason, ProviderError>>,
     stop_reason: Option<String>,
     model_version: Option<String>,
     usage: Option<UsageMetadata>,
@@ -1133,6 +1179,16 @@ impl GeminiStream {
         }
     }
 
+    /// Whether the finish reason says that no more of the reply's calls may
+    /// start.
+    fn cut_off(&self) -> bool {
+        self.finish_reason.as_ref().is_some_and(|finish| {
+            finish
+                .as_ref()
+                .map_or(true, FinishReason::cuts_off_tool_calls)
+        })
+    }
+
     fn parse_event(&mut self, data: &str) -> Result<Vec<StreamChunk>, ProviderError> {
         let response: GenerateContentResponse = serde_json::from_str(data).map_err(|error| {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
@@ -1150,10 +1206,8 @@ impl GeminiStream {
                     .to_owned()
             })]);
         }
+        self.finish_reason = response.finish_reason();
         if let Some(reason) = response.stop_reason() {
-            if response.candidates.is_empty() {
-                self.finish_reason = Some(FinishReason::ContentFilter);
-            }
             self.stop_reason = Some(reason);
         }
         if let Some(model) = response
@@ -1167,55 +1221,53 @@ impl GeminiStream {
         }
 
         let mut chunks = Vec::new();
-        if let Some(candidate) = response.candidates.into_iter().next() {
-            if let Some(content) = candidate.content {
-                for part in content.parts {
-                    let text = part.text.unwrap_or_default();
-                    if part.thought == Some(true) && !text.is_empty() {
-                        chunks.push(StreamChunk::Reasoning {
-                            content: text,
-                            details: None,
-                        });
-                        continue;
-                    }
-                    let start = self.text_len;
-                    self.text_len += text.len();
-                    if part.function_call.is_none()
-                        && let Some(signature) = &part.thought_signature
-                        && self.origin.is_some()
-                    {
-                        self.signed_text
-                            .push((signature.clone(), text.clone(), start));
-                    }
-                    if !text.is_empty() {
-                        chunks.push(StreamChunk::Delta { content: text });
-                    }
-                    let mut call_id = None;
-                    if let Some(function) = part.function_call {
-                        let mut call = function.to_tool_call();
-                        // The signature below must follow the same call on replay.
-                        self.call_ids.claim(&mut call.call_id);
-                        call_id = Some(call.call_id.clone());
-                        chunks.push(StreamChunk::ToolUse {
-                            call_id: call.call_id,
-                            name: call.name,
-                            arguments: call.arguments,
-                        });
-                    }
-                    if let Some(call_id) = call_id
-                        && let Some(signature) = part.thought_signature
-                        && let Some(origin) = &self.origin
-                    {
-                        chunks.push(StreamChunk::NativeReasoning(origin.keep(
-                            NativeReasoningFormat::GoogleGenerateContent,
-                            serde_json::json!({ "thoughtSignature": signature, "call_id": call_id }),
-                        )));
-                    }
+        // A candidate can carry both calls and the reason they cannot start.
+        let cut_off = self.cut_off();
+        if let Some(candidate) = response.candidates.into_iter().next()
+            && let Some(content) = candidate.content
+        {
+            for part in content.parts {
+                let text = part.text.unwrap_or_default();
+                if part.thought == Some(true) && !text.is_empty() {
+                    chunks.push(StreamChunk::Reasoning {
+                        content: text,
+                        details: None,
+                    });
+                    continue;
                 }
-            }
-
-            if let Some(reason) = candidate.finish_reason.as_deref() {
-                self.finish_reason = Some(GoogleProvider::parse_finish_reason(Some(reason)));
+                let start = self.text_len;
+                self.text_len += text.len();
+                if part.function_call.is_none()
+                    && let Some(signature) = &part.thought_signature
+                    && self.origin.is_some()
+                {
+                    self.signed_text
+                        .push((signature.clone(), text.clone(), start));
+                }
+                if !text.is_empty() {
+                    chunks.push(StreamChunk::Delta { content: text });
+                }
+                let mut call_id = None;
+                if !cut_off && let Some(function) = part.function_call {
+                    let mut call = function.to_tool_call();
+                    // The signature below must follow the same call on replay.
+                    self.call_ids.claim(&mut call.call_id);
+                    call_id = Some(call.call_id.clone());
+                    chunks.push(StreamChunk::ToolUse {
+                        call_id: call.call_id,
+                        name: call.name,
+                        arguments: call.arguments,
+                    });
+                }
+                if let Some(call_id) = call_id
+                    && let Some(signature) = part.thought_signature
+                    && let Some(origin) = &self.origin
+                {
+                    chunks.push(StreamChunk::NativeReasoning(origin.keep(
+                        NativeReasoningFormat::GoogleGenerateContent,
+                        serde_json::json!({ "thoughtSignature": signature, "call_id": call_id }),
+                    )));
+                }
             }
         }
         Ok(chunks)
@@ -1242,11 +1294,11 @@ impl GeminiStream {
             .collect()
     }
 
-    fn take_finish_reason(&mut self) -> FinishReason {
+    fn take_finish_reason(&mut self) -> Result<FinishReason, ProviderError> {
         match self.finish_reason.take() {
-            Some(FinishReason::Stop) if !self.call_ids.is_empty() => FinishReason::ToolUse,
+            Some(Ok(FinishReason::Stop)) if !self.call_ids.is_empty() => Ok(FinishReason::ToolUse),
             Some(reason) => reason,
-            None => FinishReason::Unknown,
+            None => Ok(FinishReason::Unknown),
         }
     }
 }
@@ -1447,6 +1499,14 @@ impl LlmProvider for GoogleProvider {
                 } else {
                     event.and_then(|event| stream.parse_event(&event.data))
                 };
+                // Waiting calls lose their place before anything of this
+                // frame is told.
+                if !read_on.has_heard()
+                    && stream.cut_off()
+                    && tx.send(StreamChunk::ToolCallsClosed).is_err()
+                {
+                    return;
+                }
                 // Forward the model before a later stop or transport error can
                 // end the stream. A normal STOP often carries no explanation.
                 if let Some(model) = stream.model_version.take()
@@ -1482,8 +1542,10 @@ impl LlmProvider for GoogleProvider {
                         return crate::http::end_reply(
                             &tx,
                             events.as_mut(),
+                            None,
                             error,
                             wrapped.as_ref(),
+                            !stream.call_ids.is_empty(),
                         )
                         .await;
                     }
@@ -1497,8 +1559,10 @@ impl LlmProvider for GoogleProvider {
                         return crate::http::end_reply(
                             &tx,
                             events.as_mut(),
+                            None,
                             chunk,
                             wrapped.as_ref(),
+                            !stream.call_ids.is_empty(),
                         )
                         .await;
                     }
@@ -1525,18 +1589,27 @@ impl LlmProvider for GoogleProvider {
             // A stream whose last candidate carried no finishReason was cut off.
             // The usage it reported before ending still reaches the record.
             if stream.finish_reason.is_none() {
-                let _ = tx.send(StreamChunk::ProviderResponseWitness(
-                    ProviderResponseWitness {
-                        http_status,
-                        model: serving_model,
-                        usage: stream.totals(),
-                        ..ProviderResponseWitness::default()
-                    },
-                ));
+                let account = StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
+                    http_status,
+                    model: serving_model,
+                    usage: stream.totals(),
+                    ..ProviderResponseWitness::default()
+                });
                 // The rest is read as a known failure's is, for a wrapper's
                 // stop in it.
                 let early = stream_ended_early("Gemini", saw_output);
-                return crate::http::end_reply(&tx, events.as_mut(), early, wrapped.as_ref()).await;
+                return crate::http::end_reply(
+                    &tx,
+                    events.as_mut(),
+                    Some(account),
+                    early,
+                    wrapped.as_ref(),
+                    !stream.call_ids.is_empty(),
+                )
+                .await;
+            }
+            if stopped.is_some() && !stream.call_ids.is_empty() {
+                let _ = tx.send(StreamChunk::ToolCallsClosed);
             }
             for kept in stream.take_signed_text() {
                 if tx.send(kept).is_err() {
@@ -1562,11 +1635,21 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(crate::http::failure_chunk(stopped));
                 return;
             }
-            let done = StreamChunk::Done {
-                finish_reason: Some(finish_reason),
+            let terminal = match finish_reason {
+                Ok(reason) => StreamChunk::Done {
+                    finish_reason: Some(reason),
+                },
+                Err(error) => crate::http::failure_chunk(error),
             };
             read_on
-                .end(&tx, events.as_mut(), done, wrapped.as_ref())
+                .end(
+                    &tx,
+                    events.as_mut(),
+                    None,
+                    terminal,
+                    wrapped.as_ref(),
+                    !stream.call_ids.is_empty(),
+                )
                 .await;
         })
     }
@@ -2437,7 +2520,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_stop() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("STOP")),
+            GoogleProvider::parse_finish_reason(Some("STOP")).unwrap(),
             FinishReason::Stop
         );
     }
@@ -2445,7 +2528,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_max_tokens() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("MAX_TOKENS")),
+            GoogleProvider::parse_finish_reason(Some("MAX_TOKENS")).unwrap(),
             FinishReason::Length
         );
     }
@@ -2453,7 +2536,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_safety() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("SAFETY")),
+            GoogleProvider::parse_finish_reason(Some("SAFETY")).unwrap(),
             FinishReason::ContentFilter
         );
     }
@@ -2461,7 +2544,7 @@ mod tests {
     #[test]
     fn parse_finish_reason_recitation() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("RECITATION")),
+            GoogleProvider::parse_finish_reason(Some("RECITATION")).unwrap(),
             FinishReason::ContentFilter,
         );
     }
@@ -2469,11 +2552,11 @@ mod tests {
     #[test]
     fn parse_finish_reason_unknown_variant() {
         assert_eq!(
-            GoogleProvider::parse_finish_reason(Some("OTHER")),
+            GoogleProvider::parse_finish_reason(Some("OTHER")).unwrap(),
             FinishReason::Unknown
         );
         assert_eq!(
-            GoogleProvider::parse_finish_reason(None),
+            GoogleProvider::parse_finish_reason(None).unwrap(),
             FinishReason::Unknown
         );
     }

@@ -23,6 +23,7 @@ pub mod operation;
 pub mod output;
 pub mod params;
 pub mod permission;
+pub mod person_said_no;
 pub mod question;
 pub mod rate_limit;
 pub mod registry;

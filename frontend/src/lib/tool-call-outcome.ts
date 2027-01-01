@@ -94,6 +94,8 @@ function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
     return "The call ran and its result was rejected.";
   }
+  // The person can be asked about something a running call goes on to do.
+  if (call.status === "rejected") return "Approval denied. The call may have done part of its work by then.";
   if (call.status === "interrupted" || call.status === "error") {
     const detail = administratorEnd(call);
     if (detail) return detail;

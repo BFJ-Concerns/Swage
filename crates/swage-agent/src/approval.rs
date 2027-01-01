@@ -127,7 +127,11 @@ pub const SUPERSEDED_BY_MESSAGE: &str = "the person sent another message before 
 /// stated in fixed words; the UI's reason string describes which control was
 /// used, not anything the person said, so it never reaches the model.
 pub(crate) fn user_denied_feedback() -> String {
-    String::from("The user denied this tool call. It did not run, and no approval is pending.")
+    use swage_tool::person_said_no::{Work, told};
+    told(
+        &swage_tool::question::QuestionError::Rejected.to_string(),
+        Work::NotRun,
+    )
 }
 
 /// Tool result for a call whose question the turn no longer waits on. A

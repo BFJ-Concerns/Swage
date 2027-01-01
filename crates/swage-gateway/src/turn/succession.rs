@@ -27,7 +27,7 @@
 
 use crate::state::AppState;
 use std::collections::BTreeMap;
-use swage_agent::repeated_failures::{CallProgress, FailureRun};
+use swage_agent::repeated_failures::{CallProgress, FailureRun, Failures, attempt};
 use swage_protocol::client::conversation::ToolOutcome;
 
 use swage_core::{CompletionRequest, Role, UnusableSummary};
@@ -574,26 +574,73 @@ struct RecordedCall {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WallSignal {
     /// One tool, called with the same arguments, failed again and again.
-    RepeatedFailingCall { tool: String, failures: usize },
+    RepeatedFailingCall { tool: String, failures: Failures },
     /// Failed tool calls and failed turns together reached the threshold.
     RepeatedFailures {
-        failed_calls: usize,
+        failed_calls: Failures,
         failed_turns: usize,
     },
 }
 
 impl WallSignal {
-    /// The recorded facts, as the synthesis is told them.
+    /// The recorded facts, as the synthesis is told them and as the saved
+    /// diagnosis keeps them. The synthesis takes the text as fact, so it
+    /// claims only what the replay establishes. A counted call is one
+    /// [`attempt`] reads as failed, rejected or refused, and a refused call
+    /// never ran, so the text says "did not succeed" of the figure and names
+    /// both kinds, with the calls `attempt` passes over: a person's no and a
+    /// call cut short. Neither variant knows whether a success cleared the
+    /// counts or what came before one, so the text says where counting
+    /// begins in both cases and nothing about earlier calls. Nested calls
+    /// are not replayed, so a success among them clears nothing, and the
+    /// text confines itself to the calls the assistant made. The window
+    /// takes every turn that has ended, so the text says that a stopped or
+    /// refused turn is among them and is no failed turn. The failed-turn
+    /// figure leaves out every failed turn `ended_on_its_own` cannot lay at
+    /// the agent's door, which it tells partly by the error's wording, so
+    /// the text gives the figure as a floor. The figures follow their labels
+    /// so that each text reads the same for none, one or many.
     fn describe(&self) -> String {
+        let what_counts = "A call is counted where it ended in an error, and also where it was \
+             stopped before it ran, for example because its arguments were rejected outright, a \
+             rule or check on this installation refused it, or it needed the user's permission \
+             and had not been given it. A call the user said no to is not counted, and neither \
+             is a call that was cut short or withdrawn before it finished: these leave the \
+             count as it stood.";
+        let counted_over = format!(
+            "Counting covers the conversation's most recent turns that have ended, \
+             {DEGRADATION_WINDOW_TURNS} at most, however each ended: a turn the user stopped and \
+             a turn in which the model refused to reply are among them. In those turns it \
+             covers only the calls the assistant made itself, not a call that a tool itself \
+             made while it ran. It starts after the last of the assistant's calls to succeed in \
+             those turns, or with the first of those turns if none succeeded, and nothing \
+             earlier is counted."
+        );
         match self {
             Self::RepeatedFailingCall { tool, failures } => format!(
-                "The `{tool}` tool was called {failures} times with identical arguments and failed every time."
+                "Calls the assistant made to the `{tool}` tool with identical arguments that \
+                 did not succeed: {}. Of these, ended in an error: {}; stopped before they \
+                 ran: {}. Other calls of the assistant's may have come between these, but none \
+                 that succeeded. {what_counts} {counted_over} The same call may therefore have \
+                 succeeded before counting starts.",
+                failures.count,
+                failures.ended_in_error(),
+                failures.not_run,
             ),
             Self::RepeatedFailures {
                 failed_calls,
                 failed_turns,
             } => format!(
-                "Across the recent turns {failed_calls} tool calls failed and {failed_turns} turns ended failed."
+                "Tool calls that ended in an error: {}. Tool calls stopped before they ran: {}. \
+                 Turns counted as ending in failure: {failed_turns}. {what_counts} {counted_over} A turn is counted as \
+                 ending in failure only where it ended in an error, the record of its last \
+                 request to the model can be read, and that record does not read as an \
+                 interruption or as trouble reaching the model or with the model's service, \
+                 such as a rate limit, a timeout or a server error. A turn the user stopped, or \
+                 in which the model refused to reply, did not end in failure. More turns may \
+                 have ended in failure than that figure gives.",
+                failed_calls.ended_in_error(),
+                failed_calls.not_run,
             ),
         }
     }
@@ -605,13 +652,14 @@ impl WallSignal {
 struct Walls {
     repeats: FailureRun,
     ids: Vec<String>,
+    failed_calls: Failures,
     failed_turns: usize,
 }
 
 impl Walls {
     fn signal(&self) -> Option<WallSignal> {
         if let Some((tool, failures)) = self.repeats.most_repeated()
-            && failures >= REPEATED_FAILING_CALL_THRESHOLD
+            && failures.count >= REPEATED_FAILING_CALL_THRESHOLD
         {
             return Some(WallSignal::RepeatedFailingCall {
                 tool: tool.to_owned(),
@@ -619,7 +667,7 @@ impl Walls {
             });
         }
         (self.ids.len() >= WALL_THRESHOLD).then_some(WallSignal::RepeatedFailures {
-            failed_calls: self.ids.len() - self.failed_turns,
+            failed_calls: self.failed_calls,
             failed_turns: self.failed_turns,
         })
     }
@@ -636,9 +684,13 @@ fn detect_walls(turns: &[TurnWalls]) -> Walls {
             {
                 CallProgress::Success => {
                     walls.ids.clear();
+                    walls.failed_calls = Failures::default();
                     walls.failed_turns = 0;
                 }
-                CallProgress::Failure { .. } => walls.ids.push(format!("tool_call:{}", call.id)),
+                CallProgress::Failure { .. } => {
+                    walls.ids.push(format!("tool_call:{}", call.id));
+                    walls.failed_calls.add(call.outcome);
+                }
                 CallProgress::Ignored => {}
             }
         }
@@ -658,8 +710,8 @@ pub(crate) struct Degradation {
     pub signal: WallSignal,
     /// Every failure since the last successful call in the window.
     pub walls: Vec<String>,
-    /// The diagnosis the thread's newest finished turn ran on, when it ran
-    /// on one.
+    /// The diagnosis the thread's newest finished turn with an assembly
+    /// report ran on, when it ran on one.
     pub previous: Option<PriorDiagnosis>,
 }
 
@@ -690,7 +742,9 @@ impl Degradation {
 
 /// The wall signal over `thread_id`'s recent finished turns, read from the
 /// store: turn states, provider-round outcomes, tool-call statuses — with
-/// the diagnosis the newest of them ran on, from its assembly report. Absent
+/// the diagnosis the newest of them ran on, from its assembly report. A turn
+/// the person stopped, or a model refused, is read too: its calls ran, and
+/// one that succeeded is a fresh start wherever its turn ended. Absent
 /// when the window shows no wall, including after a diagnosis, once the
 /// walls it answered have left the window. A read that fails leaves the
 /// signal absent.
@@ -709,9 +763,11 @@ where
             matches!(
                 turn.state,
                 TurnState::Completed
+                    | TurnState::Refused
                     | TurnState::Incomplete
                     | TurnState::Failed
                     | TurnState::Interrupted
+                    | TurnState::Cancelled
             )
         })
         .collect();
@@ -722,10 +778,7 @@ where
     }
     let walls = detect_walls(&walls);
     let signal = walls.signal()?;
-    let previous = match window.last() {
-        Some(turn) => prior_diagnosis(storage, turn.id).await,
-        None => None,
-    };
+    let previous = prior_diagnosis(storage, window.iter().rev().map(|turn| turn.id)).await;
     Some(Degradation {
         signal,
         walls: walls.ids,
@@ -733,17 +786,30 @@ where
     })
 }
 
-/// The diagnosis `turn_id`'s successor carried, when its assembly report
-/// records a degradation pass that ran.
-async fn prior_diagnosis<S>(storage: &S, turn_id: Uuid) -> Option<PriorDiagnosis>
+/// The diagnosis carried by the first of `turns`, newest first, that has an
+/// assembly report, when the report records a degradation pass that ran. A
+/// turn stopped before its context was assembled has no report, and says
+/// nothing of the diagnosis before it.
+async fn prior_diagnosis<S>(
+    storage: &S,
+    turns: impl Iterator<Item = Uuid>,
+) -> Option<PriorDiagnosis>
 where
     S: ContextSnapshotStore + ?Sized,
 {
-    let report = storage
-        .get_snapshot(turn_id)
-        .await
-        .inspect_err(|error| tracing::warn!(%error, "wall signal: report unreadable"))
-        .ok()??;
+    let mut newest = None;
+    for turn_id in turns {
+        let report = storage
+            .get_snapshot(turn_id)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "wall signal: report unreadable"))
+            .ok()?;
+        if let Some(report) = report {
+            newest = Some((turn_id, report));
+            break;
+        }
+    }
+    let (turn_id, report) = newest?;
     // A report that is not the shape the kernel wrote is no diagnosis: the
     // safe default is to diagnose afresh, said so here rather than passed
     // over in silence (a derivable read under the record durability
@@ -806,11 +872,7 @@ where
             if call.parent_call_id.is_some() {
                 return None;
             }
-            let outcome = match call.status.as_deref()? {
-                "success" => ToolOutcome::Succeeded,
-                "error" => ToolOutcome::Failed,
-                _ => return None,
-            };
+            let outcome = attempt(call.status.as_deref()?, call.execution)?;
             Some(RecordedCall {
                 id: call.id,
                 tool: call.tool,
@@ -1350,6 +1412,7 @@ fn diagnosis_request(
 
 #[cfg(test)]
 mod tests {
+    use super::degradation_tests::errors;
     use super::*;
     use serde_json::json;
     use swage_context::succession::SUMMARY_INSTRUCTIONS;
@@ -1417,7 +1480,7 @@ mod tests {
             Some(json!({ "elements": [] }).to_string()),
         ] {
             assert!(
-                prior_diagnosis(&OneReport(report.clone()), turn_id)
+                prior_diagnosis(&OneReport(report.clone()), std::iter::once(turn_id))
                     .await
                     .is_none(),
                 "{report:?}"
@@ -1645,7 +1708,7 @@ mod tests {
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             })
         );
     }
@@ -1672,7 +1735,7 @@ mod tests {
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             })
         );
     }
@@ -1710,7 +1773,7 @@ mod tests {
         assert_eq!(
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailures {
-                failed_calls: 3,
+                failed_calls: errors(3),
                 failed_turns: 2,
             })
         );
@@ -1794,7 +1857,7 @@ mod tests {
                 tokeniser: &tokeniser,
                 degradation: degradation.then(|| Degradation {
                     signal: WallSignal::RepeatedFailures {
-                        failed_calls: 5,
+                        failed_calls: errors(5),
                         failed_turns: 0,
                     },
                     walls: vec!["tool_call:a".into()],
@@ -2119,7 +2182,7 @@ mod tests {
         let degradation = Degradation {
             signal: WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             },
             walls: vec!["tool_call:a".to_string()],
             previous: None,
@@ -2306,7 +2369,7 @@ mod tests {
         };
         let degradation = Degradation {
             signal: WallSignal::RepeatedFailures {
-                failed_calls: 5,
+                failed_calls: errors(5),
                 failed_turns: 0,
             },
             walls: vec!["tool_call:a".to_string()],
@@ -2381,7 +2444,7 @@ mod tests {
                 .collect();
             let degradation = Degradation {
                 signal: WallSignal::RepeatedFailures {
-                    failed_calls: 5,
+                    failed_calls: errors(5),
                     failed_turns: 0,
                 },
                 walls: vec!["tool_call:a".into()],
@@ -2461,7 +2524,7 @@ mod tests {
             tokeniser: &tokeniser,
             degradation: Some(Degradation {
                 signal: WallSignal::RepeatedFailures {
-                    failed_calls: 5,
+                    failed_calls: errors(5),
                     failed_turns: 0,
                 },
                 walls: vec!["tool_call:a".into()],

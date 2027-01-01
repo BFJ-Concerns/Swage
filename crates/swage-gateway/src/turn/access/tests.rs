@@ -68,6 +68,8 @@ impl AskQuestion for Person {
 struct CallContext {
     base: MockToolContext,
     person: Option<Arc<Person>>,
+    /// Only where a test closes the reply on the call.
+    admission: Option<swage_tool::admission::Admission>,
 }
 
 impl ToolContext for CallContext {
@@ -97,6 +99,9 @@ impl ToolContext for CallContext {
     }
     fn turn_id(&self) -> Option<Uuid> {
         self.base.turn_id()
+    }
+    fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
+        self.admission.as_ref()
     }
 }
 
@@ -340,7 +345,11 @@ async fn started(
         state,
         config,
         dispatcher: build.dispatcher,
-        ctx: CallContext { base, person },
+        ctx: CallContext {
+            base,
+            person,
+            admission: None,
+        },
         own,
         notes,
         turn_id,
@@ -1099,6 +1108,47 @@ async fn a_strict_run_s_file_tools_ask_in_the_call() {
             (&reading, "allowed"),
             (&writing, "asked"),
             (&writing, "allowed"),
+        ])
+    );
+    turn.end().await;
+}
+
+/// The person says yes to the place once the reply that made the call is
+/// over. The place is theirs to allow, but the call has lost its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_allowed_after_the_reply_ended_runs_nothing() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let Some(mut turn) = turn(PermissionPreset::Workspace, Some(once)).await else {
+        return;
+    };
+    let person = turn.ctx.person.clone().unwrap();
+    turn.ctx.admission = Some(
+        swage_tool::admission::Admission::default()
+            .while_open(move || person.asked.lock().unwrap().is_empty()),
+    );
+    let path = turn.notes.join("late");
+    let ended = turn
+        .dispatcher
+        .dispatch(
+            "file_write",
+            json!({ "path": path, "content": "late" }),
+            &turn.ctx,
+            "gateway",
+        )
+        .await;
+    assert!(!path.exists());
+    let execution = match ended {
+        Ok(output) => output.execution,
+        Err(error) => error.execution(),
+    };
+    assert_eq!(execution, ToolExecution::cancelled(false));
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[
+            (&turn.notes_name(), "asked"),
+            (&turn.notes_name(), "allowed")
         ])
     );
     turn.end().await;

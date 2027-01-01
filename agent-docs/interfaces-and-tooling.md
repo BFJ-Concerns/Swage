@@ -1606,7 +1606,8 @@ everything else is shared:
   part of the setup: each prompt names its own.
 - **Calls.** `HostedTurn::call_tool` runs a call of the session's tools as a
   native call, its record opened first and refused where that fails.
-  `tools.max_identical_failures` ends the turn as on a native one.
+  `tools.max_identical_failures` ends the turn as on a native one, and counts
+  the program's own actions too.
 - **Leave.** `requests.rs` settles what an action of the program's own needs
   with `ProgramAction` (`turn/access/program.rs`) and reviews it with
   `HostedTurn::review`, all but one on files the program keeps for itself
@@ -3560,9 +3561,9 @@ once one call, the same tool with the same arguments, has failed
 last successful tool call or the start of the turn. A call
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
-unattended turn. The failure message names the tool, how many times, and
-the last call's result; it says the call never ran only when every one of
-those failures was a refusal.
+unattended turn. One the person refused never counts. The failure message
+names the tool, how many times, and the last call's result; it says the call
+never ran only when every one of those failures was a refusal.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its

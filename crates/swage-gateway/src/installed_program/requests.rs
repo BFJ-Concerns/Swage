@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
-use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
+use swage_agent::{
+    ActionReview, AgentError, CallPlaces, HostedToolResult, HostedTurn, ProposedAction,
+};
 use swage_core::{ToolCall, ToolError};
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{Resource, ResourceRefusal};
@@ -41,8 +43,10 @@ pub(super) const WRITE_TOOL: &str = "file_write";
 /// One request, and where its answer goes. A request left unanswered is one
 /// whose turn is ending. A program that no longer waits drops the other end.
 pub(super) enum Asked {
-    /// A call of one of the session's tools.
+    /// A call of one of the session's tools, and its place among the turn's
+    /// calls.
     Call {
+        position: i32,
         call: ToolCall,
         answer: oneshot::Sender<HostedToolResult>,
     },
@@ -51,6 +55,44 @@ pub(super) enum Asked {
         action: OwnAction,
         answer: oneshot::Sender<Answer>,
     },
+}
+
+/// Where a program's requests go. Each has its place among the turn's calls
+/// from when it is made: it can wait here behind a question to the person,
+/// while the program tells of work it did later.
+#[derive(Clone)]
+pub(super) struct Asks {
+    places: CallPlaces,
+    queue: mpsc::UnboundedSender<Asked>,
+}
+
+impl Asks {
+    pub(super) fn of(turn: &HostedTurn) -> (Self, mpsc::UnboundedReceiver<Asked>) {
+        let (queue, asked) = mpsc::unbounded_channel();
+        let places = turn.places().clone();
+        (Self { places, queue }, asked)
+    }
+
+    /// Ask for `call`. The answer never comes where the turn is ending.
+    pub(super) fn call(&self, call: ToolCall) -> oneshot::Receiver<HostedToolResult> {
+        let (answer, answered) = oneshot::channel();
+        let position = self.places.next();
+        let _ = self.queue.send(Asked::Call {
+            position,
+            call,
+            answer,
+        });
+        answered
+    }
+
+    /// Ask leave for `action`. The answer never comes where the turn is
+    /// ending.
+    pub(super) fn leave(&self, action: OwnAction) -> oneshot::Receiver<Answer> {
+        let (answer, answered) = oneshot::channel();
+        self.places.asked(&action.id);
+        let _ = self.queue.send(Asked::Action { action, answer });
+        answered
+    }
 }
 
 /// Whether an action goes ahead, once the answer is on the record.
@@ -277,9 +319,15 @@ pub(super) async fn serve(
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
-            Asked::Call { call, mut answer } => {
+            Asked::Call {
+                position,
+                call,
+                mut answer,
+            } => {
                 running.push_back(Box::pin(async move {
-                    let result = turn.call_tool(&call, round, answer.closed()).await;
+                    let result = turn
+                        .call_tool(position, &call, round, answer.closed())
+                        .await;
                     if result.is_err() {
                         turn.stop();
                     }
@@ -374,8 +422,13 @@ async fn judge(
             tracing::warn!(%error, "failed to record the answer to a maker's program");
         })
         .is_ok();
+    let allowed = outcome.is_ok() && recorded;
+    // One the program took back was answered neither way.
+    if !gone.is_cancelled() {
+        turn.answered(&id, allowed);
+    }
     Ok(Answer {
-        allowed: outcome.is_ok() && recorded,
+        allowed,
         refused: outcome.err(),
     })
 }

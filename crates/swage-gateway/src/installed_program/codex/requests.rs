@@ -25,13 +25,10 @@ use swage_codex::{AppServerClient, ContentItem, RequestId, ServerRequest, ToolCa
 use swage_core::ToolCall;
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::Resource;
-use tokio::sync::oneshot;
 
 use super::super::program::Task;
 use super::super::reach::may_write;
-use super::super::requests::{
-    ActionKind, Answer, Asked, Nameable, Named, OwnAction, OwnSandbox, Refused,
-};
+use super::super::requests::{ActionKind, Answer, Nameable, Named, OwnAction, OwnSandbox, Refused};
 use super::confinement::{Access, Confinement};
 use super::limits::{self, Limits};
 use crate::turn::{ProgramAction, Reviewed, resolved, unconfined};
@@ -45,16 +42,13 @@ pub(super) fn ask(
     task: &Task<'_>,
     client: &AppServerClient,
     limits: &Limits,
+    ours: &str,
     request: ServerRequest,
     item: Option<&Value>,
 ) -> BoxFuture<'static, ()> {
     let client = client.clone();
     if request.method == "item/tool/call" {
-        let (answer, answered) = oneshot::channel();
-        let _ = task.asks.send(Asked::Call {
-            call: tool_call(&request.params),
-            answer,
-        });
+        let answered = task.asks.call(tool_call(&request.params));
         return Box::pin(async move {
             if let Ok(result) = answered.await {
                 let response = ToolCallResponse {
@@ -85,14 +79,14 @@ pub(super) fn ask(
         }
         _ => vec![ActionKind::Never("it is a request of a kind not known")],
     };
-    let (answer, answered) = oneshot::channel();
-    let _ = task.asks.send(Asked::Action {
-        action: OwnAction {
-            parts,
-            id: params["itemId"].as_str().unwrap_or_default().to_owned(),
-            request: json!({ "kind": request.method, "params": request.params }),
-        },
-        answer,
+    let answered = task.asks.leave(OwnAction {
+        parts,
+        id: super::items::action_id(
+            params["itemId"].as_str().unwrap_or_default().to_owned(),
+            &params["threadId"],
+            ours,
+        ),
+        request: json!({ "kind": request.method, "params": request.params }),
     });
     Box::pin(async move {
         let Ok(Answer { allowed, refused }) = answered.await else {

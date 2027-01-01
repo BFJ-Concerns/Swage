@@ -7,7 +7,10 @@
 //! before it runs, meets the hooks and the dispatcher's gates, asks the
 //! person where one asks, and settles with its result masked.
 
-use crate::repeated_failures::{CallProgress, FailureRun};
+use std::collections::BTreeMap;
+
+use crate::repeated_failures::{CallProgress, FailureRun, attempt};
+use swage_protocol::client::conversation::ToolOutcome;
 
 use super::{
     Agent, AgentConfig, AgentError, AgentEvent, Arc, ChatMessage, NewToolCall, PreToolUseOutcome,
@@ -30,35 +33,57 @@ pub(super) struct SettledCall {
     pub(super) content: String,
     pub(super) is_error: bool,
     pub(super) images: Vec<swage_core::ToolResultImage>,
-    /// How the call's execution went, or `None` for a call refused because
-    /// no record of it could be opened.
+    /// Evidence for the failure limit. No evidence where a person
+    /// declined or the call could not open its record.
     pub(super) outcome: Option<swage_protocol::client::conversation::ToolOutcome>,
 }
 
 /// Repeated refusals count in every turn. When a person is watching,
 /// leave it to them to stop a command that ran and failed.
+///
+/// Calls may finish in any order, and one still running holds back no other:
+/// each counts when it finishes, at its place among the calls the turn made.
+/// A success gives a fresh attempt to the calls made after it, whenever it
+/// finishes.
 #[derive(Default)]
-pub(super) struct IdenticalFailures(FailureRun);
+pub(super) struct IdenticalFailures {
+    run: FailureRun,
+    /// The failures in `run`, by the place of the call.
+    failed: BTreeMap<i32, (ToolCall, ToolOutcome)>,
+    /// The place of the latest call to succeed.
+    succeeded: Option<i32>,
+}
 
 impl IdenticalFailures {
     pub(super) fn note(
         &mut self,
+        position: i32,
         call: &ToolCall,
-        settled: &SettledCall,
+        outcome: ToolOutcome,
+        content: &str,
         config: &AgentConfig,
     ) -> Result<(), AgentError> {
-        use swage_protocol::client::conversation::ToolOutcome;
-        let Some(outcome) = settled.outcome else {
-            return Ok(());
-        };
-        if config.approval_prompts_enabled && outcome == ToolOutcome::Failed {
+        if config.approval_prompts_enabled
+            && matches!(outcome, ToolOutcome::Failed | ToolOutcome::Rejected)
+        {
             return Ok(());
         }
-        let CallProgress::Failure { count, all_refused } =
-            self.0.observe(&call.name, &call.arguments, outcome)
-        else {
+        if self.succeeded.is_some_and(|fresh| position < fresh) {
             return Ok(());
+        }
+        let (count, all_refused) = match self.run.observe(&call.name, &call.arguments, outcome) {
+            CallProgress::Failure { count, all_refused } => (count, all_refused),
+            CallProgress::Success => {
+                self.succeeded = Some(position);
+                self.failed = self.failed.split_off(&position);
+                for (call, outcome) in self.failed.values() {
+                    self.run.observe(&call.name, &call.arguments, *outcome);
+                }
+                return Ok(());
+            }
+            CallProgress::Ignored => return Ok(()),
         };
+        self.failed.insert(position, (call.clone(), outcome));
         if count < config.max_identical_tool_failures.clamp(1, 100) as usize {
             return Ok(());
         }
@@ -66,7 +91,7 @@ impl IdenticalFailures {
             &call.name,
             count,
             all_refused,
-            &settled.content,
+            content,
         )))
     }
 }
@@ -198,6 +223,7 @@ impl Agent {
                     result: Value::String(refusal.clone()),
                     status: "error".to_string(),
                     duration_ms: Some(0),
+                    parent_call_id: None,
                 });
                 return Ok(SettledCall {
                     record_id: None,
@@ -214,18 +240,31 @@ impl Agent {
         // that far: written onto the call's row at the handover,
         // and read against the raised call when the row is
         // settled (swage_tool::admission).
+        let closed = approval_scope.closed.clone();
+        let round_closed = approval_scope.round_closed.clone();
+        let stop = cancel_token.clone();
         let admission = crate::context::recorded_admission(
             Arc::clone(&self.storage),
             record.id,
             &call.name,
             &call.arguments,
-        );
+        )
+        .while_open(move || {
+            !stop.is_cancelled()
+                && !closed.is_cancelled()
+                && !round_closed
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        });
 
         let start = std::time::Instant::now();
         approval_scope
             .follow_what_was_taken_back(self.tool_dispatcher.as_ref())
             .await;
 
+        // Keep the same evidence through every gate. A tool can ask
+        // before it starts, or after an action such as a browser click.
+        let mut ctx = self.tool_context(call, execution, Some(record.id), &admission);
         // PreToolUse hook — may block, request approval, or proceed.
         let dispatch_result = async {
             if let Some(dispatcher) = &self.tool_dispatcher
@@ -254,7 +293,6 @@ impl Agent {
                         // question the tool's own approval
                         // requirement asks, about the same
                         // subject.
-                        let ctx = self.tool_context(call, execution, Some(record.id), &admission);
                         let question = self.hook_question(call, &ctx, prompt).await;
                         let (subject, prompt) = match question {
                             Ok(question) => question,
@@ -273,8 +311,7 @@ impl Agent {
                                 event_tx,
                                 cancel_token,
                                 approval_scope,
-                                Some(record.id),
-                                &admission,
+                                &mut ctx,
                                 ending_calls,
                             )
                             .await?
@@ -323,8 +360,7 @@ impl Agent {
                                             event_tx,
                                             cancel_token,
                                             approval_scope,
-                                            Some(record.id),
-                                            &admission,
+                                            &mut ctx,
                                             ending_calls,
                                         )
                                         .await?,
@@ -360,8 +396,7 @@ impl Agent {
                             event_tx,
                             cancel_token,
                             approval_scope,
-                            Some(record.id),
-                            &admission,
+                            &mut ctx,
                             ending_calls,
                         )
                         .await?
@@ -371,6 +406,64 @@ impl Agent {
         }
         .await;
         let (dispatch_result, interruption) = match dispatch_result {
+            // The dispatch has unwound, including any final report on drop.
+            Err(AgentError::Cancelled)
+                if approval_scope.reply_closed() && !cancel_token.is_cancelled() =>
+            {
+                use swage_protocol::client::conversation::ToolCompletion;
+                use swage_storage::store;
+                let execution = ctx.stop.interrupted_execution();
+                let reason = match execution.completion {
+                    ToolCompletion::NotRun => "Tool call withdrawn before execution",
+                    ToolCompletion::Confirmed => store::TOOL_RESULT_UNAVAILABLE,
+                    ToolCompletion::Unknown => store::INTERRUPTED_TOOL_RESULT,
+                };
+                let account = self.tool_dispatcher.as_ref().and_then(|dispatcher| {
+                    ctx.progress
+                        .cut_short_account()
+                        .map(|text| self.masked_account(dispatcher, text))
+                });
+                let mut result: ToolDispatchResult = (
+                    store::cut_short_result(reason, account.as_deref()),
+                    true,
+                    store::INTERRUPTED_TOOL_STATUS.to_owned(),
+                )
+                    .into();
+                result.execution = execution;
+                (result, None)
+            }
+            Err(AgentError::Cancelled) => {
+                // A call waiting its turn to ask can see withdrawal while
+                // Stop is still being recorded. It cannot stop its siblings
+                // or settle an open question on the turn owner's behalf.
+                if approval_scope
+                    .round_closed
+                    .as_ref()
+                    .is_some_and(|closed| closed.is_cancelled())
+                {
+                    cancel_token.cancelled().await;
+                }
+                // One stopped in dispatch has said how far it got. One that
+                // was still waiting for a yes, or for its turn to ask, had
+                // not begun, and only this knows it.
+                if !ending_calls
+                    .settlements
+                    .iter()
+                    .any(|settled| settled.id == record.id)
+                {
+                    self.leave_to_the_turns_ending(
+                        call,
+                        execution,
+                        approval_scope,
+                        &ctx,
+                        ctx.stop.interrupted_execution(),
+                        start,
+                        ending_calls,
+                    )
+                    .await;
+                }
+                return Err(AgentError::Cancelled);
+            }
             Err(error @ AgentError::ApprovalTimedOut) => (
                 (
                     "Tool call rejected: approval timed out before execution".to_owned(),
@@ -393,19 +486,18 @@ impl Agent {
             }
             result => (result?, None),
         };
-        // A call that answered a stop with what it had done is
-        // settled with a stopped call's status, as one cut off
-        // is, so its record and its event say one thing.
         let mut dispatch_result = dispatch_result;
-        if dispatch_result.execution.outcome
-            == swage_protocol::client::conversation::ToolOutcome::Cancelled
-            && dispatch_result.status == "error"
+        if dispatch_result.status == "error"
+            && dispatch_result.execution.outcome == ToolOutcome::Cancelled
         {
-            dispatch_result.status = self
-                .stopped_call_settlement(execution.turn_id)
-                .await
-                .1
-                .to_owned();
+            dispatch_result.status = if approval_scope.call_interruption.get().is_some()
+                || approval_scope.reply_closed()
+            {
+                swage_storage::store::INTERRUPTED_TOOL_STATUS
+            } else {
+                self.stopped_call_settlement(execution.turn_id).await.1
+            }
+            .to_owned();
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -464,6 +556,7 @@ impl Agent {
         let mut safe_result = safe_result;
         let mut end_result = result_value;
         let mut end_status = status.clone();
+        let mut execution_outcome = Some(dispatch_result.execution);
         let admitted_as = self.mask_admitted_invocation(admission.admitted_as(
             &call.name,
             &call.arguments,
@@ -483,7 +576,7 @@ impl Agent {
                     execution: Some(dispatch_result.execution),
                     admitted_as: admitted_as.clone(),
                 });
-            Ok(())
+            Ok(true)
         } else {
             self.storage
                 .update_tool_call_result(
@@ -499,7 +592,20 @@ impl Agent {
                 )
                 .await
         };
-        if let Err(error) = settled {
+        // The turn ended without waiting, and its ending settled the call.
+        let other_ending = match settled {
+            Ok(false) => self.storage.get_tool_call(record.id).await.ok().flatten(),
+            _ => None,
+        };
+        if let Some(kept) = other_ending {
+            let result = kept.result.unwrap_or_default();
+            safe_result = kept.model_result.unwrap_or_else(|| result.clone());
+            is_error = true;
+            result_images.clear();
+            end_result = Value::String(result);
+            end_status = kept.status.unwrap_or(end_status);
+            execution_outcome = kept.execution;
+        } else if let Err(error) = settled {
             let reason = format!("tool '{}' record could not be settled: {error}", call.name);
             let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
                 turn_id: execution.turn_id,
@@ -515,12 +621,13 @@ impl Agent {
         }
         let end_event = AgentEvent::ToolEnd {
             admitted_as,
-            execution: Some(dispatch_result.execution),
+            execution: execution_outcome,
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
             result: end_result,
             status: end_status,
             duration_ms: Some(duration_ms),
+            parent_call_id: None,
         };
         if interruption.is_some() {
             // Settlement is held in `ending_calls` until the turn's ending
@@ -548,7 +655,7 @@ impl Agent {
             content: safe_result,
             is_error,
             images: result_images,
-            outcome: Some(dispatch_result.execution.outcome),
+            outcome: attempt(&status, Some(dispatch_result.execution)),
         })
     }
 }

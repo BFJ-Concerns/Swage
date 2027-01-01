@@ -16,6 +16,7 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::argument_reader::ArgumentReader;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
@@ -735,18 +736,13 @@ impl AnthropicStreamWitness {
 
     fn terminal_chunks(self) -> [StreamChunk; 2] {
         let (witness, empty) = self.finish();
-        let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
-        let terminal = if empty
-            && !matches!(finish_reason, FinishReason::Refusal | FinishReason::Length)
-        {
-            StreamChunk::ProviderAnomaly {
+        let terminal = match map_stop_reason(witness.stop_reason.as_deref()) {
+            Err(error) => crate::http::failure_chunk(error),
+            Ok(reason) if empty && !reason.cuts_off_tool_calls() => StreamChunk::ProviderAnomaly {
                 message: "Anthropic stream completed with an empty provider response (no visible text or tool output)"
                     .to_owned(),
-            }
-        } else {
-            StreamChunk::Done {
-                finish_reason: Some(finish_reason),
-            }
+            },
+            Ok(reason) => StreamChunk::Done { finish_reason: Some(reason) },
         };
         [StreamChunk::ProviderResponseWitness(witness), terminal]
     }
@@ -770,18 +766,21 @@ async fn forward_anthropic_stream(
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
     let mut usage = crate::usage::ReportedUsage::default();
     let mut stopped = false;
+    // The stop reason says the reply was refused or cut short, so a call
+    // left open or unparsed is no fault of its own.
+    let mut cut_off = false;
 
     while let Some(result) = sse_stream.next().await {
+        let sent_tool_calls = witness.tool_outputs > 0;
         let event = match result {
             Err(error) => {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     crate::http::failure_chunk(error),
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -789,17 +788,29 @@ async fn forward_anthropic_stream(
         };
 
         if let Err(error) = witness.observe(&event) {
-            let _ = tx.send(witness.witness_chunk());
             let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             };
             return crate::http::end_reply(
                 &tx,
                 sse_stream.as_mut(),
+                Some(witness.witness_chunk()),
                 error,
                 metadata.wrapped.as_ref(),
+                sent_tool_calls,
             )
             .await;
+        }
+        // The stop reason arrives on message_delta, before message_stop.
+        if !cut_off
+            && event.event_type.as_deref() == Some("message_delta")
+            && map_stop_reason(witness.witness.stop_reason.as_deref())
+                .map_or(true, |reason| reason.cuts_off_tool_calls())
+        {
+            cut_off = true;
+            if tx.send(StreamChunk::ToolCallsClosed).is_err() {
+                return;
+            }
         }
         // The caller can stop as soon as it sees usage or output. Give
         // both the recorder and the retry attempt the serving model first.
@@ -825,16 +836,26 @@ async fn forward_anthropic_stream(
             return;
         }
 
-        if let Some(chunk) = tool_acc.process_event(&event) {
+        // Once a call's arguments cannot be read, the reply fails or was cut
+        // short, so nothing after them is offered as a call.
+        let calls_open = !cut_off && tool_acc.unparsed.is_none();
+        let progress = calls_open.then(|| tool_acc.process_event(&event)).flatten();
+        if calls_open
+            && tool_acc.unparsed.is_some()
+            && sent_tool_calls
+            && tx.send(StreamChunk::ToolCallsClosed).is_err()
+        {
+            return;
+        }
+        if let Some(chunk) = progress {
             if matches!(chunk, StreamChunk::Error { .. }) {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     chunk,
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -871,14 +892,13 @@ async fn forward_anthropic_stream(
                 chunk,
                 StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
             ) {
-                if tx.send(witness.witness_chunk()).is_err() {
-                    return;
-                }
                 return crate::http::end_reply(
                     &tx,
                     sse_stream.as_mut(),
+                    Some(witness.witness_chunk()),
                     chunk,
                     metadata.wrapped.as_ref(),
+                    sent_tool_calls,
                 )
                 .await;
             }
@@ -890,38 +910,32 @@ async fn forward_anthropic_stream(
 
     // What the reply comes to is known here; a wrapped reply's rest is read
     // in settling it, within the bound for what it came to.
-    // A tool call the output limit cut off ends with its block left open, or
-    // closed on arguments that do not parse; the reply reads as cut short,
-    // not as a broken stream.
+    // A refusal or limit can leave a block open or its arguments incomplete.
     let unfinished = tool_acc.unparsed.take().or_else(|| {
         (!tool_acc.inputs.is_empty())
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
-    let terminal = if let Some(message) = unfinished
-        && witness.witness.stop_reason.as_deref() != Some("max_tokens")
+    let sent_tool_calls = witness.tool_outputs > 0;
+    let [account, terminal] = if let Some(message) = unfinished
+        && !cut_off
     {
-        if tx.send(witness.witness_chunk()).is_err() {
-            return;
-        }
-        StreamChunk::Error { message }
+        [witness.witness_chunk(), StreamChunk::Error { message }]
     } else if !stopped {
         let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
-        if tx.send(witness.witness_chunk()).is_err() {
-            return;
-        }
-        stream_ended_early("Anthropic", saw_output)
+        [
+            witness.witness_chunk(),
+            stream_ended_early("Anthropic", saw_output),
+        ]
     } else {
-        let [witness, terminal] = witness.terminal_chunks();
-        if tx.send(witness).is_err() {
-            return;
-        }
-        terminal
+        witness.terminal_chunks()
     };
     crate::http::end_reply(
         &tx,
         sse_stream.as_mut(),
+        Some(account),
         terminal,
         metadata.wrapped.as_ref(),
+        sent_tool_calls,
     )
     .await;
 }
@@ -1041,10 +1055,17 @@ struct ToolUseAccumulator {
     /// Tool block indexes already closed by `content_block_stop`.
     closed: std::collections::BTreeSet<u32>,
     tools: crate::provider::ToolBlocks,
-    /// Why a closed tool_use block's arguments did not parse. It is reported
-    /// once the stream ends, unless the stop reason shows the output limit
-    /// cut the arguments off.
+    /// How far each block's streamed arguments have been read.
+    readers: std::collections::BTreeMap<u32, ArgumentReader>,
+    /// Why a tool_use block's arguments cannot be read, known when they go
+    /// wrong or when the block closes on them unfinished. It is reported once
+    /// the stream ends, unless the stop reason shows the output limit cut the
+    /// arguments off.
     unparsed: Option<String>,
+}
+
+fn unreadable_arguments(error: &serde_json::Error) -> String {
+    format!("invalid Anthropic tool arguments: {error}")
 }
 
 impl ToolUseAccumulator {
@@ -1054,6 +1075,7 @@ impl ToolUseAccumulator {
             inputs: Default::default(),
             closed: Default::default(),
             tools: Default::default(),
+            readers: Default::default(),
             unparsed: None,
         }
     }
@@ -1199,10 +1221,16 @@ impl ToolUseAccumulator {
                                 ),
                             });
                         }
-                        self.tools
-                            .pending(index.into())?
-                            .arguments
-                            .push_str(&fragment);
+                        let pending = self.tools.pending(index.into())?;
+                        pending.arguments.push_str(&fragment);
+                        let wrong = self
+                            .readers
+                            .entry(index)
+                            .or_default()
+                            .read(&pending.arguments);
+                        if let Some(error) = wrong {
+                            self.unparsed = Some(unreadable_arguments(&error));
+                        }
                         return Some(StreamChunk::ToolPreparing {
                             index,
                             name: None,
@@ -1220,6 +1248,7 @@ impl ToolUseAccumulator {
                 let stop = serde_json::from_str::<Stop>(&event.data).ok()?;
                 let index = self.block_index(stop.index)?;
                 let input = self.inputs.remove(&index)?;
+                self.readers.remove(&index);
                 self.closed.insert(index);
                 let pending = self.tools.pending(index.into())?;
                 let arguments = if pending.arguments.is_empty() {
@@ -1228,8 +1257,7 @@ impl ToolUseAccumulator {
                     match serde_json::from_str(&pending.arguments) {
                         Ok(arguments) => arguments,
                         Err(error) => {
-                            self.unparsed =
-                                Some(format!("invalid Anthropic tool arguments: {error}"));
+                            self.unparsed = Some(unreadable_arguments(&error));
                             return None;
                         }
                     }
@@ -1437,13 +1465,24 @@ impl AnthropicProvider {
 ///
 /// Anthropic returns `"end_turn"` for natural completion and `"tool_use"` when
 /// the model issued tool calls. Any unrecognised value maps to `Unknown`.
-fn map_stop_reason(stop_reason: Option<&str>) -> FinishReason {
+fn map_stop_reason(stop_reason: Option<&str>) -> Result<FinishReason, ProviderError> {
     match stop_reason {
-        Some("end_turn" | "stop_sequence") => FinishReason::Stop,
-        Some("tool_use") => FinishReason::ToolUse,
-        Some("max_tokens") => FinishReason::Length,
-        Some("refusal") => FinishReason::Refusal,
-        _ => FinishReason::Unknown,
+        Some("end_turn" | "stop_sequence") => Ok(FinishReason::Stop),
+        Some("tool_use") => Ok(FinishReason::ToolUse),
+        Some("max_tokens" | "model_context_window_exceeded") => Ok(FinishReason::Length),
+        Some("refusal") => Ok(FinishReason::Refusal),
+        Some("schema_enforcement_failed") => Err(ProviderError::InvalidResponse(
+            "Anthropic could not produce a reply matching the requested schema".into(),
+        )),
+        Some("server_timeout") => Err(ProviderError::InvalidResponse(
+            "Anthropic timed out before completing the reply".into(),
+        )),
+        // A server tool pause requires resuming the provider's loop. It
+        // does not request execution of any client tools in this reply.
+        Some("pause_turn") => Err(ProviderError::InvalidResponse(
+            "Anthropic paused its server tools before completing the reply".into(),
+        )),
+        _ => Ok(FinishReason::Unknown),
     }
 }
 
@@ -2018,7 +2057,7 @@ impl LlmProvider for AnthropicProvider {
         Ok(CompletionResponse {
             content,
             usage: response.usage.as_ref().map(ApiUsage::token_usage),
-            finish_reason: map_stop_reason(response.stop_reason.as_deref()),
+            finish_reason: map_stop_reason(response.stop_reason.as_deref())?,
             provider_stop_reason: None,
             cost: None,
             model: response.model,
@@ -2046,10 +2085,12 @@ impl LlmProvider for AnthropicProvider {
         let mut content = String::new();
         let mut tool_calls = Vec::new();
 
+        let finish_reason = map_stop_reason(response.stop_reason.as_deref())?;
         // Responses may interleave text and tool_use blocks — collect both.
         for block in response.content {
             match block {
                 ContentBlock::Text { text } => content.push_str(&text),
+                ContentBlock::ToolUse { .. } if finish_reason == FinishReason::Refusal => {}
                 ContentBlock::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCall {
                         call_id: id,
@@ -2064,7 +2105,7 @@ impl LlmProvider for AnthropicProvider {
         Ok(ToolCompletionResponse {
             content,
             usage: response.usage.as_ref().map(ApiUsage::token_usage),
-            finish_reason: map_stop_reason(response.stop_reason.as_deref()),
+            finish_reason,
             cost: None,
             tool_calls,
             model: response.model,
@@ -4101,29 +4142,38 @@ mod tests {
     #[test]
     fn map_stop_reason_end_turn_maps_to_stop() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("end_turn")), FinishReason::Stop);
+        assert_eq!(
+            map_stop_reason(Some("end_turn")).unwrap(),
+            FinishReason::Stop
+        );
     }
 
     #[test]
     fn map_stop_reason_tool_use_maps_to_tool_use() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("tool_use")), FinishReason::ToolUse);
+        assert_eq!(
+            map_stop_reason(Some("tool_use")).unwrap(),
+            FinishReason::ToolUse
+        );
     }
 
     #[test]
     fn map_stop_reason_max_tokens_maps_to_length() {
         use swage_core::FinishReason;
-        assert_eq!(map_stop_reason(Some("max_tokens")), FinishReason::Length);
+        assert_eq!(
+            map_stop_reason(Some("max_tokens")).unwrap(),
+            FinishReason::Length
+        );
     }
 
     #[test]
     fn map_stop_reason_unknown_and_none_map_to_unknown() {
         use swage_core::FinishReason;
         assert_eq!(
-            map_stop_reason(Some("content_filter")),
+            map_stop_reason(Some("content_filter")).unwrap(),
             FinishReason::Unknown
         );
-        assert_eq!(map_stop_reason(None), FinishReason::Unknown);
+        assert_eq!(map_stop_reason(None).unwrap(), FinishReason::Unknown);
     }
 
     // --- ContentBlock enum deserialisation ---

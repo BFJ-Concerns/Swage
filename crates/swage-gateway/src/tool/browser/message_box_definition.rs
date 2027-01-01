@@ -43,7 +43,12 @@ pub(crate) const ERROR_WINDOW_STILL_OPEN: &str =
     "Box answered. Separate window open. Site response unknown.";
 
 /// Follow with the reason the site was refused or could not be identified.
-pub(crate) const CANNOT_ANSWER: &str = "A box blocks the page. Use `browser_hand_over`.";
+/// Where that reason is the person's no to the site, the model is then told
+/// not to try for the site again, so this says what handing over is for: the
+/// box, which the person answers. It stays short because the whole is cut at
+/// a set length and the reason's own way out stands after it.
+pub(crate) const CANNOT_ANSWER: &str =
+    "A message box blocks the page, and only the person may answer it: use `browser_hand_over`.";
 
 /// Tool error when another browser call arrives while a website's message box
 /// is open. Kept on one short line so the whole message reaches the model after

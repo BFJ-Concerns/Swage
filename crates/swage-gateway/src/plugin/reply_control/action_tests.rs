@@ -1739,7 +1739,8 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
             |_, admission, _| async move {
                 admission
                     .hand_over("file_read", &json!({ "path": "b" }))
-                    .await;
+                    .await
+                    .unwrap();
                 Err(action::DispatchFailure {
                     failure: swage_plugin::HostCallFailure {
                         name: "ToolError".into(),

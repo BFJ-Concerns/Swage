@@ -207,6 +207,18 @@ impl<'de> Deserialize<'de> for RequestDeparture {
 /// text in it is not shown and commits no attempt, and the stream may
 /// restate it or let it go. [`ReportedHeldText`] is how a reader follows
 /// it.
+/// Where one of a reply's calls stands among them, which its index does not
+/// tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedCall {
+    /// The index that `ToolPreparing` and `ToolUseAt` give the call.
+    pub index: u64,
+    /// No two calls share a place, and one left free is for a call to come.
+    pub place: u64,
+    /// Empty if still unknown.
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamChunk {
     /// A piece of the assistant's response text.
@@ -266,6 +278,11 @@ pub enum StreamChunk {
     Upstream(String),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
+    /// The reply has been refused or cut short, or has failed. Stop admitting
+    /// calls now, while continuing to read the provider's words, usage and
+    /// outcome. It is no answer of its own: an attempt that gave nothing else
+    /// can still be tried again, and a wrapper holds this until it commits.
+    ToolCallsClosed,
     /// Stream complete — no more chunks will follow.
     Done {
         /// Reason the model stopped, if the provider reported one.
@@ -366,6 +383,11 @@ pub enum StreamChunk {
         earlier: Vec<(u64, String)>,
         call: ToolCall,
     },
+    /// The order of the reply's calls so far, sent where it is not that of
+    /// their indexes or is no longer what it was. It can change as the
+    /// provider says where a call stands, and each replaces the one before.
+    /// An index that it leaves out has turned out to be no call of its own.
+    ToolOrder { calls: Vec<OrderedCall> },
     /// A complete call in order. Any preview uses its zero-based tool
     /// position, as in Chat Completions.
     ToolUse {
@@ -375,6 +397,34 @@ pub enum StreamChunk {
         name: String,
         arguments: serde_json::Value,
     },
+}
+
+impl StreamChunk {
+    /// A reply cut short, or one that failed, does not authorise any more of
+    /// its calls to start. Adapters that hold back the last word for
+    /// accounting signal this early with [`Self::ToolCallsClosed`].
+    pub fn cuts_off_tool_calls(&self) -> bool {
+        match self {
+            Self::ToolCallsClosed => true,
+            Self::Done {
+                finish_reason: Some(reason),
+            } => reason.cuts_off_tool_calls(),
+            _ => self.fails_reply(),
+        }
+    }
+
+    /// Whether this ends the reply as a failure, whatever came before it.
+    pub fn fails_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Error { .. }
+                | Self::ProviderFailure(_)
+                | Self::ProviderAnomaly { .. }
+                | Self::ProviderClientUnavailable { .. }
+                | Self::ProviderCallStopped { .. }
+                | Self::ProviderRedirected { .. }
+        )
+    }
 }
 
 /// The reply text a stream last said it holds, as one reader of the stream
@@ -422,8 +472,10 @@ impl ReportedHeldText {
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ToolCallsClosed
             | StreamChunk::ToolPreparing { .. }
             | StreamChunk::ToolUseAt { .. }
+            | StreamChunk::ToolOrder { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

@@ -171,7 +171,11 @@ impl TimeLeft {
 pub enum QuestionError {
     #[error("A tool may ask about a tool call, a location or a site")]
     UnsupportedSubject,
-    #[error("The requested action was refused")]
+    /// The person said no. A tool that asked while it ran puts these words
+    /// in its own error, so they say only how the question ended: what the
+    /// call had done by then, and what follows from the no, are for whatever
+    /// tells the model that the call failed.
+    #[error("The person was asked to allow this and said no")]
     Rejected,
     #[error("The question expired before the action was approved")]
     Expired,
@@ -191,11 +195,25 @@ pub enum QuestionError {
 }
 
 impl QuestionError {
-    /// The error of the call of `tool` that asked.
-    pub fn into_tool_error(self, tool: String) -> swage_core::ToolError {
+    /// The error of the call of `tool` that asked about `subject`. A no names
+    /// what the person was asked where that is narrower than the call, since
+    /// the model never saw the question.
+    pub fn into_tool_error(self, tool: String, subject: &QuestionSubject) -> swage_core::ToolError {
         let told = self.to_string();
         match self {
             Self::Waiting => swage_core::ToolError::WaitsForYes { name: tool, told },
+            Self::Rejected => swage_core::ToolError::Declined {
+                name: tool,
+                told: match subject {
+                    QuestionSubject::Location { path, access } => format!(
+                        "The person was asked whether this call may {access} {path} and said no"
+                    ),
+                    QuestionSubject::Site { host } => format!(
+                        "The person was asked whether the browser may open {host} and said no"
+                    ),
+                    _ => told,
+                },
+            },
             _ => swage_core::ToolError::ExecutionFailed {
                 name: tool,
                 message: told,

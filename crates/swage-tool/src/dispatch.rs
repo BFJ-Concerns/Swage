@@ -1573,7 +1573,7 @@ impl ToolDispatcher {
         // invocation on its record whoever made it. These are the arguments
         // the gates checked: a strategy resolves secrets in its own copy.
         if let Some(admission) = ctx.call_admission() {
-            admission.hand_over(tool_name, &params).await;
+            admission.hand_over(tool_name, &params).await?;
         }
 
         // Step 5: Execute with wall-clock timing.

@@ -16,12 +16,15 @@ use crate::corrections::Corrections;
 /// Before a normal finish an empty string is indistinguishable from
 /// the opening fragment of a call. Only an explicit object is complete.
 pub(crate) fn complete_object(id: &str, name: &str, json: &str) -> Option<ToolCall> {
-    if id.trim().is_empty() || name.trim().is_empty() || !json.trim_end().ends_with('}') {
+    if id.trim().is_empty() || name.trim().is_empty() {
         return None;
     }
-    let arguments @ serde_json::Value::Object(_) = serde_json::from_str(json).ok()? else {
+    // Read at a closing brace alone, so that long arguments are not parsed
+    // again for every fragment.
+    if !json.trim_end().ends_with('}') {
         return None;
-    };
+    }
+    let arguments = serde_json::from_str(json).ok()?;
     Some(ToolCall {
         call_id: id.to_owned(),
         name: name.to_owned(),
@@ -57,6 +60,10 @@ impl ToolBlocks {
 
     pub fn get(&self, index: u64) -> Option<&BlockSlot> {
         self.0.get(&index)
+    }
+
+    pub fn remove(&mut self, index: u64) -> Option<BlockSlot> {
+        self.0.remove(&index)
     }
 
     pub fn slot_identity(&self, index: u64) -> Option<(&str, &str)> {
@@ -107,22 +114,23 @@ impl ToolBlocks {
     }
 
     pub fn finished(&mut self, index: u64, call: ToolCall) -> StreamChunk {
+        let before: Vec<u64> = self.0.range(..index).map(|(&index, _)| index).collect();
+        self.finished_after(index, call, &before)
+    }
+
+    /// `finished`, where the indexes do not tell which calls are before it.
+    pub fn finished_after(&mut self, index: u64, call: ToolCall, before: &[u64]) -> StreamChunk {
         self.0.insert(index, BlockSlot::Emitted(call.clone()));
-        let earlier = if self
-            .0
-            .range(..index)
-            .any(|(_, slot)| matches!(slot, BlockSlot::Pending(_)))
-        {
-            self.0
-                .range(..index)
-                .map(|(&index, slot)| {
-                    (
-                        index,
-                        match slot {
-                            BlockSlot::Pending(p) => p.name.clone(),
-                            BlockSlot::Emitted(_) => String::new(),
-                        },
-                    )
+        let waiting = |index: &u64| matches!(self.0.get(index), Some(BlockSlot::Pending(_)));
+        let earlier = if before.iter().any(waiting) {
+            before
+                .iter()
+                .map(|&index| {
+                    let name = match self.0.get(&index) {
+                        Some(BlockSlot::Pending(call)) => call.name.clone(),
+                        _ => String::new(),
+                    };
+                    (index, name)
                 })
                 .collect()
         } else {
@@ -148,9 +156,14 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. } => true,
+        // The end of an attempt's calls. One that gave no call, and nothing
+        // else, has told the caller nothing yet.
+        StreamChunk::ToolCallsClosed => false,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
-        StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
+        StreamChunk::HeldReplyText { .. }
+        | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolOrder { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
         | StreamChunk::Upstream(_)
@@ -237,6 +250,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
         | StreamChunk::ToolPreparing { .. }
+        | StreamChunk::ToolOrder { .. }
         | StreamChunk::ToolUseAt { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
@@ -253,8 +267,10 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         StreamChunk::HeldReplyText { .. } => true,
         // Held with the attempt's accounting: an attempt that is discarded
         // takes its reasoning with it, so none is sent back for output the
-        // caller never received.
+        // caller never received. Closing the queue waits too, or a discarded
+        // attempt would keep the next one's calls from starting.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::ToolCallsClosed
         | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
@@ -288,26 +304,30 @@ impl Drop for AbortTaskOnDrop {
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
     pub(crate) saw_output: bool,
+    pub(crate) sent_tool_calls: bool,
     /// The stream delivered a completion with model output or a cause for
     /// having none.
     pub(crate) completed: bool,
 }
 
 impl ModelOutputWitness {
+    /// Whether the calls still waiting lose their place on `chunk`. A
+    /// failure before any call has no queue to close, and the request may yet
+    /// be corrected and sent again.
+    pub(crate) fn closes_queue(&self, chunk: &StreamChunk) -> bool {
+        chunk.cuts_off_tool_calls() && (self.sent_tool_calls || !chunk.fails_reply())
+    }
+
     /// Record `chunk`, returning it to forward, or `None` when it is a
     /// completion without model output that names no cause for having none:
     /// an output limit, a content filter or a refusal.
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
         self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
-            StreamChunk::Done {
-                finish_reason:
-                    Some(
-                        swage_core::FinishReason::Length
-                        | swage_core::FinishReason::ContentFilter
-                        | swage_core::FinishReason::Refusal,
-                    ),
-            } => self.completed = true,
+            StreamChunk::ToolUse { .. } | StreamChunk::ToolUseAt { .. } => {
+                self.sent_tool_calls = true
+            }
+            StreamChunk::Done { .. } if chunk.cuts_off_tool_calls() => self.completed = true,
             StreamChunk::Done { .. } if !self.saw_output => return None,
             StreamChunk::Done { .. } => self.completed = true,
             _ => {}
