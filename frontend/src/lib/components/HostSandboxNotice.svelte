@@ -157,11 +157,10 @@
         without asking (unless a topic or agent overrides this). Sessions using
         No limits skip the sandbox.
       {:else}
-        Until then, unless a topic or agent overrides this, attended turns in
-        "Only what you gave it" sessions ask before running without the sandbox
-        (allowing once covers later attended turns in that session). Other
-        sandboxed, unattended, and delegated turns fail without asking. Sessions
-        using No limits skip the sandbox.
+        Until then, unless a topic or agent overrides this, attended sandboxed
+        turns ask before running without the sandbox (allowing once covers later
+        attended turns in that session). Unattended and delegated sandboxed
+        turns fail without asking. Sessions using No limits skip the sandbox.
       {/if}
       During fallback, Landlock still restricts shell and Python writes to the
       turn's writable folders and blocks access to this gateway and most local

@@ -210,7 +210,7 @@
     {@render limits()}
   {/if}
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
-  {#if edited && !busy}<p class="hint">Unsaved until you click {saveLabel}.</p>{/if}
+  {#if edited && !busy}<p class="hint">Unsaved until you choose {saveLabel}.</p>{/if}
   <div class="actions">
     <button type="submit" class="btn primary" disabled={busy}>{busy ? "Saving…" : saveLabel}</button>
     {#if leave}<button type="button" class="btn" disabled={busy} onclick={() => act(leave, "Could not reach Swage. Try again.")}>{leaveLabel}</button>{/if}

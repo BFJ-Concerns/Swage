@@ -209,7 +209,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   await settle();
   type(document.querySelector('input[type="password"]')!, "new-value");
   await settle();
-  expect(document.body.textContent).toContain("Unsaved until you click Save.");
+  expect(document.body.textContent).toContain("Unsaved until you save.");
   button("Save").click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("l1", { value: "new-value" });
@@ -241,13 +241,15 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
 it("says what commands that go by a login's name cannot do", async () => {
   const byName = { save_command: 'pass insert "$SWAGE_LOGIN_NAME"', read_command: 'pass show "$SWAGE_LOGIN_NAME"', remove_command: 'pass rm "$SWAGE_LOGIN_NAME"' };
   await open(emptySettings(), byName);
-  expect(document.body.textContent).toContain("Update those logins directly in your password store");
+  expect(document.body.textContent).toContain("To change a login already saved that way, update it directly in your password store.");
+  expect(document.body.textContent).toContain("replace logins saved afterwards here");
+  expect(document.body.textContent).toContain("no longer offer New value");
 });
 
 it("says nothing of names where the commands go by the entry's id", async () => {
   const byId = { save_command: 'pass insert "$SWAGE_LOGIN_ID"', read_command: 'pass show "$SWAGE_LOGIN_ID"', remove_command: 'pass rm "$SWAGE_LOGIN_ID"' };
   await open(emptySettings(), byId);
-  expect(document.body.textContent).not.toContain("Update those logins directly in your password store");
+  expect(document.body.textContent).not.toContain("To change a login already saved that way");
 });
 
 it("offers what the person's own password store keeps to be replaced and removed there", async () => {

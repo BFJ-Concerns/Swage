@@ -39,7 +39,7 @@ it("names a secret Swage cannot read and takes its value again", async () => {
   input.value = "correct horse";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
-  expect(document.body.textContent).toContain("Unsaved until you click Save.");
+  expect(document.body.textContent).toContain("Unsaved until you save.");
   button("Save")!.click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: "correct horse" });

@@ -443,7 +443,7 @@
         </div>
         {@render reachList("local_sockets", "Local sockets or socket folders sandboxed commands may connect to (such as Docker or a database), one per line. Services listening on these sockets run outside the sandbox and can act as you.", "/run/docker.sock")}
         {#if proxied}
-          {@render reachList("egress_hosts", "Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains.", "*.example.org")}
+          {@render reachList("egress_hosts", `Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains. If a host is also on the "${labels.waits_for_yes}" list, Swage asks first.`, "*.example.org")}
         {/if}
         {@render reachList("browser_hosts", `Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the "${labels.waits_for_yes}" list, Swage asks first.`, "wiki.example.org")}
         <div class="setting" class:stacked={approvalMode === "own"}>

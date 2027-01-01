@@ -82,7 +82,7 @@
   <div class="settings-group-head"><h2>Allowed without asking</h2></div>
   <p class="settings-group-lead">
     Permissions you chose to remember{topicId ? " in this topic" : ""}. Forgetting one
-    makes Swage ask again.
+    makes Swage ask again unless a wider remembered answer still covers it (such as a parent folder).
   </p>
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
   {#if answers}

@@ -38,7 +38,7 @@
     {#if state?.status === "not_on_plan"}
       <p class="sign-in-guidance">{program.name} is signed in, but not with your {program.account}, so Swage will not run turns until this is resolved.{worksOn}{#if program.mayUseOwnSetup && startedBy}{" "}Swage starts it with <code>{startedBy}</code>; if that overrides your account, clear “{commandLabel}” below and check again.{/if} To use your {program.account}, run <code>{signInCommand}</code> in a terminal on the gateway machine, then check again.{#if program.mayUseOwnSetup}{" "}To use its current setup instead, turn on “{ownSetupLabel}”.{/if}</p>
     {:else if state?.status !== "signed_in"}
-      <p class="sign-in-guidance">Run <code>{signInCommand}</code> in a terminal on the gateway machine, then click Check now.</p>
+      <p class="sign-in-guidance">Run <code>{signInCommand}</code> in a terminal on the gateway machine, then choose Check now.</p>
       {#if !saved}<small class="setting-note">Sign-in can be checked once this provider finishes saving.</small>{/if}
     {/if}
     <div class="opt-row">

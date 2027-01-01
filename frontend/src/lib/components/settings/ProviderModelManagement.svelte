@@ -447,7 +447,7 @@
               class="btn small quiet make-default"
               disabled={!!missingSignIn || !offered}
               onclick={() => ondefault(modelKey)}
-              title={isDefault ? "Chosen automatically. Click to pin as your default." : "Use this model for new sessions"}
+              title={isDefault ? "Chosen automatically. Pin this model as your default." : "Use this model for new sessions"}
             >{isDefault ? "Keep as default" : "Make default"}</button>
           {/if}
           <button

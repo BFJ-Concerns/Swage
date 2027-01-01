@@ -1257,14 +1257,18 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "Approval, folder, and site prompts are skipped in this scope. Denied tools stay denied."
+                "Approval, folder, and site prompts are skipped in this scope. Denied tools stay \
+                 denied, and Ask before changes still asks before each change."
                     .into(),
         });
     } else if !missing.is_empty() {
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
-            detail: format!("Approval prompts are disabled for: {}.", missing.join(", ")),
+            detail: format!(
+                "Approval prompts are off for: {}. Ask before changes still asks before each change.",
+                missing.join(", ")
+            ),
         });
     }
     if PermissionPreset::NEW_INSTALL.is_narrower_than(effective.permission_preset) {
@@ -1287,7 +1291,8 @@ fn relaxations(
             check: SecurityCheck::WaitsForYes,
             relaxed_by: relaxed_by(|overrides| overrides.waits_for_yes.is_some()),
             detail: format!(
-                "Agents using Gets what it needs can access these without asking: {}.",
+                "Agents using Gets what it needs or No limits, but asks about the short list can \
+                 access these without asking: {}.",
                 no_longer_waits.join(", ")
             ),
         });

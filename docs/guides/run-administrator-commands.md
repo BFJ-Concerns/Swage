@@ -57,8 +57,8 @@ You can also enter the password privately [when the agent asks for a
 login](../interfaces-and-tooling.md#when-an-agent-asks-for-a-login). Keep
 passwords out of messages and command arguments. Swage records both.
 
-In **Settings → Security → What waits for your yes**, keep **Run commands
-as an administrator** selected. [Removing it](../agents-and-permissions.md#what-waits-for-your-yes)
+In **Settings → Security → Actions that always ask**, keep **Run commands
+as an administrator** selected. [Removing it](../agents-and-permissions.md#actions-that-always-ask)
 can let commands run unasked, even with private folders and running outside
 Swage’s limits still on the list. **No limits** and skipping questions
 bypass the list. To withhold the tool altogether, add

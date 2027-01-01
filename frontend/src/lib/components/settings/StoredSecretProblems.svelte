@@ -111,7 +111,7 @@
                 {/if}
                 <button type="submit" class="btn small primary" disabled={busy || !replacements[problem.secret_id]}>Save</button>
                 <button type="button" class="btn small" disabled={busy} onclick={() => stopReplacing(problem.secret_id)}>Cancel</button>
-                {#if replacements[problem.secret_id]}<small>Unsaved until you click Save.</small>{/if}
+                {#if replacements[problem.secret_id]}<small>Unsaved until you save.</small>{/if}
               </form>
             {/if}
           </li>

@@ -418,7 +418,7 @@
               {/if}
               <button type="submit" class="btn small primary" disabled={busy || !replacements[login.id]}>Save</button>
               <button type="button" class="btn small" disabled={busy} onclick={() => close(login.id)}>Cancel</button>
-              {#if replacements[login.id]}<small>Unsaved until you click Save.</small>{/if}
+              {#if replacements[login.id]}<small>Unsaved until you save.</small>{/if}
             </form>
           {:else}
             <div class="below">
@@ -476,9 +476,9 @@
   {#if mayGoByName}
     <p class="settings-group-lead">
       If your commands look up logins by name rather than <code>SWAGE_LOGIN_ID</code>, Swage can read and remove them but cannot replace them in place.
-      Update those logins directly in your password store, or use <code>SWAGE_LOGIN_ID</code> in all three commands to replace them here.
+      To change a login already saved that way, update it directly in your password store.
+      Switching all three commands to <code>SWAGE_LOGIN_ID</code> lets Swage replace logins saved afterwards here, while logins saved under the old commands keep working but no longer offer New value.
       Without <code>SWAGE_LOGIN_ID</code>, your read command must succeed with empty output when an entry does not exist; otherwise Swage cannot tell a missing entry from a locked store and will refuse to save.
-      Existing logins continue to work as before.
     </p>
   {/if}
   <RuntimeSettingsFields panel="automation" sections={["logins"]} bind:settings {refusals} />

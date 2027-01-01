@@ -275,17 +275,21 @@ impl SecretManager {
                 return Err(GatewayError::ValidationError(format!(
                     "Could not check whether \"{name}\" already exists in your password store, \
                      so nothing was saved. The read command failed (which happens for both \
-                     missing entries and a locked store). In Settings → Logins, either use \
-                     SWAGE_LOGIN_ID in all three commands or make the read command succeed with \
-                     empty output when an entry is missing."
+                     missing entries and a locked store). In Settings → Logins, make the read \
+                     command succeed with empty output when an entry is missing. Switching all \
+                     three commands to SWAGE_LOGIN_ID avoids this for logins saved afterwards, \
+                     though existing logins saved under the old commands will no longer offer \
+                     New value."
                 )));
             }
             Place::Taken => {
                 return Err(GatewayError::ValidationError(format!(
                     "Your password store already has an entry where \"{name}\" would be saved, \
                      so nothing was saved. Your commands look up logins by name instead of \
-                     SWAGE_LOGIN_ID. Update the login directly in your password store, or use \
-                     SWAGE_LOGIN_ID in all three commands in Settings → Logins."
+                     SWAGE_LOGIN_ID. Update this login directly in your password store. \
+                     Switching all three commands in Settings → Logins to SWAGE_LOGIN_ID lets \
+                     Swage replace logins saved afterwards here, while existing logins saved \
+                     under the old commands keep working but no longer offer New value."
                 )));
             }
         }
