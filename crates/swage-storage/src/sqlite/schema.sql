@@ -644,6 +644,12 @@ CREATE TABLE conversation_stretches (
     turn_id            TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     round              INTEGER NOT NULL CHECK (round >= 0),
     summary            TEXT NOT NULL CHECK (trim(summary) <> ''),
+    -- Whether the summary is the messages themselves as labelled text, since
+    -- nothing shorter could be written of them.
+    verbatim           INTEGER NOT NULL CHECK (verbatim IN (0, 1)),
+    -- The record the model is still shown that the covered work came after:
+    -- a message, or the first call of a tool round.
+    follows_id         TEXT,
     reason             TEXT NOT NULL,
     written_at         TEXT NOT NULL,
     account            TEXT,

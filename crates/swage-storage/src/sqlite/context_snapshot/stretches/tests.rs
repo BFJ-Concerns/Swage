@@ -62,6 +62,8 @@ fn stretch(
         sequence,
         covered,
         round: sequence + 1,
+        follows: None,
+        verbatim: false,
         summary: format!("summary {sequence}"),
         account: None,
         reason: "window".into(),
@@ -224,7 +226,11 @@ async fn branches_keep_the_summary_and_account_as_of_their_separate_writes() {
         .unwrap();
     let reply = message(&store, thread, turn, 1).await;
     store
-        .save_stretch(stretch(thread, turn, 2, vec![reply]))
+        .save_stretch(ConversationStretch {
+            follows: Some(call.id),
+            verbatim: true,
+            ..stretch(thread, turn, 2, vec![reply])
+        })
         .await
         .unwrap();
     let middle = message(&store, thread, turn, 2).await;
@@ -253,6 +259,8 @@ async fn branches_keep_the_summary_and_account_as_of_their_separate_writes() {
             stretch(full, copied_turn, 1, vec![copied[0].id, copied_call]),
             ConversationStretch {
                 account: Some("both".into()),
+                follows: Some(copied_call),
+                verbatim: true,
                 ..stretch(full, copied_turn, 2, vec![copied[1].id])
             }
         ]

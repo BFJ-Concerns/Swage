@@ -811,6 +811,18 @@ on sending whole, so it has been taken out, and a summary written from it \
 stands below in its place. That material is stored nowhere, so the summary \
 is all there is of it.";
 
+/// The opening where the only stored text shown is a stretch in its own
+/// messages.
+pub const OPENING_MESSAGES_ALONE: &str = "\
+This conversation grew too long to send to you whole. Its earlier messages \
+stand below as text, word for word, each under the name of who wrote it.";
+
+/// Joined to an opening that speaks of summaries, after a space, where a
+/// stretch in its own messages stands beside them.
+pub const MESSAGES_BESIDE: &str = "\
+Where a stretch was too short to summarise, its messages stand there word \
+for word, each under the name of who wrote it.";
+
 /// Joined to the end of any other opening, after a space, where a summary
 /// of unstored material stands beside the stored texts.
 pub const UNSTORED_BESIDE: &str = "\
@@ -922,6 +934,12 @@ Your first steps on this request were summarised to save room and are not \
 shown below. This is the summary of them, with the end of what came just \
 before:";
 
+/// What goes over the latest steps in place of [`STEPS_ALREADY_TAKEN`] where
+/// they stand in their own messages.
+pub const STEPS_IN_THEIR_OWN_WORDS: &str = "\
+These are your first steps on this request, with the end of what came just \
+before, word for word:";
+
 /// For an assistant without the `conversation` tool, and for one shown only
 /// a summary of unstored material.
 pub const NOTHING_TO_LOOK_UP: &str = "\
@@ -930,6 +948,11 @@ that you no longer have it, or ask the user for it. Do not guess at it.";
 
 /// The label of a stretch's summary. `{number}` is the stretch's number.
 pub const SUMMARY_LABEL: &str = "### Summary {number}";
+
+/// The label of a stretch given in its own messages, because nothing shorter
+/// could be written of it. Each message under it opens with who wrote it.
+/// `{number}` is the stretch's number, among the summaries' own.
+pub const MESSAGES_LABEL: &str = "### Messages {number}";
 
 /// The label of the account. `{covered}` is the number of the last summary
 /// it was put together from.

@@ -12,6 +12,15 @@ pub fn is_context_length_refusal(message: &str) -> bool {
     json_diagnostic(message).map_or_else(|| length_message(message), |error| refused(&error))
 }
 
+/// Whether `error` is a model's refusal of an input too long for it. A
+/// plugin that stopped the call may give the same reason in words, and the
+/// call it stopped is not one to make again in another size.
+pub fn refused_for_length(error: &swage_core::ProviderError) -> bool {
+    !error.is_key_failure()
+        && !matches!(error, swage_core::ProviderError::CallStopped { .. })
+        && is_context_length_refusal(&error.to_string())
+}
+
 /// HTTP and stream errors can have a display prefix before the JSON and
 /// stream framing after it. Never search the echoed request for a diagnosis.
 pub(crate) fn diagnostic(message: &str) -> Value {

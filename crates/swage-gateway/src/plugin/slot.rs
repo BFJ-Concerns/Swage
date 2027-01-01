@@ -47,15 +47,45 @@ use super::invocation::{InvocationLifetime, TurnStop};
 struct CompletionRecorder {
     inner: Arc<dyn PluginHost>,
     completions: std::sync::Mutex<Vec<RecordedSummaryCall>>,
+    /// The completions under way, by when each was asked for.
+    waiting: std::sync::Mutex<Vec<(Arc<completion::SummaryAttempt>, std::time::Instant)>>,
     attribution: Option<CompletionAttribution>,
     model: Option<String>,
+}
+
+/// A step's calls reach the turn's record whether the step ends or a Stop
+/// drops it with a completion still to come.
+struct RecordedCalls<'a> {
+    recorder: Arc<CompletionRecorder>,
+    calls: &'a mut Vec<SuccessionCall>,
+}
+
+impl Drop for RecordedCalls<'_> {
+    fn drop(&mut self) {
+        let completions = std::mem::take(&mut *locked(&self.recorder.completions));
+        self.calls
+            .extend(completions.into_iter().map(|recorded| recorded.call));
+        self.calls.extend(
+            locked(&self.recorder.waiting)
+                .drain(..)
+                .filter_map(|(attempt, started)| attempt.exchange.unanswered(started)),
+        );
+    }
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct RecordedSummaryCall {
     form: Option<succession::compacting::ReplyForm>,
     call: SuccessionCall,
     /// The reply was cut, refused or filtered: whatever the plugin writes
-    /// from it is not whole notes, so the pass fails with this.
+    /// from it is not whole notes, so the pass fails with this. A refusal
+    /// of the request for its length fails only a step that had no other
+    /// way to its notes.
     fails_pass: Option<SuccessionError>,
 }
 
@@ -80,11 +110,13 @@ impl PluginHost for CompletionRecorder {
         let capture = Arc::new(completion::SummaryAttempt::default());
         let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let started = std::time::Instant::now();
+        locked(&self.waiting).push((Arc::clone(&capture), started));
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
         };
         let duration_ms = succession::elapsed_ms(started);
+        locked(&self.waiting).retain(|(attempt, _)| !Arc::ptr_eq(attempt, &capture));
         let mut recorded = match &reply {
             Ok(reply) => summary_call(reply, form),
             Err(error) => RecordedSummaryCall {
@@ -111,10 +143,7 @@ impl PluginHost for CompletionRecorder {
         };
         recorded.call.duration_ms = Some(duration_ms);
         capture.exchange.apply(&mut recorded.call);
-        self.completions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(recorded);
+        locked(&self.completions).push(recorded);
         reply
     }
 
@@ -370,13 +399,12 @@ pub(crate) enum SummaryStepFailure {
 }
 
 impl SummaryStepFailure {
-    /// The key a model call of the step's was refused or could not read,
-    /// which ends the turn whatever the step itself did about it.
-    pub(crate) fn key_failure(&self) -> Option<&swage_core::ProviderError> {
+    /// The provider's own refusal the step ended on: of a key, which ends
+    /// the turn whatever the step itself did about it, or of a request too
+    /// long for the model.
+    pub(crate) fn refusal(&self) -> Option<&swage_core::ProviderError> {
         match self {
-            Self::Unusable(SuccessionError::Provider(error)) if error.is_key_failure() => {
-                Some(error)
-            }
+            Self::Unusable(SuccessionError::Provider(error)) => Some(error),
             _ => None,
         }
     }
@@ -635,10 +663,15 @@ impl PluginSlot {
     ) -> Result<Value, SummaryStepFailure> {
         let recorder = Arc::new(CompletionRecorder {
             inner: host,
-            completions: std::sync::Mutex::new(Vec::new()),
+            completions: std::sync::Mutex::default(),
+            waiting: std::sync::Mutex::default(),
             attribution: current_attribution(),
             model,
         });
+        let recorded = RecordedCalls {
+            recorder: Arc::clone(&recorder),
+            calls,
+        };
         let output = self
             .runtime
             .invoke_slot(
@@ -649,41 +682,44 @@ impl PluginSlot {
             )
             .await;
         let mut fails_pass = None;
-        calls.extend(
-            recorder
-                .completions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .drain(..)
-                .map(|mut recorded| {
-                    // Only a provider answer passed straight through as the
-                    // summary must have the form its instruction asked for.
-                    if recorded.call.failure_reason.is_none()
-                        && let Some(form) = recorded.form
-                        && let Some(reply) = recorded.call.response.as_deref()
-                        && let Some(summary) =
-                            output.as_ref().ok().and_then(|v| v["summary"].as_str())
-                        && summary.trim() == reply.trim()
-                        && let Err(error) = form.check(reply)
-                    {
-                        recorded.call.failure_reason = Some(error.to_string());
-                        recorded.fails_pass = Some(error);
-                    }
-                    if fails_pass.is_none()
-                        || matches!(&recorded.fails_pass, Some(SuccessionError::Provider(_)))
-                    {
-                        fails_pass = recorded.fails_pass;
-                    }
-                    recorded.call
-                }),
-        );
+        let mut too_long = None;
+        for completion in locked(&recorder.completions).iter_mut() {
+            // Only a provider answer passed straight through as the
+            // summary must have the form its instruction asked for.
+            if completion.call.failure_reason.is_none()
+                && let Some(form) = completion.form
+                && let Some(reply) = completion.call.response.as_deref()
+                && let Some(summary) = output.as_ref().ok().and_then(|v| v["summary"].as_str())
+                && summary.trim() == reply.trim()
+                && let Err(error) = form.check(reply)
+            {
+                completion.call.failure_reason = Some(error.to_string());
+                completion.fails_pass = Some(error);
+            }
+            // Only the last request can be the one the step ended on.
+            too_long = None;
+            match completion.fails_pass.take() {
+                Some(SuccessionError::Provider(error)) if !error.is_key_failure() => {
+                    too_long = Some(error);
+                }
+                // A key refusal ends the turn, whatever else went wrong.
+                Some(error @ SuccessionError::Provider(_)) => fails_pass = Some(error),
+                Some(error) if fails_pass.is_none() => fails_pass = Some(error),
+                _ => {}
+            }
+        }
+        drop(recorded);
         // The plugin may throw the host error or catch it. Neither
         // should turn a key refusal into a retryable summary failure.
         if let Some(error @ SuccessionError::Provider(_)) = fails_pass {
             return Err(SummaryStepFailure::Unusable(error));
         }
-        let output = output
-            .map_err(|error| SummaryStepFailure::Plugin(self.step_failure(function, error)))?;
+        let output = output.map_err(|error| {
+            let failure = self.step_failure(function, error);
+            too_long.map_or(SummaryStepFailure::Plugin(failure), |refused| {
+                SummaryStepFailure::Unusable(SuccessionError::Provider(refused))
+            })
+        })?;
         // Notes written from a reply cut, refused or filtered are not
         // whole: they are not handed on as though they were.
         if let Some(unusable) = fails_pass {
@@ -2078,7 +2114,7 @@ pub fn slot_context(
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use swage_core::Role;
+    use swage_core::{CompletionResponse, Role};
     use swage_plugin::PluginManifest;
     use swage_safety::LeakDetector;
     use swage_tool::context::MockToolContext;
@@ -2262,16 +2298,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refusal_follows_a_plugin_summary_even_when_the_plugin_catches_it() {
-        let mut summariser = slot(
-            "summariser",
-            "[[provides.slots]]\nname = \"succession\"",
-            r#"swage.provide.slot("succession", async input => {
-                try { await swage.complete({ messages: input.messages }); } catch (_) {}
-                return { summary: "no answer" };
-            });"#,
-            Arc::new(SummarisingHost::default()),
-        )
-        .await;
         let provider: Arc<dyn LlmProvider> =
             Arc::new(swage_provider::UnsupportedLlmProvider::unavailable(
                 swage_core::ProviderError::Auth {
@@ -2280,6 +2306,39 @@ mod tests {
                 },
                 "chat",
             ));
+        let summariser = summariser_on(
+            provider,
+            r#"swage.provide.slot("succession", async input => {
+                try { await swage.complete({ messages: input.messages }); } catch (_) {}
+                return { summary: "no answer" };
+            });"#,
+        )
+        .await;
+        let mut calls = Vec::new();
+        let result = summariser
+            .summarise(short_request(), None, &mut calls)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SuccessionError::Provider(
+                    swage_core::ProviderError::Auth { .. }
+                ))
+            ),
+            "{result:?} {calls:?}"
+        );
+        assert_eq!(calls.len(), 1);
+    }
+
+    /// A summariser plugin and a state whose own provider it calls.
+    async fn summariser_on(provider: Arc<dyn LlmProvider>, script: &str) -> PluginSlot {
+        let mut summariser = slot(
+            "summariser",
+            "[[provides.slots]]\nname = \"succession\"",
+            script,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let state = AppState::for_test(
             storage.clone(),
@@ -2291,7 +2350,11 @@ mod tests {
         );
         summariser.context.session_id.clear();
         summariser.use_provider(&state, &provider);
-        let request = CompletionRequest {
+        summariser
+    }
+
+    fn short_request() -> CompletionRequest {
+        CompletionRequest {
             messages: vec![ChatMessage::new(Role::User, "one")],
             model: Some("chat".into()),
             effort: None,
@@ -2300,19 +2363,136 @@ mod tests {
             stop_sequences: None,
             metadata: None,
             tool_definitions: vec![],
+        }
+    }
+
+    /// Only a model can say that a request is too long for it, and only a
+    /// plugin with no other answer fails for that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_refusal_reaches_the_caller_through_a_plugin_as_the_models_own() {
+        use swage_core::ProviderError;
+        const ASKS: &str = r#"swage.provide.slot("succession", async input => {
+            const reply = await swage.complete({ messages: input.messages });
+            return { summary: reply.content };
+        });"#;
+        const MANAGES: &str = r#"swage.provide.slot("succession", async input => {
+            try { await swage.complete({ messages: input.messages }); } catch (_) {}
+            return { summary: "my own notes" };
+        });"#;
+        let refused = || ProviderError::InvalidRequest {
+            message: "maximum context length exceeded".into(),
         };
+        let stopped = || ProviderError::CallStopped {
+            provider: "local".into(),
+            reason: "prompt is too long".into(),
+            sent: false,
+            address_refused: false,
+        };
+        for (error, script, too_long) in [
+            (refused(), ASKS, Some(true)),
+            (stopped(), ASKS, Some(false)),
+            (refused(), MANAGES, None),
+        ] {
+            let provider = swage_provider::UnsupportedLlmProvider::unavailable(error, "chat");
+            let summariser = summariser_on(Arc::new(provider), script).await;
+            let mut calls = Vec::new();
+            let result = summariser
+                .summarise(short_request(), None, &mut calls)
+                .await;
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].failure_reason.is_some());
+            let refusal = result.err().map(|error| {
+                matches!(&error, SuccessionError::Provider(error)
+                    if swage_provider::refused_for_length(error))
+            });
+            assert_eq!(refusal, too_long);
+        }
+    }
+
+    /// Answers the first call and leaves the second waiting.
+    #[derive(Default)]
+    struct AnswersOnce {
+        asked: std::sync::atomic::AtomicUsize,
+        waiting: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl LlmProvider for AnswersOnce {
+        fn model_id(&self) -> &str {
+            "chat"
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, swage_core::ProviderError> {
+            self.complete_reporting(request, &|_| {}).await
+        }
+
+        async fn complete_reporting(
+            &self,
+            request: CompletionRequest,
+            report: &swage_provider::CallReport<'_>,
+        ) -> Result<CompletionResponse, swage_core::ProviderError> {
+            report(swage_provider::CallObservation::RequestSent {
+                model: "chat".into(),
+                request: json!(request.messages[0].text_content()),
+            });
+            if self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                self.waiting.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(CompletionResponse {
+                content: "the first answer".into(),
+                usage: None,
+                finish_reason: swage_core::FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+                upstream: None,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            unreachable!("a summary uses no tools")
+        }
+
+        fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>>
+        {
+            unreachable!("a summary is not streamed")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_stopped_between_answers_leaves_every_call_it_made_on_record() {
+        let provider = Arc::new(AnswersOnce::default());
+        let summariser = summariser_on(
+            provider.clone(),
+            r#"swage.provide.slot("succession", async input => {
+                await swage.complete({ messages: [{ role: "user", content: "first" }] });
+                await swage.complete({ messages: [{ role: "user", content: "second" }] });
+                return { summary: "both" };
+            });"#,
+        )
+        .await;
         let mut calls = Vec::new();
-        let result = summariser.summarise(request, None, &mut calls).await;
-        assert!(
-            matches!(
-                result,
-                Err(SuccessionError::Provider(
-                    swage_core::ProviderError::Auth { .. }
-                ))
-            ),
-            "{result:?} {calls:?}"
-        );
-        assert_eq!(calls.len(), 1);
+        tokio::select! {
+            result = summariser.summarise(short_request(), None, &mut calls) => {
+                panic!("the second answer never came: {result:?}")
+            }
+            () = provider.waiting.notified() => {}
+        }
+        let asked = calls.iter().map(|call| call.request.clone().unwrap());
+        assert_eq!(asked.collect::<Vec<_>>(), [json!("first"), json!("second")]);
+        assert_eq!(calls[0].response.as_deref(), Some("the first answer"));
+        assert!(calls[0].failure_reason.is_none());
+        assert!(calls[1].response.is_none() && calls[1].failure_reason.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,608 @@
+//! A conversation that can be used goes on, and its record says what was
+//! done. The model here has a real limit, for what it is sent and for the
+//! reply it is asked for, and refuses what goes over it.
+
+use super::*;
+use swage_agent::Agent;
+use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+use swage_core::ContentPart;
+use swage_provider::CallObservation;
+
+/// What the writer does with a request for a summary.
+#[derive(Clone, Copy, PartialEq)]
+enum Writing {
+    Answers,
+    /// The turn is stopped while the nth request waits for its answer.
+    StoppedAt(usize),
+    /// The turn is stopped before the nth request has left.
+    StoppedBefore(usize),
+    /// Something other than the model stops the call, in a model's words.
+    Withheld,
+}
+
+struct Model {
+    limit: usize,
+    writing: Writing,
+    /// What the writer adds to every reply.
+    padding: usize,
+    stop: CancellationToken,
+    conversation: StreamingProvider,
+    /// The material of each request for a summary, and whether it was
+    /// answered.
+    asked: Mutex<Vec<(String, bool)>>,
+}
+
+const KEEP_CLAUSES: &str = "Keep the number of every clause.";
+
+/// The `code-…` and `clause-…` words of `text`, each once, in order.
+fn marked<'a>(text: &'a str, mark: &str) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        if word.starts_with(mark) && !found.contains(&word) {
+            found.push(word);
+        }
+    }
+    found
+}
+
+impl Model {
+    fn new(limit: usize, rounds: Vec<Vec<StreamChunk>>) -> Self {
+        Self {
+            limit,
+            writing: Writing::Answers,
+            padding: 0,
+            stop: CancellationToken::new(),
+            conversation: StreamingProvider {
+                input_limit: Some(limit),
+                ..StreamingProvider::new(rounds)
+            },
+            asked: Mutex::default(),
+        }
+    }
+
+    fn answered(&self) -> Vec<String> {
+        let asked = self.asked.lock().expect("writing requests");
+        let answered = asked.iter().filter(|(_, answered)| *answered);
+        answered.map(|(body, _)| body.clone()).collect()
+    }
+
+    fn sent(&self) -> Vec<String> {
+        let requests = self.conversation.requests();
+        let text = |r: &CompletionRequest| swage_core::transcript_for_model_context(&r.messages);
+        requests.iter().map(text).collect()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for Model {
+    fn model_id(&self) -> &str {
+        self.conversation.model_id()
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        self.conversation.stream(request)
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("summaries use plain completions")
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("a summary is asked for with a report of what was sent")
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let body = request.messages.last().expect("material").text_content();
+        let size = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+        let fits = size + request.max_tokens.unwrap_or_default() as usize <= self.limit;
+        let number = {
+            let mut asked = self.asked.lock().expect("writing requests");
+            asked.push((body.clone(), fits && self.writing == Writing::Answers));
+            asked.len()
+        };
+        if self.writing == Writing::StoppedBefore(number) {
+            self.stop.cancel();
+            return std::future::pending().await;
+        }
+        if self.writing == Writing::Withheld {
+            return Err(ProviderError::CallStopped {
+                provider: "streaming-mock".into(),
+                reason: "prompt is too long".into(),
+                sent: false,
+                address_refused: false,
+            });
+        }
+        report(CallObservation::RequestSent {
+            model: self.model_id().into(),
+            request: json!({ "material": body }),
+        });
+        if self.writing == Writing::StoppedAt(number) {
+            self.stop.cancel();
+            return std::future::pending().await;
+        }
+        if !fits {
+            return Err(ProviderError::InvalidRequest {
+                message: "maximum context length exceeded".into(),
+            });
+        }
+        // A detail is kept only by a writer that was told to keep it.
+        let mut points = marked(&body, "code-");
+        if body.contains(KEEP_CLAUSES) {
+            points.push(KEEP_CLAUSES);
+            points.extend(marked(&body, "clause-"));
+        }
+        Ok(CompletionResponse {
+            content: format!(
+                "Done:\n- The assistant went carefully through everything in this part of the \
+                 conversation and made a note of each of the points that somebody going on with \
+                 the work might want to come back to: {}{}",
+                points.join(" "),
+                " and so on".repeat(self.padding)
+            ),
+            usage: None,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+            upstream: None,
+        })
+    }
+}
+
+/// A person's conversation with a model, over as many turns as it takes.
+struct Chat {
+    storage: Arc<SqliteStorage>,
+    topic: Topic,
+    session: Session,
+    thread: Thread,
+    history: Vec<ChatMessage>,
+}
+
+impl Chat {
+    async fn new() -> Self {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        Self {
+            storage,
+            topic,
+            session,
+            thread,
+            history: Vec::new(),
+        }
+    }
+
+    async fn said(&mut self, role: Role, text: &str) -> Uuid {
+        let message = swage_storage::fixtures::append_message(self.thread.id, role, text);
+        let row = self.storage.append_message(message).await.expect("stored");
+        self.history
+            .push(ChatMessage::new(role, text).with_record_id(row.id));
+        row.id
+    }
+
+    async fn showed(&mut self, question: &str) -> Uuid {
+        let id = self.said(Role::User, question).await;
+        *self.history.last_mut().expect("the question") = ChatMessage::new_parts(
+            Role::User,
+            vec![
+                ContentPart::Text {
+                    text: question.into(),
+                },
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                },
+            ],
+        )
+        .with_record_id(id);
+        id
+    }
+
+    fn agent(
+        &self,
+        model: &Arc<Model>,
+        window: Option<u64>,
+        configure: impl FnOnce(&mut AgentConfig),
+        results: fn(usize) -> serde_json::Value,
+    ) -> Agent {
+        let mut config = resolved_config("agent-a");
+        config.context_window = window;
+        configure(&mut config);
+        AgentBuilder::new()
+            .config(config)
+            .provider(model.clone())
+            .storage(self.storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+                result: results,
+                ..CountingTool::new()
+            }) as Arc<dyn Tool>]))
+            .build()
+            .expect("an agent")
+    }
+
+    /// One turn. What it did joins the history the next one is given.
+    async fn ask(
+        &mut self,
+        agent: &Agent,
+        stop: &CancellationToken,
+        text: &str,
+    ) -> (Result<(), AgentError>, Vec<CompactionRecord>) {
+        self.said(Role::User, text).await;
+        let mut request = test_request(self.topic.id, self.session.id, self.thread.id, text, None);
+        request.cancellation_token = stop.clone();
+        request.assembled_context = self.history.clone();
+        let (events, received) = mpsc::unbounded_channel();
+        let result = agent.process_turn_streaming(request, events).await;
+        let records = drain_events(received)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::CompactionApplied { record, .. } => Some(record),
+                _ => None,
+            })
+            .collect();
+        let result = match result {
+            Ok(reply) => {
+                let rows = self.storage.list_messages_by_thread(self.thread.id).await;
+                let row = rows
+                    .expect("stored messages")
+                    .into_iter()
+                    .find(|m| m.turn_id == Some(reply.turn_id) && m.role == Role::Assistant)
+                    .expect("the reply");
+                self.history = replay_tool_rounds(
+                    &self.storage,
+                    reply.turn_id,
+                    std::mem::take(&mut self.history),
+                    None,
+                    ChatMessage::new(Role::Assistant, row.content).with_record_id(row.id),
+                )
+                .await;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        (result, records)
+    }
+
+    async fn saved(&self) -> Vec<swage_storage::ConversationStretch> {
+        let saved = self.storage.conversation_stretches(self.thread.id).await;
+        saved.expect("saved stretches")
+    }
+}
+
+/// Each of `facts` once, in this order.
+fn once_in_order(text: &str, facts: &[&str]) {
+    let mut rest = text;
+    for fact in facts {
+        assert_eq!(text.matches(fact).count(), 1, "{fact} in {text}");
+        rest = rest
+            .split_once(fact)
+            .unwrap_or_else(|| panic!("{fact} out of order in {text}"))
+            .1;
+    }
+}
+
+fn pictures(request: &CompletionRequest) -> usize {
+    let parts = request.messages.iter().flat_map(ChatMessage::content);
+    parts
+        .filter(|part| matches!(part, ContentPart::ImageUrl { .. }))
+        .count()
+}
+
+fn long_result(call: usize) -> serde_json::Value {
+    json!({ "code": format!("code-{call}"), "terms": " paragraph".repeat(3000) })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_exchange_with_a_picture_stays_while_later_results_make_room() {
+    let mut chat = Chat::new().await;
+    let shown = chat.showed("What is this?").await;
+    let told = chat.said(Role::Assistant, "A red door.").await;
+    let mut rounds = counting_rounds(4);
+    rounds.extend(counting_rounds(3));
+    let model = Arc::new(Model::new(8192, rounds));
+    let agent = chat.agent(&model, Some(8192), |_| {}, long_result);
+    for question in ["Read the four deeds.", "And the three leases?"] {
+        let (result, records) = chat.ask(&agent, &model.stop, question).await;
+        result.expect("there is room to make");
+        assert!(!records.is_empty());
+    }
+    let requests = model.conversation.requests();
+    for request in &requests {
+        assert_eq!(pictures(request), 1);
+    }
+    let sent = model.sent();
+    let door = ["What is this?", "A red door."];
+    once_in_order(
+        &sent[4],
+        &[&door[..], &["four deeds", "code-1", "code-2", "code-3"]].concat(),
+    );
+    for request in &sent[5..] {
+        let codes = ["code-1", "code-2", "code-3", "code-4"];
+        once_in_order(
+            request,
+            &[&door[..], &["four deeds"], &codes, &["three leases"]].concat(),
+        );
+    }
+    once_in_order(&sent[8], &["three leases", "code-5", "code-6", "code-7"]);
+    let covered = chat.saved().await.into_iter().flat_map(|s| s.covered);
+    let covered = covered.collect::<Vec<_>>();
+    assert!(!covered.contains(&shown) && !covered.contains(&told));
+    let mut once = covered.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), covered.len());
+}
+
+/// Where only the picture stands in the way, what was said about it is kept
+/// for this turn, and the thread still has the exchange whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_gives_way_to_its_words_where_nothing_else_can() {
+    let mut chat = Chat::new().await;
+    chat.showed("What is this?").await;
+    chat.said(Role::Assistant, "A red door.").await;
+    let model = Arc::new(Model::new(4096, vec![done()]));
+    let agent = chat.agent(&model, Some(4096), |_| {}, long_result);
+    let long = format!("Paint it blue.{}", " brush".repeat(2400));
+    let (result, records) = chat.ask(&agent, &model.stop, &long).await;
+    result.expect("the words fit");
+    let requests = model.conversation.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(pictures(&requests[0]), 0);
+    once_in_order(
+        &model.sent()[0],
+        &["What is this?", "A red door.", "Paint it blue."],
+    );
+    assert!(chat.saved().await.is_empty());
+    let record = records.last().expect("the exchange was shortened");
+    assert_ne!(record.actual_strategy, record.requested_strategy);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_nobody_needed_cannot_fill_the_window() {
+    let mut chat = Chat::new().await;
+    for _ in 0..3 {
+        chat.said(Role::User, "Is the kettle on?").await;
+        chat.said(Role::Assistant, "Nearly.").await;
+    }
+    let model = Arc::new(Model::new(4096, vec![done()]));
+    let few = |config: &mut AgentConfig| {
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(3);
+    };
+    let agent = chat.agent(&model, Some(4096), few, long_result);
+    let long = format!("Pour this.{}", " tea".repeat(3050));
+    let (result, _) = chat.ask(&agent, &model.stop, &long).await;
+    result.expect("the request fits as it is");
+    assert!(model.answered().is_empty(), "nothing was paid for");
+    assert_eq!(model.sent()[0].matches("Is the kettle on?").count(), 3);
+}
+
+/// Here a summary is longer than the work of about fifteen rounds, and the
+/// limit on messages asks for a cut on each of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_that_gains_nothing_is_not_paid_for_on_every_round() {
+    let mut chat = Chat::new().await;
+    let mut model = Model::new(200_000, counting_rounds(12));
+    model.padding = 200;
+    let model = Arc::new(model);
+    let few = |config: &mut AgentConfig| {
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(1);
+    };
+    let agent = chat.agent(&model, None, few, |_| json!("ok"));
+    let (result, _) = chat.ask(&agent, &model.stop, "Count to twelve.").await;
+    result.expect("twelve rounds");
+    let paid_for = model.answered().len();
+    assert!(
+        (1..=4).contains(&paid_for),
+        "{paid_for} requests for nothing"
+    );
+}
+
+/// The window is not known, so the first request for a summary asks for more
+/// room than there is. The question and the result it is about would fit
+/// with a shorter reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_for_the_replys_room_leaves_the_writer_the_whole_question() {
+    let mut chat = Chat::new().await;
+    let model = Arc::new(Model::new(6300, counting_rounds(2)));
+    let few = |config: &mut AgentConfig| {
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(3);
+    };
+    let agent = chat.agent(
+        &model,
+        None,
+        few,
+        |call| json!({ "code": format!("code-{call}"), "terms": " paragraph".repeat(900) }),
+    );
+    let list = " house".repeat(1000);
+    let question = format!("Check the deeds.{list} Use the signed copies.{list} Begin.");
+    let (result, _) = chat.ask(&agent, &model.stop, &question).await;
+    result.expect("there is room for a shorter summary");
+    assert!(model.asked.lock().expect("requests").len() > 1, "refused");
+    let answered = model.answered();
+    assert_eq!(answered.len(), 1);
+    assert!(answered[0].contains(&question));
+    assert!(answered[0].contains(&" paragraph".repeat(900)));
+    once_in_order(
+        model.sent().last().expect("the last request"),
+        &["code-1", "code-2"],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_something_else_stopped_is_not_made_again_in_parts() {
+    let mut chat = Chat::new().await;
+    chat.said(Role::Assistant, &" minutes".repeat(6000)).await;
+    let mut model = Model::new(4096, vec![done()]);
+    model.writing = Writing::Withheld;
+    let model = Arc::new(model);
+    let agent = chat.agent(&model, Some(8192), |_| {}, long_result);
+    let (result, records) = chat.ask(&agent, &model.stop, "What was decided?").await;
+    assert!(result.is_err());
+    assert_eq!(model.asked.lock().expect("requests").len(), 1);
+    assert_eq!(records[0].calls.len(), 1);
+    assert!(records[0].calls[0].request.is_none(), "it never left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_records_the_calls_that_left_and_no_others() {
+    for (writing, recorded) in [(Writing::StoppedAt(2), 2), (Writing::StoppedBefore(2), 1)] {
+        let mut chat = Chat::new().await;
+        chat.said(Role::Assistant, &" minutes".repeat(9000)).await;
+        let mut model = Model::new(8192, vec![done()]);
+        model.writing = writing;
+        let model = Arc::new(model);
+        let agent = chat.agent(&model, Some(8192), |_| {}, long_result);
+        let (result, records) = chat.ask(&agent, &model.stop, "What was decided?").await;
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let calls = &records[0].calls;
+        assert_eq!(calls.len(), recorded);
+        assert!(calls.iter().all(|call| call.request.is_some()));
+        assert!(calls[0].response.is_some());
+        if let Some(stopped) = calls.get(1) {
+            assert!(stopped.response.is_none() && stopped.failure_reason.is_some());
+        }
+    }
+}
+
+/// A direction can stand anywhere in a paste. What it asked for has to be in
+/// the summaries, whichever part of the work they are of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direction_in_the_middle_of_a_long_request_guides_every_summary() {
+    let mut chat = Chat::new().await;
+    let model = Arc::new(Model::new(8192, counting_rounds(5)));
+    let agent = chat.agent(
+        &model,
+        Some(8192),
+        |_| {},
+        |call| json!({ "clause": format!("clause-{call}"), "terms": " paragraph".repeat(1200) }),
+    );
+    // More than half the window.
+    let list = " item".repeat(2200);
+    let question = format!("Check these.{list} {KEEP_CLAUSES}{list} Begin.");
+    let (result, _) = chat.ask(&agent, &model.stop, &question).await;
+    result.expect("the results can be summarised");
+    let answered = model.answered();
+    let parts = answered.iter().filter(|body| body.contains(" paragraph"));
+    assert!(parts.clone().count() > 1);
+    for body in parts {
+        assert!(body.contains(&question));
+    }
+    let sent = model.sent();
+    let clauses = ["clause-1", "clause-2", "clause-3", "clause-4", "clause-5"];
+    once_in_order(sent.last().expect("the last request"), &clauses);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_longer_than_the_writer_can_read_is_told_from_end_to_end() {
+    let mut chat = Chat::new().await;
+    let model = Arc::new(Model::new(4096, counting_rounds(1)));
+    let agent = chat.agent(
+        &model,
+        Some(4096),
+        |_| {},
+        |_| {
+            json!([
+                "code-first",
+                " paragraph".repeat(2500),
+                "code-middle",
+                " paragraph".repeat(2500),
+                "code-last"
+            ])
+        },
+    );
+    let (result, _) = chat.ask(&agent, &model.stop, "Read the deed.").await;
+    result.expect("it is read in parts");
+    let parts = model.answered();
+    assert!(parts.iter().filter(|p| p.contains(" paragraph")).count() > 1);
+    once_in_order(
+        &model.sent()[1],
+        &["Read the deed.", "code-first", "code-middle", "code-last"],
+    );
+}
+
+/// The rounds of a stopped or retried turn can be missing from what is read
+/// back. What was saved of them still goes where they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_work_goes_where_it_was_when_its_rounds_are_not_read_back() {
+    for note in [false, true] {
+        let mut chat = Chat::new().await;
+        let turn = chat
+            .storage
+            .create_turn(NewTurn {
+                thread_id: chat.thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Cancelled,
+                user_input: Some("Read the deeds.".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("the stopped turn");
+        let deeds = chat.said(Role::User, "Read the deeds.").await;
+        if note {
+            chat.history
+                .push(ChatMessage::new(Role::Assistant, "A passing note."));
+        }
+        let leases = chat.said(Role::User, "Then the leases.").await;
+        let wills = chat.said(Role::User, "Then the wills.").await;
+        // A request and the work on all four, none of it read back.
+        let read_back = chat.history.len();
+        let missing = chat.said(Role::User, "And the maps.").await;
+        let mut covered = Vec::new();
+        for work in ["Deeds", "Leases", "Maps", "Wills"] {
+            covered.push(chat.said(Role::Assistant, work).await);
+        }
+        chat.history.truncate(read_back);
+        for (at, (summary, follows)) in [
+            ("code-1", deeds),
+            ("code-2", leases),
+            ("code-3", missing),
+            ("code-4", wills),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            chat.storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    thread_id: chat.thread.id,
+                    sequence: at + 1,
+                    turn_id: turn.id,
+                    round: at + 1,
+                    covered: vec![covered[at]],
+                    summary: summary.into(),
+                    account: None,
+                    reason: "Low space".into(),
+                    follows: Some(follows),
+                    verbatim: false,
+                })
+                .await
+                .expect("saved work");
+        }
+        let model = Arc::new(Model::new(8192, vec![]));
+        let agent = chat.agent(&model, Some(8192), |_| {}, long_result);
+        let restored = agent
+            .restored_conversation(chat.thread.id, chat.history.clone())
+            .await
+            .expect("the conversation opens");
+        let text = swage_core::transcript_for_model_context(&restored);
+        once_in_order(
+            &text,
+            &[
+                "Read the deeds.",
+                "code-1",
+                "Then the leases.",
+                "code-2",
+                "code-3",
+                "Then the wills.",
+                "code-4",
+            ],
+        );
+        assert_eq!(text.matches("A passing note.").count(), usize::from(note));
+    }
+}

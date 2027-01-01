@@ -23,6 +23,10 @@ pub const SUCCESSION_ELEMENT: &str = "succession";
 /// The strategy a threshold-triggered pass records.
 pub const THRESHOLD_STRATEGY: &str = "succession";
 
+/// What a pass records that had nothing written: the conversation went on
+/// from summaries saved before, or from its own words.
+pub const SAVED_TEXTS_STRATEGY: &str = "saved-summaries";
+
 /// The strategy a degradation-triggered pass records: the summary is a
 /// diagnosis of where the session went wrong, written by readers outside it.
 pub const DEGRADATION_STRATEGY: &str = "succession-degradation";
@@ -176,15 +180,21 @@ pub async fn complete_summary(
         .first()
         .filter(|m| m.role() == Role::System)
         .and_then(|m| compacting::ReplyForm::for_instruction(&m.text_content()));
-    let capture = SummaryCapture::default();
     let started = std::time::Instant::now();
+    let mut waiting = Waiting {
+        capture: SummaryCapture::default(),
+        calls,
+        started,
+        answered: false,
+    };
     let response = swage_provider::attribution::made_for(
         swage_provider::attribution::MadeFor::purpose(
             swage_provider::attribution::ModelCallPurpose::ConversationSummary,
         ),
-        provider.complete_reporting(request, &|observation| capture.observe(observation)),
+        provider.complete_reporting(request, &|observation| waiting.capture.observe(observation)),
     )
     .await;
+    waiting.answered = true;
     let mut call = recorded_call(
         provider,
         SuccessionStage::Summary,
@@ -192,7 +202,7 @@ pub async fn complete_summary(
         &response,
     );
     call.duration_ms = Some(elapsed_ms(started));
-    capture.apply(&mut call);
+    waiting.capture.apply(&mut call);
     let unusable = response.as_ref().ok().and_then(|response| {
         if let Some(model) = &response.model {
             call.model.clone_from(model);
@@ -206,11 +216,28 @@ pub async fn complete_summary(
     if let Some(unusable) = &unusable {
         call.failure_reason = Some(unusable.to_string());
     }
-    calls.push(call);
+    waiting.calls.push(call);
     let response = response?;
     match unusable {
         Some(unusable) => Err(unusable),
         None => Ok(response.content),
+    }
+}
+
+/// A Stop drops a call where it stands. One whose request had gone out was
+/// made all the same, and stays on record without an answer.
+struct Waiting<'a> {
+    capture: SummaryCapture,
+    calls: &'a mut Vec<SuccessionCall>,
+    started: std::time::Instant,
+    answered: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.calls.extend(self.capture.unanswered(self.started));
+        }
     }
 }
 
@@ -268,6 +295,31 @@ impl SummaryCapture {
             CallObservation::Usage(usage) => exchange.usage = Some(usage),
             CallObservation::Reasoning(_) | CallObservation::Refused { .. } => {}
         }
+    }
+
+    /// The call as it stands while no answer has come, once its request has
+    /// left.
+    pub fn unanswered(&self, started: std::time::Instant) -> Option<SuccessionCall> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request
+            .as_ref()?;
+        let mut call = SuccessionCall {
+            stage: SuccessionStage::Summary,
+            model: String::new(),
+            input_tokens: None,
+            output_tokens: None,
+            cost: None,
+            report: None,
+            failure_reason: Some("The turn ended before this was answered.".into()),
+            request: None,
+            response: None,
+            provider_stop_reason: None,
+            duration_ms: Some(elapsed_ms(started)),
+        };
+        self.apply(&mut call);
+        Some(call)
     }
 
     pub fn apply(&self, call: &mut SuccessionCall) {

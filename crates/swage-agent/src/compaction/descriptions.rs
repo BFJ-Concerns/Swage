@@ -154,6 +154,8 @@ pub(super) struct Report<'a> {
     pub first: usize,
     pub last: usize,
     pub text: &'a str,
+    /// The stretch's own messages, in place of a summary.
+    pub verbatim: bool,
 }
 
 pub(super) type Views = HashMap<usize, (usize, String)>;
@@ -162,12 +164,22 @@ impl<'a> Report<'a> {
     /// Count and show the same attribution, including ranges where
     /// consecutive summaries already stand together.
     pub fn shown(self, view: Option<&'a (usize, String)>) -> Shown<'a> {
-        let Self { first, last, text } = self;
+        let Self {
+            first,
+            last,
+            text,
+            verbatim,
+        } = self;
         let (definition, text) = view.map_or((first, text), |(n, s)| (*n, s.as_str()));
         if definition != first {
             Shown::Reference { first, last, text }
         } else if last > first {
             Shown::Joined { first, last, text }
+        } else if verbatim {
+            Shown::Messages {
+                number: first,
+                text,
+            }
         } else {
             Shown::Summary {
                 number: first,

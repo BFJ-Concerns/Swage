@@ -1216,7 +1216,7 @@ fn carries_note(messages: &[ChatMessage], note: &str) -> bool {
 }
 
 /// Whether the assembly `report` accounts for left the element out.
-fn is_left_out(name: &str, report: &AssemblyReport) -> bool {
+pub(super) fn is_left_out(name: &str, report: &AssemblyReport) -> bool {
     report
         .declared_omissions
         .iter()

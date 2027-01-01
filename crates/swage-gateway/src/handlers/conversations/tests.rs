@@ -271,6 +271,8 @@ async fn a_full_thread_comes_with_its_masked_compactions() {
                 turn_id: if sequence == 3 { again.id } else { turn.id },
                 round: sequence + 1,
                 covered: vec![messages[sequence - 1]],
+                follows: None,
+                verbatim: false,
                 summary: format!("Summary {sequence} private-value"),
                 account: (sequence == 2).then(|| "Joint account private-value".into()),
                 reason: "Length limit private-value".into(),

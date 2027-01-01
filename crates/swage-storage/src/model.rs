@@ -33,7 +33,14 @@ pub struct ConversationStretch {
     /// Message ids and the first top-level tool call record id of each
     /// summarised round, in conversation order.
     pub covered: Vec<Uuid>,
+    /// The record still shown that the covered work came after, by the same
+    /// kind of id, so that its summary keeps its place where the work itself
+    /// is not replayed.
+    pub follows: Option<Uuid>,
     pub summary: String,
+    /// Whether `summary` is the messages themselves as labelled text, since
+    /// nothing shorter could be written of them.
+    pub verbatim: bool,
     /// The account up to this stretch, once written, from the second on.
     pub account: Option<String>,
     pub reason: String,

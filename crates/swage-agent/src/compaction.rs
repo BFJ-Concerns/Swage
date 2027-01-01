@@ -12,12 +12,12 @@ pub use size::{SuppliedReasoning, ThresholdEvaluation, exceeds_threshold_with_mo
 use std::collections::{HashMap, HashSet};
 use swage_context::compaction::{request_position, rounds};
 use swage_context::succession::{
-    self,
+    self, SuccessionError,
     compacting::{CompactionWording, Piece, SUMMARY_AND_ACCOUNT, Shown},
 };
 
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
-use swage_core::{ChatMessage, CompletionRequest, ProviderError, ResolvedEffort, Role};
+use swage_core::{ChatMessage, CompletionRequest, ResolvedEffort, Role};
 use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
 use swage_storage::model::ConversationStretch;
 use uuid::Uuid;
@@ -45,11 +45,18 @@ pub async fn while_active<T>(
     stop.cancelled().await;
     None
 }
-/// A replaceable writer for both kinds of summary. Returned calls are
-/// recorded with the turn even when no usable text came back.
+/// A replaceable writer for both kinds of summary.
 #[async_trait::async_trait]
 pub trait CompactionSummariser: Send + Sync {
-    async fn summarise(&self, request: CompletionRequest) -> Result<SummaryAnswer, ProviderError>;
+    /// The text, or why there is none. Put each model call in `calls` as it
+    /// is made. A Stop drops this where it stands, and those calls were made
+    /// and paid for all the same. A provider's own refusal is returned as
+    /// one, since a request too long for the model is asked again in parts.
+    async fn summarise(
+        &self,
+        request: CompletionRequest,
+        calls: &mut Vec<SuccessionCall>,
+    ) -> Result<String, SuccessionError>;
 
     /// The words the texts are asked for and shown in.
     async fn wording(&self) -> Result<&'static CompactionWording, String> {
@@ -89,13 +96,6 @@ impl std::fmt::Debug for dyn StandingChanges {
     }
 }
 
-/// A summariser's answer: the summary, or why none could stand in for the
-/// messages, and the model calls made either way.
-pub struct SummaryAnswer {
-    pub summary: Result<String, String>,
-    pub calls: Vec<SuccessionCall>,
-}
-
 /// A view for this turn alone. A temporary message has no record in the
 /// thread. A portion of a saved stretch has its original summary number.
 struct Passing {
@@ -120,6 +120,26 @@ impl Passing {
         } else {
             Shown::Unstored { text: &self.text }
         }
+    }
+}
+
+/// An exchange that stays as it is between texts of what came before and
+/// after it: too short to sum up, with a picture that words would lose.
+struct Left {
+    /// Every message of it.
+    messages: Vec<Uuid>,
+    /// The record its last round has in the thread.
+    record: Uuid,
+    /// The request or correction it followed, if any.
+    on: Option<Uuid>,
+    /// How many of the saved stretches it comes after.
+    after: usize,
+}
+
+impl Left {
+    /// What a text that follows it is placed after.
+    fn end(&self) -> Uuid {
+        *self.messages.last().expect("an exchange has messages")
     }
 }
 
@@ -163,6 +183,11 @@ pub(crate) struct Conversation {
     passing: Vec<Passing>,
     /// One text in place of all of `passing`, once there are several.
     passing_account: Option<Passing>,
+    left: Vec<Left>,
+    /// What an optional cut had to work with when nothing shorter could be
+    /// written of it. Trying again before there is more would pay for the
+    /// same answer every round.
+    futile: Option<u64>,
     /// The assembly left the thread's history out. What this turn sums up
     /// then opens this turn alone, and is saved to nothing.
     apart: bool,
@@ -241,6 +266,89 @@ impl Conversation {
         }
     }
 
+    /// The request or correction behind a place, looking past exchanges left
+    /// where they are.
+    fn asked(&self, mut on: Option<Uuid>) -> Option<Uuid> {
+        while let Some(left) = self.left.iter().find(|left| Some(left.end()) == on) {
+            on = left.on;
+        }
+        on
+    }
+
+    /// The tokens a cut of `runs` adds around its texts.
+    async fn frame(&mut self, agent: &Agent, request: &CompletionRequest, runs: usize) -> u64 {
+        let wording = self.wording(agent).await.unwrap_or(&SUMMARY_AND_ACCOUNT);
+        let model = request.model.as_deref();
+        let codec = TiktokenTokeniser::new(model.unwrap_or_else(|| agent.provider.model_id()));
+        let text = Shown::Summary {
+            number: 1,
+            text: "",
+        };
+        let opening = match self.opening {
+            Some(_) => 0,
+            None => codec.count_text(&wording.opening(&[text], self.readable_thread)),
+        };
+        (opening + runs * codec.count_text(&wording.note(&[text], Some(1)))) as u64
+    }
+
+    /// Give up something the conversation can go on without, where it still
+    /// doesn't fit. False once there is nothing of the kind.
+    fn let_go(&mut self, agent: &Agent, messages: &mut Vec<ChatMessage>) -> bool {
+        if !self.restored_inputs.is_empty() {
+            // A long paste or many older turns can fill the window
+            // even after cutting the tail. The saved summaries already
+            // cover what those inputs asked for. Let those summaries
+            // or their account stand alone, keeping live inputs whole.
+            messages.retain(|m| {
+                !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
+            });
+            self.restored_inputs.clear();
+        } else if !self.left.is_empty() {
+            // The words of an exchange still say what its picture was for.
+            // The thread keeps the picture, and the next turn has it again.
+            while !self.left.is_empty() {
+                let left = self.left.remove(0);
+                let (exchange, rest) = std::mem::take(messages)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|m| left.messages.contains(&m.id()));
+                *messages = rest;
+                // What followed it now follows what it followed.
+                let end = left.end();
+                let passing = self.passing.iter().position(|p| p.on == Some(end));
+                let later = self.left.iter_mut().map(|l| &mut l.on);
+                for on in later.chain(self.passing.iter_mut().map(|p| &mut p.on)) {
+                    if *on == Some(end) {
+                        *on = left.on;
+                    }
+                }
+                self.steps = std::mem::take(&mut self.steps)
+                    .into_iter()
+                    .filter_map(|(n, id)| Some((n, if id == end { left.on? } else { id })))
+                    .collect();
+                let at = passing
+                    .unwrap_or_else(|| self.passing.partition_point(|p| p.after <= left.after));
+                self.passing.insert(
+                    at,
+                    Passing {
+                        portion: None,
+                        text: agent.scan_output(&succession::transcript(&exchange)),
+                        verbatim: true,
+                        after: left.after,
+                        on: left.on,
+                    },
+                );
+            }
+            self.passing_account = None;
+        } else {
+            return false;
+        }
+        self.place_opening(messages, None);
+        if let Some(dispatcher) = &agent.tool_dispatcher {
+            dispatcher.conversation_compacted(messages);
+        }
+        true
+    }
+
     /// Restore before asking sources what has arrived or running plugins.
     /// Use durable record identities, since edits, retries, and tool replay
     /// can all change the number and positions of messages.
@@ -262,8 +370,7 @@ impl Conversation {
             .collect();
         // An assembly can declare history left out and still pass on
         // messages of it. The account then stands for those it covers.
-        self.apart =
-            agent.history_left_out && !messages.iter().any(|m| covered.contains_key(&m.id()));
+        self.apart = agent.history_left_out && !stands_for_any(&stretches, messages);
         if self.apart || stretches.is_empty() {
             return Ok(());
         }
@@ -302,6 +409,24 @@ impl Conversation {
                 }
             }
         }
+        // The replay can lack what a stretch covers, such as the rounds of
+        // a turn that was stopped. Its place is still after what it followed.
+        let mut absent = HashMap::<Uuid, Vec<usize>>::new();
+        for stretch in &stretches {
+            if !stretch.covered.iter().any(|id| positions.contains_key(id))
+                && let Some(id) = stretch.follows
+            {
+                absent.entry(id).or_default().push(stretch.sequence);
+            }
+        }
+        let last_saved = rounds(messages)
+            .filter(|range| {
+                let id = messages[range.start].id();
+                absent.contains_key(&id)
+                    || (positions.contains_key(&id) && covered.contains_key(&id))
+            })
+            .last()
+            .map_or(0, |range| range.start);
         self.stretches = stretches;
         let mut kept = Vec::new();
         restate(agent, messages, self.current);
@@ -310,12 +435,16 @@ impl Conversation {
         // A user-role result belongs to its call, never to a new request.
         let mut on = None;
         let mut visible = Vec::new();
+        // The questions since the last saved work, each with what it follows.
+        let mut questions = Vec::new();
+        let mut through = 0;
         let mut history = HistoricalInputs::default();
         let mut previous = None;
         // A long question can guide many parts of one interrupted stretch.
         let mut shared = HashMap::new();
         for range in rounds(messages) {
-            let first = &messages[range.start];
+            let round = &messages[range.clone()];
+            let (first, last) = (&round[0], round[round.len() - 1].id());
             let pinned = self.pinned.contains(&first.id());
             let number = covered.get(&first.id());
             if number != previous && number.is_some_and(|n| self.divided.contains(n)) {
@@ -345,24 +474,67 @@ impl Conversation {
                 // A covered message, even a later request, no longer
                 // separates this work from the last *visible* input.
                 history.mark_saved();
+                questions.clear();
+                through = number;
                 self.restored_after
                     .extend(visible.drain(..).map(|id| (id, number - 1)));
                 if self.divided.contains(&number) {
-                    let last = messages[range.end - 1].id();
                     self.restored_after.insert(first.id(), number - 1);
                     self.restored_after.insert(last, number - 1);
                     on = Some(last);
-                    kept.extend_from_slice(&messages[range]);
+                    kept.extend_from_slice(round);
                 } else if let Some(id) = on {
                     self.steps.insert(number, id);
                 }
                 continue;
             }
-            if first.role() != Role::System && !messages[range.end - 1].carries_tool_result() {
-                visible.push(first.id());
-                on = Some(first.id());
+            if first.role() != Role::System && !round[0].carries_tool_result() {
+                let calls = round.len() > 1;
+                if first.role() == Role::User && !pinned {
+                    questions.push((first.id(), on));
+                } else if !pinned
+                    && (range.start < last_saved || absent.contains_key(&first.id()))
+                    && in_thread(agent, thread_id, round).await?
+                {
+                    // An earlier cut left this exchange between the texts
+                    // of what stood on each side. Its question stays too.
+                    self.left.push(Left {
+                        on: questions.first().map_or(on, |&(_, before)| before),
+                        messages: questions
+                            .drain(..)
+                            .map(|(id, _)| id)
+                            .chain(round.iter().map(ChatMessage::id))
+                            .collect(),
+                        record: first.id(),
+                        after: through,
+                    });
+                }
+                let left = self.left.last().is_some_and(|left| left.end() == last);
+                if left || !calls {
+                    visible.push(last);
+                    on = Some(last);
+                }
             }
-            kept.extend_from_slice(&messages[range]);
+            for number in absent.remove(&first.id()).unwrap_or_default() {
+                history.mark_saved();
+                questions.clear();
+                through = number;
+                self.restored_after
+                    .extend(visible.drain(..).map(|id| (id, number - 1)));
+                if let Some(id) = on {
+                    self.steps.insert(number, id);
+                }
+            }
+            kept.extend_from_slice(round);
+        }
+        // What one followed can be gone as well. It still comes after the
+        // stretch before it.
+        let mut adrift = absent.into_values().flatten().collect::<Vec<_>>();
+        adrift.sort_unstable();
+        for number in adrift {
+            if let Some(&id) = self.steps.get(&(number - 1)) {
+                self.steps.insert(number, id);
+            }
         }
         // Include the entire batch, even when several inputs came
         // before the first round of work. Messages after the last
@@ -371,7 +543,9 @@ impl Conversation {
             history.inputs[..history.saved.end]
                 .iter()
                 .map(|m| m.id())
-                .filter(|id| !covered.contains_key(id)),
+                .filter(|id| {
+                    !covered.contains_key(id) && !self.left.iter().any(|l| l.messages.contains(id))
+                }),
         );
         self.tail_inputs = history.saved_inputs();
         self.readable_thread = readable(agent, thread_id);
@@ -391,8 +565,7 @@ impl Conversation {
     /// On a later turn a complete account can cover that summary too.
     fn latest_steps(&self) -> Option<usize> {
         let n = self.stretches.len();
-        self.steps
-            .get(&n)
+        self.asked(self.steps.get(&n).copied())
             .filter(|id| self.pinned.contains(id))
             .map(|_| n)
     }
@@ -449,15 +622,21 @@ impl Conversation {
     }
 
     fn report(&self, number: usize) -> descriptions::Report<'_> {
-        let (last, text) = self.joins.get(&number).map_or_else(
-            || (number, self.stretches[number - 1].summary.as_str()),
-            |(last, text)| (*last, text.as_str()),
-        );
-        descriptions::Report {
-            first: number,
-            last,
-            text,
-        }
+        let stretch = &self.stretches[number - 1];
+        self.joins.get(&number).map_or(
+            descriptions::Report {
+                first: number,
+                last: number,
+                text: &stretch.summary,
+                verbatim: stretch.verbatim,
+            },
+            |(last, text)| descriptions::Report {
+                first: number,
+                last: *last,
+                text,
+                verbatim: false,
+            },
+        )
     }
 
     /// When notes separate many short reports, the same description
@@ -572,7 +751,7 @@ impl Conversation {
                     && report.last == 1
                     && let Some(text) = local
                 {
-                    report.text = text;
+                    (report.text, report.verbatim) = (text, false);
                 }
                 report.shown(excerpts.get(&number))
             };
@@ -729,7 +908,9 @@ impl Conversation {
                 cut = self
                     .cut(&request.messages, execution, agent, include_latest)
                     .await?;
-                let removable = cut.tokens(request, agent);
+                let sizes = cut.sizes(request, agent);
+                let removable = sizes.iter().sum::<u64>();
+                cut.removable = removable;
                 let retained = first.scaled(whole.saturating_sub(removable), whole);
                 // Don't ask for a separate summary of earlier rounds when
                 // even removing them outright couldn't make this batch fit.
@@ -742,10 +923,22 @@ impl Conversation {
                 // threshold, a few more tool results would pay for another
                 // summary and account every round. Wait for at least a
                 // summary's worth of work, unless we need the room now.
+                let allowance = writing::text_allowance(config.planning_window());
+                let waits = !by_messages && retained >= limit && removable < allowance.min(limit);
+                // Nor pay again for an answer already had, or for texts that
+                // could come out longer than what they stand for when there
+                // is no room to spare for them.
+                let futile = self.futile.is_some_and(|had| removable < had * 2);
                 if !must_shorten
-                    && !by_messages
-                    && retained >= limit
-                    && removable < writing::text_allowance(config.planning_window()).min(limit)
+                    && !cut.is_empty()
+                    && (waits
+                        || futile
+                        || exceeds_window(first.scaled(
+                            whole - removable.min(whole)
+                                + sizes.iter().map(|&n| n.min(allowance)).sum::<u64>()
+                                + self.frame(agent, request, sizes.len()).await,
+                            whole,
+                        )))
                 {
                     cut = Cut::default();
                 }
@@ -830,30 +1023,14 @@ impl Conversation {
                 } else {
                     counted.tokens
                 };
-                if rebuild
-                    || held_latest
-                    || self.restored_inputs.is_empty()
-                    || (!refused && !exceeds_window(after))
-                {
+                let stays = rebuild || held_latest || (!refused && !exceeds_window(after));
+                let before = request.messages.len();
+                if stays || !self.let_go(agent, &mut request.messages) {
                     break (shortened, counted, after);
                 }
-
-                // A long paste or many older turns can fill the window
-                // even after cutting the tail. The saved summaries already
-                // cover what those inputs asked for. Let those summaries
-                // or their account stand alone, keeping live inputs whole.
-                let before = request.messages.len();
-                request.messages.retain(|m| {
-                    !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
-                });
-                self.restored_inputs.clear();
                 used_saved = true;
-                work.record.messages_removed += before - request.messages.len();
+                work.record.messages_removed += before.saturating_sub(request.messages.len());
                 work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
-                self.place_opening(&mut request.messages, None);
-                if let Some(dispatcher) = &agent.tool_dispatcher {
-                    dispatcher.conversation_compacted(&request.messages);
-                }
             };
             work.record.tokens_after = after as usize;
             work.record.failure_reason.clone_from(&failure);
@@ -872,7 +1049,9 @@ impl Conversation {
                 continue;
             }
             if exceeds_window(after) || (refused && !shorter) {
-                if held_latest {
+                // A cut made ahead of need can come out longer, by the words
+                // around its texts. What was saved stands, so make room.
+                if held_latest || !must_shorten {
                     include_latest = true;
                     before = after;
                     continue;
@@ -904,6 +1083,7 @@ impl Conversation {
             carried,
             live_inputs,
             restored_at,
+            removable,
             ..
         } = cut;
         let mut history = HistoricalInputs::default();
@@ -914,13 +1094,17 @@ impl Conversation {
         // batch from fitting. Leave originals where they are until a
         // following stretch makes room, even for this turn alone.
         let mut waiting = Vec::new();
+        // Where a text goes that follows an exchange this cut left alone.
+        let mut beyond = HashMap::new();
         for run in &parts {
+            let on = beyond.get(&run.on).copied().or(run.on);
             let part = &run.indices;
             let saved = run.stored();
             let last = run.last();
             // The tail of an earlier exchange needs its own question and
             // corrections. Never repeat them with work on the live request.
-            let historical = run.on.is_none_or(|id| self.restored_inputs.contains(&id));
+            let asked = self.asked(run.on);
+            let historical = asked.is_none_or(|id| self.restored_inputs.contains(&id));
             let mut pieces = Vec::new();
             let mut source = part.iter().map(|&at| (at, false)).collect::<Vec<_>>();
             if let Some(inputs) = self.portion_inputs.get(&request.messages[part[0]].id()) {
@@ -996,9 +1180,24 @@ impl Conversation {
             };
             if summary.is_none() {
                 if !run.is_text(&request.messages) {
-                    break;
+                    // Words would lose its picture, so it keeps its place.
+                    // What follows can still make room, and goes after it.
+                    let exchange = part.iter().map(|&at| &request.messages[at]);
+                    let coming = waiting
+                        .iter()
+                        .filter(|(earlier, _): &&(&Run, _)| earlier.needs_record())
+                        .count();
+                    let left = Left {
+                        messages: exchange.map(ChatMessage::id).collect(),
+                        record: *run.covered.last().unwrap_or(&request.messages[last].id()),
+                        on,
+                        after: run.after.unwrap_or(self.stretches.len() + coming),
+                    };
+                    beyond.insert(run.on, left.end());
+                    self.left.push(left);
+                    continue;
                 }
-                waiting.push(run);
+                waiting.push((run, on));
                 // Once an earlier cut has made room, a short temporary
                 // note can still save a message by riding on the request.
                 let remaining =
@@ -1008,25 +1207,24 @@ impl Conversation {
                 if !over_cap
                     || gone.is_empty()
                     || saved
-                    || run.on != self.current
+                    || asked != self.current
                     || waiting.len() > 1
                 {
                     continue;
                 }
             }
-            let originals = waiting.drain(..).map(|earlier| {
+            let originals = waiting.drain(..).map(|(earlier, on)| {
                 let messages = earlier
                     .indices
                     .iter()
                     .map(|&at| request.messages[at].clone())
                     .collect::<Vec<_>>();
-                (
-                    earlier,
-                    agent.scan_output(&succession::transcript(&messages)),
-                    true,
-                )
+                let text = agent.scan_output(&succession::transcript(&messages));
+                (earlier, on, text, true)
             });
-            for (run, text, verbatim) in originals.chain(summary.map(|text| (run, text, false))) {
+            for (run, on, text, verbatim) in
+                originals.chain(summary.map(|text| (run, on, text, false)))
+            {
                 if run.needs_record() {
                     let stretch = ConversationStretch {
                         thread_id: execution.thread_id,
@@ -1037,9 +1235,15 @@ impl Conversation {
                         summary: text,
                         account: None,
                         reason: work.reason.into(),
+                        // The thread knows an exchange by its first record.
+                        follows: on.map(|id| {
+                            let left = self.left.iter().find(|left| left.end() == id);
+                            left.map_or(id, |left| left.record)
+                        }),
+                        verbatim,
                     };
                     agent.storage.save_stretch(stretch.clone()).await?;
-                    if let Some(id) = run.on {
+                    if let Some(id) = on {
                         self.steps.insert(stretch.sequence, id);
                     }
                     self.stretches.push(stretch);
@@ -1049,7 +1253,7 @@ impl Conversation {
                         text,
                         verbatim,
                         after: run.after.unwrap_or(self.stretches.len()),
-                        on: run.on,
+                        on,
                     });
                     self.passing_account = None;
                 }
@@ -1075,13 +1279,18 @@ impl Conversation {
             && work.allow_truncation
         {
             gone = parts.into_iter().flat_map(|run| run.indices).collect();
+            self.left.clear();
             work.record.actual_strategy = "truncation".into();
             work.record.messages_removed = gone.len();
         }
         let removed = gone.len();
         if removed == 0 {
+            // Only an answer that came back no shorter would be the same
+            // again. A writer that failed can do better next time.
+            self.futile = (failure.as_deref() == Some(writing::NO_SHORTER)).then_some(removable);
             request.messages = original;
         } else {
+            self.futile = None;
             let gone = gone.into_iter().collect::<HashSet<_>>();
             let mut at = 0..;
             request
@@ -1100,11 +1309,7 @@ impl Conversation {
             && self.passing.len() > 1
             && let Some((after, on)) = passing_place
         {
-            match work
-                .writer
-                .joined(self.passing.iter().map(|p| p.text.as_str()))
-                .await
-            {
+            match work.writer.joined_passing(&self.passing).await {
                 Ok(text) => {
                     self.passing_account = Some(Passing {
                         portion: None,
@@ -1145,10 +1350,11 @@ impl Conversation {
             if !work.must_shorten && !work.writer.worth_joining(&self.stretches[covered..last]) {
                 continue;
             }
-            let texts = self.stretches[first - 1..last]
-                .iter()
-                .map(|s| s.summary.as_str());
-            match work.writer.joined(texts).await {
+            match work
+                .writer
+                .joined_stretches(&self.stretches[first - 1..last])
+                .await
+            {
                 Ok(text) => {
                     self.joins.insert(first, (last, text));
                     synthesised = true;
@@ -1172,16 +1378,8 @@ impl Conversation {
             // Fit a local version from the originals, leaving the saved
             // summary and account available in full.
             let shorter = match &self.stretches[..self.account_limit()] {
-                [] => {
-                    work.writer
-                        .joined(self.passing.iter().map(|p| p.text.as_str()))
-                        .await
-                }
-                [only] => {
-                    work.writer
-                        .joined(std::iter::once(only.summary.as_str()))
-                        .await
-                }
+                [] => work.writer.joined_passing(&self.passing).await,
+                only @ [_] => work.writer.joined_stretches(only).await,
                 several => work.writer.account(several, &carried).await,
             };
             match shorter {
@@ -1290,6 +1488,8 @@ impl Conversation {
                 // work without becoming part of a later stretch.
                 on = Some(first.id());
                 cut.restored_at.insert(first.id(), range.start);
+            } else if let Some(left) = self.left.iter().find(|l| l.messages.contains(&first.id())) {
+                on = Some(left.end());
             } else if cut.held_latest
                 || (range.start >= last_request && Some(range.start) == latest && !include_latest)
             {
@@ -1303,8 +1503,7 @@ impl Conversation {
                 });
                 let recorded = replayed
                     || stored.contains(&first.id())
-                    || (group.last().is_some_and(ChatMessage::carries_tool_result)
-                        && agent.storage.get_tool_call(first.id()).await?.is_some());
+                    || is_recorded_call(agent, group).await?;
                 let record = (recorded && !self.apart).then_some(first.id());
                 cut.take(range, record, on, after.filter(|_| replayed || !recorded));
             }
@@ -1364,6 +1563,8 @@ struct Cut {
     carried: Vec<ChatMessage>,
     /// Kept context for work on the current request.
     live_inputs: Vec<usize>,
+    /// The tokens its runs hold.
+    removable: u64,
     /// Positions of inputs still visible after restoring a saved stretch.
     restored_at: HashMap<Uuid, usize>,
 }
@@ -1390,7 +1591,8 @@ impl Cut {
         run.indices.extend(range);
     }
 
-    fn tokens(&self, request: &CompletionRequest, agent: &Agent) -> u64 {
+    /// The tokens each run holds.
+    fn sizes(&self, request: &CompletionRequest, agent: &Agent) -> Vec<u64> {
         let model = request
             .model
             .as_deref()
@@ -1398,14 +1600,14 @@ impl Cut {
         let codec = TiktokenTokeniser::new(model)
             .for_supplied_reasoning(agent.config.accepts_supplied_reasoning);
         let priming = codec.count_messages(&[]);
+        let size = |&index: &usize| {
+            let one = std::slice::from_ref(&request.messages[index]);
+            (codec.count_messages(one) - priming) as u64
+        };
         self.parts
             .iter()
-            .flat_map(|run| &run.indices)
-            .map(|&index| {
-                let one = std::slice::from_ref(&request.messages[index]);
-                (codec.count_messages(one) - priming) as u64
-            })
-            .sum()
+            .map(|run| run.indices.iter().map(size).sum())
+            .collect()
     }
 
     fn is_empty(&self) -> bool {
@@ -1434,6 +1636,9 @@ impl Drop for Compaction<'_> {
     fn drop(&mut self) {
         let mut record = self.record.clone();
         record.calls = self.writer.take_calls();
+        if record.actual_strategy == succession::THRESHOLD_STRATEGY && !self.writer.wrote {
+            record.actual_strategy = succession::SAVED_TEXTS_STRATEGY.into();
+        }
         record.duration_ms = Some(succession::elapsed_ms(self.started));
         if !self.settled {
             record.failure_reason = Some("The turn ended before this was finished.".into());
@@ -1445,6 +1650,22 @@ impl Drop for Compaction<'_> {
     }
 }
 
+/// Whether saved summaries cover any of `messages`.
+pub fn stands_for_any(stretches: &[ConversationStretch], messages: &[ChatMessage]) -> bool {
+    let covered: HashSet<_> = stretches.iter().flat_map(|s| &s.covered).collect();
+    messages.iter().any(|m| covered.contains(&m.id()))
+}
+
+/// A stored stretch as an agent is shown it.
+fn shown(stretch: &ConversationStretch) -> Shown<'_> {
+    let (number, text) = (stretch.sequence, stretch.summary.as_str());
+    if stretch.verbatim {
+        Shown::Messages { number, text }
+    } else {
+        Shown::Summary { number, text }
+    }
+}
+
 /// The thread, where this agent can read it again with the tools it has.
 fn readable(agent: &Agent, thread_id: Uuid) -> Option<Uuid> {
     let tool = swage_tool::configuration::CONVERSATION.kind();
@@ -1453,6 +1674,21 @@ fn readable(agent: &Agent, thread_id: Uuid) -> Option<Uuid> {
         .as_ref()
         .filter(|dispatcher| dispatcher.offered().is_offered(tool))
         .map(|_| thread_id)
+}
+
+/// Whether this is a call and its results that the thread holds.
+async fn is_recorded_call(agent: &Agent, round: &[ChatMessage]) -> Result<bool, AgentError> {
+    Ok(round.last().is_some_and(ChatMessage::carries_tool_result)
+        && agent.storage.get_tool_call(round[0].id()).await?.is_some())
+}
+
+async fn in_thread(
+    agent: &Agent,
+    thread_id: Uuid,
+    round: &[ChatMessage],
+) -> Result<bool, AgentError> {
+    let row = agent.storage.get_message(round[0].id()).await?;
+    Ok(row.is_some_and(|row| row.thread_id == thread_id) || is_recorded_call(agent, round).await?)
 }
 
 fn restate(agent: &Agent, messages: &mut [ChatMessage], current: Option<Uuid>) {

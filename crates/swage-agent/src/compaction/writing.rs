@@ -3,13 +3,14 @@
 //! is too long for the writer. Never replace the stored originals with these
 //! intermediate results.
 
-use super::{Agent, AgentError, ChatMessage, CompletionRequest, SuccessionCall, succession};
+use super::{
+    Agent, AgentError, ChatMessage, CompletionRequest, Passing, SuccessionCall, succession,
+};
 use std::collections::VecDeque;
 use swage_context::succession::SuccessionError;
 use swage_context::succession::compacting::{Beside, CompactionWording, Piece, PieceKind};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, Role, resolve_effort};
-use swage_protocol::client::context::SuccessionStage;
 use swage_storage::model::ConversationStretch;
 
 pub(super) const NO_SHORTER: &str = "The summary did not shorten the conversation.";
@@ -70,9 +71,11 @@ pub(super) struct Writer<'a> {
     codec: TiktokenTokeniser,
     /// Shared by all portions and joins of this cut. A refusal can lower it.
     window: usize,
+    /// A Stop can drop the writer's request where it stands, so each call is
+    /// put here as it is made.
     calls: Vec<SuccessionCall>,
-    /// The request being answered, on record even if nothing answers it.
-    asking: Option<SuccessionCall>,
+    /// Whether any text came of them.
+    pub wrote: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -111,12 +114,11 @@ impl<'a> Writer<'a> {
             effort,
             codec: TiktokenTokeniser::new(model_id),
             calls: Vec::new(),
-            asking: None,
+            wrote: false,
         }
     }
 
     pub fn take_calls(&mut self) -> Vec<SuccessionCall> {
-        self.calls.extend(self.asking.take());
         std::mem::take(&mut self.calls)
     }
 
@@ -138,30 +140,31 @@ impl<'a> Writer<'a> {
     }
 
     pub fn worth_joining(&self, stretches: &[ConversationStretch]) -> bool {
-        let texts = stretches
-            .iter()
-            .map(|s| succession::compacting::Shown::Summary {
-                number: s.sequence,
-                text: &s.summary,
-            })
-            .collect::<Vec<_>>();
+        let texts = stretches.iter().map(super::shown).collect::<Vec<_>>();
         let size = self.codec.count_text(&self.wording.note(&texts, None));
         size >= text_allowance(self.window as u64) as usize
     }
 
     /// One summary in place of several of consecutive parts, or of one that
-    /// is too long.
-    pub async fn joined(
-        &mut self,
-        texts: impl Iterator<Item = &str>,
-    ) -> Result<String, AgentError> {
-        let source = texts.map(|text| Piece {
-            text: text.to_owned(),
-            kind: PieceKind::PartSummary,
-        });
-        self.write(summaries(source), &[], None)
+    /// is too long. A part nothing shorter could be written of is the
+    /// messages themselves, and its writer is told so.
+    async fn joined(&mut self, parts: impl Iterator<Item = Piece>) -> Result<String, AgentError> {
+        self.write(summaries(parts), &[], None)
             .await?
             .ok_or_else(|| AgentError::CompactionFailed(NO_SHORTER.into()))
+    }
+
+    pub async fn joined_stretches(
+        &mut self,
+        stretches: &[ConversationStretch],
+    ) -> Result<String, AgentError> {
+        self.joined(stretches.iter().map(|s| part(&s.summary, s.verbatim)))
+            .await
+    }
+
+    pub async fn joined_passing(&mut self, passing: &[Passing]) -> Result<String, AgentError> {
+        self.joined(passing.iter().map(|p| part(&p.text, p.verbatim)))
+            .await
     }
 
     /// The account of the whole conversation, from every stored summary.
@@ -390,19 +393,24 @@ impl<'a> Writer<'a> {
                 // say, and a cut one never gets this far: another count of
                 // the same text can come out well above the model's own.
                 let input = self.codec.count_messages(&request.messages);
-                let answer = match self.ask(request).await {
-                    Err(error) if length_refusal(&error) => {
+                let asked = input + request.max_tokens.unwrap_or_default() as usize;
+                let answer = match self.ask(request).await? {
+                    Err(SuccessionError::Provider(error))
+                        if swage_provider::refused_for_length(&error) =>
+                    {
                         // The refused portion includes the questions that
                         // still apply. Refit them to the smaller budget along
                         // with the remaining work, including later corrections.
-                        self.window = (self.window - self.window / 4).min(input);
+                        // The room asked for the reply counts towards what a
+                        // model refuses, as the input does.
+                        self.window = (self.window - self.window / 4).min(asked);
                         for piece in portion.into_iter().zip(boundaries).rev() {
                             remaining.push_front(piece);
                         }
                         budget = self.budget(kind, &mut beside, &mut remaining)?;
                         continue;
                     }
-                    outcome => outcome?,
+                    outcome => outcome.map_err(|e| AgentError::CompactionFailed(e.to_string()))?,
                 };
                 if answer.trim().is_empty() {
                     return Err(AgentError::CompactionFailed(
@@ -439,7 +447,9 @@ impl<'a> Writer<'a> {
             // Each step before it has to get nearer to one.
             let size = self.size(parts.iter());
             if parts.len() == 1 {
-                return Ok((size < whole).then(|| parts.remove(0).text));
+                let shorter = size < whole;
+                self.wrote |= shorter;
+                return Ok(shorter.then(|| parts.remove(0).text));
             }
             if size >= before {
                 return Ok(None);
@@ -491,27 +501,10 @@ impl<'a> Writer<'a> {
                     let (head, tail) =
                         split(&piece.text, left.saturating_sub(FRAMING), &self.codec)?;
                     if !tail.is_empty() {
-                        // A transcript message starts with its speaker. A
-                        // tool result carried on a user role is still a tool.
-                        let tail = match piece.kind {
-                            PieceKind::Message { kept: false }
-                                if self.wording.labels_messages() =>
-                            {
-                                let (speaker, _) = head.split_once(']').ok_or_else(|| {
-                                    AgentError::CompactionFailed(
-                                        "The speaker cannot fit in the summary request.".into(),
-                                    )
-                                })?;
-                                let prefix = format!("{speaker}] continued: ");
-                                if head.len() <= prefix.len() && piece.text.starts_with(&prefix) {
-                                    return Err(AgentError::CompactionFailed(
-                                        "A message cannot fit in the summary request.".into(),
-                                    ));
-                                }
-                                prefix + tail
-                            }
-                            _ => tail.to_owned(),
-                        };
+                        let tail = self
+                            .wording
+                            .continued(&piece, head, tail)
+                            .ok_or_else(no_headway)?;
                         let boundary = match boundary {
                             Boundary::Input { original, .. } => Boundary::Input {
                                 original,
@@ -550,75 +543,47 @@ impl<'a> Writer<'a> {
         Ok(portion)
     }
 
-    async fn ask(&mut self, request: CompletionRequest) -> Result<String, AgentError> {
-        self.asking = Some(SuccessionCall {
-            stage: SuccessionStage::Summary,
-            model: request
-                .model
-                .clone()
-                .unwrap_or_else(|| self.agent.provider.model_id().to_owned()),
-            input_tokens: None,
-            output_tokens: None,
-            cost: None,
-            report: None,
-            failure_reason: Some("The turn ended before this was answered.".into()),
-            request: Some(succession::summary_request_record(&request)),
-            response: None,
-            provider_stop_reason: None,
-            duration_ms: None,
-        });
-        let text = if let Some(step) = self.agent.compaction_summariser.as_deref() {
-            let answer = match step.summarise(request).await {
-                Ok(answer) => answer,
-                Err(error) => {
-                    if let Some(mut call) = self.asking.take() {
-                        call.failure_reason = Some(error.to_string());
-                        self.calls.push(call);
-                    }
-                    return Err(error.into());
-                }
-            };
-            self.asking = None;
-            self.calls.extend(answer.calls);
+    /// Why a text could not be had, where the turn can go on without it.
+    /// A provider's own refusal keeps its type: a step can fail in the same
+    /// words for a reason no shorter request would answer.
+    async fn ask(
+        &mut self,
+        request: CompletionRequest,
+    ) -> Result<Result<String, SuccessionError>, AgentError> {
+        let answer = if let Some(step) = self.agent.compaction_summariser.as_deref() {
+            let answer = step.summarise(request, &mut self.calls).await;
             if let Some(reason) = step.required_step_failure() {
                 return Err(AgentError::RequiredStepFailed(reason.to_owned()));
             }
-            answer.summary.map_err(AgentError::CompactionFailed)?
+            answer
         } else {
-            let answer = succession::complete_summary(
-                self.agent.provider.as_ref(),
-                request,
-                &mut self.calls,
-            )
-            .await;
-            self.asking = None;
-            match answer {
-                Ok(text) => text,
-                Err(SuccessionError::Provider(error)) if error.is_key_failure() => {
-                    return Err(error.into());
-                }
-                Err(error) => return Err(AgentError::CompactionFailed(error.to_string())),
-            }
+            succession::complete_summary(self.agent.provider.as_ref(), request, &mut self.calls)
+                .await
         };
-        Ok(self.agent.scan_output(text.trim()))
+        match answer {
+            Err(SuccessionError::Provider(error)) if error.is_key_failure() => Err(error.into()),
+            answer => Ok(answer.map(|text| self.agent.scan_output(text.trim()))),
+        }
     }
 }
 
-/// A captured step reports a failed completion in its answer. An
-/// embedder can return a provider error directly. Required steps and
-/// key failures must still stop the turn.
-fn length_refusal(error: &AgentError) -> bool {
-    match error {
-        AgentError::CompactionFailed(reason) => swage_provider::is_context_length_refusal(reason),
-        AgentError::ProviderFailed(error) if !error.is_key_failure() => {
-            swage_provider::is_context_length_refusal(&error.to_string())
-        }
-        _ => false,
+fn part(text: &str, verbatim: bool) -> Piece {
+    Piece {
+        text: text.to_owned(),
+        kind: if verbatim {
+            PieceKind::PartMessages
+        } else {
+            PieceKind::PartSummary
+        },
     }
+}
+
+fn no_headway() -> AgentError {
+    AgentError::CompactionFailed("A message cannot fit in the summary request.".into())
 }
 
 /// The start of `text` that `budget` holds, and the rest. Prefer the end of
-/// a paragraph, then a break between words or fields. A receipt, path
+/// a paragraph, then of a line, then a break between words or fields. A receipt, path
 /// or other identifier split across portions can disappear from both.
 /// Bound the text tokenised at each probe.
 fn split<'a>(
@@ -635,15 +600,16 @@ fn split<'a>(
         end = text.floor_char_boundary((end * budget / tokens).min(end - 1));
     }
     if end == 0 {
-        return Err(AgentError::CompactionFailed(
-            "A message cannot fit in the summary request.".into(),
-        ));
+        return Err(no_headway());
     }
     if end < text.len() {
         let head = &text[..end];
         let boundary = |c: char| c.is_whitespace() || r#""'`,;=[]{}()<>"#.contains(c);
-        if let Some(split) = head.rfind("\n\n").filter(|&at| at > end / 2) {
-            end = split + 2;
+        let paragraph = ["\n\n", "\n"]
+            .into_iter()
+            .find_map(|gap| Some(head.rfind(gap).filter(|&at| at > end / 2)? + gap.len()));
+        if let Some(split) = paragraph {
+            end = split;
         } else if !text[end..].starts_with(boundary)
             && let Some((at, separator)) = head.rmatch_indices(boundary).next()
             && at >= end / 2

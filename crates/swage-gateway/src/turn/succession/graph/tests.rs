@@ -1485,3 +1485,85 @@ async fn a_summarys_own_model_whose_key_cannot_be_read_names_its_own_provider() 
     assert_eq!(failure.provider_id.as_deref(), Some("elsewhere"));
     assert_eq!(failure.model, "notes");
 }
+
+/// A review of what went wrong leaves out what the agent already has before
+/// it. Saved summaries are that only where the turn opens with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_counts_on_saved_summaries_only_where_the_turn_opens_with_them() {
+    use swage_context::report::{AssemblyOutput, AssemblyReport};
+    use swage_protocol::client::context::DeclaredOmission;
+
+    let storage = swage_storage::SqliteStorage::in_memory().unwrap();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let covered = storage
+        .append_message(swage_storage::fixtures::append_message(
+            thread.id,
+            Role::Assistant,
+            "Oak, then.",
+        ))
+        .await
+        .unwrap();
+    storage
+        .save_stretch(swage_storage::ConversationStretch {
+            thread_id: thread.id,
+            sequence: 1,
+            turn_id: turn.id,
+            round: 1,
+            covered: vec![covered.id],
+            follows: None,
+            verbatim: false,
+            summary: "Oak was chosen.".into(),
+            account: None,
+            reason: "Low space".into(),
+        })
+        .await
+        .unwrap();
+    let asked = ChatMessage::new(Role::User, "What is left?");
+    let passed_on = ChatMessage::new(Role::Assistant, "Oak, then.").with_record_id(covered.id);
+    for (left_out, messages, counted_on) in [
+        (false, vec![asked.clone()], true),
+        (true, vec![asked.clone()], false),
+        // An assembly can say so and still pass on some of it.
+        (true, vec![passed_on, asked], true),
+    ] {
+        let mut report = AssemblyReport::default();
+        report
+            .elements
+            .push(swage_protocol::client::context::ElementReport {
+                name: "history".into(),
+                ..Default::default()
+            });
+        if left_out {
+            report.declared_omissions.push(DeclaredOmission {
+                element: "history".into(),
+                reason: "A fresh start".into(),
+            });
+        }
+        let output = AssemblyOutput::new_unchecked(messages, report);
+        let saved = super::saved_texts(&storage, thread.id, &output).await;
+        assert_eq!(saved.unwrap().is_some(), counted_on);
+    }
+}

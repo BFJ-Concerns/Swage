@@ -66,7 +66,7 @@ pub use call_wrapper::{
     EndCause, HeldConnection, LeavingRequest, OutgoingCall, PeerTrust, Published, Reached,
     ReplyReader, RewriteTarget,
 };
-pub use context_length::is_context_length_refusal;
+pub use context_length::{is_context_length_refusal, refused_for_length};
 pub use corrections::Corrections;
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{

@@ -6388,10 +6388,14 @@ mod concurrent_calls {
 }
 
 mod conversation_compaction {
+    mod going_on;
+
     use super::*;
-    use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+    use swage_agent::compaction::CompactionSummariser;
     use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
+    use swage_context::succession::SuccessionError;
     use swage_context::succession::compacting::CompactionWording;
+    use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
     use swage_protocol::plugin::isolate::TextRole;
     use swage_storage::{ContextSnapshotStore, ProviderRoundStore};
 
@@ -6403,14 +6407,12 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let body = swage_core::transcript_for_model_context(&request.messages);
             let mut requests = self.0.lock().expect("summary requests");
             requests.push(body);
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Progress {}", requests.len())),
-                calls: vec![],
-            })
+            Ok(format!("Progress {}", requests.len()))
         }
     }
 
@@ -7019,12 +7021,9 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
-            let mut calls = Vec::new();
-            let summary = swage_context::succession::complete_summary(self, request, &mut calls)
-                .await
-                .map_err(|error| error.to_string());
-            Ok(SummaryAnswer { summary, calls })
+            calls: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            swage_context::succession::complete_summary(self, request, calls).await
         }
     }
 
@@ -7759,7 +7758,8 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let mut requests = self.requests.lock().expect("journal requests");
             requests.push(swage_core::transcript_for_model_context(&request.messages));
             let summary = match requests.len() {
@@ -7771,10 +7771,9 @@ mod conversation_compaction {
                 5 | 6 => Ok("No glue. Chose oak. Legs fitted. Oil next."),
                 _ => panic!("rewrote a saved stretch"),
             };
-            Ok(SummaryAnswer {
-                summary: summary.map(str::to_owned).map_err(str::to_owned),
-                calls: vec![],
-            })
+            summary
+                .map(str::to_owned)
+                .map_err(|reason| SuccessionError::Summariser(reason.into()))
         }
     }
 
@@ -7886,16 +7885,17 @@ mod conversation_compaction {
 
     #[async_trait]
     impl CompactionSummariser for StopDuringUpdate {
-        async fn summarise(&self, _: CompletionRequest) -> Result<SummaryAnswer, ProviderError> {
+        async fn summarise(
+            &self,
+            _: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let call = self.1.fetch_add(1, Ordering::SeqCst);
             if call == 2 {
                 self.0.cancel();
                 return std::future::pending().await;
             }
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Recorded step {call}.")),
-                calls: vec![],
-            })
+            Ok(format!("Recorded step {call}."))
         }
     }
 
@@ -7959,16 +7959,18 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            calls: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
             if TiktokenTokeniser::new("streaming-mock").count_messages(&request.messages) > 4096 {
                 self.refused.fetch_add(1, Ordering::SeqCst);
                 return Err(ProviderError::HttpError {
                     status: 400,
                     body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
-                });
+                }
+                .into());
             }
-            self.accepted.summarise(request).await
+            self.accepted.summarise(request, calls).await
         }
     }
 
@@ -8011,6 +8013,8 @@ mod conversation_compaction {
                     account: (sequence > 1 && sequence < 20)
                         .then(|| "Previously catalogued".to_owned()),
                     reason: "Low space".to_owned(),
+                    follows: None,
+                    verbatim: false,
                 })
                 .await
                 .expect("save its summary");
@@ -8262,23 +8266,16 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let body = request.messages.last().expect("the request").text_content();
             if (body.contains("A passing note.") || body.contains("A later note."))
                 && !body.contains("It says a little more.")
             {
-                return Ok(SummaryAnswer {
-                    summary: Ok(
-                        "Details: An unnecessarily elaborate replacement for the note.".into(),
-                    ),
-                    calls: vec![],
-                });
+                return Ok("Details: An unnecessarily elaborate replacement for the note.".into());
             }
             let facts = counts_in_order(&body, &["passing note", "later note", METRIC]);
-            Ok(SummaryAnswer {
-                summary: Ok(format!("From the log: {}", facts.join(", "))),
-                calls: vec![],
-            })
+            Ok(format!("From the log: {}", facts.join(", ")))
         }
     }
 
@@ -8955,6 +8952,8 @@ mod conversation_compaction {
                 summary: "Six blue boxes.".into(),
                 account: None,
                 reason: "Low space".into(),
+                follows: None,
+                verbatim: false,
             })
             .await
             .expect("saved count");
@@ -9057,7 +9056,8 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let body = request
                 .messages
                 .last()
@@ -9090,10 +9090,7 @@ mod conversation_compaction {
                     facts.join(" ")
                 }
             };
-            Ok(SummaryAnswer {
-                summary: Ok(summary),
-                calls: vec![],
-            })
+            Ok(summary)
         }
     }
 
@@ -9173,6 +9170,8 @@ mod conversation_compaction {
                     },
                     account: None,
                     reason: "Low space".into(),
+                    follows: None,
+                    verbatim: false,
                 })
                 .await
                 .expect("saved question");
@@ -9383,6 +9382,8 @@ mod conversation_compaction {
                     summary: summary.into(),
                     account,
                     reason: "Low space".into(),
+                    follows: None,
+                    verbatim: false,
                 })
                 .await
                 .expect("saved work");
@@ -10129,9 +10130,6 @@ mod conversation_compaction {
         assert!(stopped.messages_removed > 0);
         assert!(stopped.tokens_after < stopped.tokens_before);
         assert!(stopped.failure_reason.is_some());
-        let unfinished = stopped.calls.last().expect("the request that was stopped");
-        assert!(unfinished.failure_reason.is_some());
-        assert!(unfinished.request.is_some());
     }
 
     /// Losing the count of a request that was cut to a fraction of the
@@ -10142,7 +10140,10 @@ mod conversation_compaction {
         let provider = Arc::new(CountsOnce {
             first: 60_000,
             counted: AtomicUsize::new(0),
-            replies: StreamingProvider::new(vec![done()]),
+            replies: StreamingProvider {
+                input_limit: Some(32_768),
+                ..StreamingProvider::new(vec![done()])
+            },
         });
         let mut config = resolved_config("agent-a");
         config.context_window = Some(32_768);
@@ -10164,6 +10165,7 @@ mod conversation_compaction {
             .await
             .unwrap();
         assert_eq!(reply.response, "Finished.");
+        assert_eq!(provider.replies.call_count(), 1);
     }
 
     /// Writes a complete summary that the local tokeniser counts well above
@@ -10175,12 +10177,10 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let limit = request.max_tokens.expect("a limit") as usize;
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Oak it is.{}", " ᚠᛇᚻ".repeat(limit / 8))),
-                calls: vec![],
-            })
+            Ok(format!("Oak it is.{}", " ᚠᛇᚻ".repeat(limit / 8)))
         }
     }
 
@@ -10242,6 +10242,8 @@ mod conversation_compaction {
                 summary: "Chose oak.".into(),
                 account: None,
                 reason: "Low space".into(),
+                follows: None,
+                verbatim: false,
             })
             .await
             .unwrap();
@@ -10307,16 +10309,14 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let mut requests = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             requests.push(request);
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Text {}", requests.len())),
-                calls: vec![],
-            })
+            Ok(format!("Text {}", requests.len()))
         }
     }
 

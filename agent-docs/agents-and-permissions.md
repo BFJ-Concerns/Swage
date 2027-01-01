@@ -2563,20 +2563,29 @@ decide whether the remaining request fits.
 When the request passes the threshold, Swage saves a summary of the
 work since the last cut. If what has to stay already fills the token
 threshold, Swage waits for a summary’s worth of work to accumulate,
-unless the request needs shortening now.
+unless the request needs shortening now. A cut made ahead of need is left
+out where nothing shorter came of it last time, until there is twice as
+much to work with, and where the summary could fill the window.
 
-The first summary usually follows the standing instructions. From the
-second cut onwards an account drawn from the individual summaries takes
-its place. If Swage summarises steps the agent has taken on the current
-request, it puts the latest such summary just after your words in that
-request. This helps the agent avoid doing the same work twice. A summary holds the
-details of its own stretch and is never rewritten. The account is short:
+The first summary usually follows the standing instructions. Once there
+are several, Swage draws one account from them, which stands in place of
+the summaries it covers. A summary of work done on your current request
+goes just after that request, and the latest one always stands there by
+itself. In the middle of a long request the agent can therefore have two
+summaries and no account yet. This helps it avoid doing the same work
+twice. A summary holds the details of its own stretch and is never rewritten. The account is short:
 where the work stands now, and the person's rules and decisions with
 their reasons. The agent is told which of the two it has been given, and
 an agent with the `conversation` tool is told to look up what it leaves
 out. The current request and corrections stay in full. Swage keeps the
 latest tool calls and results together, summarising that exchange too
-if the request would otherwise be too long. Changes to the
+if the request would otherwise be too long.
+
+An exchange too short to summarise can be given to the agent in its own
+words, under the name of whoever wrote each message. One with a picture
+stays where it is, picture and all, and Swage makes room from what came
+after it. Only if that isn't enough does the agent get its words without
+the picture for that turn. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
@@ -2587,7 +2596,9 @@ agent with the `conversation` tool can search and read them. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
-allows one shorter attempt. If the request can't be made shorter or
+allows one shorter attempt. Only the model's own refusal counts: a
+[plugin](interfaces-and-tooling.md) that stops a call is not asked again
+with a shorter one. If the request can't be made shorter or
 the second attempt is refused, the turn stops.
 
 An assembly that leaves the history out is sent no account of it. What
@@ -2602,19 +2613,31 @@ the one it used in `wording`: `summary-and-account`, which `default` serves,
 or `single-summary`, the one instruction and frame used for both before.
 
 - A summary's writer is given the standing instructions, then the stretch,
-  with a message that stays before the agent shown where it was said. An
-  account's writer is given every summary of the conversation by number, with
-  the previous account while all of it fits in one request.
+  with a message that stays before the agent shown where it was said. Under
+  `summary-and-account` an account's writer is given every summary of the
+  conversation by number, with the previous account while all of it fits in
+  one request. Under `single-summary` both are asked for alike, from the
+  messages or summaries as one run of text, with no numbers and no previous
+  account.
 - Material too long for the writer's window is written up in parts, and the
-  parts are joined. Where there is room, later parts repeat the request
-  the work was for. A continuing message keeps its speaker's label.
-  An account's parts carry the numbers they came from.
+  parts are joined. Later parts repeat the request the work was for, whole
+  wherever it leaves room for some of the work and by its two ends
+  otherwise. Under `summary-and-account` a message that goes on into the
+  next part keeps its speaker's label, a point keeps the label it stood
+  under, and an account's parts carry the numbers they came from.
 - The default instructions ask for labelled points. At least one label
   must have a point, even in a partial summary. A reply without one
   stays in the record of the call and cannot replace the conversation.
 - The writer thinks as little as its model allows. Where thinking can't be
   turned off, the request leaves room for it beside the text
   (`compaction/writing.rs`).
+- A model call is on the compaction's record once its request has left,
+  with its answer or without one. That holds for a plugin's calls and for a
+  turn stopped while one was waiting. Where nothing was written,
+  `actual_strategy` is `saved-summaries` and the turn names no summariser as
+  having served it.
+- A saved stretch names the message or call it came after (`follows`), so
+  that it keeps its place when its own rounds are not read back.
 - The thread is named to the agent only where it has the `conversation` tool
   and something it was given is stored.
 

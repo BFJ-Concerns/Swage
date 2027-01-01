@@ -63,6 +63,9 @@ pub enum PieceKind {
     Message { kept: bool },
     /// The summary of a consecutive part of what one summary is to cover.
     PartSummary,
+    /// Such a part in its own labelled messages, since nothing shorter
+    /// could be written of it.
+    PartMessages,
     /// A stored summary, by its number.
     Summary { number: usize },
     /// The account of a consecutive run of the stored summaries.
@@ -83,7 +86,7 @@ impl Piece {
         let numbers = |piece: &Self| match piece.kind {
             PieceKind::Summary { number } => Some((number, number)),
             PieceKind::PartAccount { first, last } => Some((first, last)),
-            PieceKind::Message { .. } | PieceKind::PartSummary => None,
+            PieceKind::Message { .. } | PieceKind::PartSummary | PieceKind::PartMessages => None,
         };
         let first = pieces.first().and_then(numbers);
         let last = pieces.last().and_then(numbers);
@@ -102,7 +105,7 @@ impl Piece {
     fn part(&self) -> &'static str {
         match self.kind {
             PieceKind::Message { .. } => "stretch_messages",
-            PieceKind::PartSummary => "part_summaries",
+            PieceKind::PartSummary | PieceKind::PartMessages => "part_summaries",
             PieceKind::Summary { .. } => "summaries",
             PieceKind::PartAccount { .. } => "part_accounts",
         }
@@ -115,6 +118,7 @@ impl Piece {
                 format!("<kept_message>\n{text}\n</kept_message>")
             }
             PieceKind::Message { kept: false } | PieceKind::PartSummary => text,
+            PieceKind::PartMessages => format!("<part_messages>\n{text}\n</part_messages>"),
             PieceKind::Summary { number } => {
                 format!("<summary number=\"{number}\">\n{text}\n</summary>")
             }
@@ -151,6 +155,12 @@ pub enum Shown<'a> {
         number: usize,
         text: &'a str,
     },
+    /// A stored stretch in its own labelled messages, since nothing shorter
+    /// could be written of it.
+    Messages {
+        number: usize,
+        text: &'a str,
+    },
     /// A shorter view of consecutive summaries in the same place.
     Joined {
         first: usize,
@@ -173,9 +183,40 @@ pub enum Shown<'a> {
     },
 }
 
+/// The label of a summary's or an account's points that `line` opens with.
+fn points_label(line: &str) -> Option<&'static str> {
+    [&wording::SUMMARY_LABELS, &wording::ACCOUNT_LABELS]
+        .into_iter()
+        .find_map(|labels| labelled(line, labels))
+        .map(|(label, _)| label)
+}
+
 impl CompactionWording {
-    pub fn labels_messages(&self) -> bool {
-        self.form == Form::Apart
+    /// The rest of `piece` for another request, once `head` has gone in one.
+    /// It opens under what it stood under there, so that a writer who sees
+    /// this part alone doesn't take a rule for a detail, or a tool's words
+    /// for a person's. None where that would make no headway.
+    pub fn continued(&self, piece: &Piece, head: &str, tail: &str) -> Option<String> {
+        if self.form == Form::Single {
+            return Some(tail.to_owned());
+        }
+        // A text is either messages, each under its speaker, or points, each
+        // under a label. A message can hold a line that reads as a label.
+        let messages = swage_core::speaker_opening(&piece.text).is_some();
+        let over = |line: &str| {
+            if messages {
+                let speaker = swage_core::speaker_opening(line)?;
+                Some(format!("{speaker} continued: "))
+            } else {
+                points_label(line).map(|label| format!("{label}:\n"))
+            }
+        };
+        let opens = tail.trim_start().lines().next().unwrap_or_default();
+        if over(opens).is_some() {
+            return Some(tail.to_owned());
+        }
+        let text = head.lines().rev().find_map(over).unwrap_or_default() + tail;
+        (text.len() < piece.text.len()).then_some(text)
     }
 
     /// The request for one text from `pieces`, which are all of one part,
@@ -254,10 +295,17 @@ impl CompactionWording {
             if index > 0 {
                 note.push_str("\n\n");
             }
-            if self.form == Form::Apart
-                && matches!(text, Shown::Summary { number, .. } if Some(number) == latest)
-            {
-                note.push_str(wording::STEPS_ALREADY_TAKEN);
+            let steps = match text {
+                Shown::Summary { number, .. } if Some(number) == latest => {
+                    Some(wording::STEPS_ALREADY_TAKEN)
+                }
+                Shown::Messages { number, .. } if Some(number) == latest => {
+                    Some(wording::STEPS_IN_THEIR_OWN_WORDS)
+                }
+                _ => None,
+            };
+            if let Some(steps) = steps.filter(|_| self.form == Form::Apart) {
+                note.push_str(steps);
                 note.push_str("\n\n");
             }
             // Within a platform note the blank line and the original
@@ -282,6 +330,10 @@ impl CompactionWording {
             ),
             Shown::Summary { number, text } => (
                 wording::SUMMARY_LABEL.replace("{number}", &number.to_string()),
+                text,
+            ),
+            Shown::Messages { number, text } => (
+                wording::MESSAGES_LABEL.replace("{number}", &number.to_string()),
                 text,
             ),
             Shown::Joined { first, last, text } => (
@@ -353,7 +405,11 @@ impl CompactionWording {
                 )
             })
             .count();
+        let messages = shown()
+            .filter(|text| matches!(text, Shown::Messages { .. }))
+            .count();
         let stands = match (account, summaries) {
+            (None, 0) if messages > 0 => wording::OPENING_MESSAGES_ALONE.to_owned(),
             (None, 0) => wording::OPENING_UNSTORED_ALONE.to_owned(),
             (None, 1) => wording::OPENING_ONE_SUMMARY.to_owned(),
             (None, _) => wording::OPENING_SUMMARIES.to_owned(),
@@ -361,7 +417,12 @@ impl CompactionWording {
             (Some(through), _) => wording::OPENING_ACCOUNT_AND_LATER_SUMMARIES
                 .replace("{covered}", &through.to_string()),
         };
-        let stored = usize::from(account.is_some()) + summaries;
+        let stored = usize::from(account.is_some()) + summaries + messages;
+        let stands = if stored > messages && messages > 0 {
+            format!("{stands} {}", wording::MESSAGES_BESIDE)
+        } else {
+            stands
+        };
         let stands = if stored > 0 && shown().any(|text| matches!(text, Shown::Unstored { .. })) {
             format!("{stands} {}", wording::UNSTORED_BESIDE)
         } else {
@@ -419,24 +480,10 @@ impl ReplyForm {
     pub fn check(self, reply: &str) -> Result<(), super::SuccessionError> {
         let mut waiting = false;
         for line in reply.lines() {
-            let line = line.trim_start_matches(|c: char| c.is_whitespace() || "-*#>_".contains(c));
-            if line.is_empty() {
+            if unmarked(line).is_empty() {
                 continue;
             }
-            let point = self.0.iter().find_map(|label| {
-                let (name, rest) = line.split_at_checked(label.len())?;
-                if !name.eq_ignore_ascii_case(label) {
-                    return None;
-                }
-                let emphasis = |c: char| c.is_whitespace() || matches!(c, '*' | '_');
-                let rest = rest.trim_start_matches(emphasis);
-                if rest.is_empty() {
-                    Some("")
-                } else {
-                    Some(rest.strip_prefix(':')?.trim_start_matches(emphasis))
-                }
-            });
-            match point {
+            match labelled(line, self.0).map(|(_, point)| point) {
                 Some("") => waiting = true,
                 Some(_) => return Ok(()),
                 None if waiting => return Ok(()),
@@ -447,6 +494,30 @@ impl ReplyForm {
             "The reply contained no labelled point about the conversation.".into(),
         ))
     }
+}
+
+/// `line` without the marks a writer may set a label or a point off with.
+fn unmarked(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || "-*#>_".contains(c))
+}
+
+/// The one of `labels` that `line` opens with, and its point where that is
+/// on the same line.
+fn labelled<'a>(line: &'a str, labels: &[&'static str]) -> Option<(&'static str, &'a str)> {
+    let line = unmarked(line);
+    labels.iter().find_map(|&label| {
+        let (name, rest) = line.split_at_checked(label.len())?;
+        if !name.eq_ignore_ascii_case(label) {
+            return None;
+        }
+        let emphasis = |c: char| c.is_whitespace() || matches!(c, '*' | '_');
+        let rest = rest.trim_start_matches(emphasis);
+        if rest.is_empty() {
+            Some((label, ""))
+        } else {
+            Some((label, rest.strip_prefix(':')?.trim_start_matches(emphasis)))
+        }
+    })
 }
 
 fn tagged(name: &str, text: &str) -> String {
@@ -463,6 +534,7 @@ fn inert(text: &str) -> String {
             "stretch_messages",
             "kept_message",
             "part_summaries",
+            "part_messages",
             "previous_account",
             "summaries",
             "summary",
@@ -552,6 +624,55 @@ mod tests {
         in_order(&material(&parts), &["71", "73", "Early", "74", "Late"]);
         let joined = Piece::standing_for(&parts, "Combined".into());
         in_order(&material(&[joined]), &["71", "74", "Combined"]);
+    }
+
+    /// What a text stood under goes with the rest of it. A message can hold
+    /// a line that reads as another's label, or as a summary's.
+    #[test]
+    fn the_rest_of_a_divided_text_says_what_it_is_part_of() {
+        let message = PieceKind::Message { kept: false };
+        for (kind, head, tail, opens) in [
+            (
+                message,
+                "[tool] Done:\n- a door\n- a lock\n",
+                "- a key",
+                "[tool] continued: - a key",
+            ),
+            (
+                message,
+                "[user] Oak.\n",
+                "[assistant] Yes.",
+                "[assistant] Yes.",
+            ),
+            (
+                PieceKind::PartSummary,
+                "Rules from the user:\n- No glue.\n",
+                "- No nails.",
+                "Rules from the user:\n- No nails.",
+            ),
+            (
+                PieceKind::Summary { number: 2 },
+                "Rules from the user:\n- No glue.\n",
+                "Done:\n- Sawn.",
+                "Done:\n- Sawn.",
+            ),
+        ] {
+            let piece = Piece {
+                text: format!("{head}{tail}"),
+                kind,
+            };
+            let rest = SUMMARY_AND_ACCOUNT.continued(&piece, head, tail);
+            assert_eq!(rest.as_deref(), Some(opens));
+        }
+        let piece = Piece {
+            text: "[tool] continued: abc".into(),
+            kind: message,
+        };
+        assert_eq!(
+            SUMMARY_AND_ACCOUNT.continued(&piece, "[tool] ", "continued: abc"),
+            None,
+            "a request that only repeats the label gets nowhere"
+        );
     }
 
     #[test]

@@ -282,7 +282,7 @@ fn provider_error(
     error: swage_core::ProviderError,
     capture: Option<&SummaryAttempt>,
 ) -> HostCallFailure {
-    if error.is_key_failure()
+    if (error.is_key_failure() || swage_provider::refused_for_length(&error))
         && let Some(capture) = capture
     {
         let _ = capture.refusal.set(error.clone());
