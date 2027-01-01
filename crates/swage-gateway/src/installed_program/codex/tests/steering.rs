@@ -563,3 +563,158 @@ async fn a_turn_with_one_answer_goes_on_with_a_result_codex_did_not_read() {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].offer.round, 1);
 }
+
+/// Two helpers finish while Codex works, and Codex refuses the first while
+/// other work holds the store. Neither the refusal nor the second result
+/// stalls the turn or the store, and both results reach Codex.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_result_while_the_store_is_busy_does_not_hold_up_codex() {
+    struct TwoHelpersEnd {
+        storage: Arc<SqliteStorage>,
+        results: Arc<crate::turn::steering::HelperResults>,
+        ended: AtomicBool,
+        stop_busy: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait]
+    impl RequestInputs for TwoHelpersEnd {
+        async fn pending(
+            &self,
+            execution: &TurnExecutionContext,
+            round: usize,
+            messages: &[ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            if !self.ended.swap(true, Ordering::Relaxed) {
+                for found in ["32 wide", "18 tall"] {
+                    crate::test_support::helper_finishes(
+                        &self.storage,
+                        execution.session_id,
+                        execution.thread_id,
+                        found,
+                    )
+                    .await;
+                }
+            }
+            self.results.pending(execution, round, messages).await
+        }
+
+        async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {
+            self.results.offered(offers).await?;
+            // Hold the store briefly while the first refusal and the second
+            // reservation race for it.
+            let storage = Arc::clone(&self.storage);
+            let stop = self.stop_busy.clone();
+            tokio::spawn(async move {
+                while !stop.is_cancelled() {
+                    let _ = storage
+                        .with_conn(|_| {
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            Ok(())
+                        })
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            });
+            Ok(())
+        }
+    }
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (state, _) = crate::test_support::make_state_with_storage_and_root(
+        Vec::new(),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let results = crate::turn::steering::HelperResults::for_turn(
+        &state,
+        &swage_config::ResolvedConfig::default(),
+        "gateway".into(),
+        Default::default(),
+        None,
+    );
+    let stop_busy = tokio_util::sync::CancellationToken::new();
+    let source = Arc::new(TwoHelpersEnd {
+        storage: Arc::clone(&storage),
+        results: Arc::clone(&results),
+        ended: AtomicBool::new(false),
+        stop_busy: stop_busy.clone(),
+    });
+    let frame_of = async |found: &str| {
+        let elsewhere = SqliteStorage::in_memory().unwrap();
+        let result =
+            crate::test_support::helper_finishes(&elsewhere, Uuid::nil(), Uuid::nil(), found).await;
+        swage_core::DeliveredMaterialFrame::default()
+            .wrap(&crate::turn::render_delegation_result(&result))
+    };
+    let first = frame_of("32 wide").await;
+    let second = frame_of("18 tall").await;
+    let mut second_read = vec![json!({
+        "jsonrpc": "2.0",
+        "id": "$request_id",
+        "result": { "turnId": "fake-turn" }
+    })];
+    second_read.extend(reads_it(&second));
+    let steps = vec![
+        opening(),
+        turn_sending([user_item("opening", "scripted turn"), response("initial")]),
+        sent_a_result(
+            &first,
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": "$request_id",
+                "error": { "code": -32600, "message": "no active turn to steer" }
+            })],
+        ),
+        sent_a_result(&second, second_read),
+        json!({
+            "receive": {
+                "method": "turn/start",
+                "params": {
+                    "threadId": "fake-thread",
+                    "input": [{ "type": "text", "text": first }]
+                }
+            },
+            "send": [
+                { "jsonrpc": "2.0", "id": "$request_id", "result": { "turn": { "id": "second" } } },
+                { "jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": { "delta": "It fits." } },
+                { "jsonrpc": "2.0", "method": "turn/completed", "params": { "turn": {
+                    "id": "second", "status": "completed", "error": null
+                } } },
+            ]
+        }),
+        commands_stopped("fake-thread"),
+    ];
+    let scripted = Scripted {
+        dispatcher: crate::test_support::helper_tools(&state),
+        helpers: Some(crate::turn::steering::PendingTurnHelpers::new(results) as Arc<_>),
+        ..Scripted::new(json!({ "steps": steps }))
+    };
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        scripted.run_on(Arc::clone(&storage), Some(source)),
+    )
+    .await
+    .expect("refusing a result while the store is busy does not stall Codex");
+    stop_busy.cancel();
+
+    let reply = &ran.result.as_ref().expect("Codex finishes").response;
+    assert!(reply.ends_with("It fits."), "{reply}");
+    use swage_storage::AgentMessageStore;
+    assert!(
+        storage
+            .list_waiting_helper_results()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let receipts = storage.steering_receipts(&[ran.turn_id]).await.unwrap();
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        storage.with_conn(|_| Ok(())),
+    )
+    .await
+    .expect("the store stays usable")
+    .unwrap();
+}

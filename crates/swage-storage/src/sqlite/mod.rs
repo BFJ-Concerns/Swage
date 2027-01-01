@@ -48,9 +48,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use parking_lot::Mutex;
 use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
-use tokio::sync::Mutex;
 
 pub use prepared::{CommittedStore, PreparedStore};
 pub use release_steps::{DataRoot, SkillBundleDigests};
@@ -235,15 +235,28 @@ impl SqliteStorage {
 
     /// Acquire the connection lock and run a blocking closure.
     ///
-    /// `block_in_place` moves the current task to a blocking thread for the
-    /// duration of the closure, preventing the async executor from stalling
-    /// while SQLite holds a lock.
-    pub async fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
+    /// `block_in_place` moves the current task to a blocking thread while it
+    /// waits its turn and for the duration of the closure, preventing the
+    /// async executor from stalling while SQLite holds a lock.
+    ///
+    /// The turn is waited for on the thread and not as a future: a queue of
+    /// futures gives the connection to the next in line whether or not
+    /// anything still polls it, and a task that waits for one write while it
+    /// leaves another unpolled would then hold up the whole store.
+    pub fn with_conn<F, T>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T, StorageError>>
     where
         F: FnOnce(&Connection) -> Result<T, rusqlite::Error>,
     {
-        let guard = self.conn.lock().await;
-        tokio::task::block_in_place(|| f(&guard)).map_err(map_rusqlite_error)
+        let mut f = Some(f);
+        std::future::poll_fn(move |_| {
+            let f = f.take().expect("with_conn polled after completion");
+            std::task::Poll::Ready(
+                tokio::task::block_in_place(|| f(&self.conn.lock())).map_err(map_rusqlite_error),
+            )
+        })
     }
 }
 
@@ -283,6 +296,43 @@ fn map_rusqlite_error(error: rusqlite::Error) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task can begin one operation on the store and, before that one has
+    /// had its turn, wait for another. Neither holds the other up, nor anyone
+    /// else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operation_left_waiting_does_not_hold_up_the_next() {
+        let storage = std::sync::Arc::new(SqliteStorage::in_memory().unwrap());
+        let (is_held, held) = tokio::sync::oneshot::channel();
+        let busy = tokio::spawn({
+            let storage = std::sync::Arc::clone(&storage);
+            async move {
+                storage
+                    .with_conn(move |_| {
+                        let _ = is_held.send(());
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        held.await.unwrap();
+
+        let mut begun = std::pin::pin!(storage.with_conn(|_| Ok(())));
+        std::future::poll_fn(|cx| {
+            let _ = begun.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            storage.with_conn(|_| Ok(())),
+        )
+        .await
+        .expect("the store is free once the work that held it is done")
+        .unwrap();
+        busy.await.unwrap().unwrap();
+    }
 
     /// Every value scanned for in a test: a registered value must rest in
     /// no column of any row, whichever writer recorded it.

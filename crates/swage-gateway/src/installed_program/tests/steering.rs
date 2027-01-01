@@ -830,3 +830,71 @@ async fn the_steps_after_a_reply_see_each_reply_of_a_turn_with_helpers() {
         }
     }
 }
+
+/// Two helpers finish while Antigravity works, and Antigravity refuses the
+/// first while other work holds the store across the next poll for messages.
+/// Neither the refusal nor the poll stalls the turn or the store, and both
+/// results reach Antigravity.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_result_while_the_store_is_busy_does_not_hold_up_antigravity() {
+    let (session, helper) = with_helper(Program::Antigravity, true).await;
+    let storage = Arc::clone(&session.storage);
+    let parts = vec![
+        part(move |mut stage| async move {
+            let (first, _) = antigravity_opens(&mut stage).await;
+            helper.ends("32 wide").await;
+            let refused = stage.hear().await.unwrap();
+            assert_framed(&refused["params"]["prompt"][0]["text"], "32 wide");
+            helper.ends("18 tall").await;
+
+            let (is_held, held) = tokio::sync::oneshot::channel();
+            let busy = tokio::spawn({
+                let storage = Arc::clone(&storage);
+                async move {
+                    storage
+                        .with_conn(move |_| {
+                            let _ = is_held.send(());
+                            std::thread::sleep(Duration::from_millis(350));
+                            Ok(())
+                        })
+                        .await
+                }
+            });
+            held.await.unwrap();
+            // Let the 200 ms offer poll reach the store while it is still held,
+            // then refuse the first prompt so refusal and poll contend.
+            tokio::time::sleep(Duration::from_millis(230)).await;
+            stage
+                .say(json!({
+                    "id": refused["id"],
+                    "error": { "code": -32603, "message": "waiting for permission" }
+                }))
+                .await;
+            let second = stage.hear().await.unwrap();
+            assert_framed(&second["params"]["prompt"][0]["text"], "18 tall");
+            antigravity_ends(&mut stage, &first, "A").await;
+            antigravity_ends(&mut stage, &second, "B").await;
+            busy.await.unwrap().unwrap();
+        }),
+        part(move |mut stage| async move {
+            let (prompt, _) = antigravity_opens(&mut stage).await;
+            assert_framed(&prompt["params"]["prompt"][0]["text"], "32 wide");
+            antigravity_ends(&mut stage, &prompt, "It fits.").await;
+        }),
+    ];
+    let ran = tokio::time::timeout(
+        Duration::from_secs(15),
+        session.run(opening(), "Look", parts),
+    )
+    .await
+    .expect("refusing a result while the store is busy does not stall Antigravity");
+    assert!(ran.reply().ends_with("It fits."), "{}", ran.reply());
+    assert_eq!(arrived(&session, ran.turn_id).await.len(), 2);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.storage.with_conn(|_| Ok(())),
+    )
+    .await
+    .expect("the store stays usable")
+    .unwrap();
+}
