@@ -1068,6 +1068,12 @@ impl SeenOutput {
                 .resolve(payload, opening, false, Some(&self.tools));
             return Vec::new();
         }
+        // Whichever call they turn out to be for, the reply cannot be read.
+        if kind == "response.function_call_arguments.done"
+            && let Some(args) = payload["arguments"].as_str()
+        {
+            self.note_finished(args);
+        }
         let index = match self
             .positions
             .resolve(payload, opening, false, Some(&self.tools))
@@ -1106,7 +1112,6 @@ impl SeenOutput {
                         && let Some(args) = payload["arguments"].as_str()
                         && !args.trim().is_empty()
                     {
-                        self.note_finished(args);
                         self.unplaced_args
                             .entry(id.to_owned())
                             .or_default()
@@ -1213,12 +1218,6 @@ impl SeenOutput {
                             "Responses stream sent non-string arguments in function_call_arguments.done at index {index}"
                         ),
                     }];
-                }
-                if kind == "response.function_call_arguments.done" {
-                    self.note_finished(item["arguments"].as_str().unwrap_or_default());
-                    if self.unreadable.is_some() {
-                        return chunks;
-                    }
                 }
                 if let Some(raw_args) = item.get("arguments")
                     && !raw_args.is_null()

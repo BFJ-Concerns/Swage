@@ -2594,6 +2594,7 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
         frames: &[Value],
         named: bool,
         lost: bool,
+        calls: usize,
     ) {
         let (config, endpoint) = server("text/event-stream", events(frames, named));
         let chunks: Vec<_> = build(config).stream(request()).collect().await;
@@ -2612,7 +2613,7 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
             lost,
             "{chunks:?}"
         );
-        let given = if lost { 1 } else { 2 };
+        let given = if lost { 1 } else { calls };
         assert_eq!(delivered_calls(&chunks).len(), given, "{chunks:?}");
     }
     // Deeper than the finished arguments are read.
@@ -2664,7 +2665,7 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
             frames.push(json!({"type":"content_block_stop","index":1}));
             frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
             frames.push(json!({"type":"message_stop"}));
-            check(AnthropicProvider::from_config, &frames, true, lost).await;
+            check(AnthropicProvider::from_config, &frames, true, lost, 2).await;
 
             let call = |index: usize, id: &str, arguments: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"function":{"name":"write","arguments":arguments}}]}}]});
             let mut frames = vec![call(0, "a", "{}")];
@@ -2672,30 +2673,46 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
             frames.push(json!({"choices":[{"delta":{"content":"More."}}]}));
             frames.push(call(1, "b", rest));
             frames.push(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
-            check(OpenAiProvider::from_config, &frames, false, lost).await;
+            check(OpenAiProvider::from_config, &frames, false, lost, 2).await;
         }
 
         // Responses says when a call's arguments are finished. Until then
         // they are progress, and its last word on them replaces it.
         let item = |index: u32, id: &str, arguments: &str| json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,"name":"write","arguments":arguments});
         let whole = format!("{arrived}{rest}");
-        for bound in [true, false] {
-            let mut finished = json!({"type":"response.function_call_arguments.done","item_id":"item_1","arguments":whole});
-            let mut opened = item(1, "b", "");
-            if bound {
-                finished["output_index"] = json!(1);
-            } else {
-                opened.as_object_mut().unwrap().remove("id");
-            }
+        let unnamed = |mut item: Value| {
+            item.as_object_mut().unwrap().remove("id");
+            item
+        };
+        // The event may name its item by its place, by an id not met before,
+        // or by nothing that tells it from the others that are open.
+        for (says, opened) in [
+            (
+                json!({"item_id":"item_1","output_index":1}),
+                item(1, "b", ""),
+            ),
+            (json!({"item_id":"item_1"}), unnamed(item(1, "b", ""))),
+            (json!({"call_id":"b"}), item(1, "b", "")),
+            (
+                json!({"item_id":"","call_id":"b"}),
+                unnamed(item(1, "b", "")),
+            ),
+            (json!({}), item(1, "b", "")),
+        ] {
+            let mut finished = says;
+            finished["type"] = json!("response.function_call_arguments.done");
+            finished["arguments"] = json!(whole);
             let frames = [
                 json!({"type":"response.output_item.done","output_index":0,"item":item(0, "a", "{}")}),
                 json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+                json!({"type":"response.output_item.added","output_index":2,"item":item(2, "c", "")}),
                 finished,
-                json!({"type":"response.output_text.delta","output_index":2,"delta":"More."}),
+                json!({"type":"response.output_text.delta","output_index":3,"delta":"More."}),
                 json!({"type":"response.output_item.done","output_index":1,"item":item(1, "b", &whole)}),
+                json!({"type":"response.output_item.done","output_index":2,"item":item(2, "c", "{}")}),
                 json!({"type":"response.completed","response":{"status":"completed"}}),
             ];
-            check(ResponsesProvider::from_config, &frames, true, lost).await;
+            check(ResponsesProvider::from_config, &frames, true, lost, 3).await;
         }
     }
 }
