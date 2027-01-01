@@ -6,7 +6,8 @@
                                          put there
   release-data-root.py record SWAGE DIR  keep in DIR the files SWAGE writes
                                          beside its store after a save in
-                                         Settings and a model listing read
+                                         Settings and a model listing read,
+                                         and the plugins it ships
 
 OLD, NEW and SWAGE are gateway executables. Everything a gateway writes stays
 in a temporary directory this script makes and removes; the end of the
@@ -41,6 +42,7 @@ TURN_LIMIT = 60
 # only by what the release writes.
 RECORDED_PORT = 38411
 RECORDED = ("config.toml", "model-listings.json")
+SHIPPED = Path("generated", "shipped-plugins")
 
 QUESTION = "Which files are here?"
 ANSWER = "The working directory was listed."
@@ -746,6 +748,21 @@ def found(gateway, work, kept, upgraded):
         read = call("GET", f"/api/conversations/{kept['conversation']}")
         return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
 
+    def shipped_plugins():
+        # Both gateways are asked: the files each installed for the revision
+        # that serves are those it ships.
+        serving = {each["name"]: each["revision"]
+                   for each in call("GET", "/api/plugins")["plugins"]}
+        root = work / "root"
+        stale = [str(file.relative_to(package.parent))
+                 for package in (root / SHIPPED).iterdir()
+                 for file in package.iterdir()
+                 if (root / "plugins" / package.name / str(serving.get(package.name))
+                     / file.name).read_bytes() != file.read_bytes()]
+        if stale:
+            raise Failed("still as the earlier release shipped it: " + ", ".join(stale))
+        return True
+
     def each_skill():
         now = skills(gateway)
         changed = [f"{name} was {'on' if on else 'off'} and is "
@@ -792,6 +809,7 @@ def found(gateway, work, kept, upgraded):
         "the memory entry": memory,
         "the stored secret, which still opens": secret,
         "the installed plugin, by running it": plugin,
+        "the plugins Swage ships, as this one ships them": shipped_plugins,
         "each skill, on or off as it was": each_skill,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
@@ -799,7 +817,7 @@ def found(gateway, work, kept, upgraded):
     }.items():
         try:
             yield name, look(), ""
-        except (Failed, KeyError) as error:
+        except (Failed, KeyError, OSError) as error:
             yield name, False, f": {error!r}"
 
 
@@ -919,6 +937,9 @@ def record(work, swage, directory):
     for name in RECORDED:
         shutil.copyfile(work / "root" / name, directory / name)
         print(f"  recorded  {directory / name}")
+    shutil.rmtree(directory / SHIPPED, ignore_errors=True)
+    shutil.copytree(work / "root" / SHIPPED, directory / SHIPPED)
+    print(f"  recorded  {directory / SHIPPED}")
 
 
 def main():

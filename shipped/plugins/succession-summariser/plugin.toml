@@ -1,5 +1,5 @@
 name = "succession-summariser"
-version = "1.0.0"
+version = "1.1.0"
 description = "Summarises the conversation so far into a successor when the context is over the threshold."
 script = "plugin.js"
 grants = ["model"]
