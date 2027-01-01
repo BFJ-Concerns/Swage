@@ -64,7 +64,10 @@ struct Unheard {
     /// Those the script has asked for in this generation.
     asked: HashSet<u64>,
     /// An answer is with the script, which may not be done with it.
-    giving: bool,
+    giving: Option<u64>,
+    /// Once the script has gone, draining commands can settle their work
+    /// but cannot change what it heard.
+    ended: bool,
     /// The commands whose answers may be in the journal and have yet to be
     /// given.
     waiting: HashSet<u64>,
@@ -77,7 +80,7 @@ impl Unheard {
     /// The journal's answer in its turn, a new one after them all, and
     /// neither while the script is at another.
     fn is_turn_of(&self, seq: u64) -> bool {
-        !self.giving && self.due.front().is_none_or(|first| *first == seq)
+        self.giving.is_none() && self.due.front().is_none_or(|first| *first == seq)
     }
 
     /// The script has heard the answer at `seq`, or is about to.
@@ -89,8 +92,13 @@ impl Unheard {
     /// Take the turn for the answer at `seq`, if it has come. Says whether
     /// the journal held that answer already.
     fn take_turn(&mut self, seq: u64) -> Option<bool> {
+        if self.ended {
+            // Draining has no script left to hear an answer. Keep every
+            // journal position and release all waiting tasks together.
+            return Some(true);
+        }
         self.is_turn_of(seq).then(|| {
-            self.giving = true;
+            self.giving = Some(seq);
             self.is_heard(seq);
             !self.due.is_empty()
         })
@@ -152,12 +160,14 @@ impl ReplayOrder {
     /// The script has asked for the answer at `seq`, which may be entered in
     /// the journal from now on.
     pub(super) fn ask(&self, seq: u64) {
-        self.change(|unheard| {
-            unheard.waiting.insert(seq);
+        let mut unheard = self.state.lock().expect("replay order");
+        // Polling the same open question is not progress by the script.
+        if unheard.waiting.insert(seq) {
             if unheard.due.contains(&seq) {
                 unheard.asked.insert(seq);
             }
-        });
+            self.moved.notify_waiters();
+        }
     }
 
     /// Take the turn for the answer at `seq` if it can go at once. Says
@@ -177,6 +187,9 @@ impl ReplayOrder {
     ) {
         let (waiting, in_hand) = {
             let mut unheard = self.state.lock().expect("replay order");
+            if unheard.ended {
+                return;
+            }
             unheard.is_heard(seq);
             (unheard.waiting.iter().copied().collect(), unheard.in_hand)
         };
@@ -200,43 +213,65 @@ impl ReplayOrder {
                 .await
                 .is_err()
             {
-                tracing::warn!(
-                    seq,
-                    "a workflow run's script asks no more for what it is owed; giving it its answers as they come"
-                );
-                self.end();
+                // Do not break into the middle of a hand-off (including
+                // the time spent writing a timer's confirmation).
+                let mut unheard = self.state.lock().expect("replay order");
+                if !unheard.ended && unheard.giving.is_none() && !unheard.due.is_empty() {
+                    tracing::warn!(
+                        seq,
+                        "a workflow script did not ask for its next recorded answer"
+                    );
+                    unheard.due.clear();
+                    unheard.asked.clear();
+                    self.moved.notify_waiters();
+                }
             }
         }
     }
 
-    /// Wait until the answer at `seq` may go to the script.
-    pub(super) async fn turn_of(&self, seq: u64) {
-        self.ask(seq);
-        self.when(seq, |unheard| unheard.is_turn_of(seq).then_some(()))
-            .await;
+    /// A timer takes its turn when it fires and keeps it until the script
+    /// confirms or abandons it. Otherwise a watched answer could overtake
+    /// the timer in the journal after losing the race in the script.
+    pub(super) async fn fire(&self, seq: u64, abandon: &CancellationToken) -> bool {
+        self.when(seq, |unheard| {
+            if abandon.is_cancelled() || unheard.ended {
+                Some(false)
+            } else {
+                unheard.take_turn(seq).map(|_| true)
+            }
+        })
+        .await
     }
 
-    /// The script has the answer at `seq`: the next may go once it has done
-    /// all it can with this one.
-    async fn heard(&self, seq: u64) {
-        if let Some(mut idle) = self.script_idle.clone() {
-            // An engine that has ended counts as idle, and none is at work for
-            // longer than it lets a script think.
-            let _ = tokio::time::timeout(self.longest_thought, idle.wait_for(|idle| *idle)).await;
-        }
+    pub(super) fn release(&self, seq: u64) {
         self.change(|unheard| {
-            unheard.giving = false;
+            if unheard.giving == Some(seq) {
+                unheard.giving = None;
+            }
+            unheard.waiting.remove(&seq);
             unheard.due.retain(|due| *due != seq);
             unheard.asked.remove(&seq);
         });
     }
 
+    /// The script has the answer at `seq`: the next may go once it has done
+    /// all it can with this one.
+    pub(super) async fn heard(&self, seq: u64, heard: Option<CancellationToken>) {
+        if let Some(heard) = heard {
+            heard.cancelled().await;
+        }
+        if let Some(mut idle) = self.script_idle.clone() {
+            // An engine that has ended counts as idle, and none is at work for
+            // longer than it lets a script think.
+            let _ = tokio::time::timeout(self.longest_thought, idle.wait_for(|idle| *idle)).await;
+        }
+        self.release(seq);
+    }
+
     /// Let every waiting answer go: there is no order left to keep.
     pub(super) fn end(&self) {
         self.change(|unheard| {
-            unheard.due.clear();
-            unheard.asked.clear();
-            unheard.giving = false;
+            unheard.ended = true;
         });
     }
 }
@@ -285,10 +320,18 @@ impl Answering {
     ) {
         let Some(in_the_journal) = self.order.take_turn_at_once(self.seq) else {
             let work = parking.begin_work();
+            #[cfg(test)]
+            let run_id = self.run_id;
             beside.spawn(self.give(work, reply, answer));
+            #[cfg(test)]
+            super::staged_pauses::workflow_pause_test_hook::pause(
+                super::staged_pauses::PAUSE_REPLAY_WAIT,
+                run_id,
+            )
+            .await;
             return;
         };
-        self.settle_its_place(in_the_journal).await;
+        self.settle_its_place(in_the_journal, &reply).await;
         let _ = reply.send(answer);
         beside.spawn(self.pass_the_turn_on());
     }
@@ -299,7 +342,7 @@ impl Answering {
     pub(super) async fn give<T>(self, work: WorkTicket, reply: oneshot::Sender<T>, answer: T) {
         let seq = self.seq;
         let in_the_journal = self.order.when(seq, |unheard| unheard.take_turn(seq)).await;
-        self.settle_its_place(in_the_journal).await;
+        self.settle_its_place(in_the_journal, &reply).await;
         let run_id = self.run_id;
         let settled = work.settle();
         let _ = reply.send(answer);
@@ -307,9 +350,8 @@ impl Answering {
         settled.hand_off(run_id).await;
     }
 
-    /// The journal's own answers are given in the order it has them.
-    async fn settle_its_place(&self, in_the_journal: bool) {
-        if !in_the_journal {
+    async fn settle_its_place<T>(&self, in_the_journal: bool, reply: &oneshot::Sender<T>) {
+        if !reply.is_closed() && !in_the_journal {
             self.order
                 .put_before_the_unheard(self.storage.as_ref(), self.run_id, self.seq)
                 .await;
@@ -317,10 +359,7 @@ impl Answering {
     }
 
     async fn pass_the_turn_on(self) {
-        if let Some(heard) = self.heard {
-            heard.cancelled().await;
-        }
-        self.order.heard(self.seq).await;
+        self.order.heard(self.seq, self.heard).await;
     }
 }
 

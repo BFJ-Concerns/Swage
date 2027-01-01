@@ -238,3 +238,6 @@ pub(super) const PAUSE_BEFORE_CHILD_CREATION: &str = "child-creation";
 
 /// A child has a record and is ready to run its script.
 pub(super) const PAUSE_BEFORE_CHILD_SCRIPT: &str = "child-script";
+
+/// The loop must keep reading because an earlier answer is still due.
+pub(super) const PAUSE_REPLAY_WAIT: &str = "replay-wait";

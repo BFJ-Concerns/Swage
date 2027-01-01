@@ -7,10 +7,10 @@ use swage_storage::NewWorkflowJournalIntent;
 use swage_workflow::journal_args_hash;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{Outcome, Run};
 use crate::workflow::journal::journal_entry_at;
-use crate::workflow::parking::RunParking;
 use crate::workflow::replay_order::ReplayOrder;
 
 pub(super) async fn arm(
@@ -35,12 +35,8 @@ pub(super) async fn arm(
             return Outcome::Direct(Err("NondeterministicReplayError".into()));
         }
         Some(entry) if entry.status == "completed" => {
-            run.timer_entries.insert(timer_id, None);
-            let result = entry
-                .result
-                .clone()
-                .ok_or_else(|| "completed timer entry has no result".to_string());
-            return Outcome::Ordered(current_seq, result);
+            run.timer_entries.insert(timer_id, (current_seq, None));
+            return Outcome::Pending(current_seq, 0);
         }
         Some(entry) => {
             let elapsed = (chrono::Utc::now() - entry.started_at)
@@ -70,7 +66,8 @@ pub(super) async fn arm(
             }
         }
     };
-    run.timer_entries.insert(timer_id, Some(entry_id));
+    run.timer_entries
+        .insert(timer_id, (current_seq, Some(entry_id)));
     Outcome::Pending(current_seq, effective_ms)
 }
 
@@ -85,10 +82,15 @@ pub(super) async fn fire(
     tokio::select! {
         // One that ran out while the run was down, or as it
         // was taken up, comes after all the script had heard.
-        () = async {
-            tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
-            order.turn_of(current_seq).await;
+        fired = async {
+            if effective_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
+            }
+            order.fire(current_seq, &abandon).await
         } => {
+            if !fired {
+                return;
+            }
             // Reporting only — the entry is completed by
             // ConfirmTimer once the race declares this
             // firing the winner. A firing the race ignores
@@ -105,35 +107,20 @@ pub(super) async fn fire(
 
 pub(super) async fn confirm(
     run: &Run,
-    parking: &mut RunParking,
     order: &ReplayOrder,
-    timer_id: u64,
-) -> Outcome<Result<(), String>> {
-    parking.disarm_timer(timer_id);
-    let result = match run.timer_entries.get(&timer_id) {
-        // Replayed-completed: nothing to write.
-        Some(None) => Ok(()),
-        Some(Some(entry_id)) => match run
-            .state
-            .complete_workflow_journal_entry(*entry_id, serde_json::json!({"fired": true}))
-            .await
-        {
-            Ok(entry) => {
-                // The script has heard it go off already.
-                order
-                    .put_before_the_unheard(run.state.storage.as_ref(), run.run_id, entry.seq)
-                    .await;
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        },
-        None => Err("WaitTimerError: unknown timer id".into()),
+    entry: Option<Uuid>,
+) -> Result<(), String> {
+    let Some(entry_id) = entry else {
+        // A replayed win already has its place.
+        return Ok(());
     };
-    Outcome::Direct(result)
-}
-
-pub(super) fn abandon(parking: &mut RunParking, timer_id: u64) {
-    if let Some(token) = parking.disarm_timer(timer_id) {
-        token.cancel();
-    }
+    let entry = run
+        .state
+        .complete_workflow_journal_entry(entry_id, serde_json::json!({"fired": true}))
+        .await
+        .map_err(|error| error.to_string())?;
+    order
+        .put_before_the_unheard(run.state.storage.as_ref(), run.run_id, entry.seq)
+        .await;
+    Ok(())
 }

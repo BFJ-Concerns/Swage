@@ -9,13 +9,18 @@ use tokio_util::sync::CancellationToken;
 use super::{Answering, ReplayOrder};
 use crate::workflow::parking::RunParking;
 
+async fn fire(order: &ReplayOrder, seq: u64) {
+    order.ask(seq);
+    assert!(order.fire(seq, &CancellationToken::new()).await);
+}
+
 /// A run never stands still for an answer its script no longer asks for,
 /// however that came about: the answers it does ask for reach it.
 #[tokio::test(start_paused = true)]
 async fn an_answer_does_not_wait_for_ever_for_one_never_asked_for() {
     let order = ReplayOrder::first_heard([1, 0].into(), None);
 
-    tokio::time::timeout(Duration::from_secs(300), order.turn_of(0))
+    tokio::time::timeout(Duration::from_secs(300), fire(&order, 0))
         .await
         .expect("the answer goes to the script");
 }
@@ -25,7 +30,7 @@ async fn an_answer_does_not_wait_for_ever_for_one_never_asked_for() {
 #[tokio::test(start_paused = true)]
 async fn an_answer_waits_while_the_script_goes_on_asking() {
     let order = ReplayOrder::first_heard((1..=10).chain([0]).collect(), None);
-    let last = order.turn_of(0);
+    let last = fire(&order, 0);
     tokio::pin!(last);
 
     for seq in 1..=10 {
@@ -34,8 +39,8 @@ async fn an_answer_waits_while_the_script_goes_on_asking() {
             () = &mut last => panic!("heard before {seq}"),
             () = tokio::time::sleep(Duration::from_secs(20)) => {}
         }
-        order.turn_of(seq).await;
-        order.heard(seq).await;
+        fire(&order, seq).await;
+        order.heard(seq, None).await;
     }
     last.await;
 }
@@ -48,8 +53,9 @@ async fn an_answer_waits_until_the_script_is_done_with_the_one_before() {
     let order = ReplayOrder::first_heard([0].into(), Some(idle));
     assert_eq!(order.take_turn_at_once(0), Some(true));
 
-    let next = order.turn_of(1);
-    let taken = order.heard(0);
+    let next = fire(&order, 1);
+    let hearing = CancellationToken::new();
+    let taken = order.heard(0, Some(hearing.clone()));
     tokio::pin!(next, taken);
     tokio::select! {
         biased;
@@ -57,6 +63,16 @@ async fn an_answer_waits_until_the_script_is_done_with_the_one_before() {
         () = &mut taken => panic!("done while the engine was busy"),
         () = tokio::time::sleep(Duration::from_secs(20)) => {}
     }
+    // Even a delayed hand-off longer than the time allowed to think
+    // must not be interrupted by a later answer or a question poll.
+    order.ask(2);
+    tokio::select! {
+        biased;
+        () = &mut next => panic!("heard before the first was taken"),
+        () = &mut taken => panic!("reported taken before hand-off"),
+        () = tokio::time::sleep(Duration::from_secs(40)) => {}
+    }
+    hearing.cancel();
     engine.send_replace(true);
     taken.await;
     next.await;
@@ -127,12 +143,13 @@ async fn the_journal_has_what_the_script_heard_before_what_it_has_not() {
             let (reply, answer) = oneshot::channel();
             if seq == TIMER {
                 // Entered once the script says it heard it go off.
-                order.turn_of(seq).await;
+                fire(&order, seq).await;
                 let _ = reply.send(());
                 finish(seq).await;
                 order
                     .put_before_the_unheard(storage.as_ref(), run.id, seq)
                     .await;
+                order.heard(seq, None).await;
             } else if seq == IN_HAND {
                 let mut passing = JoinSet::new();
                 answering(seq)

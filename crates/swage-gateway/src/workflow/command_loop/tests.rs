@@ -3093,3 +3093,146 @@ async fn stop_before_a_queued_post_prevents_publication() {
     drop(host);
     task.await.unwrap();
 }
+
+/// A shutdown while catching up must not put "late" before "middle".
+/// The script asks for "middle" only after hearing "early".
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_shutdown_during_replay_keeps_the_way_the_script_took() {
+    use crate::workflow::staged_pauses::{PAUSE_AFTER_ENGINE_RESULT, PAUSE_REPLAY_WAIT};
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (id, _) = interrupted_run(
+        &storage,
+        r#"
+        const answers = [];
+        const later = agent("late").then(value => answers.push(value));
+        answers.push(await agent("early"));
+        answers.push(await agent("middle"));
+        await later;
+        return answers;
+    "#,
+        WorkflowBudget::default(),
+        ["late", "early", "middle"]
+            .map(|name| Recorded::agent(name, Some(Ok(()))))
+            .into(),
+        &[1, 2, 0],
+    )
+    .await;
+    for _ in 0..2 {
+        let (state, _) = scripted_state(&storage, vec![]);
+        let waiting = workflow_pause_test_hook::install(PAUSE_REPLAY_WAIT, id);
+        let ended = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, id);
+        resume_run(State(state.clone()), Path(id)).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_BOUND, waiting.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        state.workflow_shutdown.cancel();
+        tokio::time::timeout(crate::test_support::HANG_BOUND, ended.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        waiting.release.add_permits(1);
+        ended.release.add_permits(1);
+        crate::workflow::test_support::wait_for_active_workflow_run_release(&state, id).await;
+        let mut journal = storage.list_workflow_journal(id).await.unwrap();
+        journal.sort_by_key(|row| row.completed_order);
+        assert_eq!(
+            journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2, 0]
+        );
+        storage
+            .record_gateway_interruption(chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+    let (state, _) = scripted_state(&storage, vec![]);
+    resume_run(State(state), Path(id)).await.unwrap();
+    let run = wait_for_run_state(&storage, id, "completed").await;
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!(["early", "middle", "late"]))
+    );
+}
+
+/// The script no longer asks for the second worker. Rechecking the hold
+/// cannot keep the first worker's completed answer waiting indefinitely.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_another_way() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (state, _) = scripted_state(&storage, vec![]);
+    let (id, _) = interrupted_run(
+        &storage,
+        r#"
+        const decision = hold({ content: "Ready?", verdicts: ["ship", "hold"] });
+        const answer = agent("ready");
+        return await Promise.race([answer, decision]);
+    "#,
+        WorkflowBudget::default(),
+        vec![
+            Recorded::hold(&decision_hold("Ready?")),
+            Recorded::agent("ready", Some(Ok(()))),
+            Recorded::agent("skipped", Some(Ok(()))),
+        ],
+        &[2, 1],
+    )
+    .await;
+    resume_run(State(state.clone()), Path(id)).await.unwrap();
+    wait_for_open_hold(&storage, id).await;
+    wait_for_terminal(&state, id).await;
+    let run = storage.get_workflow_run(id).await.unwrap().unwrap();
+    assert_eq!(run.final_output, Some(serde_json::json!("ready")));
+}
+
+/// A firing keeps its turn through confirmation. The other answer may
+/// finish in the meantime, but must still come second on restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_keeps_its_place_through_confirmation_beside_another_answer() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, host) = spawn_event_loop(state, run.id, topic.id, vec![]);
+    let (reply, fired) = oneshot::channel();
+    tx.send(HostCommand::Timer {
+        ms: 1,
+        timer_id: 7,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .unwrap();
+    fired.await.unwrap().unwrap();
+    let (reply, mut budget) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot { reply }).unwrap();
+    crate::test_support::observe_until(async || {
+        storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "budget" && e.status == "completed")
+            .then_some(())
+    })
+    .await
+    .expect("the other result was written first");
+    assert!(matches!(
+        budget.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let (reply, confirmation) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer { timer_id: 7, reply })
+        .unwrap();
+    confirmation.await.unwrap().unwrap();
+    budget.await.unwrap().unwrap();
+    drop(tx);
+    host.await.unwrap();
+    let mut journal = storage.list_workflow_journal(run.id).await.unwrap();
+    journal.sort_by_key(|e| e.completed_order);
+    assert_eq!(
+        journal.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        ["timer", "budget"]
+    );
+}

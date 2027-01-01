@@ -177,7 +177,7 @@ struct Run {
     delivery_grant: Option<Value>,
     // Only successful deliveries advance this count, including on replay.
     effect_seq: u64,
-    timer_entries: HashMap<u64, Option<Uuid>>,
+    timer_entries: HashMap<u64, (u64, Option<Uuid>)>,
 }
 
 impl Run {
@@ -354,11 +354,11 @@ async fn run_host_commands_inner(
 }
 
 impl CommandLoop {
-    /// A refused park hands back commands ahead of the channel. Reaching
-    /// the same position again after a watch tick also wakes replay waiters.
+    /// A refused park hands back commands ahead of the channel. A watch
+    /// tick alone never advances the script.
     async fn next(&mut self, run: &Run) -> Option<HostCommand> {
+        self.replay_order.reached(run.next_seq());
         loop {
-            self.replay_order.reached(run.next_seq());
             if let Some(command) = self.parking.next_deferred() {
                 return Some(command);
             }
@@ -539,6 +539,7 @@ impl CommandLoop {
         self.parking.arm_timer(timer_id, abandon.clone());
         let order = Arc::clone(&self.replay_order);
 
+        order.ask(current_seq);
         tokio::spawn(timer::fire(
             effective_ms,
             current_seq,
@@ -685,11 +686,26 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                     .await;
             }
             HostCommand::ConfirmTimer { timer_id, reply } => {
-                let outcome =
-                    timer::confirm(&run, &mut driver.parking, &driver.replay_order, timer_id).await;
-                driver.respond(&heard, reply, outcome).await;
+                driver.parking.disarm_timer(timer_id);
+                let Some((seq, entry)) = run.timer_entries.remove(&timer_id) else {
+                    let _ = reply.send(Err("WaitTimerError: unknown timer id".into()));
+                    continue;
+                };
+                let result = timer::confirm(&run, &driver.replay_order, entry).await;
+                let _ = reply.send(result);
+                let order = driver.replay_order.clone();
+                driver.host_tasks.spawn(async move {
+                    order.heard(seq, heard).await;
+                });
             }
-            HostCommand::AbandonTimer { timer_id } => timer::abandon(&mut driver.parking, timer_id),
+            HostCommand::AbandonTimer { timer_id } => {
+                if let Some(token) = driver.parking.disarm_timer(timer_id) {
+                    token.cancel();
+                }
+                if let Some((seq, _)) = run.timer_entries.remove(&timer_id) {
+                    driver.replay_order.release(seq);
+                }
+            }
             HostCommand::ProvisionWorker {
                 cancellation,
                 cwd,
