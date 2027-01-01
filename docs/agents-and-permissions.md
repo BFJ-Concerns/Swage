@@ -186,13 +186,14 @@ plugins add later) stay in reach unless you deny them too.
 
 Getting a tool by name is separate from permission to make the call. `allow`
 sets only the tools the agent starts with: under **Only what you gave it**
-with questions enabled, Swage asks before the agent gets a non-denied tool
-outside `allow`; under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits**, or [skipping questions](#skipping-questions)
-(without **Ask me before it changes anything**), the
-agent gets any non-denied tool by name without asking (unless that tool is on
-`require_approval`, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+when questions are not skipped, Swage asks before the agent gets a non-denied
+tool outside `allow`; under **Gets what it needs** or **No limits, but asks
+about the short list** when questions are not skipped, the agent gets any
+other non-denied tool by name without asking unless that tool is on
+`require_approval` (which still waits); under **No limits**, or when
+[skipping questions](#skipping-questions) without **Ask me before it changes
+anything**, the agent gets any other non-denied tool by name without asking
+even if it is on `require_approval`. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
 `workflow_board_post_for_person` grants always need naming in the rules, and
 acting in your place on a workflow run (`workflow_question`), on a workflow
 board (`workflow_board_post_for_person`), or in a conversation still waits for
@@ -1005,8 +1006,8 @@ source, stopping and resuming runs, and answering in your place are
 [granted separately](#tools-outside-the-bundle). The deny list
 and the list of tools to ask about start empty. The session's other
 checks still apply. A tool on the `require_approval` list waits for your yes,
-even if the agent gets it by naming it during the run. **No limits** and
-[skipping questions](#skipping-questions) bypass this list.
+even if the agent gets it by naming it during the run. **No limits**, and [skipping questions](#skipping-questions) when **Ask me before
+it changes anything** is off, bypass this list.
 
 An attended session pauses for your answer. Work nobody attends, such as a
 schedule's run, [leaves the question with you](#a-question-that-waits) and
@@ -1199,13 +1200,14 @@ With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just
 `knowledge_search`, with both evidence and cards available. With `allow: []` it starts with none. Getting another tool by name
 is separate from permission to make the call. Under **Only what you gave it**
-with questions enabled, Swage asks before the agent gets a non-denied tool
-outside `allow`. Under **Gets what it needs**, **No limits, but asks about the
-short list**, **No limits**, or [skipping questions](#skipping-questions)
-(without **Ask me before it changes anything**), the
-agent gets any non-denied tool by name without asking (unless that tool is on
-`require_approval`, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+when questions are not skipped, Swage asks before the agent gets a non-denied
+tool outside `allow`. Under **Gets what it needs** or **No limits, but asks
+about the short list** when questions are not skipped, the agent gets any
+other non-denied tool by name without asking unless that tool is on
+`require_approval` (which still waits). Under **No limits**, or when
+[skipping questions](#skipping-questions) without **Ask me before it changes
+anything**, the agent gets any other non-denied tool by name without asking
+even if it is on `require_approval`. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
 `workflow_board_post_for_person` grants always need naming in the rules, and
 acting in your place on a workflow run (`workflow_question`), on a workflow
 board (`workflow_board_post_for_person`), or in a conversation still waits for

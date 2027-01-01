@@ -159,11 +159,12 @@ narrows only the tools the agent starts with (`workflow`, `workflow_question`,
 always be named explicitly in `allow`; `*` does not grant them): under
 `workspace` when questions are not skipped, Swage asks
 before the agent gets a non-denied tool outside `allow`; under
-`takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted`, or
-`dangerously_skip_permissions` (without `ask_before_changes`), the agent gets
-any other non-denied tool by name without asking (unless it is listed in
-`require_approval`, which still waits under `takes_what_it_needs` and
-`unrestricted_but_asks`). Making the call then still waits if the tool is in
+`takes_what_it_needs` or `unrestricted_but_asks` when questions are not
+skipped, the agent gets any other non-denied tool by name without asking
+unless it is listed in `require_approval` (which still waits); under
+`unrestricted`, or under `dangerously_skip_permissions` without
+`ask_before_changes`, the agent gets any other non-denied tool by name
+without asking even if it is listed in `require_approval`. Making the call then still waits if the tool is in
 `require_approval` (including `Observe` calls), or needs something in
 `waits_for_yes`, when the session reviews calls; or — for any non-`Observe`
 call (not read-only tools such as `file_read`) — whenever `ask_before_changes`
@@ -1284,11 +1285,12 @@ tools. Getting a missing tool by name is separate from permission to make the
 call (`workflow`, `workflow_question`, `workflow_board_read_for_person`, and
 `workflow_board_post_for_person` must always be named explicitly in `allow`;
 `*` does not grant them): only `workspace` when questions are not
-skipped asks before granting any other non-denied tool outside `allow`, while
-`takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted`, and
-`dangerously_skip_permissions` (without `ask_before_changes`) grant it by name
-without asking (unless it is in `require_approval`, which still waits under
-`takes_what_it_needs` and `unrestricted_but_asks`). Once granted, the call
+skipped asks before granting any other non-denied tool outside `allow`;
+`takes_what_it_needs` and `unrestricted_but_asks` when questions are not
+skipped grant any other non-denied tool by name without asking unless it is
+in `require_approval` (which still waits); `unrestricted`, and
+`dangerously_skip_permissions` without `ask_before_changes`, grant any other
+non-denied tool by name without asking even if it is in `require_approval`. Once granted, the call
 still waits if the tool is in `require_approval` (including `Observe` calls),
 or needs something in `waits_for_yes`, and the session reviews calls; or — for
 any non-`Observe` call (not read-only tools such as `file_read`) — whenever
