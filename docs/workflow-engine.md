@@ -452,6 +452,8 @@ reader sees whether the work is waiting, under way, answered or failed.
 A function that hands straight over to an agent waits until the agent has
 a place (`max_concurrent_agent_calls`). A function that does its own work
 can show as working without ever starting an agent or a child workflow.
+A specialist cannot spend the tokens the script reserved for closing.
+If the working allowance runs out, the asker sees why the work failed.
 
 Requests are served beside the script, several at once, under the run's own
 budget and limit on agent calls. They wake a parked run. Work already answered

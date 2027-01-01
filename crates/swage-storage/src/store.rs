@@ -3073,8 +3073,9 @@ pub trait WorkflowStore: Send + Sync {
         entry_id: Uuid,
         post_id: Uuid,
         member_id: Uuid,
+        refusal: Option<&'static str>,
     ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
-        let _ = (run_id, entry_id, post_id, member_id);
+        let _ = (run_id, entry_id, post_id, member_id, refusal);
         Err(StorageError::QueryFailed(
             "this store keeps no requests to specialists".into(),
         ))

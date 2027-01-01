@@ -673,9 +673,12 @@ impl WorkflowStore for SqliteStorage {
         entry_id: Uuid,
         post_id: Uuid,
         member_id: Uuid,
+        refusal: Option<&'static str>,
     ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
-        self.with_conn(move |conn| board::take_up(conn, run_id, entry_id, post_id, member_id))
-            .await
+        self.with_conn(move |conn| {
+            board::take_up(conn, run_id, entry_id, post_id, member_id, refusal)
+        })
+        .await
     }
 
     async fn start_board_request(

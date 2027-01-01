@@ -1475,12 +1475,13 @@ const HOST_SHIM: &str = r#"
                         };
                         // Every ending of the script's function gives whoever
                         // asked a reply, so nothing here may reject.
-                        const answerRequest = async (run, { member_id, ...request }) => {
+                        const answerRequest = async (run, { member_id, refusal, ...request }) => {
                             // The script's function is given the request
                             // itself, and may write to it.
                             const { post_id, discussion_id } = request;
                             let result;
                             try {
+                                if (refusal) throw new Error(refusal);
                                 if (!run) throw new Error("This workflow has nothing to answer it with.");
                                 const served = { request: { post_id, member_id } };
                                 // Bracket the synchronous part only. It can

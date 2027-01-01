@@ -158,7 +158,16 @@ async fn take_request(
 ) -> Result<WorkflowJournalRecord, String> {
     run.state
         .storage
-        .take_up_board_request(run.run_id, entry_id, request.post_id, request.member_id)
+        .take_up_board_request(
+            run.run_id,
+            entry_id,
+            request.post_id,
+            request.member_id,
+            // With independent ledgers, only the chosen route can tell
+            // whether this particular job would spend a closing reserve.
+            (run.winding_down && run.budget.per_route.is_empty())
+                .then_some(crate::workflow::budget::WORKING_ALLOWANCE_SPENT),
+        )
         .await
         .map_err(|error| error.to_string())?
         .map_err(|refusal| match refusal {

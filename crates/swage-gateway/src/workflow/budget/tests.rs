@@ -48,6 +48,7 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
     accounting.note_unavailable_usage();
     accounting.ledger_mut("explicit").note_unavailable_usage();
     let admission = super::RouteAdmission {
+        specialist: false,
         budget: Arc::new(budget),
         accounting: Arc::new(Mutex::new(accounting)),
     };
@@ -64,6 +65,46 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
             None,
             None,
         )
+        .await
+        .unwrap();
+}
+
+/// A fallback can choose a ledger other than the one that admitted
+/// the first attempt. Its closing tokens still belong to the script.
+#[tokio::test]
+async fn a_specialist_fallback_cannot_spend_another_routes_closing_tokens() {
+    let budget = WorkflowBudget {
+        per_route: [(
+            "closing".into(),
+            WorkflowRouteBudget {
+                max_total_tokens: Some(10),
+                reserved_closing_tokens: Some(10),
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut accounting = super::RouteTokenBudgetState::default();
+    accounting.ledger_mut("closing").closing_limit = Some(10);
+    let mut admission = super::RouteAdmission {
+        specialist: true,
+        budget: Arc::new(budget),
+        accounting: Arc::new(Mutex::new(accounting)),
+    };
+    let spend = super::CallSpend::default();
+    admission
+        .admit(Some("other"), &spend, None, None)
+        .await
+        .unwrap();
+    assert!(
+        admission
+            .admit(Some("closing"), &spend, None, None)
+            .await
+            .is_err()
+    );
+    admission.specialist = false;
+    admission
+        .admit(Some("closing"), &spend, None, None)
         .await
         .unwrap();
 }

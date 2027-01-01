@@ -724,6 +724,7 @@ pub(super) fn take_up(
     entry: Uuid,
     post_id: Uuid,
     member_id: Uuid,
+    refusal: Option<&'static str>,
 ) -> rusqlite::Result<BoardResult<WorkflowJournalRecord>> {
     let tx = conn.unchecked_transaction()?;
     let run = run_id.to_string();
@@ -756,7 +757,7 @@ pub(super) fn take_up(
             },
         )
         .optional()?;
-    let Some((request, settled)) = request else {
+    let Some((mut request, settled)) = request else {
         return Ok(Err(BoardRefusal::Missing));
     };
     if settled {
@@ -764,6 +765,9 @@ pub(super) fn take_up(
     }
     if ended(&tx, &run)? {
         return Ok(Err(BoardRefusal::Closed));
+    }
+    if let Some(reason) = refusal {
+        request["refusal"] = reason.into();
     }
     let entry = settle(&tx, &run, entry, request)?;
     tx.commit()?;
@@ -1870,7 +1874,7 @@ mod tests {
 
         let entry = take_entry(&storage, run, 10).await;
         let taken = storage
-            .take_up_board_request(run, entry, asked, research)
+            .take_up_board_request(run, entry, asked, research, None)
             .await
             .unwrap()
             .unwrap();
@@ -1953,7 +1957,7 @@ mod tests {
         let again = take_entry(&storage, run, 11).await;
         assert!(matches!(
             storage
-                .take_up_board_request(run, again, asked, research)
+                .take_up_board_request(run, again, asked, research, None)
                 .await
                 .unwrap(),
             Err(BoardRefusal::AlreadyAnswered)
@@ -2018,7 +2022,7 @@ mod tests {
         let entry = take_entry(&storage, run, 10).await;
         assert!(matches!(
             storage
-                .take_up_board_request(run, entry, unstarted, research)
+                .take_up_board_request(run, entry, unstarted, research, None)
                 .await
                 .unwrap(),
             Err(BoardRefusal::Closed)

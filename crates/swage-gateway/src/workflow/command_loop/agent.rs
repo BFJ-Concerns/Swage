@@ -23,8 +23,9 @@ use crate::workflow::agent_call::{
 };
 use crate::workflow::budget::{
     AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
-    RouteTokenBudgetState, fallback_agent_usage_before, record_agent_budget_refusal,
-    route_is_exhausted, route_was_winding_down_before, wind_down_reading,
+    RouteTokenBudgetState, WORKING_ALLOWANCE_SPENT, fallback_agent_usage_before,
+    record_agent_budget_refusal, route_is_exhausted, route_was_winding_down_before,
+    wind_down_reading,
 };
 use crate::workflow::handover::FailedAgentCallRef;
 use crate::workflow::held_worker::{HeldWorkerTurnState, check_held_worker_turn};
@@ -335,6 +336,7 @@ pub(super) async fn admit(
     let mut redispatch_admission = None;
     if route_changed {
         let admission = RouteAdmission {
+            specialist: request.specialist_request.is_some(),
             budget: Arc::clone(&run.budget),
             accounting: Arc::clone(&run.token_budget),
         };
@@ -396,7 +398,7 @@ pub(super) async fn admit(
             && let Some(route) = budget_route.as_deref()
         {
             let result = if entry.status == "completed" {
-                Err("BudgetWindDownError: working token allowance exhausted".into())
+                Err(WORKING_ALLOWANCE_SPENT.into())
             } else if entry.status == "failed" {
                 Err(entry
                     .error_message
@@ -421,7 +423,7 @@ pub(super) async fn admit(
                             .await
                             .ledger_mut(route)
                             .closing_limit = Some(closing_limit);
-                        Err("BudgetWindDownError: working token allowance exhausted".into())
+                        Err(WORKING_ALLOWANCE_SPENT.into())
                     }
                     Err(error) => Err(error.to_string()),
                 }
@@ -442,7 +444,7 @@ pub(super) async fn admit(
             }
             *run.live_budget.lock().expect("live budget reading") =
                 accounting.live_reading(&run.budget);
-            Err("BudgetWindDownError: working token allowance exhausted".into())
+            Err(WORKING_ALLOWANCE_SPENT.into())
         } else if entry.status == "failed" {
             Err(entry
                 .error_message
@@ -470,7 +472,7 @@ pub(super) async fn admit(
                     accounting.replayed_working_credit = 0;
                     *run.live_budget.lock().expect("live budget reading") =
                         accounting.live_reading(&run.budget);
-                    Err("BudgetWindDownError: working token allowance exhausted".into())
+                    Err(WORKING_ALLOWANCE_SPENT.into())
                 }
                 Err(error) => Err(error.to_string()),
             }
@@ -545,9 +547,7 @@ pub(super) async fn admit(
                 if recorded.is_ok() {
                     ledger.closing_limit = Some(closing_limit);
                 }
-                recorded.and(Err(
-                    "BudgetWindDownError: working token allowance exhausted".into(),
-                ))
+                recorded.and(Err(WORKING_ALLOWANCE_SPENT.into()))
             } else {
                 drop(accounting);
                 let error = "BudgetExceededError: token limit reached";
@@ -569,6 +569,15 @@ pub(super) async fn admit(
                     run.winding_down
                 },
             });
+    if primary_admission.closing && request.specialist_request.is_some() && existing_call.is_none()
+    {
+        let error = WORKING_ALLOWANCE_SPENT;
+        run.take_seq();
+        let result = record_agent_budget_refusal(&run.state, run_id, current_seq, &request, error)
+            .await
+            .map_or_else(Err, |_| Err(error.into()));
+        return Outcome::Ordered(current_seq, result.map_err(WorkflowHostError::Message));
+    }
     journal_request["budget_admission"] = serde_json::json!(primary_admission);
     if let Some(limit) = run.budget.max_total_tokens
         && route_limit.is_none()
@@ -656,9 +665,7 @@ pub(super) async fn admit(
                             accounting.live_reading(&run.budget);
                     }
                     drop(accounting);
-                    let result = recorded.and(Err(
-                        "BudgetWindDownError: working token allowance exhausted".into(),
-                    ));
+                    let result = recorded.and(Err(WORKING_ALLOWANCE_SPENT.into()));
                     return Outcome::Ordered(
                         current_seq,
                         result.map_err(WorkflowHostError::Message),
@@ -729,6 +736,7 @@ pub(super) async fn admit(
         let hash = request_hash;
         let existing = journal_entry_at(&replay, current_seq);
         let route_admission = RouteAdmission {
+            specialist: request.specialist_request.is_some(),
             budget: Arc::clone(&admission_budget),
             accounting: Arc::clone(&token_budget),
         };

@@ -1768,3 +1768,69 @@ async fn a_specialist_computing_locally_is_working_before_its_function_returns()
     })
     .await;
 }
+
+/// A request received during closing and one whose first call crosses
+/// into closing must both leave the report's one call available.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_cannot_spend_the_scripts_closing_reserve() {
+    for already_closing in [true, false] {
+        journey(check_closing_reserve(already_closing)).await;
+    }
+}
+
+async fn check_closing_reserve(already_closing: bool) {
+    let root = scratch_tempdir();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap().id;
+    register_agent(storage.as_ref(), "editor").await;
+    let gateway = Gateway::start(root.path(), storage, vec![text_round("Report")]).await;
+    let source = r#"
+        const closeBudget = async () => {
+            const budget = await budgetSnapshot();
+            if (!budget.winding_down) throw new Error("Expected closing budget");
+        };
+        await openBoard({ workers: [], specialists: [{
+            address: "research", responsibility: "Research",
+            run: async ({task}) => {
+                if (args.alreadyClosing) throw new Error("New work began during closing");
+                await closeBudget();
+                return {summary: await agent(task, {agent:"editor"})};
+            }
+        }] });
+        await openDiscussion({title:"Copy", body:"What did we find?"});
+        if (args.alreadyClosing) await closeBudget();
+        await awaitEvent({kinds:["stage.finish"]});
+        await specialistsFinished();
+        return await agent("Write the closing report", {agent:"editor"});
+    "#;
+    let started = gateway.request(&format!("/api/topics/{topic}/workflow-runs"), Some(json!({
+        "source": source, "args": {"alreadyClosing": already_closing},
+        "budget": {"max_total_tokens": 10, "reserved_closing_tokens": 10, "max_agent_calls": 1}
+    }))).await;
+    let run = started["id"].as_str().unwrap().parse().unwrap();
+    gateway.wait(run, "stage.finish").await;
+    let discussion = gateway.board(run).await.posts[0].id;
+    let asked = gateway
+        .ask_research(run, discussion, "Find other implementations")
+        .await;
+    let board = gateway.stage(run, "stage.finish", "completed").await;
+    let delivery = &asked_of_research(&board, asked).delivery;
+    assert!(
+        matches!(delivery, BoardDeliveryState::Missed { reason } if reason.contains("allowance")),
+        "{delivery:?}"
+    );
+    assert!(
+        board
+            .posts
+            .iter()
+            .any(|post| post.post.reply_to == Some(asked) && post.post.answers.is_none())
+    );
+    let calls = gateway.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        serde_json::to_string(&calls[0].messages)
+            .unwrap()
+            .contains("Write the closing report")
+    );
+    gateway.server.abort();
+}
