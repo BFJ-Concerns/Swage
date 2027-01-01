@@ -101,14 +101,13 @@ impl<'a> Description<'a> {
         Some(values.join(","))
     }
 
-    fn definition(&self, name: &str) -> String {
-        let mut text = format!("{name} = {}□1", self.prefix);
+    fn definition(&self, name: &str, wording: &CompactionWording) -> String {
+        let mut text = format!("{}□1", self.prefix);
         for (i, separator) in self.separators.iter().enumerate() {
             text.push_str(&format!("{separator}□{}", i + 2));
         }
         text.push_str(self.suffix);
-        text.push('\n');
-        text
+        wording.shared_text(name, &text)
     }
 
     /// Charge the definition once and each use with its own source.
@@ -117,6 +116,7 @@ impl<'a> Description<'a> {
         &self,
         reports: &[(Report<'_>, usize)],
         claimed: &Views,
+        wording: &CompactionWording,
         count: impl Fn(Shown<'_>) -> usize,
     ) -> (usize, Views) {
         let first = reports[0].0.first;
@@ -136,9 +136,9 @@ impl<'a> Description<'a> {
                 }
                 continue;
             };
-            let mut text = format!("{name}({value})");
+            let mut text = wording.shared_text_use(&name, &value);
             if row.first == first {
-                text.insert_str(0, &self.definition(&name));
+                text.insert_str(0, &self.definition(&name, wording));
             }
             let view = (first, text);
             original += cost;
@@ -191,6 +191,7 @@ impl<'a> Report<'a> {
 
 fn plan(
     reports: &[(Report<'_>, usize)],
+    wording: &CompactionWording,
     count: impl Fn(Shown<'_>) -> usize,
     per_report: bool,
 ) -> (usize, Views) {
@@ -215,7 +216,7 @@ fn plan(
         let mut chosen = Views::new();
         let mut saving = 0;
         for description in candidates {
-            let (gain, group) = description.group(remaining, &views, &count);
+            let (gain, group) = description.group(remaining, &views, wording, &count);
             let better = if per_report {
                 gain * chosen.len().max(1) > saving * group.len()
             } else {
@@ -249,8 +250,8 @@ pub(super) fn abbreviate(
             .iter()
             .map(|&r| (r, count(r.shown(None))))
             .collect::<Vec<_>>();
-        let (broad, together) = plan(&priced, count, false);
-        let (specific, separate) = plan(&priced, count, true);
+        let (broad, together) = plan(&priced, wording, count, false);
+        let (specific, separate) = plan(&priced, wording, count, true);
         views.extend(if specific > broad { separate } else { together });
     }
 }

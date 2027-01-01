@@ -321,6 +321,20 @@ impl CompactionWording {
         note
     }
 
+    /// Wording that several summaries have in common, under `name`.
+    pub fn shared_text(&self, name: &str, text: &str) -> String {
+        wording::SHARED_TEXT
+            .replace("{name}", name)
+            .replace("{text}", text)
+    }
+
+    /// One of those summaries, as what it has in the places they differ.
+    pub fn shared_text_use(&self, name: &str, values: &str) -> String {
+        wording::SHARED_TEXT_USE
+            .replace("{name}", name)
+            .replace("{values}", values)
+    }
+
     /// Render one entry with the source attribution used in this wording.
     pub fn render(&self, shown: Shown<'_>) -> String {
         let (label, text) = match shown {
@@ -343,12 +357,16 @@ impl CompactionWording {
             // The definition has the full heading. Keep the source
             // number on each later row without repeating the heading.
             Shown::Reference { first, last, text } => {
-                return if self.form == Form::Single {
-                    text.to_owned()
-                } else if first == last {
-                    format!("#{first} {text}")
+                let number = if first == last {
+                    first.to_string()
                 } else {
-                    format!("#{first}–{last} {text}")
+                    format!("{first}–{last}")
+                };
+                return match self.form {
+                    Form::Single => text.to_owned(),
+                    Form::Apart => wording::SHARED_TEXT_ROW
+                        .replace("{number}", &number)
+                        .replace("{text}", text),
                 };
             }
             // An original message already names its speaker. Separate it

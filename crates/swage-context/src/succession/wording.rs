@@ -949,6 +949,22 @@ that you no longer have it, or ask the user for it. Do not guess at it.";
 /// The label of a stretch's summary. `{number}` is the stretch's number.
 pub const SUMMARY_LABEL: &str = "### Summary {number}";
 
+/// The wording several summaries share, written once in a small window so
+/// that each need give only what it says differently. It stands in the first
+/// of them, before that summary's own [`SHARED_TEXT_USE`]. `{text}` is the
+/// wording, with `□1`, `□2` and so on where they differ, and can run to
+/// several labelled lists. `{name}` is a letter, or `S` and a number.
+pub const SHARED_TEXT: &str = "{name} = {text}\n";
+
+/// A summary whose wording [`SHARED_TEXT`] gave. `{values}` is what it has in
+/// each `□`, in order, with a comma between and quotes round one that holds a
+/// comma.
+pub const SHARED_TEXT_USE: &str = "{name}({values})";
+
+/// A later summary among those that share their wording, in place of its
+/// label. `{number}` is its number and `{text}` its [`SHARED_TEXT_USE`].
+pub const SHARED_TEXT_ROW: &str = "#{number} {text}";
+
 /// The label of a stretch given in its own messages, because nothing shorter
 /// could be written of it. Each message under it opens with who wrote it.
 /// `{number}` is the stretch's number, among the summaries' own.
