@@ -6,6 +6,9 @@
 //!
 //! - TypeScript bindings → `frontend/src/lib/protocol/`
 //! - JSON Schema (canonical artifact) → `crates/swage-protocol/schema/`
+//!
+//! A projection whose content has not changed is left untouched: see
+//! [`write_projection`].
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +31,11 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn typescript_bindings_are_regenerated() {
-    let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
+    // ts-rs writes every file it exports, changed or not, so it writes to a
+    // directory of its own and only what differs is published from there.
+    let generated = output_directory("typescript");
+    let bindings = repo_root().join("frontend/src/lib/protocol");
+    let cfg = ts_rs::Config::new().with_out_dir(&generated);
 
     use plugin::isolate::{
         CuratorInput, CuratorOutput, PluginCompletionReply, PluginCompletionRequest,
@@ -59,14 +66,6 @@ fn typescript_bindings_are_regenerated() {
         RequestDecision::export_all(&cfg).expect("export provider call request decision");
         ProviderCallReply::export_all(&cfg).expect("export provider call reply");
         ReplyDecision::export_all(&cfg).expect("export provider call reply decision");
-        // A handler reads an answer's age as a JavaScript number, which
-        // the isolate hands it: a `bigint` binding would tell its author
-        // otherwise.
-        let evidence = std::fs::read_to_string(
-            repo_root().join("frontend/src/lib/protocol/ProviderEvidence.ts"),
-        )
-        .expect("the evidence binding");
-        assert!(evidence.contains("age_seconds: number"), "{evidence}");
     }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
@@ -403,10 +402,14 @@ fn typescript_bindings_are_regenerated() {
     channel::DeliveryLogResponse::export_all(&cfg).expect("export delivery log");
     channel::ChannelStatusListResponse::export_all(&cfg).expect("export channel status");
 
-    // ts-rs preserves line-breaking topics around documented enum fields.
-    // Normalise generated files so the committed projection also satisfies
-    // the repository whitespace gate.
-    trim_generated_typescript(&repo_root().join("frontend/src/lib/protocol"));
+    publish_typescript(&generated, &bindings);
+    std::fs::remove_dir_all(&generated).expect("remove generated TypeScript directory");
+
+    // A handler reads an answer's age as a JavaScript number, which the
+    // isolate hands it: a `bigint` binding would tell its author otherwise.
+    let evidence = std::fs::read_to_string(bindings.join("ProviderEvidence.ts"))
+        .expect("the evidence binding");
+    assert!(evidence.contains("age_seconds: number"), "{evidence}");
 
     let create_topic = std::fs::read_to_string(
         repo_root().join("frontend/src/lib/protocol/CreateTopicRequest.ts"),
@@ -614,9 +617,12 @@ fn write_settings_controls() {
     let mut controls = serde_json::Value::from(sections);
     controls.sort_all_objects();
     let body = serde_json::to_string_pretty(&controls).expect("settings controls serialise");
-    std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
-        format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
-        .expect("write settings controls");
+    write_projection(
+        &repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
+        &format!(
+            "// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"
+        ),
+    );
 }
 
 /// The address Settings shows before a key is sent must be the one a
@@ -643,10 +649,12 @@ fn write_provider_addresses() {
         );
     }
     let body = serde_json::to_string_pretty(&addresses).expect("addresses serialise");
-    std::fs::write(
-        repo_root().join("frontend/src/lib/protocol/provider-addresses.ts"),
-        format!("// Generated from ProviderProtocol in swage-protocol.\nimport type {{ ProviderProtocol }} from \"./ProviderProtocol\";\nexport const providerAddresses = {body} as const satisfies Record<ProviderProtocol, string>;\n"),
-    ).expect("write provider addresses");
+    write_projection(
+        &repo_root().join("frontend/src/lib/protocol/provider-addresses.ts"),
+        &format!(
+            "// Generated from ProviderProtocol in swage-protocol.\nimport type {{ ProviderProtocol }} from \"./ProviderProtocol\";\nexport const providerAddresses = {body} as const satisfies Record<ProviderProtocol, string>;\n"
+        ),
+    );
 }
 
 /// Project the Settings document's labels into the browser bundle, so a
@@ -672,11 +680,10 @@ fn write_settings_labels() {
             serde_json::to_string_pretty(table.by_pattern()).expect("settings labels serialise");
         output.push_str(&format!("export const {name} = {body} as const;\n"));
     }
-    std::fs::write(
-        repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
-        output,
-    )
-    .expect("write settings labels");
+    write_projection(
+        &repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
+        &output,
+    );
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an
@@ -709,20 +716,44 @@ fn wire_name(field: &str, attributes: &[&str]) -> String {
     field.to_owned()
 }
 
-fn trim_generated_typescript(directory: &Path) {
-    for entry in std::fs::read_dir(directory).expect("read generated TypeScript directory") {
-        let path = entry.expect("read generated TypeScript entry").path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("ts") {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).expect("read generated TypeScript file");
+/// A directory of this process's own under Cargo's directory for tests'
+/// files, for output that is not to be published as it stands.
+fn output_directory(name: &str) -> PathBuf {
+    let directory =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("create projection output directory");
+    directory
+}
+
+/// Write a projection only where its content differs from what is there.
+///
+/// Tests in this crate and in the gateway are compiled with some of these
+/// files in them, and Cargo goes by a file's modification time: writing the
+/// same content again makes the next build compile both crates again.
+fn write_projection(path: &Path, content: &str) {
+    if std::fs::read(path).is_ok_and(|current| current == content.as_bytes()) {
+        return;
+    }
+    std::fs::write(path, content)
+        .unwrap_or_else(|error| panic!("write projection {}: {error}", path.display()));
+}
+
+/// Bring the published bindings up to date with the ones just generated.
+///
+/// ts-rs preserves trailing spaces around documented enum fields. They are
+/// taken off here so the committed projection also satisfies the repository
+/// whitespace gate.
+fn publish_typescript(generated: &Path, bindings: &Path) {
+    for entry in std::fs::read_dir(generated).expect("read generated TypeScript directory") {
+        let entry = entry.expect("read generated TypeScript entry");
+        let source = std::fs::read_to_string(entry.path()).expect("read generated TypeScript file");
         let normalised = source
             .lines()
             .map(str::trim_end)
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
-        std::fs::write(path, normalised).expect("normalise generated TypeScript file");
+        write_projection(&bindings.join(entry.file_name()), &normalised);
     }
 }
 
@@ -733,8 +764,7 @@ fn client_route_projections_are_regenerated() {
     write_json_projection("client-openapi.json", client::openapi::document());
 
     let client_path = repo_root().join("frontend/src/lib/protocol/client.ts");
-    std::fs::write(&client_path, client::typescript_client::render())
-        .expect("write generated client");
+    write_projection(&client_path, &client::typescript_client::render());
 }
 
 fn client_schema_is_regenerated() {
@@ -793,7 +823,7 @@ fn write_json_projection(name: &str, document: serde_json::Value) {
         .join("schema")
         .join(name);
     std::fs::create_dir_all(schema_path.parent().expect("schema dir")).expect("create schema dir");
-    std::fs::write(schema_path, rendered).expect("write schema document");
+    write_projection(&schema_path, &rendered);
 }
 
 fn render_json_projection(mut document: serde_json::Value) -> String {
