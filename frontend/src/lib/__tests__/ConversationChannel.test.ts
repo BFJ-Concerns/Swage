@@ -994,7 +994,12 @@ describe("ConversationChannel draft permissions", () => {
     component = mountChannel(store, undefined, {
       agentDefinitions: [makeAgentDefinition("assistant", "built_in", {
         is_default: true,
-        session_start: { permission_preset: given, ask_before_changes: false, sandbox_enabled: true },
+        session_start: {
+          permission_preset: given,
+          ask_before_changes: false,
+          sandbox_enabled: true,
+          questions_skipped: false,
+        },
       })],
       onChooseDraftPermissions,
       ...options,

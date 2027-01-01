@@ -2972,6 +2972,7 @@ describe("ambient channel control path", () => {
           permission_preset: topicId === research.id ? "takes_what_it_needs" : "workspace",
           ask_before_changes: false,
           sandbox_enabled: true,
+          questions_skipped: false,
         },
       }),
     ]);

@@ -253,6 +253,7 @@ fn session_start(
         permission_preset: config.permission_preset,
         ask_before_changes: config.ask_before_changes,
         sandbox_enabled: config.sandbox.enabled,
+        questions_skipped: config.dangerously_skip_permissions,
     })
 }
 

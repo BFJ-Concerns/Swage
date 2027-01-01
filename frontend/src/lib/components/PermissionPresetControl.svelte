@@ -22,11 +22,19 @@
     initial?: PermissionChoice;
     /** Whether the settings the session runs under turn the sandbox on. */
     sandboxEnabled?: boolean;
+    /** Whether `dangerously_skip_permissions` skips prompts in this scope. */
+    questionsSkipped?: boolean;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
 
-  let { sessionId, initial, sandboxEnabled = true, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
+  let {
+    sessionId,
+    initial,
+    sandboxEnabled = true,
+    questionsSkipped = false,
+    openChannel = openSharedWorkSurfaceChannel,
+  }: Props = $props();
 
   let choice = $state<PermissionChoice | null>(null);
   let program = $state<SelfConfiningProgram | null>(null);
@@ -123,6 +131,7 @@
 <PermissionSelect
   {choice}
   {sandboxEnabled}
+  {questionsSkipped}
   {program}
   disabled={pending !== null}
   onChoose={(next) => void request(next)}

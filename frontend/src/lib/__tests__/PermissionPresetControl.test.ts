@@ -248,3 +248,24 @@ it("says what a program with a sandbox of its own does not hold, and nothing whe
   await now("workspace");
   expect(said()).not.toContain("Codex");
 });
+
+it("explains skipped questions in the conversation Permissions popover when ask_before_changes is off", async () => {
+  const fake = fakeChannel();
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({
+    status: "current",
+    preset: "workspace",
+    ask_before_changes: false,
+  });
+  component = mount(PermissionPresetControl, {
+    target: document.body,
+    props: { sessionId: "s1", questionsSkipped: true, openChannel: () => fake.channel },
+  });
+  await settle();
+  const button = document.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  button.click();
+  await settle();
+  const popover = document.getElementById(button.getAttribute("aria-controls")!)!.textContent!;
+  expect(popover).toContain("Questions are skipped in this scope");
+  expect(popover).toContain("Acting or posting in your place still asks each time (reading for you does not)");
+  expect(popover).not.toContain("Asks before using files outside the folders you gave it.");
+});

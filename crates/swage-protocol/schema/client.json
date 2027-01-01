@@ -16478,6 +16478,10 @@
           "$ref": "#/$defs/PermissionPreset",
           "description": "The preset it starts under where the request names none."
         },
+        "questions_skipped": {
+          "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway.",
+          "type": "boolean"
+        },
         "sandbox_enabled": {
           "description": "Whether its commands are to run in the sandbox. A preset holds\ncommands to no limit where they do not.",
           "type": "boolean"
@@ -16486,7 +16490,8 @@
       "required": [
         "permission_preset",
         "ask_before_changes",
-        "sandbox_enabled"
+        "sandbox_enabled",
+        "questions_skipped"
       ],
       "type": "object"
     },

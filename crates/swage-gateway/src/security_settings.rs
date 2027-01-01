@@ -1261,10 +1261,11 @@ fn relaxations(
             relaxed_by: scope,
             detail:
                 "Approval, folder, site, and keep-change prompts are skipped in this scope. Denied \
-                 tools stay denied, and actions taken in your place still ask each time. Sessions \
-                 with Ask before changes on skip no prompts from this setting: they still ask \
-                 before each change, for keep-change confirmations, and for any tool, folder, or \
-                 site prompt their preset requires (including reads)."
+                 tools stay denied, and acting or posting in your place still asks each time \
+                 (reading for you does not). Sessions with Ask before changes on skip no prompts \
+                 from this setting: they still ask before each change, for keep-change \
+                 confirmations, and for any tool, folder, or site prompt their preset requires \
+                 (including reads)."
                     .into(),
         });
     } else if !missing.is_empty() {

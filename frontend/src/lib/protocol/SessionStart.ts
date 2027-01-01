@@ -18,4 +18,9 @@ ask_before_changes: boolean,
  * Whether its commands are to run in the sandbox. A preset holds
  * commands to no limit where they do not.
  */
-sandbox_enabled: boolean, };
+sandbox_enabled: boolean,
+/**
+ * Whether `dangerously_skip_permissions` is set for the scope or the
+ * gateway.
+ */
+questions_skipped: boolean, };
