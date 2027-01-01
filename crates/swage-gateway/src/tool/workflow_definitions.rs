@@ -164,9 +164,10 @@
 //!   it, though it may), `in_inbox` (in the
 //!   person's inbox, which does not say they have read it), `sent` (whole, in
 //!   a request the worker's model answered), `sent_in_part` (the model was
-//!   shown its beginning or its size alone), `turn_failed` (the turn that
-//!   carried it failed, stopped, refused or ended incomplete), `unconfirmed`
-//!   (a handover without proof of receipt) or `missed`, with `missed_because`.
+//!   shown its beginning or its size alone), `turn_failed` (in a request the
+//!   model answered, whose turn then failed, stopped, refused or ended
+//!   incomplete, so it is not given again), `unconfirmed` (a handover
+//!   without proof of receipt) or `missed`, with `missed_because`.
 //!   A post is given to a worker with the next request its model makes in a
 //!   turn already under way, or else at the opening of its next turn, and
 //!   again until a request that carried it is answered. So the text tells
@@ -181,7 +182,9 @@
 //!   another request, so the text promises neither that the model has the
 //!   post nor that it has not: only that the post goes with the next request
 //!   if the model lacks it and makes one, and is given at the next turn if
-//!   the turn ends first.
+//!   the turn ends first. Of a worker that takes nothing in during a turn
+//!   it promises as little: the model may have had the post since that turn
+//!   began, and the post is otherwise given at the next.
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
 //!   member answers, and `cannot_answer` true where it has not answered and
 //!   could not post if it were given a turn as the list is made, which is
@@ -777,8 +780,10 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and nothing shows yet tha
      model has it: it may not have been given to the worker, or the model may have it and not \
      have said or done anything since), `in_inbox` (in the person's inbox, which does not say they have read it), \
      `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
-     beginning or only its size, with the id to read it by), `turn_failed` (the turn that \
-     carried it failed, stopped, refused or ended incomplete, as `turn_state` says), \
+     beginning or only its size, with the id to read it by), `turn_failed` (the worker's model \
+     was given it, whole or in part, and said or did something after, but that turn then \
+     failed, stopped, refused or ended incomplete, as `turn_state` says, and the post will not \
+     be sent again automatically), \
      `unconfirmed` (the program or adapter named in `via` took the post but cannot confirm \
      the model received it, so it will not be sent again automatically) or `missed` (it will not arrive, and `missed_because` \
      says why)";
@@ -787,7 +792,7 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and nothing shows yet tha
 /// worker among `recipients` that one still waits for. Both tools give the
 /// list, so it is written once. It tells the sender that the post needs no
 /// repeating, and keeps apart the worker that can take the post in its
-/// present turn and the one whose post waits on the script.
+/// present turn and the one that is given a post only as a turn begins.
 const RECIPIENT_AT_WORK: &str = " What shows that a post arrived is that the worker's model \
      said something or called a tool after being given it. Until then the post stays `waiting`: \
      it is kept, and given to the worker again wherever it may not have arrived, so it needs no \
@@ -797,8 +802,11 @@ const RECIPIENT_AT_WORK: &str = " What shows that a post arrived is that the wor
      post as it works. That does not say whether its model has the post yet: it may be in a \
      request the model has still to respond to, and otherwise goes with the next request the \
      model makes in that turn. Where the turn ends first, the worker is given the post as its \
-     next turn begins. The field is left out for a worker with no turn under way, and for one \
-     that can take nothing in while it works: either is given the post as its next turn begins.";
+     next turn begins. The field is left out for a worker with no turn under way, which is \
+     given the post as its next turn begins, and for one that can take nothing in while it \
+     works. That one is given a post only as a turn begins, so where it is in a turn its model \
+     may have had the post since that turn began, and if not, it is given the post as its next \
+     turn begins.";
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
