@@ -35,6 +35,9 @@ pub(super) struct TurnProjection<'a> {
     /// The context snapshot as assembled, extended by the provider-visible
     /// capture as rounds go out and come back.
     pub(super) report: TurnReport,
+    /// Held until the last of the report is stored, which a shutdown waits
+    /// for. Taken before the runtime starts.
+    pub(super) recording: tokio_util::task::task_tracker::TaskTrackerToken,
     pub(super) assembly_report: &'a AssemblyReport,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) activity_tracker: &'a ActivityTracker,
@@ -258,6 +261,7 @@ pub(super) async fn project_agent_events<T>(
         workflow_run_id,
         prepared_turn_id,
         mut report,
+        recording: _recording,
         assembly_report,
         ws_tx,
         activity_tracker,
@@ -342,7 +346,6 @@ pub(super) async fn project_agent_events<T>(
                 // A first turn's model becomes the conversation's in the
                 // same write as the snapshot that records why it was chosen:
                 // a write that fails leaves neither, and the next turn pins.
-                let masked_of = state.storage.registered_secret_values().current();
                 let text = report.value().to_string();
                 let stored = match initial_model.filter(|_| turn_id.is_none()) {
                     Some(model) => state
@@ -365,7 +368,7 @@ pub(super) async fn project_agent_events<T>(
                     None => state.storage.store_snapshot(started_id, &text).await,
                 };
                 if stored.is_ok() {
-                    report.stored_whole(masked_of);
+                    report.stored_whole();
                 }
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
@@ -495,6 +498,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
+                    None,
                     &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
@@ -596,6 +600,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
+                    Some(turn_id),
                     &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
@@ -625,6 +630,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
+                    Some(turn_id),
                     &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
@@ -730,6 +736,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
+                    turn_id,
                     &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
@@ -762,6 +769,7 @@ pub(super) async fn project_agent_events<T>(
                 flush_pending_snapshot(
                     state,
                     session_id,
+                    turn_id,
                     &mut report,
                     &mut pending_snapshot_flush,
                     &mut record_integrity_lost,
@@ -817,9 +825,12 @@ pub(super) async fn project_agent_events<T>(
             | AgentEvent::ApprovalExpired { .. } => {}
         }
     }
+    // The channel can close long before the runtime returns, and what is in
+    // hand is not kept waiting for that.
     flush_pending_snapshot(
         state,
         session_id,
+        None,
         &mut report,
         &mut pending_snapshot_flush,
         &mut record_integrity_lost,
@@ -837,6 +848,12 @@ pub(super) async fn project_agent_events<T>(
         Some(result) => result,
         None => runtime.await,
     };
+    // Nothing writes the report after this. A value the runtime registered as
+    // a secret up to its return is taken out of what is stored, and a write
+    // that failed is tried a last time.
+    if let Some(turn_id) = turn_id {
+        report.finish(state.storage.as_ref(), turn_id).await;
+    }
     (
         ProjectedTurn {
             turn_id,
@@ -846,14 +863,26 @@ pub(super) async fn project_agent_events<T>(
     )
 }
 
+/// Store what of the report waits to be written. Given the turn that is
+/// `ending`, the report is stored in any case, before anyone is told of the
+/// ending: that tries a failed write again, and takes out of what is stored a
+/// value registered as a secret since the last write. Where nothing waited, a
+/// failure leaves the turn as it is: what failed earlier was noted then, and
+/// the report's last write is still to come.
 async fn flush_pending_snapshot(
     state: &AppState,
     session_id: Uuid,
+    ending: Option<Uuid>,
     report: &mut TurnReport,
     pending: &mut Option<(Uuid, &'static str)>,
     record_integrity_lost: &mut Option<String>,
 ) {
     let Some((snapshot_turn_id, record_kind)) = pending.take() else {
+        if let Some(turn_id) = ending
+            && let Err(error) = report.store(state.storage.as_ref(), turn_id).await
+        {
+            tracing::warn!(%turn_id, %error, "an ending turn's context report could not be stored");
+        }
         return;
     };
     if let Err(error) = report.store(state.storage.as_ref(), snapshot_turn_id).await {
