@@ -448,9 +448,10 @@ answer came from. If `run` throws, the asker is told why.
 The person chooses a specialist in the page's picker, which marks it as
 starting new work, and a worker names it in `request_work`. Its name in the
 words of a post starts nothing, and nobody can write to it in private. Every
-reader sees whether the work is waiting, under way, answered or failed. Work
-is waiting until an agent has a place among those the run works with at once
-(`max_concurrent_agent_calls`), or another workflow has started on it.
+reader sees whether the work is waiting, under way, answered or failed.
+A function that hands straight over to an agent waits until the agent has
+a place (`max_concurrent_agent_calls`). A function that does its own work
+can show as working without ever starting an agent or a child workflow.
 
 Requests are served beside the script, several at once, under the run's own
 budget and limit on agent calls. They wake a parked run. Work already answered

@@ -1565,26 +1565,29 @@ async fn an_unwritable_child_ending_does_not_block_other_wakes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason() {
-    Box::pin(check_isolate_limit_during_child_call(None)).await;
+    Box::pin(check_isolate_limit_during_child_call(None, false)).await;
+    Box::pin(check_isolate_limit_during_child_call(None, true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_prevents_a_pending_child_launch() {
-    Box::pin(check_isolate_limit_during_child_call(Some(
-        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_CREATION,
-    )))
+    Box::pin(check_isolate_limit_during_child_call(
+        Some(crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_CREATION),
+        false,
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_during_child_setup_prevents_the_script_from_running() {
-    Box::pin(check_isolate_limit_during_child_call(Some(
-        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT,
-    )))
+    Box::pin(check_isolate_limit_during_child_call(
+        Some(crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT),
+        false,
+    ))
     .await;
 }
 
-async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
+async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>, specialist: bool) {
     use crate::workflow::staged_pauses::{
         PAUSE_BEFORE_CHILD_CREATION, PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook,
     };
@@ -1606,19 +1609,33 @@ async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
         .await
         .unwrap();
     let bytes = swage_workflow::EngineLimits::default().memory_bytes + 1;
+    let launch = if specialist {
+        r#"await openBoard({workers: [], specialists: [{
+            address: "research", responsibility: "Research",
+            run: () => workflow("child", {})
+        }]});"#
+    } else {
+        r#"workflow("child", {});"#
+    };
     let source = format!(
         r#"
-        workflow("child", {{}});
+        {launch}
         await awaitEvent({{kinds: ["operator.decision"]}});
         return new Uint8Array({bytes}).length;
     "#
     );
     let run = inline_run(&storage, topic.id, &source).await;
-    let draining = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
     let launching = pause_at.map(|point| workflow_pause_test_hook::install(point, run.id));
     launch_existing_run(state.clone(), run.clone(), source, None)
         .await
         .unwrap();
+    if specialist {
+        wait_for_run_state(&storage, run.id, "parked").await;
+        wait_for_active_workflow_run_release(&state, run.id).await;
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+    }
+    // Only the decision event below can take the parent to its limit.
+    let draining = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
     let child = if let Some(pause) = &launching {
         tokio::time::timeout(crate::test_support::HANG_BOUND, pause.entered.acquire())
             .await

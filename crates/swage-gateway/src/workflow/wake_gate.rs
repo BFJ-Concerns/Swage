@@ -161,11 +161,12 @@ async fn evaluate_run_gate(
     });
     tokio::pin!(completion);
     let response = tokio::select! {
-        response = &mut completion => response
-            .map_err(|error| format!("RunEventError: gate model call failed: {error}"))?,
+        biased;
         () = cancellation.cancelled() => {
             return Err("WorkflowCancelledError: gate cancelled".into());
         }
+        response = &mut completion => response
+            .map_err(|error| format!("RunEventError: gate model call failed: {error}"))?,
     };
     let (wake, reasoning) = parse_run_gate_reply(&response.content);
     Ok(serde_json::json!({

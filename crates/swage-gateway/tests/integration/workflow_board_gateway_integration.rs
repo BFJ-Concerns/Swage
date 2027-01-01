@@ -1249,6 +1249,18 @@ impl Gateway {
         self.post(run, request).await.post.id
     }
 
+    async fn wait_working(&self, run: Uuid, request: Uuid) {
+        loop {
+            let board = self.board(run).await;
+            match &asked_of_research(&board, request).delivery {
+                BoardDeliveryState::Working { .. } => return,
+                BoardDeliveryState::Waiting => {}
+                other => panic!("the work did not begin: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// The answer to a request, once there is one.
     async fn answer(&self, run: Uuid, request: Uuid) -> Uuid {
         loop {
@@ -1335,7 +1347,7 @@ async fn a_specialist_brings_findings_back_once_while_the_team_works() {
         let working = gateway.stage(run, "stage.write", "stage.finish").await;
         assert!(matches!(
             asked_of_research(&working, second).delivery,
-            BoardDeliveryState::Waiting
+            BoardDeliveryState::Working { .. }
         ));
         {
             // The colleague was sent the short answer and read the rest.
@@ -1652,15 +1664,7 @@ async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
             gateway.wait(run, "stage.write").await;
             let discussion = gateway.board(run).await.posts[0].id;
             let begun = gateway.ask_research(run, discussion, "First").await;
-            loop {
-                let board = gateway.board(run).await;
-                match &asked_of_research(&board, begun).delivery {
-                    BoardDeliveryState::Working { .. } => break,
-                    BoardDeliveryState::Waiting => {}
-                    other => panic!("the work did not begin: {other:?}"),
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            gateway.wait_working(run, begun).await;
             while gateway.requests.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1720,6 +1724,46 @@ async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
                 1
             );
         }
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Someone watching a calculation that never returns can see it has
+/// begun and stop the run before the engine has to end it at its limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_computing_locally_is_working_before_its_function_returns() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        let gateway = Gateway::start(root.path(), storage, vec![]).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: () => { for (;;) {} }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({
+                    "source": source, "args": {}
+                })),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        let asked = gateway
+            .ask_research(run, discussion, "Compare print runs")
+            .await;
+        gateway.wait_working(run, asked).await;
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({})))
+            .await;
+        assert!(gateway.requests.lock().unwrap().is_empty());
         gateway.server.abort();
     })
     .await;

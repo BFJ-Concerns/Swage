@@ -665,7 +665,11 @@ const HOST_SHIM: &str = r#"
                         // holds it.
                         const __roles = globalThis.__swageRoleWork;
                         delete globalThis.__swageRoleWork;
-                        const __call = (name, ...args) => __host.call(name, JSON.stringify(args));
+                        const __call = (name, ...args) => {
+                            const served = servedRequest.get();
+                            if (served !== undefined) served.first ??= name;
+                            return __host.call(name, JSON.stringify({args, request: served?.request}));
+                        };
                         const __unwrapSync = (json) => {
                             const response = JSON.parse(json);
                             if (!response.ok) {
@@ -679,13 +683,7 @@ const HOST_SHIM: &str = r#"
                         // The request to a specialist that the work under
                         // way is for. The script's own work has none.
                         const servedRequest = __host.asyncVariable();
-                        const __callForRequest = (...args) => {
-                            const served = servedRequest.get();
-                            return served === undefined
-                                ? __call(...args)
-                                : __call(...args, JSON.stringify(served));
-                        };
-                        const __agent = (prompt, optionsJson) => __callForRequest("agent", prompt, optionsJson);
+                        const __agent = (prompt, optionsJson) => __call("agent", prompt, optionsJson);
                         const __workerPlacements = () => __call("workerPlacements");
                         const __workerOpen = (optionsJson) => __call("workerOpen", optionsJson);
                         const __workerClose = (workerId) => __call("workerClose", workerId);
@@ -723,7 +721,7 @@ const HOST_SHIM: &str = r#"
                         };
                         let __workflow, __deliver, __capturedSources;
                         if (__capabilities.composition) {
-                            __workflow = (name, argsJson) => __callForRequest("workflow", name, argsJson);
+                            __workflow = (name, argsJson) => __call("workflow", name, argsJson);
                         }
                         if (__capabilities.delivery) {
                             __deliver = (payloadJson) => __call("deliver", payloadJson);
@@ -1484,9 +1482,17 @@ const HOST_SHIM: &str = r#"
                             let result;
                             try {
                                 if (!run) throw new Error("This workflow has nothing to answer it with.");
-                                result = specialistResult(
-                                    await servedRequest.run({ post_id, member_id }, () => run(request))
-                                );
+                                const served = { request: { post_id, member_id } };
+                                // Bracket the synchronous part only. It can
+                                // compute for a long time without a host call.
+                                __callSync("starting", JSON.stringify(served.request));
+                                let answer;
+                                try {
+                                    answer = servedRequest.run(served, () => run(request));
+                                } finally {
+                                    __callSync("delegated", served.first === "agent" || served.first === "workflow");
+                                }
+                                result = specialistResult(await answer);
                             } catch (error) {
                                 if (stopped(error)) return;
                                 const reason = String(error?.message ?? error).trim();

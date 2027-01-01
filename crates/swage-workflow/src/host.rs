@@ -349,6 +349,21 @@ pub struct EffectReceipt {
 pub trait WorkflowHost: Send + Sync {
     fn record(&self, _kind: &str, _message: String) {}
 
+    /// A specialist entered its function. Its first synchronous step
+    /// reports whether an agent or child will signal the actual start.
+    fn starting(
+        &self,
+        _request: SpecialistRequest,
+        _delegated: tokio::sync::oneshot::Receiver<bool>,
+    ) {
+    }
+
+    /// The end of a specialist's work. A child can record its own Stop, so
+    /// its parent must first make any engine limit durable.
+    fn specialist_stop(&self, _child: bool, halt: CancellationToken) -> CancellationToken {
+        halt
+    }
+
     /// Whether this call is still in the part of the journal written
     /// when the script header applied to every worker turn.
     fn replaying_legacy_worker_options(&self) -> bool {

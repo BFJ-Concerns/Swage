@@ -604,7 +604,9 @@ async fn a_long_timer_with_nothing_in_flight_parks_the_run() {
 
 /// A provider that holds its gate evaluation open, so the run has a
 /// genuinely in-flight call while the test sends its next command.
+#[derive(Default)]
 struct BlockingGateProvider {
+    workers: AtomicUsize,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -643,7 +645,8 @@ impl swage_provider::LlmProvider for BlockingGateProvider {
         &self,
         _request: swage_core::CompletionRequest,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
-        unimplemented!("gate evaluations use complete")
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        Box::pin(futures::stream::pending())
     }
 }
 
@@ -1089,6 +1092,7 @@ async fn a_hold_raised_beside_an_in_flight_call_refuses_the_park_and_keeps_its_e
     let provider = Arc::new(BlockingGateProvider {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
+        ..Default::default()
     });
     let (storage, state, run) = event_gate_fixture(provider).await;
     let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
@@ -1160,6 +1164,7 @@ async fn an_event_wait_beside_an_in_flight_call_refuses_the_park_and_takes_the_p
     let provider = Arc::new(BlockingGateProvider {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
+        ..Default::default()
     });
     let (storage, state, run) = event_gate_fixture(provider).await;
     let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
@@ -3235,4 +3240,96 @@ async fn a_timer_keeps_its_place_through_confirmation_beside_another_answer() {
         journal.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
         ["timer", "budget"]
     );
+}
+
+/// The script hears its own gate while the loop is blocked on a specialist's
+/// webhook. Nothing else is released except by the end of the script.
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queue_drains() {
+    crate::workflow::test_support::workflow_journey(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let receiver = axum::Router::new().route(
+            "/post",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                sent.send(body).unwrap();
+                std::future::pending::<()>()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+        let provider = Arc::new(BlockingGateProvider::default());
+        let (storage, state, other) = event_gate_fixture(provider.clone()).await;
+        crate::test_support::register_test_agent(storage.as_ref(), "worker").await;
+        let (script, _) = storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: other.topic_id,
+                name: "print day".into(),
+                description: String::new(),
+                source: r#"
+                await openBoard({workers: [], specialists: [{
+                    address: "research", responsibility: "Research",
+                    run: async () => {
+                        await Promise.all([
+                            agent("first", {agent:"worker"}),
+                            agent("queued", {agent:"worker"}),
+                            gate({criteria:"Check publication"}),
+                            deliver({content:"first"}),
+                            deliver({content:"queued"})
+                        ]);
+                        return {summary:"sent"};
+                    }
+                }]});
+                await postEvent("issue.print", {});
+                await gate({criteria:"Finish this issue"});
+                return "finished";
+            "#
+                .into(),
+                delivery_grant: Some(
+                    serde_json::json!([{"kind":"webhook","url":format!("http://{address}/post")}]),
+                ),
+                captured_sources_grant: false,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .unwrap();
+        let Json(run) = start_saved_run(
+            State(state.clone()),
+            Path(script.id),
+            Json(StartWorkflowRunRequest {
+                args: Value::Null,
+                budget: Some(WorkflowBudget {
+                    max_concurrent_agent_calls: Some(1),
+                    ..Default::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        provider.entered.notified().await;
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+        provider.entered.notified().await;
+        assert_eq!(received.recv().await.unwrap()["content"], "first");
+        crate::test_support::observe_until(async || {
+            (provider.workers.load(Ordering::SeqCst) == 1).then_some(())
+        })
+        .await
+        .expect("one worker started");
+        // The ordinary gate arrived first. The second gate, the agent
+        // and the webhook have no way to finish of their own accord.
+        provider.release.notify_one();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_run_state(&storage, run.id, "completed"),
+        )
+        .await
+        .expect("ended before the webhook's 15-second timeout");
+        assert_eq!(ended.final_output, Some(serde_json::json!("finished")));
+        assert_eq!(provider.workers.load(Ordering::SeqCst), 1);
+        assert!(received.try_recv().is_err());
+        server.abort();
+    })
+    .await;
 }

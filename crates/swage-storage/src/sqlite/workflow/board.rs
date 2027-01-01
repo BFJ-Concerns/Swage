@@ -770,7 +770,7 @@ pub(super) fn take_up(
     Ok(Ok(entry))
 }
 
-/// The first agent or workflow doing the work has begun. Later ones, and
+/// The function, its first agent or a child workflow has begun. Later ones, and
 /// work done over after a restart, leave the time as it is.
 pub(super) fn start(
     conn: &Connection,

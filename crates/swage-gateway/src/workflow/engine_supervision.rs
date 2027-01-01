@@ -685,8 +685,14 @@ async fn start_generation(
     // Close admission as soon as the engine reports a limit. Work already
     // running gets its halt only once the reason is durable.
     let closed = generation.closed.clone();
+    // Specialists cannot publish once the script returns. A slow inline
+    // delivery must not delay their cancellation until the queue drains.
+    let specialists = closed.child_token();
+    let specialist_children = halt.child_token();
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
         closed: closed.clone(),
+        specialists: specialists.clone(),
+        specialist_children: specialist_children.clone(),
         script_idle: Some(script_idle),
         legacy_worker_options_through: record.legacy_worker_options_through,
         ..Default::default()
@@ -832,7 +838,12 @@ async fn start_generation(
                 result,
                 Err(swage_workflow::WorkflowEngineError::Terminated(_))
             ) {
+                // This stops agents, gates and deliveries now. A child's
+                // durable Stop waits for record_limit_before_halt.
                 closed.cancel();
+            } else {
+                specialists.cancel();
+                specialist_children.cancel();
             }
             // A script that has ended does no more. The channel does not
             // close to say so while an unsent reply keeps the runtime.
@@ -923,7 +934,7 @@ async fn supervise_generation(
     // A failed script can leave a sibling waiting indefinitely for
     // permission. Halt outstanding work before joining it. The engine's
     // error still decides the ending. A normal return lets work finish,
-    // except a specialist's, which the command loop ends.
+    // except a specialist's, which ends with the script.
     if !matches!(&engine_result, Ok(Ok(_))) {
         generation.halt.cancel();
     }

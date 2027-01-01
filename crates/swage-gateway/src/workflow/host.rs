@@ -38,6 +38,10 @@ pub(super) enum HostCommand {
         command: Box<HostCommand>,
         heard: CancellationToken,
     },
+    Starting {
+        request: SpecialistRequest,
+        delegated: oneshot::Receiver<bool>,
+    },
     Record {
         kind: String,
         message: String,
@@ -147,6 +151,8 @@ pub(super) struct ChannelWorkflowHost {
 pub(super) struct HostCommandAdmission {
     /// Closes the queue before a limit stops work already in flight.
     pub(super) closed: CancellationToken,
+    pub(super) specialists: CancellationToken,
+    pub(super) specialist_children: CancellationToken,
     pub(super) seq: Arc<AtomicU64>,
     pub(super) legacy_worker_options_through: Option<u64>,
     /// Present when an engine drives the host. Closed when its thread ends.
@@ -177,6 +183,22 @@ impl HostCommand {
         match self {
             Self::Attended { command, heard } => (*command, Some(heard)),
             command => (command, None),
+        }
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        match self {
+            Self::DispatchAgent { cancellation, .. }
+            | Self::Agent { cancellation, .. }
+            | Self::Workflow { cancellation, .. }
+            | Self::Gate { cancellation, .. }
+            | Self::Deliver { cancellation, .. }
+            | Self::PostEvent { cancellation, .. }
+            | Self::Board { cancellation, .. }
+            | Self::Hold { cancellation, .. }
+            | Self::Timer { cancellation, .. }
+            | Self::ProvisionWorker { cancellation, .. } => cancellation.is_cancelled(),
+            _ => false,
         }
     }
 
@@ -215,7 +237,7 @@ impl HostCommand {
             Self::ConfirmTimer { reply, .. } => {
                 let _ = reply.send(Err(message.into()));
             }
-            Self::Record { .. } | Self::AbandonTimer { .. } => {}
+            Self::Starting { .. } | Self::Record { .. } | Self::AbandonTimer { .. } => {}
         }
     }
 }
@@ -269,6 +291,19 @@ impl ChannelWorkflowHost {
 
 #[async_trait::async_trait]
 impl WorkflowHost for ChannelWorkflowHost {
+    fn starting(&self, request: SpecialistRequest, delegated: oneshot::Receiver<bool>) {
+        let _ = self.send(HostCommand::Starting { request, delegated });
+    }
+
+    fn specialist_stop(&self, child: bool, _halt: CancellationToken) -> CancellationToken {
+        let admission = self.admission.lock().expect("host command admission");
+        if child {
+            admission.specialist_children.clone()
+        } else {
+            admission.specialists.clone()
+        }
+    }
+
     fn record(&self, kind: &str, message: String) {
         let _ = self.send(HostCommand::Record {
             kind: kind.into(),

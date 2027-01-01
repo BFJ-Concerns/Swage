@@ -1471,3 +1471,40 @@ impl SharedKeyCatalogues {
         }
     }
 }
+
+/// Ask the specialist on a running board as the person using the page.
+pub(super) async fn ask_specialist(state: &AppState, run: Uuid) {
+    use super::board::{BoardAccess, BoardCaller};
+    use swage_protocol::client::workflow::board::{
+        BoardDestination, BoardPostRequest, BoardRole, BoardTarget,
+    };
+    let access = BoardAccess::resolve(state.storage.as_ref(), run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let specialist = access
+        .directory()
+        .members
+        .iter()
+        .find(|member| matches!(member.role, BoardRole::Specialist))
+        .unwrap();
+    access
+        .send(
+            state,
+            BoardPostRequest {
+                request_id: Uuid::new_v4(),
+                destination: BoardDestination::Open {
+                    title: "Print days".into(),
+                },
+                body: "Which day?".into(),
+                addressed: vec![BoardTarget::Specialist {
+                    member_id: specialist.id,
+                    task: "Compare print days".into(),
+                }],
+                answers: None,
+                reply_to: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+}
