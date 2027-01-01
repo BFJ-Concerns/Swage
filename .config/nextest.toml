@@ -1,15 +1,19 @@
-# nextest configuration. The ci profile is what `just verify` runs: retries
-# make flaky tests visible (fail → pass on retry is reported as FLAKY and
-# recorded in the junit report, which the CI workflow names as a warning on
-# the run) instead of failing the run on bad luck.
-# Genuinely broken tests still fail after all retries.
+# nextest configuration.
 
+[profile.default]
+fail-fast = false
+# A test that hangs is ended and reported as its own failure, in every run,
+# instead of holding whoever waits for it: the longest genuine test finishes
+# in seconds.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The ci profile is what `just verify` runs, and takes what it does not set
+# from the default one. Its retries make flaky tests visible (fail → pass on
+# retry is reported as FLAKY and recorded in the junit report, which the CI
+# workflow names as a warning on the run) instead of failing the run on bad
+# luck. Genuinely broken tests still fail after all retries.
 [profile.ci]
 retries = 2
-fail-fast = false
-# A test that hangs is reported as its own failure instead of consuming the
-# job's whole time budget: the longest genuine test finishes in seconds.
-slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.ci.junit]
 path = "junit.xml"
