@@ -7014,9 +7014,9 @@ mod concurrent_calls {
         }
     }
 
-    /// Serves one Chat Completions reply, a frame at a time as the test sends
-    /// them, and ends it when the sender goes.
-    fn chat_completions_server() -> (
+    /// Serves one streamed reply, a frame at a time as the test sends them, and
+    /// ends it when the sender goes.
+    fn streamed_reply_server() -> (
         swage_provider::ProviderConfig,
         mpsc::UnboundedSender<String>,
     ) {
@@ -7062,7 +7062,7 @@ mod concurrent_calls {
         };
         for (fragment, readable) in [("]", false), ("\"\\uZ", false), ("1", true)] {
             let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-            let (config, reply) = chat_completions_server();
+            let (config, reply) = streamed_reply_server();
             let (opened, mut pages) = mpsc::unbounded_channel();
             let changes = Arc::new(CountingTool::new());
             let agent = AgentBuilder::new()
@@ -7128,6 +7128,119 @@ mod concurrent_calls {
             }
             assert_eq!(recorded, expected, "after {fragment:?}");
             assert_eq!(changes.call_count(), usize::from(readable));
+        }
+    }
+
+    /// A change waits behind a running fetch while two accounts come of another
+    /// call, known only by an id until its item finishes. Accounts that cannot
+    /// both be true keep the change from starting when the fetch ends before
+    /// that; accounts that agree do not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn contradicting_arguments_hold_back_a_change_before_their_call_is_known() {
+        let frame = |event: serde_json::Value| format!("data: {event}\n\n");
+        let item = |index: u64, id: &str, name: &str, arguments: &str| {
+            json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,
+                "name":name,"arguments":arguments})
+        };
+        let finished = |index: u64, item: serde_json::Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+        let whole = r#"{"page":2}"#;
+        let delta = json!({"type":"response.function_call_arguments.delta","item_id":"item_2","delta":whole});
+        let done = |arguments: &str| json!({"type":"response.function_call_arguments.done","item_id":"item_2","arguments":arguments});
+        for first in [delta, done(whole)] {
+            for (second, agrees) in [("{}", false), (r#"{ "page": 2 }"#, true)] {
+                for by_item in [true, false] {
+                    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                    let (config, reply) = streamed_reply_server();
+                    let (opened, mut pages) = mpsc::unbounded_channel();
+                    let changes = Arc::new(CountingTool::new());
+                    let agent = AgentBuilder::new()
+                        .config(resolved_config("agent-a"))
+                        .provider(Arc::new(
+                            swage_provider::responses::ResponsesProvider::from_config(config),
+                        ))
+                        .storage(storage.clone())
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                            changes.clone(),
+                        ]))
+                        .build()
+                        .unwrap();
+                    let request =
+                        test_request(topic.id, session.id, thread.id, "Fetch, then change", None);
+                    let (tx, mut events) = mpsc::unbounded_channel();
+                    let turn =
+                        tokio::spawn(
+                            async move { agent.process_turn_streaming(request, tx).await },
+                        );
+
+                    let calls = [
+                        item(0, "page-1", "fetch", r#"{"page":1}"#),
+                        item(1, "change", "counting", "{}"),
+                        item(2, "page-2", "fetch", second),
+                    ];
+                    reply.send(frame(finished(0, calls[0].clone()))).unwrap();
+                    reply.send(frame(finished(1, calls[1].clone()))).unwrap();
+                    reply
+                        .send(frame(
+                            json!({"type":"response.output_item.added","output_index":2,
+                            "item":{"type":"function_call","call_id":"page-2","name":"fetch"}}),
+                        ))
+                        .unwrap();
+                    let page = next_page(&mut pages).await;
+                    reply
+                        .send(
+                            frame(first.clone())
+                                + &frame(done(second))
+                                + &frame(
+                                    json!({"type":"response.output_text.delta","delta":"One moment."}),
+                                ),
+                        )
+                        .unwrap();
+                    // The text is shown where the reply goes on past the
+                    // accounts. Where it does not, give it the time to.
+                    let shown = tokio::time::timeout(
+                        Duration::from_millis(if agrees { 5000 } else { 150 }),
+                        async {
+                            while let Some(event) = events.recv().await {
+                                if matches!(event, AgentEvent::Token { .. }) {
+                                    return;
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    assert!(
+                        shown.is_ok() || !agrees,
+                        "the reply is read past the accounts"
+                    );
+                    page.release.send(()).unwrap();
+                    assert_eq!(ended(&mut events).await, "page-1");
+                    if agrees {
+                        assert_eq!(ended(&mut events).await, "change");
+                    } else {
+                        // Time enough for the change to start, were it to.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    assert_eq!(changes.call_count(), usize::from(agrees));
+
+                    if !agrees {
+                        // The turn may have read its last already.
+                        let _ = reply.send(frame(if by_item {
+                            finished(2, calls[2].clone())
+                        } else {
+                            json!({"type":"response.completed","response":{"status":"completed","output":calls}})
+                        }));
+                    }
+                    drop(reply);
+                    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                        .await
+                        .expect("the turn ends with its reply")
+                        .unwrap();
+                    let error = outcome.expect_err("the reply was not finished").to_string();
+                    assert!(agrees || error.contains("conflicting arguments"), "{error}");
+                    assert_eq!(changes.call_count(), usize::from(agrees));
+                }
+            }
         }
     }
 

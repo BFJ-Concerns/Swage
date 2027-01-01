@@ -2717,6 +2717,232 @@ async fn arguments_beyond_repair_close_waiting_calls_as_they_arrive() {
     }
 }
 
+/// What a server says of one call's arguments under its item's id and at its
+/// place has to be true of one call. Where no later event could make it so,
+/// calls still waiting lose their turn then, and not when the item comes.
+/// Anything that can still be true takes nothing from them.
+#[tokio::test]
+async fn contradicting_arguments_close_waiting_calls_as_they_arrive() {
+    const PAGE: &str = r#"{"page":1}"#;
+    let item = |index: u32, id: &str, arguments: &str| json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,"name":"write","arguments":arguments});
+    let delta = |said: Value, fragment: &str| {
+        let mut event = said;
+        event["type"] = json!("response.function_call_arguments.delta");
+        event["delta"] = json!(fragment);
+        event
+    };
+    let done = |said: Value, arguments: &str| {
+        let mut event = said;
+        event["type"] = json!("response.function_call_arguments.done");
+        event["arguments"] = json!(arguments);
+        event
+    };
+    let by_id = || json!({"item_id":"item_1"});
+    let by_place = || json!({"output_index":1});
+    let by_both = || json!({"item_id":"item_1","output_index":1});
+    let named = |said: fn() -> Value, name: &str| {
+        let mut said = said();
+        said["name"] = json!(name);
+        said
+    };
+    // What is said before the gap, and the arguments of the item after it,
+    // where the two can be reconciled.
+    let mut cases = Vec::new();
+    for said in [by_id as fn() -> Value, by_place, by_both] {
+        cases.extend([
+            (vec![done(said(), PAGE), done(said(), "{}")], None),
+            (vec![done(said(), "{}"), done(said(), PAGE)], None),
+            (vec![delta(said(), PAGE), done(said(), "{}")], None),
+            (
+                vec![
+                    delta(said(), r#"{"page":"#),
+                    delta(said(), "1}"),
+                    done(said(), "{}"),
+                ],
+                None,
+            ),
+            (vec![done(said(), PAGE), delta(said(), PAGE)], None),
+            (
+                vec![done(said(), PAGE), done(said(), r#" { "page" : 1 } "#)],
+                Some(PAGE),
+            ),
+            (vec![delta(said(), PAGE), done(said(), PAGE)], Some(PAGE)),
+            (
+                vec![done(said(), ""), done(said(), PAGE), done(said(), " ")],
+                Some(PAGE),
+            ),
+            (
+                vec![delta(said(), r#"{"pa"#), done(said(), PAGE)],
+                Some(PAGE),
+            ),
+        ]);
+    }
+    cases.extend([
+        (
+            vec![
+                done(named(by_id, "write"), PAGE),
+                done(named(by_id, "read"), PAGE),
+            ],
+            None,
+        ),
+        // Arguments that come with the opening item.
+        (
+            vec![
+                json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","arguments":PAGE}}),
+                done(by_place(), "{}"),
+            ],
+            None,
+        ),
+        (
+            vec![
+                json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","arguments":r#"{"pa"#}}),
+                delta(by_id(), r#"ge":1}"#),
+                done(by_id(), PAGE),
+            ],
+            Some(PAGE),
+        ),
+        // Fragments of one call under both names for it, in turn.
+        (
+            vec![
+                delta(by_place(), r#"{"pa"#),
+                delta(by_id(), r#"ge":"#),
+                delta(by_place(), "1}"),
+                done(by_id(), PAGE),
+            ],
+            Some(PAGE),
+        ),
+        // Either part can look whole without the other.
+        (
+            vec![
+                delta(by_place(), r#"{"in":"#),
+                delta(by_id(), PAGE),
+                delta(by_place(), "}"),
+                done(by_id(), r#"{"in":{"page":1}}"#),
+            ],
+            Some(r#"{"in":{"page":1}}"#),
+        ),
+        (
+            vec![
+                delta(by_place(), r#"{"q":"red "#),
+                delta(by_id(), "and blue "),
+                delta(by_place(), r#"cars"}"#),
+                done(by_place(), r#"{"q":"red and blue cars"}"#),
+            ],
+            Some(r#"{"q":"red and blue cars"}"#),
+        ),
+        // The id turns out to be of another item.
+        (
+            vec![
+                done(by_place(), PAGE),
+                done(json!({"item_id":"item_2"}), "{}"),
+            ],
+            Some(PAGE),
+        ),
+        // The one place whose fragments could have made it true turns out to
+        // be another item's.
+        (
+            vec![
+                delta(by_place(), r#"{"in":"#),
+                delta(json!({"item_id":"item_9"}), PAGE),
+                done(json!({"item_id":"item_9"}), r#"{"in":{"page":1}}"#),
+                delta(by_both(), "2}"),
+            ],
+            None,
+        ),
+    ]);
+    for (said, arguments) in cases {
+        // Whether the item opens with its name, and how it finishes.
+        for (opens_named, item_done) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            for after_a_call in [true, false] {
+                let mut opened = item(1, "b", "");
+                opened.as_object_mut().unwrap().remove("id");
+                if !opens_named {
+                    opened.as_object_mut().unwrap().remove("name");
+                }
+                let whole = [
+                    item(0, "a", "{}"),
+                    item(1, "b", arguments.unwrap_or("{}")),
+                    item(2, "c", "{}"),
+                ];
+                let first = if after_a_call {
+                    json!({"type":"response.output_item.done","output_index":0,"item":whole[0]})
+                } else {
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"item_0"}})
+                };
+                let mut frames = vec![
+                    first,
+                    json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+                ];
+                frames.extend(said.iter().cloned());
+                frames.push(
+                    json!({"type":"response.output_text.delta","output_index":3,"delta":"More."}),
+                );
+                if item_done {
+                    frames.push(json!({"type":"response.output_item.done","output_index":1,"item":whole[1]}));
+                    frames.push(json!({"type":"response.output_item.done","output_index":2,"item":whole[2]}));
+                }
+                let mut output = whole.to_vec();
+                if !after_a_call {
+                    output[0] = json!({"type":"message","id":"item_0","content":[]});
+                }
+                frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}));
+                let (config, endpoint) = server("text/event-stream", events(&frames, true));
+                let chunks: Vec<_> = ResponsesProvider::from_config(config)
+                    .stream(request())
+                    .collect()
+                    .await;
+                endpoint.join().unwrap();
+                let text = chunks
+                    .iter()
+                    .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }));
+                let closed = chunks
+                    .iter()
+                    .position(|chunk| *chunk == StreamChunk::ToolCallsClosed);
+                let mut calls = delivered_calls(&chunks);
+                calls.sort_by_key(|(id, _)| *id);
+                let mut expected = Vec::new();
+                if after_a_call {
+                    expected.push(("a", json!({})));
+                }
+                if let Some(arguments) = arguments {
+                    expected.push(("b", serde_json::from_str(arguments).unwrap()));
+                    expected.push(("c", json!({})));
+                    assert!(
+                        closed.is_none_or(|closed| closed > text.unwrap()),
+                        "{frames:?} {chunks:?}"
+                    );
+                    assert!(
+                        matches!(
+                            chunks.last(),
+                            Some(StreamChunk::Done {
+                                finish_reason: Some(FinishReason::ToolUse)
+                            })
+                        ),
+                        "{frames:?} {chunks:?}"
+                    );
+                } else {
+                    // Nothing has gone out for a retry to repeat, where no
+                    // call has.
+                    let given = chunks
+                        .iter()
+                        .any(|chunk| matches!(chunk, StreamChunk::ToolUseAt { .. }));
+                    assert_eq!(closed.is_some(), given, "{frames:?} {chunks:?}");
+                    assert_eq!(text, None, "{frames:?} {chunks:?}");
+                    assert!(
+                        matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("item_1") || message.contains("at index 1") || message.contains("item_9")),
+                        "{frames:?} {chunks:?}"
+                    );
+                    // A call whole in its first account, and known by then,
+                    // has gone out already.
+                    calls.retain(|(id, _)| *id != "b");
+                }
+                assert_eq!(calls, expected, "{frames:?} {chunks:?}");
+            }
+        }
+    }
+}
+
 /// A server may say that a call's arguments are finished without repeating
 /// them, whether or not it has said by then which item it means. The call is
 /// whole in its pieces or its item, and nothing waiting is lost.

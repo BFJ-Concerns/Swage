@@ -815,19 +815,88 @@ impl OutputPositions {
     }
 }
 
-/// Unplaced tool argument events buffered under an `item_id` that has not yet
-/// been bound to an `output_index`.
-#[derive(Default)]
-struct UnplacedToolArgs {
-    /// Sequenced `response.function_call_arguments.delta` fragments in arrival order.
+/// What the stream has said of one call ahead of its finished item, under the
+/// item's id or at its place. A server can use either, so both can be of one
+/// call, and nothing tells until an event gives the two together.
+#[derive(Clone, Default)]
+struct StreamedArgs {
+    /// Fragments, each with its number in the order all of them arrived in.
     deltas: Vec<(u64, String)>,
-    /// Whole argument strings from `response.function_call_arguments.done` in order.
-    dones: Vec<String>,
+    /// Every different account of the finished arguments, as written and read.
+    finished: Vec<(String, Value)>,
+    call_ids: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeSet<String>,
 }
 
-impl UnplacedToolArgs {
+impl StreamedArgs {
     fn has_content(&self) -> bool {
-        self.deltas.iter().any(|(_, s)| !s.trim().is_empty()) || !self.dones.is_empty()
+        self.has_fragments() || !self.finished.is_empty()
+    }
+
+    fn has_fragments(&self) -> bool {
+        self.deltas.iter().any(|(_, part)| !part.trim().is_empty())
+    }
+
+    fn fragments(&self) -> String {
+        self.deltas.iter().map(|(_, part)| part.as_str()).collect()
+    }
+
+    /// The finished arguments where they have been given, and otherwise the
+    /// fragments so far.
+    fn latest(&self) -> String {
+        match self.finished.first() {
+            Some((raw, _)) => raw.clone(),
+            None => self.fragments(),
+        }
+    }
+
+    /// Blank arguments say nothing of what they are, and unreadable ones have
+    /// already failed the reply.
+    fn finish(&mut self, raw: &str) {
+        if let Ok(read) = serde_json::from_str(raw) {
+            self.finish_with(raw.to_owned(), read);
+        }
+    }
+
+    fn finish_with(&mut self, raw: String, read: Value) {
+        if self.finished.iter().all(|(_, known)| *known != read) {
+            self.finished.push((raw, read));
+        }
+    }
+
+    fn identify(&mut self, call_id: Option<&str>, name: Option<&str>) {
+        let given = |said: Option<&str>| said.filter(|said| !said.is_empty()).map(str::to_owned);
+        self.call_ids.extend(given(call_id));
+        self.names.extend(given(name));
+    }
+
+    /// Take in what was said of the same call the other way.
+    fn absorb(&mut self, other: Self) {
+        self.deltas.extend(other.deltas);
+        self.deltas.sort_by_key(|(seq, _)| *seq);
+        for (raw, read) in other.finished {
+            self.finish_with(raw, read);
+        }
+        self.call_ids.extend(other.call_ids);
+        self.names.extend(other.names);
+    }
+
+    /// Whether all of it can be true of one call. Fragments that do not make
+    /// a whole are only progress, which the finished arguments replace.
+    fn agrees(&self) -> bool {
+        if self.finished.len() > 1 || self.call_ids.len() > 1 || self.names.len() > 1 {
+            return false;
+        }
+        let Some((_, finished)) = self.finished.first() else {
+            return true;
+        };
+        serde_json::from_str::<Value>(&self.fragments()).map_or(true, |whole| whole == *finished)
+    }
+
+    fn agrees_with(mut self, call: &ToolCall) -> bool {
+        self.identify(Some(&call.call_id), Some(&call.name));
+        self.finish_with(call.arguments.to_string(), call.arguments.clone());
+        self.agrees()
     }
 }
 
@@ -838,10 +907,9 @@ struct SeenOutput {
     tools: crate::provider::ToolBlocks,
     /// Arguments arriving with an item_id whose output_index is not yet
     /// unambiguous while unnamed items exist.
-    unplaced_args: BTreeMap<String, UnplacedToolArgs>,
-    /// Sequenced delta fragments per pending output_index so alternating
-    /// indexed and buffered item_id deltas keep their arrival order.
-    pending_deltas: BTreeMap<u64, Vec<(u64, String)>>,
+    unplaced_args: BTreeMap<String, StreamedArgs>,
+    /// The same for each pending output_index.
+    placed_args: BTreeMap<u64, StreamedArgs>,
     next_delta_seq: u64,
     /// Observed Responses item type per output index, to reject type changes.
     item_types: BTreeMap<u64, String>,
@@ -887,118 +955,82 @@ impl SeenOutput {
         seq
     }
 
-    fn merge_deltas(existing: &mut Vec<(u64, String)>, incoming: Vec<(u64, String)>) -> String {
-        existing.extend(incoming);
-        existing.sort_by_key(|(seq, _)| *seq);
-        let mut combined = String::new();
-        for (_, part) in existing.iter() {
-            combined.push_str(part);
-        }
-        combined
-    }
-
     fn check_buffered_against_emitted(
         index: u64,
         emitted: &ToolCall,
-        buffered: &UnplacedToolArgs,
+        buffered: StreamedArgs,
     ) -> Result<(), String> {
-        if buffered.deltas.iter().any(|(_, s)| !s.trim().is_empty()) {
+        if buffered.has_fragments() {
             return Err(format!(
                 "Responses stream sent extra tool arguments after call '{}' at index {index} completed",
                 emitted.name
             ));
         }
-        for raw in &buffered.dones {
-            match serde_json::from_str::<Value>(raw) {
-                Ok(parsed) if parsed == emitted.arguments => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "Responses stream confirmed conflicting arguments for '{}' at index {index}",
-                        emitted.name
-                    ));
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "Responses stream sent malformed arguments confirmation for '{}' at index {index}: {error}",
-                        emitted.name
-                    ));
-                }
-            }
+        if !buffered.agrees_with(emitted) {
+            return Err(Self::conflict_at(index, &emitted.name));
         }
         Ok(())
     }
 
-    fn check_streamed_against_confirmed(
-        index: u64,
-        name: &str,
-        combined_deltas: &str,
-        expected: &Value,
-        buffered_dones: &[String],
-    ) -> Result<(), String> {
-        if !combined_deltas.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<Value>(combined_deltas)
-            && parsed != *expected
-        {
-            return Err(format!(
-                "Responses stream confirmed conflicting arguments for '{name}' at index {index}"
-            ));
-        }
-        for raw in buffered_dones {
-            match serde_json::from_str::<Value>(raw) {
-                Ok(parsed) if parsed == *expected => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "Responses stream confirmed conflicting arguments for '{name}' at index {index}"
-                    ));
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "Responses stream sent malformed arguments confirmation for '{name}' at index {index}: {error}"
-                    ));
-                }
-            }
-        }
-        Ok(())
+    fn conflict_at(index: u64, name: &str) -> String {
+        format!("Responses stream confirmed conflicting arguments for '{name}' at index {index}")
     }
 
-    fn parse_consistent_dones(index: u64, dones: &[String]) -> Result<Option<Value>, String> {
-        let mut agreed: Option<Value> = None;
-        for raw in dones {
-            let parsed = serde_json::from_str::<Value>(raw).map_err(|error| {
-                format!(
-                    "Responses stream sent malformed arguments confirmation at index {index}: {error}"
-                )
-            })?;
-            if let Some(prev) = &agreed
-                && *prev != parsed
-            {
-                return Err(format!(
-                    "Responses stream sent conflicting arguments confirmations at index {index}"
-                ));
-            }
-            agreed = Some(parsed);
+    /// What no later event can reconcile in the arguments still waiting for
+    /// their call. What is known by an id alone can turn out to be of an
+    /// item not met yet or of one known only by its place, so it is wrong
+    /// only if it fits none of them. The same goes the other way round.
+    fn contradiction(&self) -> Option<String> {
+        let fits = |args: &StreamedArgs, other: &StreamedArgs| {
+            let mut both = args.clone();
+            both.absorb(other.clone());
+            both.agrees()
+        };
+        let unnamed = |index: u64| self.positions.is_unnamed(index);
+        let at_a_place = self.placed_args.iter().find(|(index, args)| {
+            let may_have_an_id = || self.unplaced_args.values().any(|other| fits(args, other));
+            !args.agrees() && (!unnamed(**index) || !may_have_an_id())
+        });
+        if let Some((&index, _)) = at_a_place {
+            let name = self.tools.slot_identity(index).map_or("", |(_, name)| name);
+            return Some(Self::conflict_at(index, name));
         }
-        Ok(agreed)
+        let by_an_id = self.unplaced_args.iter().find(|(_, args)| {
+            let mut places = self
+                .placed_args
+                .iter()
+                .filter(|(index, _)| unnamed(**index));
+            !args.agrees() && !places.any(|(_, other)| fits(args, other))
+        });
+        by_an_id.map(|(id, _)| {
+            format!("Responses stream confirmed conflicting arguments for item '{id}'")
+        })
     }
 
     /// Emit any pending calls that are now complete and no longer risk missing
-    /// buffered fragments from an unbound `item_id`.
+    /// buffered fragments from an unbound `item_id`. Where the arguments still
+    /// waiting contradict one another, the reply has failed, and that is all
+    /// the event gives.
     fn emit_ready(&mut self, focus: Option<u64>, chunks: &mut Vec<StreamChunk>) {
         if self.calls_closed() {
+            return;
+        }
+        if let Some(message) = self.contradiction() {
+            *chunks = vec![StreamChunk::Error { message }];
             return;
         }
         if let Some(index) = focus
             && (self.unplaced_args.is_empty() || !self.positions.is_unnamed(index))
             && let Some(call) = self.tools.ready(index)
         {
-            self.pending_deltas.remove(&index);
+            self.placed_args.remove(&index);
             self.tool_call = true;
             chunks.push(call);
         }
         if self.unplaced_args.is_empty() {
             for index in self.tools.pending_indices() {
                 if let Some(call) = self.tools.ready(index) {
-                    self.pending_deltas.remove(&index);
+                    self.placed_args.remove(&index);
                     self.tool_call = true;
                     chunks.push(call);
                 }
@@ -1098,28 +1130,32 @@ impl SeenOutput {
                     }];
                 }
                 // Buffer arguments keyed by item_id until an unambiguous match arrives.
+                let mut chunks = Vec::new();
                 if let Some(id) = payload["item_id"].as_str().filter(|s| !s.is_empty()) {
                     if kind == "response.function_call_arguments.delta"
                         && let Some(delta) = payload["delta"].as_str()
                     {
                         let seq = self.next_seq();
-                        self.unplaced_args
-                            .entry(id.to_owned())
-                            .or_default()
-                            .deltas
-                            .push((seq, delta.to_owned()));
+                        let args = self.unplaced_args.entry(id.to_owned()).or_default();
+                        if !args.finished.is_empty() && !delta.trim().is_empty() {
+                            return vec![StreamChunk::Error {
+                                message: format!(
+                                    "Responses stream sent extra tool arguments after arguments.done for item '{id}'"
+                                ),
+                            }];
+                        }
+                        args.deltas.push((seq, delta.to_owned()));
                     } else if kind == "response.function_call_arguments.done"
-                        && let Some(args) = payload["arguments"].as_str()
-                        && !args.trim().is_empty()
+                        && let Some(finished) = payload["arguments"].as_str()
+                        && !finished.trim().is_empty()
                     {
-                        self.unplaced_args
-                            .entry(id.to_owned())
-                            .or_default()
-                            .dones
-                            .push(args.to_owned());
+                        let args = self.unplaced_args.entry(id.to_owned()).or_default();
+                        args.finish(finished);
+                        args.identify(payload["call_id"].as_str(), payload["name"].as_str());
                     }
+                    self.emit_ready(None, &mut chunks);
                 }
-                return Vec::new();
+                return chunks;
             }
             Err(message) => return vec![StreamChunk::Error { message }],
         };
@@ -1142,13 +1178,14 @@ impl SeenOutput {
         let buffered = bound_id.and_then(|id| self.unplaced_args.remove(id));
 
         if let Some(emitted) = self.tools.emitted(index) {
-            if let Some(buffered) = &buffered
+            let placed = buffered.is_some();
+            if let Some(buffered) = buffered
                 && let Err(message) = Self::check_buffered_against_emitted(index, emitted, buffered)
             {
                 return vec![StreamChunk::Error { message }];
             }
             let mut chunks = Self::check_emitted_continuation(index, emitted, kind, payload, item);
-            if chunks.is_empty() && buffered.is_some() {
+            if chunks.is_empty() && placed {
                 self.emit_ready(None, &mut chunks);
             }
             return chunks;
@@ -1162,7 +1199,7 @@ impl SeenOutput {
             "response.function_call_arguments.delta" => {
                 let delta = match payload.get("delta") {
                     Some(Value::String(delta)) => delta.as_str(),
-                    Some(Value::Null) | None => return chunks,
+                    Some(Value::Null) | None => "",
                     Some(_) => {
                         return vec![StreamChunk::Error {
                             message: format!(
@@ -1175,38 +1212,27 @@ impl SeenOutput {
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
+                let args = self.placed_args.entry(index).or_default();
                 let mut preview = String::new();
+                let joined = buffered.is_some();
                 if let Some(buffered) = buffered {
-                    if !buffered.dones.is_empty() {
-                        if let Err(message) = Self::parse_consistent_dones(index, &buffered.dones) {
-                            return vec![StreamChunk::Error { message }];
-                        }
-                        if !delta.trim().is_empty() {
-                            return vec![StreamChunk::Error {
-                                message: format!(
-                                    "Responses stream sent extra tool arguments after arguments.done at index {index}"
-                                ),
-                            }];
-                        }
-                        self.pending_deltas.remove(&index);
-                        call.arguments.clone_from(&buffered.dones[0]);
-                        preview.push_str(&buffered.dones[0]);
-                    } else {
-                        let entry = self.pending_deltas.entry(index).or_default();
-                        let mut incoming = buffered.deltas;
-                        for (_, part) in &incoming {
-                            preview.push_str(part);
-                        }
-                        incoming.push((seq, delta.to_owned()));
-                        call.arguments = Self::merge_deltas(entry, incoming);
-                        preview.push_str(delta);
-                    }
-                } else {
-                    let entry = self.pending_deltas.entry(index).or_default();
-                    entry.push((seq, delta.to_owned()));
-                    call.arguments.push_str(delta);
-                    preview.push_str(delta);
+                    preview = buffered.latest();
+                    args.absorb(buffered);
                 }
+                if !args.finished.is_empty() && !delta.trim().is_empty() {
+                    return vec![StreamChunk::Error {
+                        message: format!(
+                            "Responses stream sent extra tool arguments after arguments.done at index {index}"
+                        ),
+                    }];
+                }
+                args.deltas.push((seq, delta.to_owned()));
+                if joined {
+                    call.arguments = args.latest();
+                } else if args.finished.is_empty() {
+                    call.arguments.push_str(delta);
+                }
+                preview.push_str(delta);
                 (None, preview)
             }
             _ => {
@@ -1229,32 +1255,18 @@ impl SeenOutput {
                         ),
                     }];
                 }
-                let buffered_dones = if let Some(buffered) = buffered {
-                    if !buffered.deltas.is_empty() {
-                        let entry = self.pending_deltas.entry(index).or_default();
-                        let combined = Self::merge_deltas(entry, buffered.deltas);
-                        if let Some(call) = self.tools.pending(index) {
-                            call.arguments = combined;
-                        }
-                    }
-                    buffered.dones
-                } else {
-                    Vec::new()
-                };
-                let combined_deltas = self
-                    .pending_deltas
-                    .get(&index)
-                    .map(|parts| {
-                        let mut out = String::new();
-                        for (_, part) in parts {
-                            out.push_str(part);
-                        }
-                        out
-                    })
-                    .unwrap_or_default();
+                let seq = self.next_seq();
                 let Some(call) = self.tools.pending(index) else {
                     return chunks;
                 };
+                let args = self.placed_args.entry(index).or_default();
+                if let Some(buffered) = buffered {
+                    let has_content = buffered.has_content();
+                    args.absorb(buffered);
+                    if has_content {
+                        call.arguments = args.latest();
+                    }
+                }
                 if let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
                     if !call.call_id.is_empty() && call.call_id != id {
                         return vec![StreamChunk::Error {
@@ -1282,61 +1294,36 @@ impl SeenOutput {
                 if let Some(name) = name {
                     name.clone_into(&mut call.name);
                 }
-                let call_name = call.name.clone();
-                if let Some(args) = item["arguments"].as_str()
-                    && (!opening
-                        || (!args.is_empty()
-                            && !serde_json::from_str::<serde_json::Map<String, Value>>(args)
-                                .is_ok_and(|fields| fields.is_empty())))
-                    && let Ok(confirmed) = serde_json::from_str::<Value>(args)
-                    && let Err(message) = Self::check_streamed_against_confirmed(
-                        index,
-                        &call_name,
-                        &combined_deltas,
-                        &confirmed,
-                        &buffered_dones,
-                    )
-                {
-                    return vec![StreamChunk::Error { message }];
+                args.identify(Some(&call.call_id), Some(&call.name));
+                let given = item["arguments"].as_str().unwrap_or_default();
+                if !opening {
+                    args.finish(given);
                 }
-                if !buffered_dones.is_empty() {
-                    if let Err(message) = Self::parse_consistent_dones(index, &buffered_dones) {
-                        return vec![StreamChunk::Error { message }];
+                // An opening frame can carry a placeholder, or the first of the
+                // arguments. Never replace with those what arrived before it.
+                let placeholder = serde_json::from_str::<serde_json::Map<String, Value>>(given)
+                    .is_ok_and(|fields| fields.is_empty());
+                if opening && !given.trim().is_empty() && !placeholder {
+                    if call.arguments.is_empty() {
+                        given.clone_into(&mut call.arguments);
+                        args.deltas.push((seq, given.to_owned()));
                     }
-                    if let Ok(confirmed) = serde_json::from_str::<Value>(&buffered_dones[0])
-                        && let Err(message) = Self::check_streamed_against_confirmed(
-                            index,
-                            &call_name,
-                            &combined_deltas,
-                            &confirmed,
-                            &[],
-                        )
-                    {
-                        return vec![StreamChunk::Error { message }];
+                    let mut whole = args.clone();
+                    whole.finish(given);
+                    if !whole.agrees() {
+                        return vec![StreamChunk::Error {
+                            message: Self::conflict_at(index, &call.name),
+                        }];
                     }
-                    if call.arguments.is_empty()
-                        || serde_json::from_str::<Value>(&call.arguments).is_err()
-                    {
-                        call.arguments.clone_from(&buffered_dones[0]);
-                    }
-                }
-                // An opening frame can carry a placeholder. Never replace
-                // arguments that arrived before the name with that prefix.
-                // Nor does a finishing event that leaves them out take away
-                // those already here.
-                if let Some(args) = item["arguments"].as_str()
-                    && ((!opening && !args.trim().is_empty())
-                        || (opening
-                            && call.arguments.is_empty()
-                            && !serde_json::from_str::<serde_json::Map<String, Value>>(args)
-                                .is_ok_and(|fields| fields.is_empty())))
-                {
-                    args.clone_into(&mut call.arguments);
+                } else if !args.finished.is_empty() {
+                    call.arguments = args.latest();
                 }
                 (name.map(str::to_owned), call.arguments.clone())
             }
         };
-        if (name.is_some() || kind == "response.function_call_arguments.delta")
+        let has_fragment = kind == "response.function_call_arguments.delta"
+            && (payload["delta"].is_string() || !fragment.is_empty());
+        if (name.is_some() || has_fragment)
             && let Ok(index) = u32::try_from(index)
         {
             chunks.push(StreamChunk::ToolPreparing {
@@ -2144,7 +2131,7 @@ impl ResponsesProvider {
                                 ),
                             }];
                         }
-                        if buffered.as_ref().is_some_and(UnplacedToolArgs::has_content) {
+                        if buffered.as_ref().is_some_and(StreamedArgs::has_content) {
                             return vec![StreamChunk::Error {
                                 message: format!(
                                     "Responses stream sent tool arguments for non-function item at index {index}"
@@ -2188,7 +2175,7 @@ impl ResponsesProvider {
                         return Vec::new();
                     }
                     if let Some(emitted) = seen.tools.emitted(index) {
-                        if let Some(buffered) = &buffered
+                        if let Some(buffered) = buffered
                             && let Err(message) =
                                 SeenOutput::check_buffered_against_emitted(index, emitted, buffered)
                         {
@@ -2231,20 +2218,12 @@ impl ResponsesProvider {
                                     }];
                                 }
                             }
-                            let mut existing_deltas =
-                                seen.pending_deltas.remove(&index).unwrap_or_default();
-                            let (buffered_deltas, buffered_dones) =
-                                buffered.map(|b| (b.deltas, b.dones)).unwrap_or_default();
-                            let combined =
-                                SeenOutput::merge_deltas(&mut existing_deltas, buffered_deltas);
-                            if let Err(message) = SeenOutput::check_streamed_against_confirmed(
-                                index,
-                                &call.name,
-                                &combined,
-                                &call.arguments,
-                                &buffered_dones,
-                            ) {
-                                return vec![StreamChunk::Error { message }];
+                            let mut args = seen.placed_args.remove(&index).unwrap_or_default();
+                            args.absorb(buffered.unwrap_or_default());
+                            if !args.agrees_with(&call) {
+                                return vec![StreamChunk::Error {
+                                    message: SeenOutput::conflict_at(index, &call.name),
+                                }];
                             }
                             seen.tool_call = true;
                             let mut chunks = vec![seen.tools.finished(index, call)];
@@ -2327,7 +2306,7 @@ impl ResponsesProvider {
                                         emitted.name
                                     ));
                                 } else {
-                                    if let Some(buffered) = &buffered
+                                    if let Some(buffered) = buffered
                                         && let Err(message) =
                                             SeenOutput::check_buffered_against_emitted(
                                                 resolved, emitted, buffered,
@@ -2376,27 +2355,12 @@ impl ResponsesProvider {
                                                 continue;
                                             }
                                         }
-                                        let mut existing_deltas = seen
-                                            .pending_deltas
-                                            .remove(&resolved)
-                                            .unwrap_or_default();
-                                        let (buffered_deltas, buffered_dones) = buffered
-                                            .map(|b| (b.deltas, b.dones))
-                                            .unwrap_or_default();
-                                        let combined = SeenOutput::merge_deltas(
-                                            &mut existing_deltas,
-                                            buffered_deltas,
-                                        );
-                                        if let Err(message) =
-                                            SeenOutput::check_streamed_against_confirmed(
-                                                resolved,
-                                                &call.name,
-                                                &combined,
-                                                &call.arguments,
-                                                &buffered_dones,
-                                            )
-                                        {
-                                            output_error = Some(message);
+                                        let mut args =
+                                            seen.placed_args.remove(&resolved).unwrap_or_default();
+                                        args.absorb(buffered.unwrap_or_default());
+                                        if !args.agrees_with(&call) {
+                                            output_error =
+                                                Some(SeenOutput::conflict_at(resolved, &call.name));
                                             continue;
                                         }
                                         final_calls.push((resolved, call));
@@ -2441,10 +2405,7 @@ impl ResponsesProvider {
                 }
                 if allow_calls
                     && output_error.is_none()
-                    && seen
-                        .unplaced_args
-                        .values()
-                        .any(UnplacedToolArgs::has_content)
+                    && seen.unplaced_args.values().any(StreamedArgs::has_content)
                 {
                     output_error =
                         Some("Responses stream finished with unbound tool arguments".to_owned());
