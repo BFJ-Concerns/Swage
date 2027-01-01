@@ -24,8 +24,12 @@ pub const SUCCESSION_ELEMENT: &str = "succession";
 pub const THRESHOLD_STRATEGY: &str = "succession";
 
 /// What a pass records that had nothing written: the conversation went on
-/// from summaries saved before, or from its own words.
+/// from summaries saved before.
 pub const SAVED_TEXTS_STRATEGY: &str = "saved-summaries";
+
+/// What a pass records that had nothing written and no summary to go on from:
+/// messages were given in their own words, in less room.
+pub const OWN_WORDS_STRATEGY: &str = "own-words";
 
 /// The strategy a degradation-triggered pass records: the summary is a
 /// diagnosis of where the session went wrong, written by readers outside it.

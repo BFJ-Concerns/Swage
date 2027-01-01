@@ -5,7 +5,7 @@
 use super::*;
 use swage_agent::Agent;
 use swage_context::{
-    succession::wording,
+    succession::{self, wording},
     tokeniser::{TiktokenTokeniser, Tokeniser},
 };
 use swage_core::ContentPart;
@@ -373,8 +373,151 @@ async fn a_picture_gives_way_to_its_words_where_nothing_else_can() {
     assert!(!sent.contains(wording::OPENING_UNSTORED_ALONE));
     assert!(!sent.contains(swage_core::model_images::IMAGE_NOT_SENT));
     assert!(chat.saved().await.is_empty());
-    let record = records.last().expect("the exchange was shortened");
-    assert_ne!(record.actual_strategy, record.requested_strategy);
+    // No summary was written, and there was none from before. That is how
+    // the request was made to fit, and not a failure to.
+    let [record] = &records[..] else {
+        panic!("one pass: {records:?}")
+    };
+    assert_eq!(record.actual_strategy, succession::OWN_WORDS_STRATEGY);
+    assert_eq!(record.failure_reason, None);
+    assert!(record.tokens_after < record.tokens_before);
+    assert_eq!(record.calls.len(), 1, "the one that was no shorter");
+}
+
+/// A refusal is the first sign that a window is smaller than it was taken
+/// for. What is given up after one is still only what has to be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_stays_after_a_refusal_where_later_work_makes_room() {
+    for (limit, window) in [
+        (8192, Some(8192)),
+        (8192, None),
+        (4096, None),
+        (4096, Some(32_768)),
+    ] {
+        for note in [false, true] {
+            let mut chat = Chat::new().await;
+            chat.showed("What is this?").await;
+            chat.said(Role::Assistant, "A red door.").await;
+            if note {
+                chat.history
+                    .push(ChatMessage::new(Role::Assistant, "A passing note."));
+            }
+            let model = Arc::new(Model::new(limit, counting_rounds(1)));
+            let agent = chat.agent(
+                &model,
+                window,
+                |_| {},
+                |_| json!({ "code": "code-1", "terms": " paragraph".repeat(9800) }),
+            );
+            let (result, records) = chat.ask(&agent, &model.stop, "Read the deed.").await;
+            result.expect("there is room to make");
+            let requests = model.conversation.requests();
+            let last = requests.last().expect("the last request");
+            assert_eq!(pictures(last), 1, "{limit} of {window:?}, note: {note}");
+            let sent = model.sent();
+            let facts = ["What is this?", "A red door.", "Read the deed.", "code-1"];
+            once_in_order(sent.last().expect("its text"), &facts);
+            assert_eq!(chat.saved().await.len(), 1);
+            let [record] = &records[..] else {
+                panic!("one pass: {records:?}")
+            };
+            assert_eq!(record.actual_strategy, succession::THRESHOLD_STRATEGY);
+            assert_eq!(record.failure_reason, None, "the cut made the room");
+            assert!(record.tokens_after < record.tokens_before);
+        }
+    }
+}
+
+/// A summary that came out no shorter is not used. The one from before is
+/// then what the conversation goes on from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_goes_on_from_saved_summaries_says_so() {
+    let mut chat = Chat::new().await;
+    let mut rounds = counting_rounds(1);
+    rounds.push(done());
+    let model = Arc::new(Model::new(4096, rounds));
+    let agent = chat.agent(&model, Some(4096), |_| {}, long_result);
+    let first = format!("Read the deed.{}", " page".repeat(1500));
+    let (done, _) = chat.ask(&agent, &model.stop, &first).await;
+    done.expect("the first turn");
+    assert_eq!(chat.saved().await.len(), 1);
+    let second = format!("Paint the door.{}", " brush".repeat(1900));
+    let (done, records) = chat.ask(&agent, &model.stop, &second).await;
+    done.expect("the summary stands for the first question");
+    let record = records.last().expect("the question gave way");
+    assert_eq!(record.actual_strategy, succession::SAVED_TEXTS_STRATEGY);
+    assert_eq!(record.failure_reason, None);
+}
+
+/// Summaries written by a model with a larger window.
+struct Elsewhere(Model);
+
+#[async_trait]
+impl CompactionSummariser for Elsewhere {
+    async fn summarise(
+        &self,
+        request: CompletionRequest,
+        calls: &mut Vec<SuccessionCall>,
+    ) -> Result<String, SuccessionError> {
+        let answer = succession::complete_summary(&self.0, request, calls).await;
+        calls.last_mut().expect("the call").model = "larger".into();
+        answer
+    }
+}
+
+/// What another model could read is no sign that this one can. There is only
+/// one more attempt, and it has to go through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_gives_way_after_a_refusal_where_only_another_model_had_the_room() {
+    let mut chat = Chat::new().await;
+    chat.showed("What is this?").await;
+    chat.said(Role::Assistant, "A red door.").await;
+    let model = Arc::new(Model::new(4096, counting_rounds(1)));
+    let mut config = resolved_config("agent-a");
+    config.context_window = None;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(model.clone())
+        .storage(chat.storage.clone())
+        .compaction_summariser(Arc::new(Elsewhere(Model::new(200_000, vec![]))))
+        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+            result: |_| json!({ "code": "code-1", "terms": " paragraph".repeat(9800) }),
+            ..CountingTool::new()
+        }) as Arc<dyn Tool>]))
+        .build()
+        .expect("an agent");
+    let long = format!("Paint it blue.{}", " brush".repeat(2400));
+    let (result, _) = chat.ask(&agent, &model.stop, &long).await;
+    result.expect("the words fit");
+    let sent = model.sent();
+    let facts = ["What is this?", "A red door.", "Paint it blue.", "code-1"];
+    once_in_order(sent.last().expect("the last request"), &facts);
+}
+
+/// The questions behind saved work are given up on the same terms.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_question_stays_after_a_refusal_where_later_work_makes_room() {
+    let mut chat = Chat::new().await;
+    let mut rounds = counting_rounds(3);
+    rounds.extend(counting_rounds(1));
+    let model = Arc::new(Model::new(8192, rounds));
+    let result = |_| json!({ "code": "code-1", "terms": " paragraph".repeat(5000) });
+    let first = chat.agent(&model, Some(8192), |_| {}, result);
+    let (done, _) = chat.ask(&first, &model.stop, "Read the three deeds.").await;
+    done.expect("the first turn");
+    assert!(!chat.saved().await.is_empty());
+    let second = chat.agent(
+        &model,
+        None,
+        |_| {},
+        |_| json!({ "code": "code-2", "terms": " paragraph".repeat(9800) }),
+    );
+    let (done, records) = chat.ask(&second, &model.stop, "And the lease.").await;
+    done.expect("there is room to make");
+    assert!(records.iter().all(|record| record.failure_reason.is_none()));
+    let sent = model.sent();
+    let facts = ["Read the three deeds.", "And the lease.", "code-2"];
+    once_in_order(sent.last().expect("its text"), &facts);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -292,8 +292,10 @@ impl Conversation {
     }
 
     /// Give up something the conversation can go on without, where it still
-    /// doesn't fit. False once there is nothing of the kind.
-    fn let_go(&mut self, agent: &Agent, messages: &mut Vec<ChatMessage>) -> bool {
+    /// doesn't fit, and say what it goes on from. None once there is nothing
+    /// of the kind.
+    fn let_go(&mut self, agent: &Agent, messages: &mut Vec<ChatMessage>) -> Option<&'static str> {
+        let goes_on_from;
         if !self.restored_inputs.is_empty() {
             // A long paste or many older turns can fill the window
             // even after cutting the tail. The saved summaries already
@@ -303,7 +305,9 @@ impl Conversation {
                 !self.restored_inputs.contains(&m.id()) || self.pinned.contains(&m.id())
             });
             self.restored_inputs.clear();
+            goes_on_from = self.saved_texts();
         } else if !self.left.is_empty() {
+            goes_on_from = succession::OWN_WORDS_STRATEGY;
             // The words of an exchange still say what its picture was for.
             // The thread keeps the picture, and the next turn has it again.
             while !self.left.is_empty() {
@@ -340,13 +344,25 @@ impl Conversation {
             }
             self.passing_account = None;
         } else {
-            return false;
+            return None;
         }
         self.place_opening(messages, None);
         if let Some(dispatcher) = &agent.tool_dispatcher {
             dispatcher.conversation_compacted(messages);
         }
-        true
+        Some(goes_on_from)
+    }
+
+    /// What the texts held so far are, for the record of a pass that wrote
+    /// none of its own.
+    fn saved_texts(&self) -> &'static str {
+        let summarised =
+            self.stretches.iter().any(|s| !s.verbatim) || self.passing.iter().any(|p| !p.verbatim);
+        if summarised {
+            succession::SAVED_TEXTS_STRATEGY
+        } else {
+            succession::OWN_WORDS_STRATEGY
+        }
     }
 
     /// Restore before asking sources what has arrived or running plugins.
@@ -1013,7 +1029,7 @@ impl Conversation {
                 )
                 .await?;
             let mut used_saved = false;
-            let (shortened, counted, after) = loop {
+            let (shorter, after) = loop {
                 let shortened = estimate(request);
                 let counted = count(request).await?;
                 // A count can be had for one request and not for the next.
@@ -1023,24 +1039,38 @@ impl Conversation {
                 } else {
                     counted.tokens
                 };
-                let stays = rebuild || held_latest || (!refused && !exceeds_window(after));
-                let before = request.messages.len();
-                if stays || !self.let_go(agent, &mut request.messages) {
-                    break (shortened, counted, after);
+                let shorter = if first.confirmed && counted.confirmed {
+                    counted.tokens < first.tokens
+                } else {
+                    shortened < whole
+                };
+                // A refusal says that the window is not what we took it for.
+                // Go by what the same model has answered since.
+                let reply = request.max_tokens;
+                let fits = !exceeds_window(after)
+                    && (!refused
+                        || (shorter && work.writer.is_known_to_fit(after.max(shortened), reply)));
+                if rebuild || held_latest || fits {
+                    break (shorter, after);
                 }
+                let before = request.messages.len();
+                let Some(goes_on_from) = self.let_go(agent, &mut request.messages) else {
+                    break (shorter, after);
+                };
                 used_saved = true;
                 work.record.messages_removed += before.saturating_sub(request.messages.len());
-                work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
+                work.goes_on_from(goes_on_from);
             };
             work.record.tokens_after = after as usize;
-            work.record.failure_reason.clone_from(&failure);
+            // One exchange that no summary could shorten is no failure of a
+            // pass that made the request shorter. Work left out unread is.
+            work.record.failure_reason = failure.clone().filter(|reason| {
+                reason != writing::NO_SHORTER
+                    || !shorter
+                    || work.record.actual_strategy == TRUNCATION_STRATEGY
+            });
             work.settled = true;
             drop(work);
-            let shorter = if first.confirmed && counted.confirmed {
-                counted.tokens < first.tokens
-            } else {
-                shortened < whole
-            };
             if (rebuild && (exceeds_window(after) || !shorter))
                 || (used_saved && exceeds_window(after))
             {
@@ -1166,11 +1196,11 @@ impl Conversation {
             let summary = match work.writer.summary(pieces, &carried).await {
                 Ok(Some(text)) => Some(text),
                 Ok(None) => {
-                    failure = Some(writing::NO_SHORTER.into());
+                    failure.get_or_insert_with(|| writing::NO_SHORTER.into());
                     None
                 }
                 Err(AgentError::CompactionFailed(reason)) => {
-                    failure = Some(reason);
+                    note_failure(&mut failure, reason);
                     if saved {
                         break;
                     }
@@ -1222,6 +1252,11 @@ impl Conversation {
                 let text = agent.scan_output(&succession::transcript(&messages));
                 (earlier, on, text, true)
             });
+            let strategy = if summary.is_some() {
+                succession::THRESHOLD_STRATEGY
+            } else {
+                succession::OWN_WORDS_STRATEGY
+            };
             for (run, on, text, verbatim) in
                 originals.chain(summary.map(|text| (run, on, text, false)))
             {
@@ -1262,7 +1297,7 @@ impl Conversation {
             // This also commits any waiting originals. A reply still
             // waiting at the end of the cut needs its question next time.
             history.mark_saved();
-            work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
+            work.goes_on_from(strategy);
             work.record.messages_removed = gone.len();
         }
         if self.stretches.len() > before {
@@ -1280,7 +1315,7 @@ impl Conversation {
         {
             gone = parts.into_iter().flat_map(|run| run.indices).collect();
             self.left.clear();
-            work.record.actual_strategy = "truncation".into();
+            work.record.actual_strategy = TRUNCATION_STRATEGY.into();
             work.record.messages_removed = gone.len();
         }
         let removed = gone.len();
@@ -1319,7 +1354,7 @@ impl Conversation {
                         verbatim: false,
                     })
                 }
-                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(AgentError::CompactionFailed(reason)) => note_failure(&mut failure, reason),
                 Err(error) => return Err(error),
             }
         }
@@ -1335,7 +1370,7 @@ impl Conversation {
                     latest.account = Some(text);
                     synthesised = true;
                 }
-                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(AgentError::CompactionFailed(reason)) => note_failure(&mut failure, reason),
                 Err(error) => return Err(error),
             }
         }
@@ -1359,7 +1394,7 @@ impl Conversation {
                     self.joins.insert(first, (last, text));
                     synthesised = true;
                 }
-                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(AgentError::CompactionFailed(reason)) => note_failure(&mut failure, reason),
                 Err(error) => return Err(error),
             }
         }
@@ -1399,7 +1434,7 @@ impl Conversation {
                     }
                     synthesised = true;
                 }
-                Err(AgentError::CompactionFailed(reason)) => failure = Some(reason),
+                Err(AgentError::CompactionFailed(reason)) => note_failure(&mut failure, reason),
                 Err(error) => return Err(error),
             }
         }
@@ -1409,9 +1444,12 @@ impl Conversation {
             && self.report_codec.is_none()
             && !self.passing.is_empty()
             && !self.stretches.is_empty()
-            && (work.refused
-                || estimated_size(request)
-                    > crate::config::input_capacity(config.planning_window(), request.max_tokens))
+            && (estimated_size(request)
+                > crate::config::input_capacity(config.planning_window(), request.max_tokens)
+                || (work.refused
+                    && !work
+                        .writer
+                        .is_known_to_fit(estimated_size(request), request.max_tokens)))
         {
             let model = request
                 .model
@@ -1419,7 +1457,7 @@ impl Conversation {
                 .unwrap_or_else(|| agent.provider.model_id());
             self.report_codec = Some(TiktokenTokeniser::new(model));
             self.place_opening(&mut request.messages, local.as_deref());
-            synthesised = true;
+            work.goes_on_from(self.saved_texts());
         }
         if removed > 0
             && let Some(dispatcher) = &agent.tool_dispatcher
@@ -1427,7 +1465,7 @@ impl Conversation {
             dispatcher.conversation_compacted(&request.messages);
         }
         if synthesised {
-            work.record.actual_strategy = succession::THRESHOLD_STRATEGY.into();
+            work.goes_on_from(succession::THRESHOLD_STRATEGY);
         }
         Ok(failure)
     }
@@ -1632,13 +1670,38 @@ struct Compaction<'a> {
     settled: bool,
 }
 
+/// What a pass records whose writer failed, where the earlier messages were
+/// left out with nothing in their place.
+const TRUNCATION_STRATEGY: &str = "truncation";
+
+/// Keep why a pass fell short. A writer that could do no better says less
+/// than one that failed.
+fn note_failure(failure: &mut Option<String>, reason: String) {
+    if failure.is_none() || reason != writing::NO_SHORTER {
+        *failure = Some(reason);
+    }
+}
+
+impl Compaction<'_> {
+    /// Record what the conversation goes on from. A text written now says
+    /// most of what was done, then summaries from before.
+    fn goes_on_from(&mut self, strategy: &'static str) {
+        let rank = |strategy: &str| match strategy {
+            succession::THRESHOLD_STRATEGY => 3,
+            succession::SAVED_TEXTS_STRATEGY => 2,
+            succession::OWN_WORDS_STRATEGY => 1,
+            _ => 0,
+        };
+        if rank(strategy) > rank(&self.record.actual_strategy) {
+            self.record.actual_strategy = strategy.into();
+        }
+    }
+}
+
 impl Drop for Compaction<'_> {
     fn drop(&mut self) {
         let mut record = self.record.clone();
         record.calls = self.writer.take_calls();
-        if record.actual_strategy == succession::THRESHOLD_STRATEGY && !self.writer.wrote {
-            record.actual_strategy = succession::SAVED_TEXTS_STRATEGY.into();
-        }
         record.duration_ms = Some(succession::elapsed_ms(self.started));
         if !self.settled {
             record.failure_reason = Some("The turn ended before this was finished.".into());

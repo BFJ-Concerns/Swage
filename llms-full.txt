@@ -2636,9 +2636,16 @@ or `single-summary`, the one instruction and frame used for both before.
   with its answer or without one. That holds for a plugin's calls, for those
   a diagnosis is written from, for a turn stopped while one was waiting, and
   for a request that failed and was sent again or to another provider: each
-  is listed by itself (`complete_recorded`). Where nothing was written,
-  `actual_strategy` is `saved-summaries` and the turn names no summariser as
-  having served it.
+  is listed by itself (`complete_recorded`). Where nothing was written, the
+  turn names no summariser as having served it. `actual_strategy` is then
+  `saved-summaries` where the conversation went on from summaries it had, and
+  `own-words` where messages were only given in less room. An exchange that
+  no summary could shorten is a `failure_reason` only where the whole request
+  came out no shorter.
+- After a refusal for length the known window is in doubt. A picture, or a
+  question whose work is summarised, then stays only where the request is no
+  larger than one the same model answered while the summary was written
+  (`is_known_to_fit`).
 - A saved stretch names the message or call it came after (`follows`), so
   that it keeps its place when its own rounds are not read back.
 - The thread is named to the agent only where it has the `conversation` tool

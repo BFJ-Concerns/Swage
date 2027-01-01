@@ -76,8 +76,9 @@ pub(super) struct Writer<'a> {
     /// A Stop can drop the writer's request where it stands, so each call is
     /// put here as it is made.
     calls: Vec<SuccessionCall>,
-    /// Whether any text came of them.
-    pub wrote: bool,
+    /// The most the conversation's own model has answered here: what it was
+    /// sent, and that with the room asked for its reply.
+    taken: (usize, usize),
 }
 
 impl<'a> Writer<'a> {
@@ -116,7 +117,24 @@ impl<'a> Writer<'a> {
             effort,
             codec: TiktokenTokeniser::new(model_id),
             calls: Vec::new(),
-            wrote: false,
+            taken: (0, 0),
+        }
+    }
+
+    /// Whether a request of `tokens` is no more than the conversation's model
+    /// has just answered. After a refusal that is all we know of its window.
+    pub fn is_known_to_fit(&self, tokens: u64, reply: Option<u32>) -> bool {
+        let (input, asked) = self.taken;
+        tokens <= input as u64 && tokens <= crate::config::input_capacity(asked as u64, reply)
+    }
+
+    /// Note an answered request. A step can write with another model, whose
+    /// window says nothing of ours. A provider can name ours more fully.
+    fn answered(&mut self, calls_before: usize, input: usize, asked: usize) {
+        let model = self.model.unwrap_or_else(|| self.agent.provider.model_id());
+        let call = self.calls[calls_before..].last();
+        if call.is_some_and(|call| call.model.contains(model)) {
+            self.taken = self.taken.max((input, asked));
         }
     }
 
@@ -398,6 +416,7 @@ impl<'a> Writer<'a> {
                 // the same text can come out well above the model's own.
                 let input = self.codec.count_messages(&request.messages);
                 let asked = input + request.max_tokens.unwrap_or_default() as usize;
+                let calls_before = self.calls.len();
                 let answer = match self.ask(request).await? {
                     Err(SuccessionError::Provider(error))
                         if swage_provider::refused_for_length(&error) =>
@@ -416,6 +435,7 @@ impl<'a> Writer<'a> {
                     }
                     outcome => outcome.map_err(|e| AgentError::CompactionFailed(e.to_string()))?,
                 };
+                self.answered(calls_before, input, asked);
                 if answer.trim().is_empty() {
                     return Err(AgentError::CompactionFailed(
                         "The summary was empty.".into(),
@@ -451,9 +471,7 @@ impl<'a> Writer<'a> {
             // Each step before it has to get nearer to one.
             let size = self.size(parts.iter());
             if parts.len() == 1 {
-                let shorter = size < whole;
-                self.wrote |= shorter;
-                return Ok(shorter.then(|| parts.remove(0).text));
+                return Ok((size < whole).then(|| parts.remove(0).text));
             }
             if size >= before {
                 return Ok(None);
