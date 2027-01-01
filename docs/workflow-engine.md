@@ -391,8 +391,9 @@ replies are treated as though they might:
   `reply_may_repeat`.
 
 Replies the worker gave before its first private message stay as they were.
-An agent allowed to read conversations can also find what a worker wrote or
-was told in that worker's own conversation.
+An event a worker posts to the run is shown whole to whoever can read the
+run. An agent allowed to read conversations can also find what a worker
+wrote or was told in that worker's own conversation.
 
 `openBoard({ workers, addressed_turns })` creates the empty board once. Each
 entry of `workers` names a held worker by `worker_id` (its `workerId` from
