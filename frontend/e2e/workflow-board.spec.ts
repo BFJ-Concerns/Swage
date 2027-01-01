@@ -357,12 +357,12 @@ test("several private exchanges reach only whom the person and the agents were t
   const conversation = page.url();
   const href = await page.getByRole("link").filter({ hasText: "Workflow run" }).getAttribute("href");
 
-  // The person is told where a private message can turn up before there is
-  // anywhere to write one, and again beside the box.
+  // The person is told who an event reaches before there is anywhere to
+  // write a private message, and again beside the box.
   await page.goto(href!);
   const board = page.getByRole("region", { name: "Team discussions" });
   await board.getByRole("link", { name: "Private message", exact: true }).click();
-  const warning = board.getByText(/They may repeat it in an event/);
+  const warning = board.getByText(/\bevent\b[^.]*\b(every|any)(one|body)\b[^.]*\brun\b/);
   await expect(warning).toBeInViewport();
   await expect(board.getByRole("textbox", { name: "Message" })).toHaveCount(0);
   await board.getByRole("link", { name: /Runs the press/ }).click();
@@ -381,25 +381,25 @@ test("several private exchanges reach only whom the person and the agents were t
   const going: WorkflowRunDetailResponse = await (await request.get(`/api${href}`)).json();
   const written = going.journal.filter(entry => entry.kind === "agent_call" && entry.label === "writer");
   expect(written).toHaveLength(2);
-  const earlier = page.getByRole("region", { name: "Workers so far" }).getByRole("listitem")
-    .filter({ hasText: "I said the price is four pounds." });
-  await expect(earlier.getByText("I said the price is four pounds.")).toBeHidden();
-  await earlier.getByText("Show the reply").click();
-  await expect(earlier.getByText("I said the price is four pounds.")).toBeVisible();
+  // The person opens what was said without them, while the run goes on and
+  // again from what it left behind. The printer's reply came of their own
+  // message alone, so it stands open.
+  const readable = (said: string) => page.getByText(said, { exact: true }).filter({ visible: true });
+  const openReplies = async (places: number) => {
+    await expect(readable("The editor wants blue ink.")).toHaveCount(places);
+    await expect(page.getByText(/private messages you weren’t part of/).first()).toBeVisible();
+    const replies = ["I said the price is four pounds.", "I said the print run is nine hundred."];
+    for (const said of replies) await expect(readable(said)).toHaveCount(0);
+    for (const control of await page.getByText("Show the reply", { exact: true }).all()) await control.click();
+    for (const said of replies) await expect(readable(said)).toHaveCount(places);
+  };
+  await openReplies(1);
   await signal("issue.read", written.map(entry => entry.id));
 
-  // The person opens what was said without them. The printer's reply came of
-  // their own message alone, so it stands open.
+  // Each reply is listed with its worker and among the partial results.
   await expect(page.getByText("The press broke").first()).toBeVisible();
-  const recovered = page.locator("section.partial");
-  await expect(recovered.getByText("The editor wants blue ink.")).toBeVisible();
-  for (const said of ["I said the price is four pounds.", "I said the print run is nine hundred."]) {
-    const reply = recovered.getByRole("listitem").filter({ hasText: said });
-    await expect(reply).toContainText("private messages you weren’t part of");
-    await expect(reply.getByText(said)).toBeHidden();
-    await reply.getByText("Show the reply").click();
-    await expect(reply.getByText(said)).toBeVisible();
-  }
+  await page.reload();
+  await openReplies(2);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 
   // As the page warned, the event is whole for whoever reads the run.

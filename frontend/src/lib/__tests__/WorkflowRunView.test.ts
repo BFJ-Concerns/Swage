@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { writable, fromStore } from "svelte/store";
 import WorkflowRunView from "../components/WorkflowRunView.svelte";
+import { readableText } from "./readable-text";
 import type { WorkflowRun } from "../protocol/WorkflowRun";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEnding } from "../protocol/WorkflowRunEnding";
@@ -333,14 +334,11 @@ describe("WorkflowRunView", () => {
       } as unknown as WorkflowRunDetailResponse,
       loadState: "loaded", errorMessage: "",
     } });
-    // What a person can read: text that stands in nothing closed or hidden.
-    const readable = (text: string) => [...document.querySelectorAll("li *")].filter((element) =>
-      element.textContent === text && element.children.length === 0
-      && !element.closest("[hidden], details:not([open])")).length;
+    const readable = (text: string) => readableText().split(text).length - 1;
     const places = standing === "ended" ? 2 : 1;
     expect(readable("Plates ready")).toBe(places);
     expect(readable("The price is a secret")).toBe(0);
-    const controls = [...document.querySelectorAll<HTMLElement>("button, summary")]
+    const controls = [...document.querySelectorAll<HTMLElement>("button, summary, [role=button]")]
       .filter((control) => control.textContent?.trim() === "Show the reply");
     expect(controls).toHaveLength(places);
     controls.forEach((control, opened) => {
