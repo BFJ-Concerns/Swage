@@ -1459,6 +1459,7 @@ impl TurnAccess {
             .subject
             .resource()
             .unwrap_or_else(|| tool_named(&tool));
+        let subject = question.subject.clone();
         let call = RecordedCall::new(&tool, ctx);
         let standing = Standing::MustAsk;
         self.record(&resource, standing, &Decision::Asked, &call)
@@ -1473,7 +1474,7 @@ impl TurnAccess {
             .await?;
         answer
             .map(|_| marks)
-            .map_err(|error| error.into_tool_error(tool))
+            .map_err(|error| error.into_tool_error(tool, &subject))
     }
 
     /// Record what was decided about `resource`: one `resource_decided`

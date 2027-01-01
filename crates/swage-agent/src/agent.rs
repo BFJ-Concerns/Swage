@@ -128,7 +128,10 @@ mod tests {
         use swage_tool::question::QuestionError;
 
         let waiting = QuestionError::Waiting.to_string();
-        let error = || QuestionError::Waiting.into_tool_error("browser_navigate".into());
+        let site = swage_protocol::client::question::QuestionSubject::Site {
+            host: "example.org".into(),
+        };
+        let error = || QuestionError::Waiting.into_tool_error("browser_navigate".into(), &site);
         let after_a_click = ToolError::ExecutionUncertain {
             source: Box::new(error()),
         };
@@ -156,6 +159,47 @@ mod tests {
         };
         assert!(says_it_waits(RefusedBecause::Waiting));
         assert!(!says_it_waits(RefusedBecause::Declined));
+    }
+
+    /// The model never saw the question, so it is told what the no was to,
+    /// whether the call can have done anything, and nothing of trying again.
+    #[test]
+    fn a_persons_no_reaches_the_model_whole_and_offers_no_retry() {
+        use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+        use swage_tool::question::QuestionError;
+
+        let folder = format!("/srv/{}", "notes/".repeat(80));
+        for (subject, asked) in [
+            (
+                QuestionSubject::Location {
+                    path: folder.clone(),
+                    access: LocationAccess::Write,
+                },
+                folder.as_str(),
+            ),
+            (
+                QuestionSubject::Site {
+                    host: "example.org".into(),
+                },
+                "example.org",
+            ),
+        ] {
+            let error = || QuestionError::Rejected.into_tool_error("a_tool".into(), &subject);
+            let not_run = format_tool_error_for_model(&error().before_execution());
+            let may_have_run = format_tool_error_for_model(&error());
+            for told in [&not_run, &may_have_run] {
+                assert!(told.contains(asked), "{told}");
+                assert!(!told.contains("retry"), "{told}");
+            }
+            assert_ne!(not_run, may_have_run);
+            for ran in [
+                error().execution_uncertain(),
+                error().after_execution(),
+                error().before_execution().after_execution(),
+            ] {
+                assert_eq!(format_tool_error_for_model(&ran), may_have_run);
+            }
+        }
     }
 
     #[test]
@@ -1952,7 +1996,7 @@ pub(crate) struct TurnApprovalScope {
     reply_closed: tokio_util::sync::CancellationToken,
     /// An actual no, distinct from a policy refusal or an unavailable
     /// approval channel. A hosted action can ask more than one question.
-    declined_by_person: bool,
+    pub(crate) declined_by_person: bool,
     /// A sibling's failure, published before it wakes other calls.
     call_interruption: Arc<std::sync::OnceLock<String>>,
     /// The answers given for one time that the call being judged has taken
@@ -4137,7 +4181,7 @@ fn tool_dispatch_result(
             let mut result: ToolDispatchResult = (
                 format_tool_error_for_model(&error),
                 true,
-                failed_status(&error).to_string(),
+                decided_status(&error).unwrap_or("error").to_string(),
             )
                 .into();
             result.execution = error.execution();
@@ -4146,22 +4190,16 @@ fn tool_dispatch_result(
     }
 }
 
-/// The status of a call that failed with `error`. One refused for what it
-/// lacked, or waiting for the person's yes, reads as a call decided by its own
-/// question does.
-fn failed_status(error: &swage_core::ToolError) -> &'static str {
+/// The status of a call that failed with `error` over what it was or was not
+/// allowed: the one a call decided by its own question has. `None` where the
+/// call failed in some other way.
+pub fn decided_status(error: &swage_core::ToolError) -> Option<&'static str> {
     use swage_core::ToolError;
     use swage_protocol::client::resource::RefusedBecause;
 
-    let mut inner = error;
-    while let ToolError::BeforeExecution { source }
-    | ToolError::AfterExecution { source }
-    | ToolError::ExecutionUncertain { source, .. } = inner
-    {
-        inner = source;
-    }
-    match inner {
-        ToolError::WaitsForYes { .. } => "waiting",
+    match error.cause() {
+        ToolError::WaitsForYes { .. } => Some("waiting"),
+        ToolError::Declined { .. } => Some("rejected"),
         ToolError::ResourceRefused { refusal, .. } => {
             let because = |reason| {
                 refusal
@@ -4169,7 +4207,7 @@ fn failed_status(error: &swage_core::ToolError) -> &'static str {
                     .iter()
                     .any(|lacked| lacked.because == Some(reason))
             };
-            if because(RefusedBecause::Declined) {
+            Some(if because(RefusedBecause::Declined) {
                 "rejected"
             } else if because(RefusedBecause::Unanswered) {
                 "expired"
@@ -4177,11 +4215,12 @@ fn failed_status(error: &swage_core::ToolError) -> &'static str {
                 "waiting"
             } else {
                 "refused"
-            }
+            })
         }
-        _ => "error",
+        _ => None,
     }
 }
+
 /// Render a tool failure exactly as it will appear in the model's next message.
 ///
 /// Tool implementations may use this boundary to verify that actionable error
@@ -4189,6 +4228,15 @@ fn failed_status(error: &swage_core::ToolError) -> &'static str {
 pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
     use swage_core::ToolError;
 
+    let declined = |told: &str, done: &str| {
+        format!(
+            "{told}. {done} Do not ask again, or reach the same thing another way, unless they \
+             tell you to. Do what does not depend on it, and say in your reply what that leaves \
+             undone."
+        )
+    };
+    const MAY_HAVE_RUN: &str = "The call may already have done part of its work before they were \
+        asked, and that part has not been undone.";
     match error {
         ToolError::AfterExecution { source }
             if matches!(source.as_ref(), ToolError::InvalidParameters { .. }) =>
@@ -4197,6 +4245,16 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 "The operation ran before its result was rejected. {}",
                 format_tool_error_for_model(source)
             )
+        }
+        ToolError::BeforeExecution { source }
+            if let ToolError::Declined { told, .. } = source.as_ref() =>
+        {
+            declined(told, "The call did not run.")
+        }
+        ToolError::AfterExecution { source } | ToolError::ExecutionUncertain { source }
+            if let ToolError::Declined { told, .. } = source.cause() =>
+        {
+            declined(told, MAY_HAVE_RUN)
         }
         // It says itself what was left undone.
         ToolError::ExecutionUncertain { source }
@@ -4257,6 +4315,7 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         }
         // Whole, and with no word of trying again: the question is asked.
         ToolError::WaitsForYes { told, .. } => format!("{told}."),
+        ToolError::Declined { told, .. } => declined(told, MAY_HAVE_RUN),
         ToolError::Withdrawn => format!("{error}."),
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",
@@ -7606,6 +7665,63 @@ mod judge_seam_tests {
                     assert_eq!(!result.is_error, expected, "{case}: {}", result.content);
                 }
             }
+        }
+    }
+
+    /// A no to a question a running tool asks is recorded as the person's and
+    /// told as theirs. Where nobody could be asked, nobody said no.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_persons_no_to_a_running_tool_is_told_as_theirs() {
+        for somebody_to_ask in [true, false] {
+            let (mut agent, execution, _storage) = unattended_fixture(None).await;
+            Arc::make_mut(&mut agent.config).approval_prompts_enabled = true;
+            agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+                Arc::new(AsksThePerson) as Arc<dyn Tool>
+            ]));
+            agent.approval_registrar = somebody_to_ask.then(|| {
+                let says_no: crate::approval::ApprovalChannelRegistrar = Arc::new(|_, sender| {
+                    sender
+                        .send(crate::approval::ApprovalDecision {
+                            alternative: None,
+                            decision: crate::approval::ApprovalDecisionValue::Rejected,
+                            scope: crate::approval::AnswerScope::Once,
+                            reason: None,
+                        })
+                        .unwrap();
+                    crate::approval::ApprovalChannelRegistration::default()
+                });
+                says_no
+            });
+            let site = QuestionSubject::Site {
+                host: "example.org".into(),
+            };
+            let result = agent
+                .dispatch_tool_call(
+                    &ToolCall {
+                        call_id: "ask".into(),
+                        name: "asks_the_person".into(),
+                        arguments: serde_json::to_value(&site).expect("subject"),
+                    },
+                    &execution,
+                    &[],
+                    &tokio::sync::mpsc::unbounded_channel().0,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut TurnApprovalScope::default(),
+                    None,
+                    &swage_tool::admission::Admission::default(),
+                )
+                .await
+                .expect("dispatch settles");
+            let (status, told) = (result.status.as_str(), &result.content);
+            assert!(result.is_error, "{told}");
+            assert_eq!(status == "rejected", somebody_to_ask, "{status}: {told}");
+            assert_eq!(told.contains("example.org"), somebody_to_ask, "{told}");
+            assert!(!somebody_to_ask || !told.contains("retry"), "{told}");
+            let execution = result.execution;
+            assert_eq!(
+                execution.outcome,
+                swage_protocol::client::conversation::ToolOutcome::Failed
+            );
         }
     }
 

@@ -477,6 +477,7 @@ async fn with_site_decisions<T>(
             let answering = tokio::spawn(async move {
                 match asked.await {
                     Ok(()) => request.answer(Ok(())),
+                    Err(QuestionError::Rejected) => request.declined(),
                     Err(QuestionError::Expired | QuestionError::Gone) => request.unanswered(),
                     Err(waiting @ QuestionError::Waiting) => {
                         request.left_waiting(waiting.to_string());

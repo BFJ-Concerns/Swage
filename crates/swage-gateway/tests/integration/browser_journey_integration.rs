@@ -1832,6 +1832,10 @@ async fn browser_site_question_leaves_another_conversation_free_to_browse() {
         refused["status"], "rejected",
         "the person's no is told apart from a failure: {refused}"
     );
+    assert!(
+        refused["result"].to_string().contains("1.1.1.1"),
+        "the no says which site it was to: {refused}"
+    );
     assert_eq!(fixture.landed(), 0);
 }
 

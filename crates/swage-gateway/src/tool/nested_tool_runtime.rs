@@ -408,38 +408,10 @@ impl NestedRecords {
         execution: &swage_protocol::client::conversation::ToolExecution,
         error: Option<&swage_core::ToolError>,
     ) -> &'static str {
-        use swage_core::ToolError;
         use swage_protocol::client::conversation::ToolOutcome;
-        use swage_protocol::client::resource::RefusedBecause;
 
-        if let Some(mut inner) = error {
-            while let ToolError::BeforeExecution { source }
-            | ToolError::AfterExecution { source }
-            | ToolError::ExecutionUncertain { source, .. } = inner
-            {
-                inner = source;
-            }
-            match inner {
-                ToolError::WaitsForYes { .. } => return "waiting",
-                ToolError::ResourceRefused { refusal, .. } => {
-                    let because = |reason| {
-                        refusal
-                            .lacks
-                            .iter()
-                            .any(|lacked| lacked.because == Some(reason))
-                    };
-                    return if because(RefusedBecause::Declined) {
-                        "rejected"
-                    } else if because(RefusedBecause::Unanswered) {
-                        "expired"
-                    } else if because(RefusedBecause::Waiting) {
-                        "waiting"
-                    } else {
-                        "refused"
-                    };
-                }
-                _ => {}
-            }
+        if let Some(decided) = error.and_then(swage_agent::agent::decided_status) {
+            return decided;
         }
         match execution.outcome {
             ToolOutcome::Succeeded => "success",
@@ -952,23 +924,24 @@ impl NestedToolRuntime {
                             .await;
                         let context =
                             swage_storage::model::with_tool_call_id(context, gateway_ctx.call_id());
-                        let login_marks = ask(
-                            &gateway_ctx,
-                            ToolQuestion {
-                                subject,
-                                tool_name: gated_name.clone(),
-                                arguments: gated_arguments.clone(),
-                                prompt,
-                                context,
-                                timeout_secs,
-                                timeout_policy,
-                                hook_name: None,
-                                under_way: None,
-                                gone: None,
-                            },
-                        )
-                        .await
-                        .map_err(swage_core::ToolError::before_execution)?;
+                        let login_marks = self
+                            .ask(
+                                &gateway_ctx,
+                                ToolQuestion {
+                                    subject,
+                                    tool_name: gated_name.clone(),
+                                    arguments: gated_arguments.clone(),
+                                    prompt,
+                                    context,
+                                    timeout_secs,
+                                    timeout_policy,
+                                    hook_name: None,
+                                    under_way: None,
+                                    gone: None,
+                                },
+                            )
+                            .await
+                            .map_err(swage_core::ToolError::before_execution)?;
                         admission.allow(login_marks);
                     }
                     action = (gated_name, gated_arguments);
@@ -1037,6 +1010,40 @@ impl NestedToolRuntime {
                 other => return other,
             }
         }
+    }
+
+    /// Put a question about a nested call to the person through the running
+    /// call, recorded where a turn says what it may use. A no names what they
+    /// were asked, with any stored secret masked.
+    async fn ask(
+        &self,
+        ctx: &crate::tool_executor::GatewayToolContext,
+        question: ToolQuestion,
+    ) -> Result<Option<u32>, swage_core::ToolError> {
+        let nested = match &question.subject {
+            QuestionSubject::ToolCall { tool, .. } | QuestionSubject::ToolVersion { tool, .. } => {
+                Some(tool.clone())
+            }
+            _ => None,
+        };
+        let answer = match &ctx.access {
+            Some(access) => access.ask_about_call(question, ctx).await,
+            None => (ctx as &dyn ToolContext)
+                .ask_with_marks(question)
+                .await
+                .map(|(_, marks)| marks),
+        };
+        answer.map_err(|mut error| {
+            if let swage_core::ToolError::Declined { told, .. } = &mut error {
+                if let Some(tool) = nested {
+                    *told = format!(
+                        "The person was asked whether this call may run `{tool}` and said no"
+                    );
+                }
+                self.storage.registered_secret_values().mask(told);
+            }
+            error
+        })
     }
 
     /// Whether an answer the session keeps covers `subject`.
@@ -1118,7 +1125,7 @@ impl NestedToolRuntime {
                     }
                     None => format!("Approval required to {access} location: {path}"),
                 };
-                ask(
+                self.ask(
                     gateway_ctx,
                     ToolQuestion {
                         subject,
@@ -1141,21 +1148,6 @@ impl NestedToolRuntime {
             }
             Reach::Granted(()) | Reach::Refuse(_) => Ok(None),
         }
-    }
-}
-
-/// Put a question about a nested call to the person through the running call,
-/// recorded where a turn says what it may use.
-async fn ask(
-    ctx: &crate::tool_executor::GatewayToolContext,
-    question: ToolQuestion,
-) -> Result<Option<u32>, swage_core::ToolError> {
-    match &ctx.access {
-        Some(access) => access.ask_about_call(question, ctx).await,
-        None => (ctx as &dyn ToolContext)
-            .ask_with_marks(question)
-            .await
-            .map(|(_, marks)| marks),
     }
 }
 

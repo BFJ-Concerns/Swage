@@ -126,6 +126,8 @@ pub struct SiteRequest {
 pub(crate) enum SiteAnswer {
     Go,
     Refused(String),
+    /// The person was asked and said no.
+    Declined,
     Unanswered,
     Waiting(String),
 }
@@ -137,6 +139,11 @@ impl SiteRequest {
             Ok(()) => SiteAnswer::Go,
             Err(reason) => SiteAnswer::Refused(reason),
         });
+    }
+
+    /// Fail the held request because the person said no to its site.
+    pub fn declined(self) {
+        let _ = self.reply.send(SiteAnswer::Declined);
     }
 
     /// Fail the held request because the question about its site ran out
@@ -388,6 +395,8 @@ enum SiteRefusal {
     Unanswered,
     /// The question about the site waits for the person, as the reason says.
     Waiting(String),
+    /// The person was asked about the site and said no.
+    Declined,
     Rejected(String),
 }
 
@@ -406,6 +415,7 @@ impl StoppedNavigation {
         };
         let host = self.host;
         let waits = matches!(self.refusal, SiteRefusal::Waiting(_));
+        let declined = matches!(self.refusal, SiteRefusal::Declined);
         let mut message = match (self.refusal, self.frame) {
             (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), false) => {
                 format!("{reason}; {place}")
@@ -413,6 +423,13 @@ impl StoppedNavigation {
             (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), true) => {
                 format!("a frame in the page could not open {host}: {reason}; {place}")
             }
+            (SiteRefusal::Declined, false) => format!(
+                "The person was asked whether the browser may open {host} and said no; {place}"
+            ),
+            (SiteRefusal::Declined, true) => format!(
+                "The person was asked whether a frame in the page may open {host} and said no; \
+                 {place}"
+            ),
             (SiteRefusal::Cancelled, false) => format!("the navigation to {host} was cancelled"),
             (SiteRefusal::Cancelled, true) => {
                 format!("a frame in the page could not open {host}: the navigation was cancelled")
@@ -442,7 +459,14 @@ impl StoppedNavigation {
             }
         } else {
             let message = short_detail(&message);
-            ToolError::ExecutionFailed { name, message }
+            if declined {
+                ToolError::Declined {
+                    name,
+                    told: message,
+                }
+            } else {
+                ToolError::ExecutionFailed { name, message }
+            }
         }
     }
 
@@ -475,6 +499,9 @@ impl StoppedNavigation {
                         "A frame in the page tried to open {host} and was stopped: {reason}\n\n"
                     )
                 }
+                SiteRefusal::Declined => format!(
+                    "A frame in the page tried to open {host} and was stopped: the person was asked whether it might and said no. Do not open {host} another way unless they tell you to.\n\n"
+                ),
                 SiteRefusal::Cancelled => format!(
                     "A frame in the page tried to open {host} and was stopped: the navigation was cancelled.\n\n"
                 ),
@@ -494,6 +521,10 @@ impl StoppedNavigation {
                     self.host
                 )
             }
+            SiteRefusal::Declined => format!(
+                "The page tried to go on to {host}, the person was asked whether it might and said no, and it stayed here. Do not open {host} another way unless they tell you to.\n\n",
+                host = self.host
+            ),
             SiteRefusal::Cancelled => {
                 format!("The navigation to {} was cancelled.\n\n", self.host)
             }
@@ -2898,7 +2929,8 @@ fn browser_error_message(mut inner: &mut ToolError) -> Option<&mut String> {
         match inner {
             ToolError::ExecutionFailed { message, .. }
             | ToolError::InvalidParameters { message, .. }
-            | ToolError::WaitsForYes { told: message, .. } => {
+            | ToolError::WaitsForYes { told: message, .. }
+            | ToolError::Declined { told: message, .. } => {
                 return Some(message);
             }
             ToolError::BeforeExecution { source }
@@ -3048,7 +3080,9 @@ fn after_box_answer(mut error: ToolError, window_open: Option<bool>) -> ToolErro
 }
 
 fn cannot_answer(mut error: ToolError) -> ToolError {
-    if let ToolError::ExecutionFailed { message, .. } = &mut error {
+    if let ToolError::ExecutionFailed { message, .. } | ToolError::Declined { told: message, .. } =
+        &mut error
+    {
         *message = short_detail(&format!(
             "{} {message}",
             message_box_definition::CANNOT_ANSWER
@@ -3290,6 +3324,7 @@ impl Hop {
                     Some(SiteAnswer::Refused(reason)) => {
                         return stopped(SiteRefusal::Rejected(reason));
                     }
+                    Some(SiteAnswer::Declined) => return stopped(SiteRefusal::Declined),
                     Some(SiteAnswer::Unanswered) => return stopped(SiteRefusal::Unanswered),
                     Some(SiteAnswer::Waiting(told)) => return stopped(SiteRefusal::Waiting(told)),
                     None => return stopped(SiteRefusal::Cancelled),
@@ -5090,6 +5125,49 @@ pub(crate) mod tests {
             swage_agent::agent::format_tool_error_for_model(&error),
             format!("{told}; the page stayed where it was.")
         );
+    }
+
+    /// The no is the person's, so the model hears which site it was to, in
+    /// the page or in a box over it, and is offered no way to ask again. A
+    /// stored secret in the site's name stays out of it.
+    #[test]
+    fn a_site_the_person_said_no_to_is_told_as_their_no() {
+        use super::{PagePlace, SiteRefusal, StoppedNavigation};
+        use swage_core::ToolError;
+
+        for frame in [false, true] {
+            let stopped = || StoppedNavigation {
+                url: "https://fixture.example.test/".into(),
+                host: "fixture.example.test".into(),
+                refusal: SiteRefusal::Declined,
+                frame,
+                opened_by_call: false,
+                call: Some(1),
+            };
+            let error = |secrets: &[String]| {
+                stopped().into_error("browser_act", PagePlace::Stayed, secrets)
+            };
+            let in_a_box = super::cannot_answer(error(&[]));
+            let answered = super::after_box_answer(error(&[]), Some(true));
+            for error in [&error(&[]), &in_a_box, &answered] {
+                assert!(
+                    matches!(error.cause(), ToolError::Declined { .. }),
+                    "{error:?}"
+                );
+                let told = swage_agent::agent::format_tool_error_for_model(error);
+                assert!(told.contains("fixture.example.test"), "{told}");
+            }
+            assert_ne!(in_a_box.to_string(), error(&[]).to_string());
+
+            let note = stopped().note(&[]);
+            assert!(note.contains("fixture.example.test"), "{note}");
+            assert!(!note.contains("browser_navigate"), "{note}");
+
+            let secret = ["fixture".to_owned()];
+            for told in [error(&secret).to_string(), stopped().note(&secret)] {
+                assert!(!told.contains("fixture"), "{told}");
+            }
+        }
     }
 
     #[test]

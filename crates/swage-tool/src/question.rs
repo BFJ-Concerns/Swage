@@ -195,11 +195,25 @@ pub enum QuestionError {
 }
 
 impl QuestionError {
-    /// The error of the call of `tool` that asked.
-    pub fn into_tool_error(self, tool: String) -> swage_core::ToolError {
+    /// The error of the call of `tool` that asked about `subject`. A no names
+    /// what the person was asked where that is narrower than the call, since
+    /// the model never saw the question.
+    pub fn into_tool_error(self, tool: String, subject: &QuestionSubject) -> swage_core::ToolError {
         let told = self.to_string();
         match self {
             Self::Waiting => swage_core::ToolError::WaitsForYes { name: tool, told },
+            Self::Rejected => swage_core::ToolError::Declined {
+                name: tool,
+                told: match subject {
+                    QuestionSubject::Location { path, access } => format!(
+                        "The person was asked whether this call may {access} {path} and said no"
+                    ),
+                    QuestionSubject::Site { host } => format!(
+                        "The person was asked whether the browser may open {host} and said no"
+                    ),
+                    _ => told,
+                },
+            },
             _ => swage_core::ToolError::ExecutionFailed {
                 name: tool,
                 message: told,

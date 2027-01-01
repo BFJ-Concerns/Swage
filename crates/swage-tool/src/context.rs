@@ -439,11 +439,12 @@ impl dyn ToolContext + '_ {
         question: crate::question::ToolQuestion,
     ) -> Result<(AnswerScope, Option<u32>), swage_core::ToolError> {
         let name = question.tool_name.clone();
+        let subject = question.subject.clone();
         let answer = match self.questions() {
             Some(gate) => gate.ask_with_marks(question).await,
             None => Err(crate::question::QuestionError::Unavailable),
         };
-        answer.map_err(|error| error.into_tool_error(name))
+        answer.map_err(|error| error.into_tool_error(name, &subject))
     }
 }
 

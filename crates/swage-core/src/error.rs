@@ -440,6 +440,13 @@ pub enum ToolError {
     #[error("{told}")]
     WaitsForYes { name: String, told: String },
 
+    /// The person said no to something the call asked them while it ran.
+    /// `told` says what they were asked, without a final full stop. It is
+    /// recorded as a failure is, since the call may have done part of its
+    /// work by then, and as not run where `before_execution` wraps it.
+    #[error("{told}")]
+    Declined { name: String, told: String },
+
     /// The call was taken back before any of it ran: the reply that made it
     /// failed or was stopped while the call waited to start. Nobody refused
     /// it, so it is recorded as cancelled and not run, and no wrapper
@@ -675,14 +682,28 @@ impl ToolError {
                 stage: ToolExecutionStage::Finished,
                 ..ToolExecution::failed()
             },
-            Self::ExecutionFailed { .. } | Self::Timeout { .. } => ToolExecution {
-                outcome: ToolOutcome::Failed,
-                stage: ToolExecutionStage::Unknown,
-                completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
-            },
+            Self::ExecutionFailed { .. } | Self::Timeout { .. } | Self::Declined { .. } => {
+                ToolExecution {
+                    outcome: ToolOutcome::Failed,
+                    stage: ToolExecutionStage::Unknown,
+                    completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
+                }
+            }
             Self::Withdrawn => ToolExecution::cancelled(false),
             _ => ToolExecution::refused(),
         }
+    }
+
+    /// What went wrong, without the wrappers that say how far the call got.
+    pub fn cause(&self) -> &Self {
+        let mut inner = self;
+        while let Self::BeforeExecution { source }
+        | Self::AfterExecution { source }
+        | Self::ExecutionUncertain { source } = inner
+        {
+            inner = source;
+        }
+        inner
     }
 
     /// Returns true if the error represents a transient failure that may
@@ -1211,6 +1232,34 @@ mod tests {
                 swage_protocol::client::conversation::ToolExecution::refused()
             );
             assert!(!wrapped.is_retriable());
+        }
+    }
+
+    /// The call may have worked before it asked, so only its own word that
+    /// it had not makes it one that never ran.
+    #[test]
+    fn a_call_a_person_said_no_to_is_not_run_only_where_it_says_so() {
+        use swage_protocol::client::conversation::{ToolCompletion, ToolExecution, ToolOutcome};
+        let declined = || ToolError::Declined {
+            name: "browser_act".into(),
+            told: "They said no".into(),
+        };
+        assert_eq!(
+            declined()
+                .before_execution()
+                .execution_uncertain()
+                .execution(),
+            ToolExecution::refused()
+        );
+        for error in [
+            declined(),
+            declined().execution_uncertain(),
+            declined().after_execution(),
+        ] {
+            let execution = error.execution();
+            assert_eq!(execution.outcome, ToolOutcome::Failed);
+            assert_ne!(execution.completion, ToolCompletion::NotRun);
+            assert!(!error.is_retriable());
         }
     }
 

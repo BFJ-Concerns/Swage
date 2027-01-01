@@ -1097,7 +1097,11 @@ async fn ptc_nested_call_the_person_refuses_does_not_run() {
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
         .expect("the refused nested call still ends");
-    assert_eq!(nested["status"], "error", "{nested}");
+    assert_eq!(nested["status"], "rejected", "{nested}");
+    assert!(
+        nested["result"].to_string().contains("shell"),
+        "the no says what it was to: {nested}"
+    );
     let parent = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "python_execute")
