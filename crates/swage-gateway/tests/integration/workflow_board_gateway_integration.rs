@@ -13,7 +13,7 @@ use swage_core::{CompletionRequest, FinishReason, StreamChunk};
 use swage_gateway::{
     server::build_router,
     state::AppState,
-    tool::{Tool, ToolDispatcher, workflows},
+    tool::{Tool, ToolDispatcher, workflow_run::WorkflowRunTool, workflows},
 };
 use swage_protocol::client::workflow::board::{BoardDeliveryState, BoardReceipt, WorkflowBoard};
 use swage_storage::{SqliteStorage, TopicStore};
@@ -72,7 +72,8 @@ impl Gateway {
             Arc::new(provider),
             config,
             ToolDispatcher::allow_all(vec![
-                Arc::new(workflows::INSPECT) as Arc<dyn Tool>,
+                Arc::new(WorkflowRunTool) as Arc<dyn Tool>,
+                Arc::new(workflows::INSPECT),
                 Arc::new(workflows::CONTROL),
             ]),
             None,
@@ -1093,6 +1094,78 @@ async fn a_repeated_private_message_reaches_the_script_and_is_marked_on_the_page
             marks(recovered.iter().collect(), |result| &result["output"]),
             expected
         );
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// An agent that starts a run and waits for it is handed the replies of a run
+/// that failed. One that may repeat a private message comes back withheld.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_its_starter_waited_for_returns_recovered_replies_without_private_ones() {
+    journey(async {
+        const ASIDE: &str = "The cover price is still a secret.";
+        const SCRIPT: &str = r#"
+            const tools = ["workflow_board_post"];
+            const writer = await session({agent: "editor", label: "writer", tools});
+            const checker = await session({agent: "editor", label: "checker", tools});
+            await openBoard({workers: [
+                {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"},
+                {worker_id: checker.workerId, address: "checker", responsibility: "Check the proofs"}
+            ]});
+            await send(writer, "Plan the page", {maxAttempts: 1});
+            await send(writer, "Draft the page", {maxAttempts: 1});
+            throw new Error("The press broke");
+        "#;
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::open(&root.path().join("board.db")).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![
+                call(
+                    "start",
+                    "workflow_run",
+                    json!({"source":SCRIPT, "wait":true}),
+                ),
+                text_round("Two columns"),
+                call(
+                    "tell",
+                    "workflow_control",
+                    json!({
+                        "action":"message_member", "to":"checker", "body":ASIDE, "send_id":"price"
+                    }),
+                ),
+                text_round(&format!("I told the checker: {ASIDE}")),
+                text_round("The press broke"),
+            ],
+        )
+        .await;
+        let sent = gateway
+            .request(
+                "/api/messages",
+                Some(json!({
+                    "sender_agent_id":"lead", "recipient_agent_id":"editor", "kind":"delegate",
+                    "correlation_id":null, "topic_id":topic, "sender_turn_id":null,
+                    "payload":{"task":"Get the page out"}
+                })),
+            )
+            .await;
+        let path = format!("/api/messages/{}", sent["id"].as_str().unwrap());
+        while gateway.request(&path, None).await["status"] != "delivered" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let requests = gateway.requests.lock().unwrap();
+        let told = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+        assert!(told.contains("The press broke"), "{told}");
+        assert!(told.contains("Two columns"), "{told}");
+        assert!(told.contains("reply_withheld"), "{told}");
+        // The script it wrote names no secret, so any sight of one is a reply.
+        assert!(!told.contains(ASIDE), "{told}");
+        drop(requests);
         gateway.server.abort();
     })
     .await;

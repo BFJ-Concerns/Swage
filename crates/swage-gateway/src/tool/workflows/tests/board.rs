@@ -1886,3 +1886,116 @@ async fn the_person_is_warned_of_a_reply_only_where_an_exchange_left_them_out() 
         [Some("reply_may_repeat"), Some("reply_may_repeat"), None]
     );
 }
+
+/// Somebody a worker wrote to in private reads what it replies next. Once it
+/// has also written to somebody else, neither of them reads what follows,
+/// whether the run is going on or its replies were recovered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker", "printer"]).await;
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    // The writer's session works on the call its board knows, so that one
+    // stays open until both messages are sent.
+    let second = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .unwrap();
+    let first = store
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 20,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&second.request),
+            request: second.request.clone(),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let members = member_tools();
+    for (call, to, said) in [
+        (first.id, "checker", "Checker, page four is late."),
+        (second.id, "printer", "Printer, page four is here."),
+    ] {
+        members
+            .dispatch(
+                WORKFLOW_CONTROL,
+                json!({"action":"message_member", "to":to, "send_id":to, "body":said}),
+                &context(&state, sessions[0], &members),
+                "gateway",
+            )
+            .await
+            .unwrap();
+        let result = json!({
+            "output": said,
+            "usage": {"availability":"known","input_tokens":1,"output_tokens":1}
+        });
+        store
+            .complete_workflow_journal_entry(call, result)
+            .await
+            .unwrap();
+    }
+
+    let tools = dispatcher(&["workflow_run_status", "workflow_run_account"]);
+    let ending = async |session: Uuid| {
+        tools
+            .dispatch(
+                WORKFLOW_INSPECT,
+                json!({"view":"ending", "run_id":run}),
+                &context(&state, session, &tools),
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result
+    };
+    let seen = |replies: &Value, id: &str, output: fn(&Value) -> &Value| {
+        [first.id, second.id].map(|reply| {
+            let replies = replies.as_array().unwrap();
+            let reply = replies
+                .iter()
+                .find(|entry| entry[id] == json!(reply))
+                .unwrap();
+            match output(reply).as_str() {
+                Some(said) => said.to_owned(),
+                None => reply["private_exchange"].as_str().unwrap().to_owned(),
+            }
+        })
+    };
+    let checker = ["Checker, page four is late.", "reply_withheld"];
+    let printer = ["reply_withheld", "reply_withheld"];
+    for (session, expected) in [(sessions[1], checker), (sessions[2], printer)] {
+        let going = ending(session).await;
+        let read = seen(&going["workers"], "id", |entry| &entry["result"]["output"]);
+        assert_eq!(read, expected);
+    }
+    let recovered = [
+        (&first, checker[0]),
+        (second, "Printer, page four is here."),
+    ]
+    .map(|(call, said)| json!({"journal_entry_id":call.id, "seq":call.seq, "output":said}));
+    store
+        .set_workflow_run_terminal_account(
+            run,
+            json!({
+                "ending": {"ending":"cancelled"},
+                "workers": {"done":[], "failed":[], "cut_short":[], "unsettled":[]},
+                "partial_results": {
+                    "reason": "the run was cancelled before returning", "results": recovered
+                },
+                "settled_at": "2026-12-31T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    for (session, expected) in [(sessions[1], checker), (sessions[2], printer)] {
+        let ended = ending(session).await;
+        let results = &ended["partial_results"]["results"];
+        let read = seen(results, "journal_entry_id", |result| &result["output"]);
+        assert_eq!(read, expected);
+    }
+}

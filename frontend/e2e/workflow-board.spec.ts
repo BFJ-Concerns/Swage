@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { TopicResponse } from "../src/lib/protocol/TopicResponse";
 import type { WorkflowBoard } from "../src/lib/protocol/WorkflowBoard";
 import type { WorkflowRun } from "../src/lib/protocol/WorkflowRun";
+import type { WorkflowRunDetailResponse } from "../src/lib/protocol/WorkflowRunDetailResponse";
 
 // Give both runs the same script and the same worker. The script opens the
 // discussions and keeps the worker between turns until the person is done.
@@ -308,4 +311,112 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   await expect(board.getByText(/Discussions are read-only/)).toBeVisible();
   await link("Asked (2)").click();
   await expect(board.getByText(/Not delivered/)).toHaveCount(2);
+});
+
+// Each worker is told its calls and its reply, so the script alone decides
+// who writes to whom. The writer repeats each private message it sends.
+const correspondence = `
+  const open = (label, ...tools) => session({ label, tools: ["workflow_board_post", ...tools] });
+  const writer = await open("writer", "run_event_post");
+  const checker = await open("checker", "workflow_run_status");
+  const printer = await open("printer");
+  await openBoard({ workers: [
+    { worker_id: writer.workerId, address: "writer", responsibility: "Prepares the copy" },
+    { worker_id: checker.workerId, address: "checker", responsibility: "Checks the proofs" },
+    { worker_id: printer.workerId, address: "printer", responsibility: "Runs the press" }
+  ] });
+  const { run_id } = await openDiscussion({ title: "Running order", body: "Page one first." });
+  const work = (worker, steps, say) =>
+    send(worker, "[[work " + JSON.stringify({ steps, say }) + "]]", { maxAttempts: 1 });
+  const tell = (to, body) => ({ name: "workflow_control", input: { action: "message_member", to, body, send_id: to } });
+  await awaitEvent({ kinds: ["issue.start"] });
+  await work(printer, [], "The editor wants blue ink.");
+  await work(writer, [tell("checker", "The price is four pounds.")], "I said the price is four pounds.");
+  await work(writer, [tell("printer", "The print run is nine hundred."), {
+    name: "workflow_control",
+    input: { action: "post_event", run_id, kind: "issue.note", payload: "The print run is nine hundred." }
+  }], "I said the print run is nine hundred.");
+  await awaitEvent({ kinds: ["issue.note"] });
+  const { payload: replies } = await awaitEvent({ kinds: ["issue.read"] });
+  await work(checker, replies.map(worker_id => ({ name: "workflow_inspect", input: { run_id, worker_id } })), "I read the run.");
+  throw new Error("The press broke");
+`;
+
+test("several private exchanges reach only whom the person and the agents were told they would", async ({ page, request }) => {
+  test.slow();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const directive = (steps: unknown[], say: string) => `[[work ${JSON.stringify({ steps, say })}]]`;
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const ask = async (text: string, answer: string) => {
+    await composer.fill(text);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByLabel("Assistant message").filter({ hasText: answer })).toBeVisible();
+  };
+  await page.goto("/");
+  await ask(directive([{ name: "workflow_run", input: { source: correspondence } }], "The issue is under way."), "The issue is under way.");
+  const conversation = page.url();
+  const href = await page.getByRole("link").filter({ hasText: "Workflow run" }).getAttribute("href");
+
+  // The person is told where a private message can turn up before there is
+  // anywhere to write one, and again beside the box.
+  await page.goto(href!);
+  const board = page.getByRole("region", { name: "Team discussions" });
+  await board.getByRole("link", { name: "Private message", exact: true }).click();
+  const warning = board.getByText(/They may repeat it in an event/);
+  await expect(warning).toBeInViewport();
+  await expect(board.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+  await board.getByRole("link", { name: /Runs the press/ }).click();
+  await expect(warning).toBeInViewport();
+  await board.getByRole("textbox", { name: "Message" }).fill("Use blue ink.");
+  await board.getByRole("button", { name: "Send message" }).click();
+  await expect(board.getByRole("article").filter({ hasText: "Use blue ink." })).toBeVisible();
+  const signal = async (kind: string, payload: unknown) => {
+    const result = await request.post(`/api${href}/events`, { data: { kind, payload } });
+    expect(result.ok()).toBe(true);
+  };
+  await signal("issue.start", null);
+
+  // The checker looks up both of the writer's replies.
+  await expect(page.getByRole("region", { name: "Awaited work" })).toContainText("issue.read");
+  const going: WorkflowRunDetailResponse = await (await request.get(`/api${href}`)).json();
+  const written = going.journal.filter(entry => entry.kind === "agent_call" && entry.label === "writer");
+  expect(written).toHaveLength(2);
+  await signal("issue.read", written.map(entry => entry.id));
+
+  // The person opens what was said without them. The printer's reply came of
+  // their own message alone, so it stands open.
+  await expect(page.getByText("The press broke").first()).toBeVisible();
+  const recovered = page.locator("section.partial");
+  await expect(recovered.getByText("The editor wants blue ink.")).toBeVisible();
+  for (const said of ["I said the price is four pounds.", "I said the print run is nine hundred."]) {
+    const reply = recovered.getByRole("listitem").filter({ hasText: said });
+    await expect(reply).toContainText("private messages you weren’t part of");
+    await expect(reply.getByText(said)).toBeHidden();
+    await reply.getByText("Show the reply").click();
+    await expect(reply.getByText(said)).toBeVisible();
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+  // As the page warned, the event is whole for whoever reads the run.
+  const note = going.journal.find(entry => entry.kind === "await_event" && JSON.stringify(entry.request).includes("issue.note"));
+  expect(JSON.stringify(note!.result)).toContain("The print run is nine hundred.");
+
+  // Once the writer has written to the printer as well, the checker loses its
+  // later replies and keeps the earlier one. The agent that started the run
+  // took part in nothing private, and is told of each reply it cannot read.
+  await page.goto(conversation);
+  const run_id = href!.split("/").at(-1);
+  await ask(directive([{ name: "workflow_inspect", input: { view: "ending", run_id } }], "I have read the ending."), "I have read the ending.");
+  const requests = (await readFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "provider-requests.jsonl"), "utf8"))
+    .trim().split("\n").map(line => JSON.parse(line).messages.at(-1).content);
+  const reads = requests.flatMap(content => Array.isArray(content) ? content : [])
+    .filter(block => block.type === "tool_result" && written.some(entry => block.content.includes(entry.id)))
+    .map(block => JSON.parse(block.content));
+  expect(reads).toHaveLength(3);
+  const [[first], [second]] = reads.slice(0, 2).map(read => read.runs[0].workers);
+  expect(first.result.output).toBe("I said the price is four pounds.");
+  expect(second).toMatchObject({ status: "completed", private_exchange: "reply_withheld", result: { output: null } });
+  const recoveredReplies = reads[2].partial_results.results;
+  expect(recoveredReplies).toHaveLength(4);
+  for (const reply of recoveredReplies) expect(reply).toMatchObject({ private_exchange: "reply_withheld", output: null });
 });

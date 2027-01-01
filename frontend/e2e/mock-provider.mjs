@@ -136,6 +136,15 @@ async function narratedToolResponse(response, chunks, pause, id, name, input) {
   response.end();
 }
 
+/** What a message asks for as `[[work {"steps": [{name, input}], "say"}]]`:
+ *  the tool calls to make, one a round, and the reply to end with. A journey
+ *  uses it for work whose calls only it can know. */
+async function assignedWork(response, work, answered) {
+  const step = work.steps.findIndex((_, index) => !hasToolResult(answered, `work-${index}`));
+  if (step < 0) await textResponse(response, [work.say]);
+  else await toolResponse(response, `work-${step}`, work.steps[step].name, work.steps[step].input);
+}
+
 /** Whether the request carries the result of the call with this id. */
 function hasToolResult(messages, id) {
   return messages.some((message) => Array.isArray(message.content)
@@ -254,8 +263,11 @@ async function handle(request, response) {
   // A turn that hands the rest of its message on to a delegated agent.
   const handedOn = /^hand on: (.+)$/s.exec(lastText ?? "")?.[1];
   const thinking = handedOn ? null : /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
+  const assigned = /\[\[work (\{.*\})\]\]/s.exec(saidAlone(body.messages[asked]?.content) ?? "")?.[1];
   const steering = /^Inspect the directory ([a-f0-9-]+)$/.exec(lastText)?.[1];
-  if (steering) {
+  if (assigned) {
+    await assignedWork(response, JSON.parse(assigned), body.messages.slice(asked + 1));
+  } else if (steering) {
     response.flushHeaders();
     if (!await released(response, `inspect-${steering}`)) return;
     await toolResponse(response, "inspect-files", "shell_read_only", { command: "ls" });
