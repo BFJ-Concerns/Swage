@@ -29,7 +29,7 @@
 
 <div class="waits" role="group" aria-label="Actions that always ask">
   <ul class="ruled-list">
-    <li><span>{ALWAYS_WAITS}</span><span class="tag">Except under No limits</span></li>
+    <li><span>{ALWAYS_WAITS}</span><span class="tag">Always on this list</span></li>
     {#each entries as listed (listed)}
       <li>
         <span>{waitsWords(listed)}</span>

@@ -809,6 +809,15 @@ it("keeps Actions that always ask and Questions accurate across presets and rest
   expect(document.querySelector("#security-preset-meaning")!.textContent).not.toContain(
     "Asks before using files outside the folders you gave it."
   );
+  // Expand the installation's Actions that always ask list and verify the fixed row
+  // only states it cannot be removed (no contradictory "Except under No limits").
+  const waitsSelect = document.querySelector<HTMLSelectElement>('select[aria-label^="Actions that always ask"]')!;
+  waitsSelect.value = "own";
+  waitsSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const waitsGroup = document.querySelector('[role="group"][aria-label="Actions that always ask"]')!.textContent!;
+  expect(waitsGroup).toContain("Always on this list");
+  expect(waitsGroup).not.toContain("Except under No limits");
   unmount(component);
 
   // 1b. workspace, ask_before_changes=false, adding bypass (false -> true)

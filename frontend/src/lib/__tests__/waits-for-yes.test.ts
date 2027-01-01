@@ -47,7 +47,9 @@ describe("the list in Settings", () => {
 
   it("takes an entry off, and says what can never be", () => {
     const onChange = open(["administrator", "private"]);
-    expect(document.querySelector("li")?.textContent).toContain("No limits");
+    const first = document.querySelector("li")!;
+    expect(first.textContent).toContain("Always on this list");
+    expect(first.querySelector("button")).toBeNull();
     button("Remove").click();
     expect(onChange).toHaveBeenCalledWith(["private"]);
   });
