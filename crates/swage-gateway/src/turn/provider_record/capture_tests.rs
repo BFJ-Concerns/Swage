@@ -12,8 +12,8 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
-    provider_witness_chunks, snapshot_turn,
+    HeldStore, MockStorage, MultiRoundMockProvider, Started, make_state_with_session,
+    make_state_with_storage, provider_witness_chunks, save_login, snapshot_turn,
 };
 use crate::turn::ServerEvent;
 use crate::turn::live_turn::unwatched;
@@ -1062,12 +1062,16 @@ impl Late {
         stored.unwrap_or_default()
     }
 
-    /// The request is on disk, with the value in it, before the value is
-    /// known to be a secret.
-    async fn register_once_stored(&self) {
+    async fn request_stored(&self) {
         while !self.stored().await.contains(Self::VALUE) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// The request is on disk, with the value in it, before the value is
+    /// known to be a secret.
+    async fn register_once_stored(&self) {
+        self.request_stored().await;
         swage_storage::SecretStore::registered_secret_values(self.storage.as_ref())
             .keep_given(Self::VALUE);
     }
@@ -1219,9 +1223,11 @@ async fn a_failing_ending_or_final_report_write_does_not_fail_the_turn() {
                     request: serde_json::json!({"messages": ["stored"]}),
                 })
                 .unwrap();
-            while storage.snapshot_write_count() < 2 {
+            // Counting an attempt comes before its being stored.
+            while !request_stored(&storage, turn_id).await {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
+            let stored = storage.snapshot_write_count();
             storage.fail_snapshot_writes();
             storage.fail_audit_writes();
             event_tx.send(completed(turn_id)).unwrap();
@@ -1229,10 +1235,91 @@ async fn a_failing_ending_or_final_report_write_does_not_fail_the_turn() {
                 shown.recv().await.unwrap(),
                 ServerEvent::TurnComplete { .. }
             ) {}
+            assert!(storage.snapshot_write_count() > stored, "the ending wrote");
         }
     };
     let lost = project_runtime(&state, session_id, turn_id, event_rx, views, runtime).await;
     assert_eq!(lost, None);
+    assert!(request_stored(&storage, turn_id).await);
+}
+
+async fn request_stored(storage: &MockStorage, turn_id: Uuid) -> bool {
+    let report = storage.get_snapshot(turn_id).await.unwrap();
+    report.is_some_and(|report| {
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        report["provider_visible"]["requests"][0]["request"]["messages"]
+            == serde_json::json!(["stored"])
+    })
+}
+
+/// The turn has ended in the store and its runtime has returned, with the
+/// value saved in between. Swage stops before or after any write the turn still
+/// makes: of its last request, its ending, or the last of its report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_whose_last_write_is_interrupted_is_finished_by_the_next_start() {
+    use swage_storage::TurnStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut left_to_mask = 0;
+    for writes in 0.. {
+        let path = directory.path().join(format!("{writes}.db"));
+        let turn = Late::on(swage_storage::SqliteStorage::open(&path).unwrap()).await;
+        let turn_id = turn.turn_id;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        for event in turn.request() {
+            event_tx.send(event).unwrap();
+        }
+        let (may_return, told) = tokio::sync::oneshot::channel::<()>();
+        let (views, _) = mpsc::unbounded_channel();
+        let mut projection = Box::pin(turn.project(event_rx, views, async move {
+            told.await.unwrap();
+        }));
+        tokio::select! {
+            () = &mut projection => unreachable!("its runtime has yet to return"),
+            () = turn.request_stored() => {}
+        }
+        turn.storage
+            .update_turn_state(turn_id, swage_storage::TurnState::Completed)
+            .await
+            .unwrap();
+        save_login(&turn.state, Late::VALUE).await;
+
+        let mut held = HeldStore::hold(&turn.storage).await;
+        event_tx
+            .send(AgentEvent::ProviderRequestPrepared {
+                turn_id,
+                round: 2,
+                at: chrono::Utc::now(),
+                request: serde_json::json!({"messages": [Late::VALUE, "the last"]}),
+            })
+            .unwrap();
+        event_tx.send(completed(turn_id)).unwrap();
+        may_return.send(()).unwrap();
+        let finished = held.let_through(writes, &mut projection).await;
+        drop(projection);
+        drop(held);
+
+        let marked = turn.storage.unfinished_snapshots().await.unwrap() == [turn_id];
+        let holds_value = turn.stored().await.contains(Late::VALUE);
+        assert!(marked || !holds_value, "stopped after {writes} writes");
+        left_to_mask += usize::from(holds_value);
+
+        let storage = Started::on(&path).await.settled().await;
+        let ended = storage.get_turn(turn_id).await.unwrap().unwrap().state;
+        assert_eq!(ended, swage_storage::TurnState::Completed);
+        let next = Late {
+            storage,
+            state: turn.state.clone(),
+            ..*turn
+        };
+        next.assert_masked().await;
+        if finished {
+            assert!(!marked);
+            assert!(next.stored().await.contains("the last"));
+            break;
+        }
+    }
+    assert!(left_to_mask > 0, "no stop came while the value was on disk");
 }
 
 /// The value comes after the turn's ending is stored. Then the runtime
@@ -1259,33 +1346,16 @@ async fn a_shutdown_waits_for_a_report_behind_an_event_still_being_handled() {
     };
     let (views, _) = mpsc::unbounded_channel();
     let mut projection = Box::pin(turn.project(event_rx, views, runtime));
-    let first_stored = async {
-        while !turn.stored().await.contains(Late::VALUE) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    };
     tokio::select! {
         () = &mut projection => unreachable!("its runtime has yet to return"),
-        () = first_stored => {}
+        () = turn.request_stored() => {}
     }
     turn.storage
         .update_turn_state(turn_id, swage_storage::TurnState::Completed)
         .await
         .unwrap();
 
-    let (holding, held) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let storage = Arc::clone(&turn.storage);
-    let holder = tokio::spawn(async move {
-        storage
-            .with_conn(move |_| {
-                holding.send(()).unwrap();
-                released.recv().unwrap();
-                Ok(())
-            })
-            .await
-    });
-    held.await.unwrap();
+    let held = HeldStore::hold(&turn.storage).await;
     event_tx
         .send(AgentEvent::ProviderRequestPrepared {
             turn_id,
@@ -1303,7 +1373,7 @@ async fn a_shutdown_waits_for_a_report_behind_an_event_still_being_handled() {
 
     let mut shutdown = Box::pin(crate::shutdown::shutdown_active_turns(&turn.state));
     assert!(poll!(shutdown.as_mut()).is_pending());
-    release.send(()).unwrap();
+    drop(held);
     let mut projected = false;
     loop {
         tokio::select! {
@@ -1313,7 +1383,6 @@ async fn a_shutdown_waits_for_a_report_behind_an_event_still_being_handled() {
         }
     }
     drop(projection);
-    holder.await.unwrap().unwrap();
 
     let reopened = swage_storage::SqliteStorage::open(&path).unwrap();
     let stored = reopened.get_snapshot(turn_id).await.unwrap().unwrap();

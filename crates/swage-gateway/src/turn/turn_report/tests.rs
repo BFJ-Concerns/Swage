@@ -7,9 +7,11 @@ use swage_protocol::client::context::{
 use swage_storage::{ContextSnapshotStore, SecretStore, SqliteStorage, TurnStore};
 use uuid::Uuid;
 
-use super::{TurnReport, UnfinishedReports};
+use super::TurnReport;
 use crate::state::AppState;
-use crate::test_support::{make_state_with_storage_and_root, snapshot_turn};
+use crate::test_support::{
+    HeldStore, Started, make_state_with_storage_and_root, recover, save_login, snapshot_turn,
+};
 use crate::turn::{
     AgentEvent, ProviderSnapshotCapturePath, apply_provider_snapshot_event,
     projection::append_compaction_record,
@@ -70,25 +72,12 @@ impl Running {
     /// Write, with `value` registered as a secret while the write waits for
     /// the store.
     async fn write_while_registering(&mut self, value: &str) {
-        let (holding, held) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let storage = Arc::clone(&self.storage);
-        let holder = tokio::spawn(async move {
-            storage
-                .with_conn(move |_| {
-                    holding.send(()).unwrap();
-                    released.recv().unwrap();
-                    Ok(())
-                })
-                .await
-        });
-        held.await.unwrap();
+        let held = HeldStore::hold(&self.storage).await;
         let mut write = std::pin::pin!(self.report.store(self.storage.as_ref(), self.turn));
         assert!(futures::poll!(write.as_mut()).is_pending());
         self.storage.registered_secret_values().keep_given(value);
-        release.send(()).unwrap();
+        drop(held);
         write.await.unwrap();
-        holder.await.unwrap().unwrap();
     }
 
     async fn write(&mut self) {
@@ -316,47 +305,6 @@ async fn a_store_that_only_replaces_whole_reports_masks_one_when_nothing_else_ch
     assert_eq!(stored, r#"{"assembly_name":"[REDACTED_SECRET]"}"#);
 }
 
-/// A gateway started on a store, as far as having recovered what the one
-/// before it left.
-struct Started {
-    storage: Arc<SqliteStorage>,
-    secrets: Arc<crate::secret::SecretManager>,
-    reading: tokio::task::JoinHandle<()>,
-    finishing: tokio::task::JoinHandle<()>,
-}
-
-impl Started {
-    async fn on(path: &std::path::Path) -> Self {
-        let storage = Arc::new(SqliteStorage::open(path).unwrap());
-        let (state, _) = make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
-        let secrets = Arc::clone(&state.secret_manager);
-        secrets.read_registered_values_at_start().await.unwrap();
-        let reading = tokio::spawn({
-            let secrets = Arc::clone(&secrets);
-            async move { secrets.read_other_stores().await }
-        });
-        crate::shutdown::recover_orphaned_turns_at_startup(&state)
-            .await
-            .unwrap();
-        let left =
-            UnfinishedReports::left_by_the_last_run(state.storage.clone(), Arc::clone(&secrets))
-                .await;
-        Self {
-            storage,
-            secrets,
-            reading,
-            finishing: tokio::spawn(left.finish()),
-        }
-    }
-
-    async fn stop(self) {
-        for task in [self.reading, self.finishing] {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-}
-
 /// Neither the crash nor a start at which the password store stays locked
 /// ends what is owed to the report.
 #[tokio::test(flavor = "multi_thread")]
@@ -495,5 +443,94 @@ async fn settling_an_unread_login_without_changing_masked_values_finishes_waitin
                 .state
                 .is_terminal()
         );
+    }
+}
+
+/// One after the other, a start ends the turns the last gateway left running
+/// and masks their reports, and it can be stopped before any of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_stopped_part_way_leaves_the_rest_of_the_reports_to_the_next() {
+    const VALUE: &str = "token-saved-before-the-crash";
+    let root = tempfile::tempdir().unwrap();
+    let crashed = Arc::new(SqliteStorage::open(&root.path().join("crashed.db")).unwrap());
+    let (state, session) =
+        make_state_with_storage_and_root(vec![], Arc::clone(&crashed), None).await;
+    let mut turns = Vec::new();
+    // The gateway died before the last write of two turns that had ended, and
+    // in a third.
+    for ended in [true, true, false] {
+        let turn = snapshot_turn(&state, session).await;
+        let mut report = TurnReport::new(json!({"assembly_name": "default"}));
+        report.push(
+            swage_storage::ReportList::Requests,
+            json!({"round": 1, "request": {"body": {"messages": [VALUE]}}}),
+        );
+        report.store(crashed.as_ref(), turn).await.unwrap();
+        if ended {
+            crashed
+                .update_turn_state(turn, swage_storage::TurnState::Completed)
+                .await
+                .unwrap();
+        }
+        turns.push(turn);
+    }
+    save_login(&state, VALUE).await;
+
+    // The login is read before the reports are first looked at, or after.
+    for read_first in [true, false] {
+        let mut stopped_between = false;
+        for writes in 0.. {
+            let path = root.path().join(format!("{read_first}-{writes}.db"));
+            let copy = path.to_str().unwrap().to_owned();
+            crashed
+                .with_conn(|conn| conn.execute("VACUUM INTO ?1", [copy]))
+                .await
+                .unwrap();
+            let storage = Arc::new(SqliteStorage::open(&path).unwrap());
+            let (state, _) =
+                make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
+            let mut starting = Box::pin(async {
+                if read_first {
+                    state.secret_manager.read_other_stores().await;
+                }
+                let left = recover(&state).await;
+                if !read_first {
+                    state.secret_manager.read_other_stores().await;
+                }
+                left.finish().await;
+            });
+            let mut held = HeldStore::hold(&storage).await;
+            let finished = held.let_through(writes, &mut starting).await;
+            drop(starting);
+            drop(held);
+
+            let marked = storage.unfinished_snapshots().await.unwrap();
+            for turn in &turns {
+                let stored = storage.get_snapshot(*turn).await.unwrap().unwrap();
+                assert!(
+                    marked.contains(turn) || !stored.contains(VALUE),
+                    "stopped after {writes} writes"
+                );
+            }
+            stopped_between |= !marked.is_empty() && marked.len() < turns.len();
+
+            let storage = Started::on(&path).await.settled().await;
+            assert!(!rows_hold(&storage, VALUE).await);
+            for turn in &turns {
+                let ended = storage.get_turn(*turn).await.unwrap().unwrap();
+                assert!(ended.state.is_terminal());
+                let stored = storage.get_snapshot(*turn).await.unwrap().unwrap();
+                let stored: Value = serde_json::from_str(&stored).unwrap();
+                assert_eq!(
+                    stored["provider_visible"]["requests"][0]["request"]["body"]["messages"],
+                    json!(["[REDACTED_SECRET]"])
+                );
+            }
+            if finished {
+                assert!(marked.is_empty());
+                break;
+            }
+        }
+        assert!(stopped_between, "no stop came between two of the reports");
     }
 }

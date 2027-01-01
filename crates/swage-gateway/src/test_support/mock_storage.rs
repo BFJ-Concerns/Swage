@@ -4145,8 +4145,11 @@ impl ContextSnapshotStore for MockStorage {
     }
 
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
+        // Counted once it is settled whether the write fails, so that a test
+        // which has seen it counted can change that for the next one only.
+        let fails = self.fail_snapshot_writes.load(Ordering::SeqCst);
         self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
-        if self.fail_snapshot_writes.load(Ordering::SeqCst) {
+        if fails {
             return Err(StorageError::QueryFailed(
                 "injected snapshot write failure".into(),
             ));
