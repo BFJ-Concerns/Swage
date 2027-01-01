@@ -123,13 +123,14 @@
 //!   there, and an agent acting in their place is in no exchange. So a
 //!   correspondent is shown the worker's later replies only while the worker
 //!   has exchanged private messages with nobody else, and once it has with
-//!   two different members no other agent is shown them. It goes by each
-//!   reply, so one a correspondent was shown stays shown. The text promises a
-//!   reader and a sender no more than that, since neither can know whom
-//!   another member has written to in private or will. It also promises that
-//!   the worker replied, that the script was given the reply whole, that what
-//!   the script did with it is read as it stands, and that the person can
-//!   open the reply on the run's page. `message_member` tells a sender the
+//!   two different members no agent but the worker itself is shown them. It
+//!   goes by each reply, so one a correspondent was shown stays shown. The
+//!   text promises a reader and a sender no more than that, since neither can
+//!   count on knowing whom another member has written to in private or will,
+//!   and it does not say that nobody can learn it. It also promises that the
+//!   worker replied, that the script was given the reply whole, that what the
+//!   script did with it is read as it stands, and that the person can open
+//!   the reply on the run's page. `message_member` tells a sender the
 //!   same from the other side, before it sends. `workflow_run` tells the
 //!   agent that started the run, which is outside every exchange, and says it
 //!   whole, since that agent may hold no other workflow tool.
@@ -957,16 +958,16 @@ fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
          worker had had by the time it replied. So a worker it wrote with in private reads \
          its later replies only while the replying worker has written in private with \
          nobody else, the person included. Once it has written in private with two \
-         different members, no other agent is shown its later replies. This goes by each \
-         reply: one you could read stays readable, and where a later one is withheld from \
-         you, the worker has since written in private with somebody other than you. \
-         Starting the run, or reading or writing on its board in the person's place, puts \
-         you in no exchange. The rest of the record is as it \
-         would be, with how the call ended, what it cost, the model that answered and the \
-         directory the worker worked in, wherever the record has them. What the script did \
-         with the reply is not withheld: what the run returned or failed with, and what it \
-         went on to ask of other workers, are shown as they stand. The person can open the \
-         reply on the run's page"
+         different members, its later replies are shown to no agent but itself. This goes \
+         by each reply: one you could read stays readable, and where a later one is \
+         withheld from you, the worker has since written in private with somebody other \
+         than you. Starting the run, or reading or writing on its board in the person's \
+         place, puts you in no exchange. The rest of the record is as it would be, with \
+         how the call ended, what it cost, the model that answered and the directory the \
+         worker worked in, wherever the record has them. What the script did with the \
+         reply is not withheld: what the run returned or failed with, and what it went on \
+         to ask of other workers, are shown as they stand. The person can open the reply \
+         on the run's page"
     );
     text.push_str(if reads {
         ", at `view_url`, so where you or they need what it said, tell them it is there to \
@@ -1488,13 +1489,15 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          in every private exchange the replying worker had had by then. So two workers \
          read each other's later replies only while the one replying has written in \
          private with nobody else, the person included. Once a worker has written in \
-         private with two different members, no other agent is shown its later replies, \
-         though a reply that could be read before then stays readable. Nobody is shown \
-         whom another member writes to in private, so a sender cannot count on reading the \
-         replies of the member it writes to. An agent that wrote a message in the person's \
-         place is in no exchange and is shown none of them. The script still gets every \
-         reply, and the person can open each on the run's page. A post in a discussion \
-         that names the member reaches them too, and withholds nothing.\n\n\
+         private with two different members, its later replies are shown to no agent but \
+         itself, though a reply that could be read before then stays readable. A sender \
+         cannot count on reading the replies of the member it writes to: that member may \
+         have written in private with somebody else, or may yet, and the board shows a \
+         sender only the private messages it is one of the two in. An agent that wrote a \
+         message in the person's place is in no exchange and is shown none of these \
+         replies. The script still gets every reply, and the person can open each on the \
+         run's page. A post in a discussion that names the member reaches them too, and \
+         withholds nothing.\n\n\
          So a private message spares the team words it has no need of and keeps no secret. \
          Put nothing in one that must stay secret, and promise the member you write to no \
          more than this.\n\n\
