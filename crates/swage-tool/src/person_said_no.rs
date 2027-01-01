@@ -17,13 +17,16 @@ pub enum Work {
     StoppedByAnEarlierNo,
 }
 
-/// What the no leaves the model to do. It speaks of what the person said no
-/// to and never of "the call" or of asking: the same words follow a no where
-/// no call failed, and one where the model is told to ask the person for
-/// something else.
-pub const WHAT_FOLLOWS: &str = "Their no covers every way of getting the same thing done, so do \
-    not try for it again, by this route or any other, unless they tell you to. Go on with the \
-    work that does not depend on it, and say in your reply what is left undone because of it.";
+/// What the no leaves the model to do. It speaks of what the person was asked
+/// about, which the sentence before it always names, and never of "the call"
+/// or of asking: the same words follow a no where no call failed, and one
+/// where the model is told that another tool asks the person for something
+/// else. What was asked about is an act in some places and a thing to be had
+/// in others, so it says "doing or getting".
+pub const WHAT_FOLLOWS: &str = "Their no covers every way of doing or getting what they were \
+    asked about, so do not try for it again, by this route or any other, unless they tell you \
+    to. Go on with the work that does not depend on it, and say in your reply what is left \
+    undone because of it.";
 
 /// The whole of what the model reads of a no. `asked` says what the person
 /// was asked and that they said no, since the model never saw the question;
