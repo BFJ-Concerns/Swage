@@ -2614,6 +2614,30 @@ impl Agent {
                     {
                         Ok(true) => {
                             if !round_text.is_empty() {
+                                // Kept as a round of its own, so the record
+                                // has it before what the agent is given next.
+                                if !reply_events.shown_since_record.is_empty()
+                                    && let Err(error) = self
+                                        .record_round_reply(
+                                            turn.id,
+                                            round,
+                                            &round_text,
+                                            &mut reply_events,
+                                            Vec::new(),
+                                            Vec::new(),
+                                        )
+                                        .await
+                                {
+                                    let error = AgentError::from(error);
+                                    self.fail_reply(
+                                        &execution,
+                                        &accumulated,
+                                        &mut reply_events,
+                                        &error,
+                                    )
+                                    .await;
+                                    return Err(error);
+                                }
                                 accumulated.push_str("\n\n");
                                 reply_events.show("\n\n");
                                 llm_request

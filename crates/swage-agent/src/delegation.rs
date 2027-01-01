@@ -897,12 +897,20 @@ impl DelegationExecutor {
             Err(error) => {
                 // Cancelled, the preparation ends with whatever error it met
                 // on the way; the turn was cut short and did not fail.
-                let cancelled = cancel_token.is_cancelled()
-                    && self
-                        .interruption
-                        .as_ref()
-                        .is_none_or(|reason| reason.get().is_none());
-                let ended = if cancelled {
+                let cancelled = cancel_token.is_cancelled();
+                let interruption = self.interruption.as_ref().and_then(|reason| reason.get());
+                let ended = if let Some(reason) = interruption.filter(|_| cancelled) {
+                    self.storage
+                        .end_turn(
+                            thread.id,
+                            turn_id,
+                            None,
+                            Vec::new(),
+                            swage_storage::model::TurnEnding::ShutDown(reason.clone()),
+                        )
+                        .await
+                        .map(|_| ())
+                } else if cancelled {
                     self.storage
                         .update_turn_state(turn_id, TurnState::Cancelled)
                         .await
