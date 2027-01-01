@@ -2604,6 +2604,126 @@ async fn what_swage_refuses_antigravity_is_recorded_as_not_run_and_counts() {
     );
 }
 
+/// What Antigravity asked for before something it did well is no part of the
+/// failures after it, and what it asked for since is, whichever of them the
+/// turn came to first.
+#[tokio::test]
+async fn antigravitys_calls_count_in_the_order_it_made_them() {
+    let browse = json!({
+        "name": "browse", "kind": "fetch", "rawInput": { "url": "https://example.test" },
+    });
+    let session_call = json!({
+        "name": "call_mcp_tool", "kind": "other",
+        "rawInput": { "ServerName": "session", "ToolName": "missing", "Arguments": {} },
+    });
+    let asks = |id: &str, call: &Value| {
+        let mut call = call.clone();
+        call["toolCallId"] = id.into();
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {
+                "options": [
+                    { "optionId": "yes", "kind": "allow_once" },
+                    { "optionId": "no", "kind": "reject_once" },
+                ],
+                "toolCall": call,
+            },
+        })
+    };
+    for refused in [browse, session_call] {
+        let own = refused["name"] == "browse";
+        for behind_a_question in [true, false] {
+            let session = Session::new(Program::Antigravity).await;
+            std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+            let state = session.state.clone();
+            let storage = Arc::clone(&session.storage);
+            let call = refused.clone();
+            let ran = session
+                .run(
+                    vec![user("Go.")],
+                    "Go.",
+                    [part(move |mut stage: Stage| async move {
+                        antigravity_opens(&mut stage).await;
+                        let well_done = ended_as("completed", "other", command("ls"));
+                        if behind_a_question {
+                            stage.say(asks("make", &command("make"))).await;
+                            let approval = loop {
+                                let asked =
+                                    storage.db.lock().await.approvals.values().next().cloned();
+                                if let Some(asked) = asked {
+                                    break asked;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            };
+                            stage.say(asks("1", &call)).await;
+                            stage.say(well_done.clone()).await;
+                            while !storage
+                                .db
+                                .lock()
+                                .await
+                                .tool_calls
+                                .iter()
+                                .any(|call| call.status.as_deref() == Some("success"))
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            crate::approval_scope::decide_approval(
+                                &state,
+                                &approval,
+                                swage_agent::ApprovalDecision {
+                                    alternative: None,
+                                    decision: ApprovalDecisionValue::Approved,
+                                    scope: AnswerScope::Once,
+                                    reason: None,
+                                },
+                            )
+                            .await
+                            .unwrap_or_else(|_| panic!("the answer is taken"));
+                            assert_eq!(stage.hear().await.unwrap()["id"], "make");
+                        } else {
+                            stage.say(asks("1", &call)).await;
+                        }
+                        for id in ["1", "2", "3", "4"] {
+                            if id != "1" {
+                                stage.say(asks(id, &call)).await;
+                            }
+                            // The session's own call is the last that is
+                            // answered with the turn's end.
+                            if own || id != "4" {
+                                assert_eq!(stage.hear().await.unwrap()["id"], id);
+                            }
+                            if own {
+                                stage.say(ended_as("failed", id, call.clone())).await;
+                            }
+                            if id == "1" && !behind_a_question {
+                                // The next request is there before the turn
+                                // has taken this up.
+                                stage.say(well_done.clone()).await;
+                            }
+                        }
+                        assert_eq!(stage.hear().await, None);
+                    })],
+                )
+                .await;
+            assert!(
+                matches!(ran.result, Err(AgentError::RepeatedToolFailure(_))),
+                "{refused} {behind_a_question} {:?}",
+                ran.result
+            );
+            let calls = session
+                .storage
+                .list_tool_calls_by_turn(ran.turn_id)
+                .await
+                .unwrap();
+            let refusals = calls
+                .iter()
+                .filter(|call| call.status.as_deref() == Some("error"))
+                .count();
+            assert_eq!(refusals, 4, "{refused} {behind_a_question} {calls:?}");
+        }
+    }
+}
+
 /// A file the program read is in the record by its path, which the program
 /// says beside the call and not in it.
 #[tokio::test]

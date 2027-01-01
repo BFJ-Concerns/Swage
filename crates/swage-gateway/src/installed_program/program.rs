@@ -16,7 +16,7 @@ use swage_core::{Effort, TokenUsage};
 use tokio::sync::mpsc;
 
 use super::process::{Launcher, Running};
-use super::requests::Asked;
+use super::requests::Asks;
 use super::{ProgramTurn, antigravity, claude, codex};
 use crate::state::AppState;
 
@@ -175,7 +175,7 @@ pub(super) struct Task<'a> {
     pub(super) tools: &'a [Value],
     /// The shape the reply is to have, which the instructions say too.
     pub(super) output_schema: Option<&'a Value>,
-    pub(super) asks: mpsc::UnboundedSender<Asked>,
+    pub(super) asks: Asks,
     pub(super) heard: mpsc::UnboundedSender<Heard>,
 }
 
@@ -200,6 +200,13 @@ impl Task<'_> {
     /// Tell the turn what the program said. A turn that has stopped
     /// listening is dropping this task.
     pub(super) fn hear(&self, heard: Heard) {
+        // Now, and not when the turn takes it up: what the program asked for
+        // since can be taken up first.
+        match &heard {
+            Heard::Began(call) => self.turn.places().began(&call.id),
+            Heard::Did { call, .. } => self.turn.places().ended(&call.id),
+            _ => {}
+        }
         let _ = self.heard.send(heard);
     }
 }

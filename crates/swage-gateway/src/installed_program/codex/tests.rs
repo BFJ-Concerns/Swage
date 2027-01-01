@@ -2707,6 +2707,36 @@ async fn questions_that_arrive_together_are_put_one_at_a_time() {
     );
 }
 
+/// What Codex asked for before a command that went well is no part of the
+/// failures after it, though the command was over while the request still
+/// waited behind a question.
+#[tokio::test]
+async fn codexs_calls_count_in_the_order_it_made_them() {
+    let missing = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":"item/tool/call","params":{"tool":"missing","callId":id,"arguments":{}}});
+    let refused = |id: &str, then: Vec<Value>| json!({"receive":{"id":id,"result":{"success":false}},"send":then});
+    let mut together = asks_to_run("make", "make");
+    together.push(missing("1"));
+    together.push(
+        json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+            "id":"ls","type":"commandExecution","command":"ls","status":"completed","exitCode":0}}}),
+    );
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+        ..Scripted::new(json!({"keepOpen":true,"steps":[
+            opening(),
+            turn_sending(together),
+            answered("make", "accept", vec![]),
+            refused("1", vec![missing("2")]),
+            refused("2", vec![missing("3")]),
+            refused("3", successful_turn_notifications()),
+        ]}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.result.expect("the turn completes").response, "done");
+}
+
 /// Nobody answers while an unattended turn runs: Codex works inside its sandbox
 /// on the session's grants, and has no leave to work outside it.
 #[tokio::test]

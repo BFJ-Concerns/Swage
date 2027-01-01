@@ -959,7 +959,7 @@ impl Work<'_> {
             .dispatcher()
             .map(ToolDispatcher::tool_definitions)
             .unwrap_or_default();
-        let (asks, mut asked) = mpsc::unbounded_channel();
+        let (asks, mut asked) = requests::Asks::of(turn);
         let effort = match request.effort.as_ref().map(|effort| &effort.control) {
             Some(EffortControl::Level { level }) => Some(*level),
             // No program is given another control (`Protocol::carries_effort`).

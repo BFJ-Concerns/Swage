@@ -18,13 +18,12 @@ use swage_agent::{OwnCall, OwnCallEnd};
 use swage_core::{Effort, ToolCall};
 use swage_protocol::client::conversation::ToolExecution;
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
-use tokio::sync::oneshot;
 
 use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
 use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
 use super::requests::{
-    ActionKind, Asked, COMMAND_TOOL, EDIT_TOOL, OwnAction, OwnSandbox, READ_TOOL, WRITE_TOOL,
+    ActionKind, COMMAND_TOOL, EDIT_TOOL, OwnAction, OwnSandbox, READ_TOOL, WRITE_TOOL,
 };
 use super::{account, inputs};
 
@@ -514,31 +513,25 @@ impl Work<'_> {
                     arguments => arguments.clone(),
                 },
             };
-            let link = self.link;
-            self.answers.push(Box::pin(async move {
-                link.run_ahead(tool).await.then(|| answer(true).into())
-            }));
+            let ran = self.link.run_ahead(tool);
+            self.answers.push(Box::pin(
+                async move { ran.await.then(|| answer(true).into()) },
+            ));
             return;
         }
-        let (sender, decided) = oneshot::channel();
-        let asked = self.task.asks.send(Asked::Action {
-            action: OwnAction {
-                parts: vec![self.action(call)],
-                id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
-                request: call.clone(),
-            },
-            answer: sender,
+        let decided = self.task.asks.leave(OwnAction {
+            parts: vec![self.action(call)],
+            id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
+            request: call.clone(),
         });
-        if asked.is_ok() {
-            let call = own_call(call);
-            self.answers.push(Box::pin(async move {
-                let allowed = decided.await.ok()?.allowed;
-                Some(Reply {
-                    message: answer(allowed),
-                    lets: (allowed && may_allow).then_some(call),
-                })
-            }));
-        }
+        let call = own_call(call);
+        self.answers.push(Box::pin(async move {
+            let allowed = decided.await.ok()?.allowed;
+            Some(Reply {
+                message: answer(allowed),
+                lets: (allowed && may_allow).then_some(call),
+            })
+        }));
     }
 
     /// Whether `call` touches only files the program keeps for itself: the

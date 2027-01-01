@@ -34,8 +34,8 @@
 //! The program can meanwhile be doing something itself, and an open question
 //! holds back neither the record of it nor the limit on repeated failures.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use swage_core::StorageError;
@@ -163,8 +163,8 @@ pub struct HostedTurn {
     /// Never held over anything that waits.
     progress: std::sync::Mutex<Progress>,
     order: tokio::sync::RwLock<()>,
-    /// How many calls the turn has made, the program's own included.
-    calls: AtomicU32,
+    /// The program's own calls included.
+    places: CallPlaces,
     /// A program can be doing something itself while calling a session tool.
     open_ids: std::sync::Mutex<swage_core::tool::CallIds>,
     /// What the program is doing itself, by its own id for it.
@@ -193,9 +193,6 @@ enum RefusedBy {
 struct Progress {
     /// By the program's ids, before the record disambiguates them.
     refused: HashMap<String, RefusedBy>,
-    /// The places of what the program asked leave for and has not yet told
-    /// the beginning of, by its own ids.
-    asked: HashMap<String, i32>,
     /// Includes work the program carried out itself.
     failures: IdenticalFailures,
     /// Calls the turn ended on, whose records its ending settles.
@@ -203,6 +200,114 @@ struct Progress {
     /// `ToolEnd` events for interrupted calls whose settlements wait for
     /// `end_turn` to commit.
     deferred_ends: Vec<AgentEvent>,
+}
+
+/// The places of a turn's calls among one another, in the order the program
+/// made them. What a program says waits in more than one queue, and a question
+/// to the person holds one of them up, so the order the turn takes things up
+/// in is not theirs. Whoever hears the program gives each call its place on
+/// hearing of it.
+#[derive(Clone, Default)]
+pub struct CallPlaces(Arc<std::sync::Mutex<Places>>);
+
+#[derive(Default)]
+struct Places {
+    /// How many have been given.
+    given: i32,
+    /// What the program does itself and the turn has yet to take up the end
+    /// of, by its own ids. A program can use an id again before then.
+    own: HashMap<String, VecDeque<OwnPlace>>,
+}
+
+struct OwnPlace {
+    position: i32,
+    said: Said,
+}
+
+/// The last thing a program said of what it does itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Said {
+    Asked,
+    Began,
+    Ended,
+}
+
+impl CallPlaces {
+    fn places(&self) -> std::sync::MutexGuard<'_, Places> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The place of a call of one of the session's tools, for
+    /// [`HostedTurn::call_tool`].
+    pub fn next(&self) -> i32 {
+        self.places().next()
+    }
+
+    /// The program asks leave for the action it calls `id`. It may say that
+    /// the action began only once it has an answer, and of one it was refused
+    /// only how that ended.
+    pub fn asked(&self, id: &str) {
+        self.places().said(id, Said::Asked);
+    }
+
+    /// The program says that it has begun the action it calls `id`.
+    pub fn began(&self, id: &str) {
+        self.places().said(id, Said::Began);
+    }
+
+    /// The program says how the action it calls `id` ended.
+    pub fn ended(&self, id: &str) {
+        self.places().said(id, Said::Ended);
+    }
+
+    /// The place of the action the program calls `id`, whose beginning the
+    /// turn takes up.
+    fn of_own(&self, id: &str) -> i32 {
+        let mut places = self.places();
+        let first = places.own.get(id).and_then(VecDeque::front);
+        match first.map(|own| own.position) {
+            Some(position) => position,
+            None => places.next(),
+        }
+    }
+
+    /// The turn has taken up the end of the action the program calls `id`.
+    fn settled(&self, id: &str) {
+        let mut places = self.places();
+        if let Some(own) = places.own.get_mut(id) {
+            own.pop_front();
+            if own.is_empty() {
+                places.own.remove(id);
+            }
+        }
+    }
+}
+
+impl Places {
+    fn next(&mut self) -> i32 {
+        let position = self.given;
+        self.given = position.saturating_add(1);
+        position
+    }
+
+    fn said(&mut self, id: &str, said: Said) {
+        let position = self.given;
+        let own = self.own.entry(id.to_owned()).or_default();
+        match own.back_mut() {
+            // Asked about while it goes on.
+            Some(last) if last.said == Said::Began && said == Said::Asked => return,
+            Some(last) if last.said < said || last.said == Said::Began => {
+                last.said = said;
+                return;
+            }
+            // Asked about again before it began, it is made again.
+            Some(last) if last.said == Said::Asked => last.position = position,
+            _ => own.push_back(OwnPlace { position, said }),
+        }
+        self.given = position.saturating_add(1);
+    }
 }
 
 struct CallResult {
@@ -235,7 +340,7 @@ impl HostedTurn {
             asking: Mutex::new(asking),
             progress: Default::default(),
             order: Default::default(),
-            calls: AtomicU32::new(0),
+            places: CallPlaces::default(),
             open_ids: Default::default(),
             own_calls: std::sync::Mutex::default(),
         }
@@ -250,9 +355,9 @@ impl HostedTurn {
         self
     }
 
-    /// The place of the turn's next call among its calls.
-    fn next_position(&self) -> i32 {
-        i32::try_from(self.calls.fetch_add(1, Ordering::Relaxed)).unwrap_or(i32::MAX)
+    /// Where whoever hears the program gives its calls their places.
+    pub fn places(&self) -> &CallPlaces {
+        &self.places
     }
 
     pub fn execution(&self) -> &TurnExecutionContext {
@@ -352,7 +457,8 @@ impl HostedTurn {
         self.scope.close();
     }
 
-    /// Run a call the program's model made of one of the session's tools.
+    /// Run a call the program's model made of one of the session's tools, at
+    /// the `position` it was given when the model asked for it.
     ///
     /// Once `withdrawn` resolves nobody waits for the result any more: the
     /// call is stopped, and a question about it is taken back from the
@@ -361,6 +467,7 @@ impl HostedTurn {
     /// and again is one.
     pub async fn call_tool(
         &self,
+        position: i32,
         call: &ToolCall,
         round: usize,
         withdrawn: impl Future<Output = ()>,
@@ -369,9 +476,6 @@ impl HostedTurn {
             .agent
             .resolve_call(call)
             .unwrap_or_else(|| call.clone());
-        // Its place is where the program's model asked for it, whenever its
-        // turn to run comes.
-        let position = self.next_position();
         tokio::pin!(withdrawn);
         let _slot = tokio::select! {
             biased;
@@ -571,8 +675,7 @@ impl HostedTurn {
         let program_id = call.id.clone();
         let mut call = call.clone();
         self.open_ids().claim(&mut call.id);
-        let asked = self.progress().asked.remove(&program_id);
-        let position = asked.unwrap_or_else(|| self.next_position());
+        let position = self.places.of_own(&program_id);
         let record = self
             .agent
             .storage
@@ -643,16 +746,6 @@ impl HostedTurn {
         settled
     }
 
-    /// Keep the place of the action the program calls `id`, for which it has
-    /// just asked leave. It may say that it began only once it has an answer,
-    /// and of one it was refused only when it reports how that ended.
-    pub fn asked(&self, id: &str) {
-        if !self.own_calls().contains_key(id) {
-            let position = self.next_position();
-            self.progress().asked.insert(id.to_owned(), position);
-        }
-    }
-
     /// Note what the program was told of the action it calls `id`: whether it
     /// may go ahead. One that may not has not run, however the program then
     /// reports it.
@@ -683,7 +776,9 @@ impl HostedTurn {
         round: usize,
         end: OwnCallEnd,
     ) -> Result<(), AgentError> {
-        self.began_itself(call, round).await?;
+        let recorded = self.began_itself(call, round).await;
+        self.places.settled(&call.id);
+        recorded?;
         let Some(begun) = self.own_calls().remove(&call.id) else {
             return Ok(());
         };
@@ -1196,8 +1291,6 @@ impl HostedTurn {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use async_trait::async_trait;
     use serde_json::json;
     use swage_storage::model::{NewSession, NewThread, NewTurn, TurnEnding};
@@ -1236,6 +1329,19 @@ mod tests {
             _: &dyn ToolContext,
         ) -> Result<Value, swage_core::ToolError> {
             Ok(json!({ "output": format!("token {SECRET} ends") }))
+        }
+    }
+
+    impl HostedTurn {
+        /// A call taken up as soon as it is made.
+        async fn call_now(
+            &self,
+            call: &ToolCall,
+            round: usize,
+            withdrawn: impl Future<Output = ()>,
+        ) -> Result<HostedToolResult, AgentError> {
+            self.call_tool(self.places().next(), call, round, withdrawn)
+                .await
         }
     }
 
@@ -1413,7 +1519,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 0, std::future::pending())
+            .call_now(&call, 0, std::future::pending())
             .await
             .unwrap();
         assert!(result.is_error);
@@ -1446,7 +1552,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 0, std::future::pending())
+            .call_now(&call, 0, std::future::pending())
             .await
             .unwrap();
         assert!(!result.is_error);
@@ -1625,7 +1731,7 @@ mod tests {
         let gone = CancellationToken::new();
         let ends = gone.clone();
         let (result, asked) =
-            tokio::join!(turn.call_tool(&call, 1, gone.cancelled_owned()), async {
+            tokio::join!(turn.call_now(&call, 1, gone.cancelled_owned()), async {
                 loop {
                     if let AgentEvent::ApprovalRequired { approval_id, .. } =
                         events.recv().await.unwrap()
@@ -1754,7 +1860,7 @@ mod tests {
             }
             let result = hosted
                 .turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: i.to_string(),
                         name: "no_such_tool".into(),
@@ -1957,7 +2063,7 @@ mod tests {
         Arc::make_mut(&mut hosted.turn.agent.config).approval_prompts_enabled = false;
         let turn = &hosted.turn;
         for id in ["1", "2", "3"] {
-            turn.asked(id);
+            turn.places().asked(id);
             turn.answered(id, false);
         }
         turn.did_itself(
@@ -1985,6 +2091,38 @@ mod tests {
         assert_eq!(order, ["1", "2", "3", "repair"]);
     }
 
+    /// A program can give a second action the id of one whose end the turn
+    /// has yet to take up. Each keeps its own place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_id_used_again_does_not_take_the_earlier_place() {
+        let hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let turn = &hosted.turn;
+        for id in ["same", "between", "same"] {
+            turn.places().asked(id);
+            turn.places().began(id);
+            turn.places().ended(id);
+        }
+        for (id, line) in [("same", "first"), ("same", "third"), ("between", "second")] {
+            turn.did_itself(
+                &own_command(id, line),
+                1,
+                own_end(ToolExecution::succeeded()),
+            )
+            .await
+            .unwrap();
+        }
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(turn.execution().turn_id)
+            .await
+            .unwrap();
+        let order: Vec<_> = calls
+            .iter()
+            .map(|call| serde_json::from_str::<Value>(&call.arguments).unwrap()["command"].clone())
+            .collect();
+        assert_eq!(order, ["first", "second", "third"]);
+    }
+
     /// A call of a session tool can wait behind others for its turn to run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_call_keeps_the_place_it_was_asked_for_in_while_it_waits_to_run() {
@@ -1996,7 +2134,7 @@ mod tests {
             name: "leaky".into(),
             arguments: json!({}),
         };
-        let mut called = std::pin::pin!(turn.call_tool(&waits, 1, std::future::pending()));
+        let mut called = std::pin::pin!(turn.call_now(&waits, 1, std::future::pending()));
         assert!(futures::poll!(called.as_mut()).is_pending());
         turn.did_itself(
             &own_command("later", "make"),
@@ -2029,7 +2167,7 @@ mod tests {
             name: "leaky".into(),
             arguments: json!({}),
         };
-        let mut called = std::pin::pin!(turn.call_tool(&call, 1, std::future::pending()));
+        let mut called = std::pin::pin!(turn.call_now(&call, 1, std::future::pending()));
         let turn_id = turn.execution().turn_id;
         let recorded = async || {
             let calls = hosted.storage.list_tool_calls_by_turn(turn_id).await;
@@ -2065,7 +2203,7 @@ mod tests {
         for i in 0..4 {
             let result = hosted
                 .turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: i.to_string(),
                         name: "leaky".into(),
@@ -2170,7 +2308,7 @@ mod tests {
         for (id, action) in actions.into_iter().enumerate() {
             let result = hosted
                 .turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: id.to_string(),
                         name: "visit".into(),
@@ -2352,7 +2490,7 @@ mod tests {
         for id in ["1", "2"] {
             let refused = hosted
                 .turn
-                .call_tool(
+                .call_now(
                     &call(id, json!({"a": 1, "b": 2})),
                     1,
                     std::future::pending(),
@@ -2363,11 +2501,11 @@ mod tests {
         }
         // Another call is counted by itself.
         let other = call("3", json!({"a": 2}));
-        let other = hosted.turn.call_tool(&other, 1, std::future::pending());
+        let other = hosted.turn.call_now(&other, 1, std::future::pending());
         assert!(other.await.is_ok());
         let ended = hosted
             .turn
-            .call_tool(
+            .call_now(
                 &call("4", json!({"b": 2, "a": 1})),
                 1,
                 std::future::pending(),
@@ -2529,7 +2667,7 @@ mod tests {
             arguments: json!({}),
         };
         let (result, ()) = tokio::join!(
-            hosted.turn.call_tool(&call, 1, std::future::pending()),
+            hosted.turn.call_now(&call, 1, std::future::pending()),
             async {
                 tokio::time::timeout(std::time::Duration::from_secs(5), waits.0.notified())
                     .await
@@ -2558,7 +2696,7 @@ mod tests {
             arguments: json!({}),
         };
         assert!(matches!(
-            turn.call_tool(&call, 1, std::future::pending()).await,
+            turn.call_now(&call, 1, std::future::pending()).await,
             Err(AgentError::Cancelled)
         ));
         let recorded = hosted
@@ -2586,7 +2724,7 @@ mod tests {
         };
         let result = hosted
             .turn
-            .call_tool(&call, 1, gone.cancelled())
+            .call_now(&call, 1, gone.cancelled())
             .await
             .unwrap();
         assert!(result.is_error);
@@ -2696,7 +2834,7 @@ mod tests {
         let first_withdraw = withdraw_first.clone();
         let first = tokio::spawn(async move {
             first_turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: "call-1".into(),
                         name: "leaky".into(),
@@ -2717,7 +2855,7 @@ mod tests {
         let second_turn = Arc::clone(&hosted_turn);
         let second = tokio::spawn(async move {
             second_turn
-                .call_tool(
+                .call_now(
                     &ToolCall {
                         call_id: "call-2".into(),
                         name: "leaky".into(),

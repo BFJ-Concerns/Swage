@@ -124,7 +124,12 @@ impl Working {
             arguments,
         };
         self.hosted
-            .call_tool(&call, 0, std::future::pending())
+            .call_tool(
+                self.hosted.places().next(),
+                &call,
+                0,
+                std::future::pending(),
+            )
             .await
             .unwrap()
     }
