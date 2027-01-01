@@ -6,7 +6,7 @@
 //! sent, deferred while a park is being attempted, or refused once the run
 //! has parked.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
@@ -158,6 +158,9 @@ pub(super) struct HostCommandAdmission {
     pub(super) legacy_worker_options_through: Option<u64>,
     /// Present when an engine drives the host. Closed when its thread ends.
     pub(super) script_idle: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Set on submission until the loop has handled the command and
+    /// caught up with both the channel and any deferred commands.
+    pub(super) commands_pending: Arc<AtomicBool>,
     pub(super) state: HostCommandAdmissionState,
     pub(super) deferred: Vec<HostCommand>,
 }
@@ -277,19 +280,18 @@ impl ChannelWorkflowHost {
 
     pub(super) fn send(&self, command: HostCommand) -> Result<(), String> {
         let mut admission = self.admission.lock().expect("host command admission");
-        match admission.state {
-            HostCommandAdmissionState::Open => self
-                .tx
+        if matches!(admission.state, HostCommandAdmissionState::Parked) {
+            command.reject_parked();
+            return Ok(());
+        }
+        admission.commands_pending.store(true, Ordering::SeqCst);
+        if matches!(admission.state, HostCommandAdmissionState::Parking) {
+            admission.deferred.push(command);
+            Ok(())
+        } else {
+            self.tx
                 .send(command)
-                .map_err(|_| "workflow host stopped".to_string()),
-            HostCommandAdmissionState::Parking => {
-                admission.deferred.push(command);
-                Ok(())
-            }
-            HostCommandAdmissionState::Parked => {
-                command.reject_parked();
-                Ok(())
-            }
+                .map_err(|_| "workflow host stopped".to_string())
         }
     }
 }

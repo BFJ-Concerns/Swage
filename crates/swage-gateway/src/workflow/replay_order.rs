@@ -30,6 +30,7 @@
 //! think, skip missing calls while keeping the order of the rest.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::host::HostCommandAdmission;
 use super::parking::{RunParking, WorkTicket};
 
 /// The order in which one engine generation's answers reach its script.
@@ -66,6 +68,9 @@ struct Unheard {
     /// After a gap times out, only requested answers hold up the script.
     /// Keep the other positions in case hearing one leads it to ask for more.
     skip_unasked: bool,
+    /// The script can be idle with follow-up calls still in the queue or
+    /// in the loop's hand. Only a caught-up loop can tell which are absent.
+    commands_pending: Arc<AtomicBool>,
     /// An answer is with the script, which may not be done with it.
     giving: Option<u64>,
     /// Once the script has gone, draining commands can settle their work
@@ -83,7 +88,11 @@ impl Unheard {
     /// A timeout can skip a missing command, never a hand-off or an
     /// answer whose task has yet to run.
     fn missing_command(&self) -> Option<u64> {
-        if self.ended || self.giving.is_some() || self.skip_unasked {
+        if self.ended
+            || self.giving.is_some()
+            || self.skip_unasked
+            || self.commands_pending.load(Ordering::SeqCst)
+        {
             return None;
         }
         self.due
@@ -109,11 +118,12 @@ impl Unheard {
         if self.giving.is_some() {
             return None;
         }
+        let skip = self.skip_unasked && !self.commands_pending.load(Ordering::SeqCst);
         let first = self
             .due
             .iter()
             .copied()
-            .find(|due| !self.skip_unasked || self.asked.contains(due));
+            .find(|due| !skip || self.asked.contains(due));
         if first.is_some_and(|due| due != seq) {
             return None;
         }
@@ -126,7 +136,7 @@ impl Unheard {
 impl ReplayOrder {
     pub(super) fn new(
         replay: &[WorkflowJournalRecord],
-        script_idle: Option<watch::Receiver<bool>>,
+        admission: &StdMutex<HostCommandAdmission>,
     ) -> Self {
         let mut settled = replay
             .iter()
@@ -136,18 +146,19 @@ impl ReplayOrder {
         settled.sort_unstable();
         Self::first_heard(
             settled.into_iter().map(|(_, seq)| seq).collect(),
-            script_idle,
+            &admission.lock().expect("host command admission"),
         )
     }
 
-    fn first_heard(due: VecDeque<u64>, script_idle: Option<watch::Receiver<bool>>) -> Self {
+    fn first_heard(due: VecDeque<u64>, admission: &HostCommandAdmission) -> Self {
         Self {
             state: StdMutex::new(Unheard {
                 due,
+                commands_pending: admission.commands_pending.clone(),
                 ..Default::default()
             }),
             moved: Notify::new(),
-            script_idle,
+            script_idle: admission.script_idle.clone(),
             longest_thought: EngineLimits::default().continuous_execution,
         }
     }
@@ -384,6 +395,12 @@ impl Answering {
 
     async fn pass_the_turn_on(self) {
         self.order.heard(self.seq, self.heard).await;
+        #[cfg(test)]
+        super::staged_pauses::workflow_pause_test_hook::pause(
+            super::staged_pauses::PAUSE_AFTER_ANSWER,
+            self.run_id,
+        )
+        .await;
     }
 }
 

@@ -3203,6 +3203,85 @@ async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_ano
     );
 }
 
+/// A script can queue more calls on hearing an answer and go idle before
+/// the loop has finished opening the first of them. An omitted call must
+/// not let another answer jump the queue, even on a second restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_waits_for_a_follow_up_queued_behind_an_open_decision() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_AFTER_ANSWER, PAUSE_AFTER_ENGINE_RESULT, PAUSE_BEFORE_OPEN_HOLD,
+    };
+    use crate::workflow::test_support::{wait_for_active_workflow_run_release, workflow_journey};
+
+    workflow_journey(async {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (id, entries) = interrupted_run(
+            &storage,
+            r#"
+            const heard = [];
+            const ask = name => agent(name).then(answer => {
+                heard.push(answer);
+                return answer;
+            });
+            hold({content: "Ready?", verdicts: ["ship", "hold"]});
+            const last = ask("last");
+            await ask("first");
+            hold({content: "Checked?", verdicts: ["ship", "hold"]});
+            const follow = ask("follow");
+            const winner = await Promise.race([last, follow]);
+            await Promise.all([last, follow]);
+            return {winner, heard};
+            "#,
+            WorkflowBudget::default(),
+            vec![
+                Recorded::hold(&decision_hold("Ready?")),
+                Recorded::agent("last", Some(Ok(()))),
+                Recorded::agent("first", Some(Ok(()))),
+                Recorded::hold(&decision_hold("Checked?")),
+                Recorded::agent("follow", Some(Ok(()))),
+                Recorded::agent("omitted", Some(Ok(()))),
+            ],
+            &[5, 2, 4, 1],
+        )
+        .await;
+        for restart in [true, false] {
+            let (state, _) = scripted_state(&storage, vec![]);
+            let opening = workflow_pause_test_hook::install(PAUSE_BEFORE_OPEN_HOLD, entries[3]);
+            let heard = workflow_pause_test_hook::install(PAUSE_AFTER_ANSWER, id);
+            resume_run(State(state.clone()), Path(id)).await.unwrap();
+            opening.entered.acquire().await.unwrap().forget();
+            // The script has heard 2, queued 3 and 4 and gone idle. The
+            // loop still has 3 in hand when 1 can try for its turn again.
+            heard.entered.acquire().await.unwrap().forget();
+            heard.release.add_permits(1);
+            if restart {
+                let ended = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, id);
+                state.workflow_shutdown.cancel();
+                ended.entered.acquire().await.unwrap().forget();
+                opening.release.add_permits(1);
+                ended.release.add_permits(1);
+                wait_for_active_workflow_run_release(&state, id).await;
+                storage.record_gateway_interruption(chrono::Utc::now()).await.unwrap();
+            } else {
+                opening.release.add_permits(1);
+                wait_for_terminal(&state, id).await;
+                let run = storage.get_workflow_run(id).await.unwrap().unwrap();
+                assert_eq!(
+                    run.final_output,
+                    Some(serde_json::json!({"winner": "follow", "heard": ["first", "follow", "last"]}))
+                );
+            }
+            let mut journal = storage.list_workflow_journal(id).await.unwrap();
+            journal.retain(|row| row.kind == "agent_call");
+            journal.sort_by_key(|row| row.completed_order);
+            assert_eq!(
+                journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+                [5, 2, 4, 1]
+            );
+        }
+    }).await;
+}
+
 /// A firing keeps its turn through confirmation. The other answer may
 /// finish in the meantime, but must still come second on restart.
 #[tokio::test(flavor = "multi_thread")]

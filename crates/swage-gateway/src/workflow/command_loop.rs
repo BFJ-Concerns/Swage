@@ -276,12 +276,7 @@ async fn run_host_commands_inner(
         *live_budget.lock().expect("live budget reading") = accounting.live_reading(&budget);
     }
     let recovered_spend = Arc::new(recovered_spend);
-    let script_idle = admission
-        .lock()
-        .expect("host command admission")
-        .script_idle
-        .clone();
-    let replay_order = Arc::new(ReplayOrder::new(&replay, script_idle));
+    let replay_order = Arc::new(ReplayOrder::new(&replay, &admission));
     // Timer firing never writes the journal; the race's verdict does —
     // ConfirmTimer completes the entry (timer won), AbandonTimer cancels the
     // armed sleep and leaves it `started` (timer beaten) — so a completed
@@ -337,7 +332,7 @@ impl CommandLoop {
     /// A refused park hands back commands ahead of the channel. A watch
     /// tick alone never advances the script.
     async fn next(&mut self, run: &Run) -> Option<HostCommand> {
-        self.replay_order.reached(run.next_seq());
+        self.parking.reached(run.next_seq(), &self.commands);
         loop {
             if let Some(command) = self.parking.next_deferred() {
                 return Some(command);

@@ -83,6 +83,12 @@ pub(super) async fn raise(
     // Opening the hold is idempotent on the raising entry, so a
     // started entry redone after a crash reads its own decision
     // back instead of opening a second one.
+    #[cfg(test)]
+    crate::workflow::staged_pauses::workflow_pause_test_hook::pause(
+        crate::workflow::staged_pauses::PAUSE_BEFORE_OPEN_HOLD,
+        entry_id,
+    )
+    .await;
     let hold = match run
         .state
         .storage
