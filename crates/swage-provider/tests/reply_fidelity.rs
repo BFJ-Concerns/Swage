@@ -3245,6 +3245,276 @@ async fn what_is_said_of_two_open_calls_has_to_be_true_of_both() {
     }
 }
 
+/// An item's id and its place can come with any event about it, and beside
+/// the item, in it or both. The first event that gives an item a second id,
+/// or an id a second place, ends the reply, whatever else it was for. An id
+/// or place that is left out contradicts nothing, and one that comes late is
+/// taken up from the event that brings it.
+#[tokio::test]
+async fn every_event_has_to_keep_to_the_ids_and_places_already_given() {
+    let call = |id: &str, call_id: &str, arguments: &str| json!({"type":"function_call","id":id,"call_id":call_id,"name":"write","arguments":arguments});
+    let without_id = |mut item: Value| {
+        item.as_object_mut().unwrap().remove("id");
+        item
+    };
+    let (a, b) = (call("item_a", "a", "{}"), call("item_b", "b", "{}"));
+    let part = json!({"type":"output_text","text":""});
+    let kinds = [
+        ("output_text.delta", json!({"delta":""})),
+        ("output_text.done", json!({"text":""})),
+        ("output_text.annotation.added", json!({"annotation":{}})),
+        ("content_part.added", json!({"part":part})),
+        ("content_part.done", json!({"part":part})),
+        ("reasoning_summary_part.added", json!({})),
+        ("reasoning_summary_part.done", json!({})),
+        ("reasoning_summary_text.delta", json!({"delta":""})),
+        ("reasoning_summary_text.done", json!({"text":""})),
+        ("reasoning_text.delta", json!({"delta":""})),
+        ("reasoning_text.done", json!({"text":""})),
+        ("function_call_arguments.delta", json!({"delta":""})),
+        ("function_call_arguments.done", json!({"arguments":""})),
+        ("web_search_call.in_progress", json!({})),
+        ("output_item.added", json!({})),
+        (
+            "output_item.added",
+            json!({"item":without_id(call("", "b", ""))}),
+        ),
+        ("output_item.done", json!({})),
+        ("output_item.done", json!({"item":without_id(b.clone())})),
+    ];
+    // Each event, and whether the reply can go on after it.
+    let mut cases = Vec::new();
+    for (kind, fields) in kinds {
+        for (names, agrees) in [
+            (json!({"item_id":"item_z","output_index":1}), false),
+            (json!({"item_id":"item_b","output_index":2}), false),
+            (json!({"item_id":"item_b","output_index":1}), true),
+            (json!({"item_id":"","output_index":1}), true),
+            (json!({"output_index":1}), true),
+            (json!({"item_id":"item_b"}), true),
+        ] {
+            let mut event = fields.clone();
+            event["type"] = json!(format!("response.{kind}"));
+            for (field, value) in names.as_object().unwrap() {
+                event[field] = value.clone();
+            }
+            cases.push((event, agrees));
+        }
+    }
+    for (beside, inside, agrees) in [
+        ("item_b", "item_z", false),
+        ("item_z", "item_b", false),
+        ("", "item_z", false),
+        ("", "item_b", true),
+        ("item_b", "", true),
+        ("item_b", "item_b", true),
+    ] {
+        for (kind, arguments) in [("added", ""), ("done", "{}")] {
+            cases.push((
+                json!({"type":format!("response.output_item.{kind}"),"output_index":1,"item_id":beside,"item":call(inside, "b", arguments)}),
+                agrees,
+            ));
+        }
+    }
+    for (event, agrees) in cases {
+        // Whether the item's id was known from its start, or from a text
+        // event after it, and whether a call has gone out before.
+        for known_late in [false, true] {
+            for after_a_call in [true, false] {
+                let mut opened = call("item_b", "b", "");
+                let mut frames = vec![if after_a_call {
+                    json!({"type":"response.output_item.done","output_index":0,"item":a})
+                } else {
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"item_a"}})
+                }];
+                if known_late {
+                    opened = without_id(opened);
+                }
+                frames.push(
+                    json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+                );
+                if known_late {
+                    frames.push(json!({"type":"response.output_text.done","output_index":1,"item_id":"item_b","text":""}));
+                }
+                frames.push(event.clone());
+                frames.push(json!({"type":"response.output_text.delta","delta":"More."}));
+                frames.push(json!({"type":"response.output_item.done","output_index":1,"item":b}));
+                let first = if after_a_call {
+                    a.clone()
+                } else {
+                    json!({"type":"message","id":"item_a","content":[]})
+                };
+                frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[first, b]}}));
+                let (config, endpoint) = server("text/event-stream", events(&frames, true));
+                let chunks: Vec<_> = ResponsesProvider::from_config(config)
+                    .stream(request())
+                    .collect()
+                    .await;
+                endpoint.join().unwrap();
+                let context = format!("{event} {known_late} {after_a_call} {chunks:?}");
+                let text = chunks
+                    .iter()
+                    .any(|chunk| matches!(chunk, StreamChunk::Delta { .. }));
+                assert_eq!(text, agrees, "{context}");
+                let mut expected = Vec::new();
+                if after_a_call {
+                    expected.push(("a", json!({})));
+                }
+                if agrees {
+                    expected.push(("b", json!({})));
+                    assert!(
+                        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                        "{context}"
+                    );
+                } else {
+                    assert_eq!(
+                        chunks.contains(&StreamChunk::ToolCallsClosed),
+                        after_a_call,
+                        "{context}"
+                    );
+                    assert!(
+                        matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("item_")),
+                        "{context}"
+                    );
+                }
+                assert_eq!(delivered_calls(&chunks), expected, "{context}");
+            }
+        }
+    }
+}
+
+/// The pieces that came under an item's id are of its call from the event
+/// that gives the id its place, and so is any other way of saying where.
+#[tokio::test]
+async fn a_call_is_whole_once_any_event_gives_its_id_a_place() {
+    for kind in [
+        "output_text.done",
+        "content_part.added",
+        "reasoning_summary_part.added",
+    ] {
+        let item = json!({"type":"function_call","id":"item_b","call_id":"b","name":"write","arguments":r#"{"q":"a b"}"#});
+        let delta = |mut said: Value, fragment: &str| {
+            said["type"] = json!("response.function_call_arguments.delta");
+            said["delta"] = json!(fragment);
+            said
+        };
+        let frames = [
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"b","name":"write"}}),
+            delta(json!({"output_index":1}), r#"{"q":"a"#),
+            delta(json!({"item_id":"item_b"}), " "),
+            delta(json!({"output_index":1}), r#"b"}"#),
+            json!({"type":format!("response.{kind}"),"output_index":1,"item_id":"item_b"}),
+            json!({"type":"response.output_text.delta","delta":"More."}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+        ];
+        let (config, endpoint) = server("text/event-stream", events(&frames, true));
+        let chunks: Vec<_> = ResponsesProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        endpoint.join().unwrap();
+        let text = chunks
+            .iter()
+            .position(|chunk| matches!(chunk, StreamChunk::Delta { .. }))
+            .unwrap();
+        assert_eq!(
+            delivered_calls(&chunks[..text]),
+            [("b", json!({"q": "a b"}))],
+            "{chunks:?}"
+        );
+        assert_eq!(delivered_calls(&chunks).len(), 1, "{chunks:?}");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            "{chunks:?}"
+        );
+    }
+}
+
+/// The output a reply ends with can add calls the stream never had. One that
+/// stands in for a call the stream did have is that call under another id,
+/// and fails the reply. Calls that share a name, arguments and even a call_id
+/// are still separate items where the output lists each.
+#[tokio::test]
+async fn the_final_output_adds_no_call_in_place_of_another() {
+    let call = |id: &str, call_id: &str| {
+        let mut item =
+            json!({"type":"function_call","call_id":call_id,"name":"write","arguments":"{}"});
+        if !id.is_empty() {
+            item["id"] = json!(id);
+        }
+        item
+    };
+    let message = json!({"type":"message","id":"said","content":[]});
+    // Where the one streamed call was, its item, the final output, and how
+    // often a call is given in all, if the reply ends well.
+    for (index, streamed, output, given) in [
+        (0, call("b", "b"), vec![call("b", "b")], Some(1)),
+        (0, call("", "b"), vec![call("b", "b")], Some(1)),
+        (0, call("b", "b"), vec![call("", "b")], Some(1)),
+        (0, call("b", "b"), vec![], Some(1)),
+        // Items the stream numbered and the output leaves out.
+        (
+            4,
+            call("b", "b"),
+            vec![message.clone(), call("b", "b")],
+            Some(1),
+        ),
+        (
+            0,
+            call("b", "b"),
+            vec![call("b", "b"), call("d", "d")],
+            Some(2),
+        ),
+        (
+            0,
+            call("b", "b"),
+            vec![call("b", "b"), call("d", "b")],
+            Some(2),
+        ),
+        (
+            0,
+            call("b", "b"),
+            vec![call("d", "b"), call("b", "b")],
+            Some(2),
+        ),
+        (0, call("b", "b"), vec![call("d", "b")], None),
+        (0, call("b", "b"), vec![call("d", "d")], None),
+        (
+            0,
+            call("b", "b"),
+            vec![message.clone(), call("d", "b")],
+            None,
+        ),
+        (
+            4,
+            call("b", "b"),
+            vec![message.clone(), call("d", "b")],
+            None,
+        ),
+    ] {
+        let frames = [
+            json!({"type":"response.output_item.done","output_index":index,"item":streamed}),
+            json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+        ];
+        let (config, endpoint) = server("text/event-stream", events(&frames, true));
+        let chunks: Vec<_> = ResponsesProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        endpoint.join().unwrap();
+        assert_eq!(
+            delivered_calls(&chunks).len(),
+            given.unwrap_or(1),
+            "{frames:?} {chunks:?}"
+        );
+        assert_eq!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            given.is_some(),
+            "{frames:?} {chunks:?}"
+        );
+    }
+}
+
 /// A server may say that a call's arguments are finished without repeating
 /// them, whether or not it has said by then which item it means. The call is
 /// whole in its pieces or its item, and nothing waiting is lost.

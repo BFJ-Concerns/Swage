@@ -1650,8 +1650,17 @@ async fn an_empty_failure_leaves_the_next_attempt_free_to_call_a_tool() {
     };
     let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"page\":1}"}}]}}]});
     let failed = json!({"error":{"message":"upstream failed","type":"server_error"}});
+    let two_ids = |before: &[Value]| {
+        let mut frames = before.to_vec();
+        frames.extend([
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"item_b","call_id":"b","name":"write"}}),
+            json!({"type":"response.output_text.delta","output_index":1,"item_id":"item_c","delta":"More."}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ]);
+        events(&frames, true)
+    };
     // Each failing reply, and whether it had handed over a call first.
-    let replies: [(&str, Build, String, bool); 10] = [
+    let replies: [(&str, Build, String, bool); 12] = [
         (
             "Anthropic unreadable call before a whole one",
             anthropic,
@@ -1724,6 +1733,20 @@ async fn an_empty_failure_leaves_the_next_attempt_free_to_call_a_tool() {
                 true,
             ),
             false,
+        ),
+        (
+            "Responses item under two ids",
+            responses,
+            two_ids(&[]),
+            false,
+        ),
+        (
+            "Responses item under two ids after a call",
+            responses,
+            two_ids(&[
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"item_a","call_id":"a","name":"read","arguments":"{\"page\":1}"}}),
+            ]),
+            true,
         ),
         (
             "chat error after a call",

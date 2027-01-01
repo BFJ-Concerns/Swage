@@ -7131,18 +7131,162 @@ mod concurrent_calls {
         }
     }
 
+    /// The Responses reader, telling as it hands them over whether the reply's
+    /// calls were closed or its text came first. Its second round is an answer.
+    struct WatchedResponses {
+        reader: swage_provider::responses::ResponsesProvider,
+        closed_first: mpsc::UnboundedSender<bool>,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for WatchedResponses {
+        fn model_id(&self) -> &str {
+            self.reader.model_id()
+        }
+        async fn complete(
+            &self,
+            request: swage_core::CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            self.reader.complete(request).await
+        }
+        async fn complete_with_tools(
+            &self,
+            request: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            self.reader.complete_with_tools(request).await
+        }
+        fn stream(
+            &self,
+            request: swage_core::CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Box::pin(stream::iter([
+                    StreamChunk::Delta {
+                        content: "Done.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ]));
+            }
+            let closed_first = self.closed_first.clone();
+            Box::pin(self.reader.stream(request).inspect(move |chunk| {
+                let closed = match chunk {
+                    StreamChunk::ToolCallsClosed => true,
+                    StreamChunk::Delta { .. } => false,
+                    _ => return,
+                };
+                let _ = closed_first.send(closed);
+            }))
+        }
+    }
+
+    fn finished_item(index: u64, item: &serde_json::Value) -> serde_json::Value {
+        json!({"type":"response.output_item.done","output_index":index,"item":item})
+    }
+
+    fn responses_call(id: &str, call_id: &str, name: &str, arguments: &str) -> serde_json::Value {
+        json!({"type":"function_call","id":id,"call_id":call_id,"name":name,"arguments":arguments})
+    }
+
+    fn first_fetch() -> serde_json::Value {
+        responses_call("item_0", "page-1", "fetch", r#"{"page":1}"#)
+    }
+
+    /// Run a turn whose reply starts a fetch and goes on with `said` and some
+    /// text while that runs. The fetch then ends with the reply still open.
+    /// Where the reply's calls were closed by then, the turn has to end with
+    /// no more of the reply. Otherwise as many changes as `in_the_gap` have to
+    /// run before the reply goes on with `rest`. Gives how the turn ended, and
+    /// how many changes ran in all.
+    async fn changes_behind_a_fetch(
+        said: &[serde_json::Value],
+        in_the_gap: usize,
+        rest: &[serde_json::Value],
+    ) -> (bool, Result<(), String>, usize) {
+        let frames = |events: &[serde_json::Value]| -> String {
+            events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect()
+        };
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let (config, reply) = streamed_reply_server();
+        let (opened, mut pages) = mpsc::unbounded_channel();
+        let (closed_first, mut first) = mpsc::unbounded_channel();
+        let changes = Arc::new(CountingTool::new());
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(WatchedResponses {
+                reader: swage_provider::responses::ResponsesProvider::from_config(config),
+                closed_first,
+                asked: AtomicUsize::new(0),
+            }))
+            .storage(storage)
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
+                changes.clone(),
+            ]))
+            .build()
+            .expect("the agent");
+        let request = test_request(topic.id, session.id, thread.id, "Fetch, then change", None);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+
+        reply
+            .send(frames(&[finished_item(0, &first_fetch())]))
+            .expect("the reply is open");
+        let page = next_page(&mut pages).await;
+        reply
+            .send(
+                frames(said)
+                    + &frames(&[
+                        json!({"type":"response.output_text.delta","delta":"One moment."}),
+                    ]),
+            )
+            .expect("the reply is open");
+        let closed = tokio::time::timeout(Duration::from_secs(5), first.recv())
+            .await
+            .expect("the reply is read")
+            .expect("the reply goes on or fails");
+        page.release.send(()).expect("the fetch is running");
+        assert_eq!(ended(&mut events).await, "page-1");
+        // Any later fetch is not held.
+        tokio::spawn(async move {
+            while let Some(page) = pages.recv().await {
+                let _ = page.release.send(());
+            }
+        });
+        let reply = if closed {
+            Some(reply)
+        } else {
+            for _ in 0..in_the_gap {
+                assert!(ended(&mut events).await.starts_with("change"));
+            }
+            assert_eq!(changes.call_count(), in_the_gap);
+            reply.send(frames(rest)).expect("the reply is open");
+            drop(reply);
+            None
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("the turn ends")
+            .expect("the turn does not panic");
+        drop(reply);
+        (
+            closed,
+            outcome.map(|_| ()).map_err(|error| error.to_string()),
+            changes.call_count(),
+        )
+    }
+
     /// A change waits behind a running fetch while two accounts come of another
     /// call, known only by an id until its item finishes. Accounts that cannot
     /// both be true keep the change from starting when the fetch ends before
     /// that; accounts that agree do not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn contradicting_arguments_hold_back_a_change_before_their_call_is_known() {
-        let frame = |event: serde_json::Value| format!("data: {event}\n\n");
-        let item = |index: u64, id: &str, name: &str, arguments: &str| {
-            json!({"type":"function_call","id":format!("item_{index}"),"call_id":id,
-                "name":name,"arguments":arguments})
-        };
-        let finished = |index: u64, item: serde_json::Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
         let whole = r#"{"page":2}"#;
         let by_id = |id: &str, fragment: &str| json!({"type":"response.function_call_arguments.delta","item_id":id,"delta":fragment});
         let by_place = |fragment: &str| json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":fragment});
@@ -7183,105 +7327,133 @@ mod concurrent_calls {
             ),
         ] {
             for (second, agrees) in [(&differs, false), (&agrees, true)] {
-                for by_item in [true, false] {
-                    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-                    let (config, reply) = streamed_reply_server();
-                    let (opened, mut pages) = mpsc::unbounded_channel();
-                    let changes = Arc::new(CountingTool::new());
-                    let agent = AgentBuilder::new()
-                        .config(resolved_config("agent-a"))
-                        .provider(Arc::new(
-                            swage_provider::responses::ResponsesProvider::from_config(config),
-                        ))
-                        .storage(storage.clone())
-                        .tool_dispatcher(ToolDispatcher::allow_all([
-                            Arc::new(Fetch("fetch", opened)) as Arc<dyn Tool>,
-                            changes.clone(),
-                        ]))
-                        .build()
-                        .unwrap();
-                    let request =
-                        test_request(topic.id, session.id, thread.id, "Fetch, then change", None);
-                    let (tx, mut events) = mpsc::unbounded_channel();
-                    let turn =
-                        tokio::spawn(
-                            async move { agent.process_turn_streaming(request, tx).await },
-                        );
+                let mut said = vec![
+                    finished_item(1, &responses_call("item_1", "change", "counting", "{}")),
+                    json!({"type":"response.output_item.added","output_index":2,
+                        "item":{"type":"function_call","call_id":"page-2","name":"fetch"}}),
+                ];
+                said.extend(first.iter().cloned());
+                said.push(second.clone());
+                let (closed, outcome, changes) = changes_behind_a_fetch(&said, 1, &[]).await;
+                assert_eq!(closed, !agrees, "{said:?}");
+                assert_eq!(changes, usize::from(agrees), "{said:?}");
+                let error = outcome.expect_err("the reply was not finished");
+                assert!(agrees || error.contains("conflicting arguments"), "{error}");
+            }
+        }
+    }
 
-                    let calls = [
-                        item(0, "page-1", "fetch", r#"{"page":1}"#),
-                        item(1, "change", "counting", "{}"),
-                        item(2, "page-2", "fetch", second["arguments"].as_str().unwrap()),
-                    ];
-                    reply.send(frame(finished(0, calls[0].clone()))).unwrap();
-                    reply.send(frame(finished(1, calls[1].clone()))).unwrap();
-                    reply
-                        .send(frame(
-                            json!({"type":"response.output_item.added","output_index":2,
-                            "item":{"type":"function_call","call_id":"page-2","name":"fetch"}}),
-                        ))
-                        .unwrap();
-                    let page = next_page(&mut pages).await;
-                    reply
-                        .send(
-                            first.iter().cloned().map(frame).collect::<String>()
-                                + &frame(second.clone())
-                                + &frame(
-                                    json!({"type":"response.output_text.delta","delta":"One moment."}),
-                                ),
-                        )
-                        .unwrap();
-                    // The text is shown where the reply goes on past the
-                    // accounts. Where it does not, give it the time to.
-                    let shown = tokio::time::timeout(
-                        Duration::from_millis(if agrees { 5000 } else { 150 }),
-                        async {
-                            while let Some(event) = events.recv().await {
-                                if matches!(event, AgentEvent::Token { .. }) {
-                                    return;
-                                }
-                            }
-                        },
-                    )
-                    .await;
-                    assert!(
-                        shown.is_ok() || !agrees,
-                        "the reply is read past the accounts"
-                    );
-                    page.release.send(()).unwrap();
-                    assert_eq!(ended(&mut events).await, "page-1");
-                    if agrees {
-                        assert_eq!(ended(&mut events).await, "change");
-                    } else {
-                        // Time enough for the change to start, were it to.
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    assert_eq!(changes.call_count(), usize::from(agrees));
-
-                    if !agrees {
-                        // The turn may have read its last already.
-                        let _ = reply.send(frame(if by_item {
-                            finished(2, calls[2].clone())
-                        } else {
-                            json!({"type":"response.completed","response":{"status":"completed","output":calls}})
-                        }));
-                    }
-                    drop(reply);
-                    // The last fetch runs too, where its call has gone out.
-                    tokio::spawn(async move {
-                        while let Some(page) = pages.recv().await {
-                            let _ = page.release.send(());
-                        }
-                    });
-                    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
-                        .await
-                        .expect("the turn ends with its reply")
-                        .unwrap();
-                    let error = outcome.expect_err("the reply was not finished").to_string();
-                    assert!(agrees || error.contains("conflicting arguments"), "{error}");
-                    assert_eq!(changes.call_count(), usize::from(agrees));
+    /// Whatever kind of event gives an item its place, a second id for it ends
+    /// the reply there: a change waiting behind a running fetch does not start
+    /// once the fetch ends, and the turn fails with no more of the reply.
+    /// Events that agree, or leave either out, take nothing from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_naming_another_item_holds_back_a_waiting_change() {
+        let change = responses_call("item_1", "change", "counting", "{}");
+        let last = responses_call("item_2", "page-2", "fetch", r#"{"page":2}"#);
+        for (kind, fields) in [
+            ("output_text.delta", json!({"delta":"More."})),
+            ("output_text.done", json!({"text":"More."})),
+            (
+                "content_part.added",
+                json!({"part":{"type":"output_text","text":""}}),
+            ),
+            (
+                "content_part.done",
+                json!({"part":{"type":"output_text","text":"More."}}),
+            ),
+            ("reasoning_summary_part.added", json!({"summary_index":0})),
+            ("reasoning_summary_part.done", json!({"summary_index":0})),
+            (
+                "reasoning_summary_text.delta",
+                json!({"summary_index":0,"delta":"More."}),
+            ),
+            (
+                "reasoning_summary_text.done",
+                json!({"summary_index":0,"text":"More."}),
+            ),
+        ] {
+            for (names, agrees) in [
+                (json!({"item_id":"item_9","output_index":2}), false),
+                (json!({"item_id":"item_2","output_index":3}), false),
+                (json!({"item_id":"item_2","output_index":2}), true),
+                (json!({"item_id":"","output_index":2}), true),
+                (json!({"item_id":"item_2"}), true),
+            ] {
+                let mut event = fields.clone();
+                event["type"] = json!(format!("response.{kind}"));
+                for (field, value) in names.as_object().unwrap() {
+                    event[field] = value.clone();
+                }
+                let said = [
+                    finished_item(1, &change),
+                    json!({"type":"response.output_item.added","output_index":2,
+                        "item":{"type":"function_call","id":"item_2","call_id":"page-2","name":"fetch"}}),
+                    event,
+                ];
+                let rest = [
+                    finished_item(2, &last),
+                    json!({"type":"response.completed","response":{"status":"completed",
+                        "output":[first_fetch(), change, last]}}),
+                ];
+                let (closed, outcome, changes) = changes_behind_a_fetch(&said, 1, &rest).await;
+                assert_eq!(closed, !agrees, "{said:?}");
+                assert_eq!(changes, usize::from(agrees), "{said:?}");
+                assert_eq!(outcome.is_ok(), agrees, "{said:?} {outcome:?}");
+                if let Err(error) = outcome {
+                    assert!(error.contains("item_2"), "{error}");
                 }
             }
+        }
+    }
+
+    /// One write that the reply gives under two ids is never made twice. The
+    /// reply fails where they meet, and the turn says so. Two writes that only
+    /// look alike are both made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_under_two_ids_is_not_made_twice() {
+        let change = |id: &str| responses_call(id, "change", "counting", "{}");
+        let (b, d) = (change("b"), change("d"));
+        let other = responses_call("d", "change-2", "counting", "{}");
+        let beside = |id: &str, item: &serde_json::Value| {
+            let mut event = finished_item(1, item);
+            event["item_id"] = json!(id);
+            event
+        };
+        // What finishes in the gap, how many changes run there, the output the
+        // reply ends with, how many run in all, and whether the turn is done.
+        for (said, in_the_gap, output, in_all, done) in [
+            (vec![beside("b", &d)], 0, vec![&d], 0, false),
+            (vec![beside("d", &d)], 1, vec![&d], 1, true),
+            (vec![beside("", &d)], 1, vec![&d], 1, true),
+            (
+                vec![finished_item(1, &b), beside("", &d)],
+                0,
+                vec![&d],
+                0,
+                false,
+            ),
+            (vec![finished_item(1, &b)], 1, vec![&d], 1, false),
+            (vec![finished_item(1, &b)], 1, vec![&b], 1, true),
+            (vec![], 0, vec![&d, &d], 1, true),
+            (vec![finished_item(1, &b)], 1, vec![&b, &other], 2, true),
+            (
+                vec![finished_item(1, &b), finished_item(2, &other)],
+                2,
+                vec![&b, &other],
+                2,
+                true,
+            ),
+        ] {
+            let mut listed = vec![first_fetch()];
+            listed.extend(output.into_iter().cloned());
+            let rest = [
+                json!({"type":"response.completed","response":{"status":"completed","output":listed}}),
+            ];
+            let (closed, outcome, changes) = changes_behind_a_fetch(&said, in_the_gap, &rest).await;
+            assert_eq!(changes, in_all, "{said:?} {rest:?}");
+            assert_eq!(outcome.is_ok(), done, "{said:?} {rest:?} {outcome:?}");
+            assert_eq!(closed, in_all == 0, "{said:?} {rest:?}");
         }
     }
 
