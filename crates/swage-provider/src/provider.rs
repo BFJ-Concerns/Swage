@@ -62,6 +62,10 @@ impl ToolBlocks {
         self.0.get(&index)
     }
 
+    pub fn remove(&mut self, index: u64) -> Option<BlockSlot> {
+        self.0.remove(&index)
+    }
+
     pub fn slot_identity(&self, index: u64) -> Option<(&str, &str)> {
         match self.0.get(&index)? {
             BlockSlot::Pending(call) => Some((call.call_id.as_str(), call.name.as_str())),

@@ -3430,6 +3430,288 @@ async fn a_call_is_whole_once_any_event_gives_its_id_a_place() {
     }
 }
 
+/// The chunks of a Responses reply made of these events.
+async fn responses_chunks(frames: &[Value]) -> Vec<StreamChunk> {
+    let (config, endpoint) = server("text/event-stream", events(frames, true));
+    let chunks = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    endpoint.join().unwrap();
+    chunks
+}
+
+/// An item whose place was left out has none until an event says it. Another
+/// item can turn up where it might have been, and it can turn up later
+/// itself, wherever that is. Each call is still given once.
+#[tokio::test]
+async fn an_item_without_a_place_gives_way_to_one_that_has_it() {
+    let call = |id: &str, call_id: &str, arguments: &str| json!({"type":"function_call","id":id,"call_id":call_id,"name":"write","arguments":arguments});
+    let without_id = |mut item: Value| {
+        item.as_object_mut().unwrap().remove("id");
+        item
+    };
+    let b = call("item_b", "b", r#"{"n":1}"#);
+    let c = call("item_c", "c", r#"{"n":2}"#);
+    let opened = |item: Value| json!({"type":"response.output_item.added","item":item});
+    let at = |index: u64, mut event: Value| {
+        event["output_index"] = json!(index);
+        event
+    };
+    let arguments = |kind: &str, field: &str, text: &str| {
+        let mut event =
+            json!({"type":format!("response.function_call_arguments.{kind}"),"item_id":"item_b"});
+        event[field] = json!(text);
+        event
+    };
+    // How the call without a place is met.
+    let first_met = [
+        vec![opened(call("item_b", "b", ""))],
+        vec![
+            opened(call("item_b", "b", "")),
+            arguments("delta", "delta", r#"{"n":"#),
+        ],
+        vec![arguments("done", "arguments", r#"{"n":1}"#)],
+        vec![
+            opened(call("item_b", "b", "")),
+            arguments("done", "arguments", r#"{"n":1}"#),
+        ],
+        vec![opened(without_id(call("", "b", "")))],
+        vec![json!({"type":"response.output_item.done","item":b})],
+    ];
+    let text = |kind: &str, field: &str| {
+        let mut event = json!({"type":format!("response.{kind}"),"item_id":"item_m"});
+        event[field] = json!("");
+        event
+    };
+    let message = json!({"type":"message","id":"item_m","content":[]});
+    let c_done = json!({"type":"response.output_item.done","item":c});
+    // What then comes at the place after the first call's, and whether it is
+    // a call.
+    let intruders = [
+        (vec![text("output_text.delta", "delta")], false),
+        (vec![text("content_part.added", "part")], false),
+        (vec![text("reasoning_summary_text.delta", "delta")], false),
+        (vec![opened(message.clone())], false),
+        (vec![opened(call("item_c", "c", "")), c_done.clone()], true),
+        (vec![c_done], true),
+        (
+            vec![
+                opened(without_id(call("", "c", ""))),
+                json!({"type":"response.output_item.done","item":without_id(c.clone())}),
+            ],
+            true,
+        ),
+    ];
+    for met in &first_met {
+        for (intruder, is_call) in &intruders {
+            for place in [Some(2), Some(4), None] {
+                let a = call("item_a", "a", "{}");
+                let mut frames =
+                    vec![json!({"type":"response.output_item.done","output_index":0,"item":a})];
+                frames.extend(met.iter().cloned());
+                frames.extend(intruder.iter().cloned().map(|event| at(1, event)));
+                // Its own place, or only the final output.
+                if let Some(place) = place {
+                    frames.push(at(
+                        place,
+                        json!({"type":"response.output_item.done","item":b}),
+                    ));
+                }
+                let between = if *is_call { &c } else { &message };
+                frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[a, between, b]}}));
+                let chunks = responses_chunks(&frames).await;
+                let mut expected = vec![("a", json!({})), ("b", json!({"n":1}))];
+                if *is_call {
+                    expected.push(("c", json!({"n":2})));
+                }
+                let mut calls = delivered_calls(&chunks);
+                calls.sort_by_key(|(id, _)| *id);
+                assert_eq!(calls, expected, "{frames:#?} {chunks:?}");
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                    "{frames:#?} {chunks:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A call can be met twice, under its id and at its place. The event that
+/// gives the two together makes them one: its pieces are put in order, and
+/// what does not fit fails the reply there. A place once given stays.
+#[tokio::test]
+async fn an_id_and_a_place_met_apart_become_one_call() {
+    let item = |arguments: &str| json!({"type":"function_call","id":"item_b","call_id":"b","name":"write","arguments":arguments});
+    let whole = r#"{"x":{}}"#;
+    let opened = json!({"type":"response.output_item.added","item":item("")});
+    let delta = |said: Value, fragment: &str| {
+        let mut event = said;
+        event["type"] = json!("response.function_call_arguments.delta");
+        event["delta"] = json!(fragment);
+        event
+    };
+    let at_place = || json!({"output_index":3});
+    let by_id = || json!({"item_id":"item_b"});
+    let apart = [
+        opened.clone(),
+        delta(at_place(), r#"{"x":"#),
+        delta(by_id(), "{}"),
+        delta(at_place(), "}"),
+    ];
+    let differing = [
+        opened.clone(),
+        delta(at_place(), "{}"),
+        delta(at_place(), " "),
+    ];
+    for (said, fits) in [(&apart[..], true), (&differing[..], false)] {
+        for tie in [
+            json!({"type":"response.function_call_arguments.done","output_index":3,"item_id":"item_b","arguments":whole}),
+            json!({"type":"response.output_item.done","output_index":3,"item":item(whole)}),
+        ] {
+            let mut frames = said.to_vec();
+            frames.push(tie);
+            frames.push(json!({"type":"response.output_text.delta","delta":"More."}));
+            frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[item(whole)]}}));
+            let chunks = responses_chunks(&frames).await;
+            let text = chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::Delta { .. }));
+            assert_eq!(text, fits, "{frames:#?} {chunks:?}");
+            let calls = delivered_calls(&chunks);
+            if fits {
+                assert_eq!(calls, [("b", json!({"x":{}}))], "{frames:#?} {chunks:?}");
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+            } else {
+                assert_eq!(calls, [], "{frames:#?} {chunks:?}");
+                assert!(matches!(chunks.last(), Some(StreamChunk::Error { .. })));
+            }
+        }
+    }
+
+    // Nothing but the reply's end says that the two are one.
+    let end = json!({"type":"response.completed","response":{"status":"completed"}});
+    let chunks = responses_chunks(&[
+        opened.clone(),
+        delta(at_place(), r#"{"x":"#),
+        delta(at_place(), "{}}"),
+        end.clone(),
+    ])
+    .await;
+    assert_eq!(
+        delivered_calls(&chunks),
+        [("b", json!({"x":{}}))],
+        "{chunks:?}"
+    );
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse)
+            })
+        ),
+        "{chunks:?}"
+    );
+
+    let text = |index: u64| json!({"type":"response.output_text.delta","output_index":index,"item_id":"item_b","delta":"More."});
+    let chunks = responses_chunks(&[opened, text(3), text(4), end]).await;
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("from output_index 3 to 4")),
+        "{chunks:?}"
+    );
+}
+
+/// The final output says of each item which it is, and that settles all of
+/// them before any: a call listed without an id is never taken for one that
+/// is listed under its own.
+#[tokio::test]
+async fn a_call_listed_without_an_id_takes_no_other_listed_calls_place() {
+    let call = |id: Option<&str>, arguments: &str| {
+        let mut item =
+            json!({"type":"function_call","call_id":"w","name":"write","arguments":arguments});
+        if let Some(id) = id {
+            item["id"] = json!(id);
+        }
+        item
+    };
+    for index in [Some(0), Some(1), Some(4), None] {
+        for streamed_id in [Some("b"), None] {
+            for arguments in ["{}", r#"{"n":1}"#] {
+                for mut output in [
+                    vec![call(None, arguments), call(Some("b"), "{}")],
+                    vec![call(Some("d"), arguments), call(Some("b"), "{}")],
+                    vec![call(None, arguments), call(None, "{}")],
+                ] {
+                    // Where the stream gave no id, another's is as good.
+                    if streamed_id.is_none() && output[0]["id"] == "d" && arguments == "{}" {
+                        continue;
+                    }
+                    for _ in 0..2 {
+                        output.reverse();
+                        let mut done = json!({"type":"response.output_item.done","item":call(streamed_id, "{}")});
+                        if let Some(index) = index {
+                            done["output_index"] = json!(index);
+                        }
+                        let frames = [
+                            done,
+                            json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+                        ];
+                        let chunks = responses_chunks(&frames).await;
+                        let calls = delivered_calls(&chunks);
+                        let whole: Value = serde_json::from_str(arguments).unwrap();
+                        assert_eq!(
+                            calls,
+                            [("w", json!({})), ("w", whole)],
+                            "{frames:#?} {chunks:?}"
+                        );
+                        assert!(
+                            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                            "{frames:#?} {chunks:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One id cannot be a call's and another kind of item's, wherever in the
+/// reply each is said. The call does not run.
+#[tokio::test]
+async fn an_id_listed_for_two_kinds_of_item_gives_no_call() {
+    let call = |id: &str| json!({"type":"function_call","id":id,"call_id":"b","name":"write","arguments":"{}"});
+    for kind in ["message", "reasoning", "web_search_call"] {
+        for (other, lost) in [("b", true), ("m", false)] {
+            let other = json!({"type":kind,"id":other});
+            for streamed in [false, true] {
+                for mut output in [[other.clone(), call("b")], [call("b"), other.clone()]] {
+                    for _ in 0..2 {
+                        output.reverse();
+                        let mut frames = Vec::new();
+                        if streamed {
+                            frames.push(
+                                json!({"type":"response.output_item.done","output_index":0,"item":other}),
+                            );
+                        }
+                        frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}));
+                        let chunks = responses_chunks(&frames).await;
+                        assert_eq!(
+                            delivered_calls(&chunks).len(),
+                            usize::from(!lost),
+                            "{frames:#?} {chunks:?}"
+                        );
+                        assert_eq!(
+                            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                            lost,
+                            "{frames:#?} {chunks:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The output a reply ends with can add calls the stream never had. One that
 /// stands in for a call the stream did have is that call under another id,
 /// and fails the reply. Calls that share a name, arguments and even a call_id

@@ -474,19 +474,30 @@ pub(crate) fn summary_text(items: &[Value]) -> String {
         .join("\n\n")
 }
 
-/// Some servers omit output_index. Use item_id (item.id on an item
-/// event) to recognise a repeat, and only match without an index when
-/// unambiguous. An unknown item_id arriving while unnamed items exist
-/// waits until an event pairs it with its position.
+/// What the stream has said of one output item's identity.
+#[derive(Default)]
+struct OutputItem {
+    id: Option<String>,
+    /// Its `output_index`, where an event gave one.
+    position: Option<u64>,
+    open: bool,
+}
+
+/// The reply's items, each under a number of its own. Some servers leave out
+/// an item's id or its place, so an item can be known by either alone. Its
+/// number is its place where that was given first and is free, and is never
+/// taken for one: an event can still say where the item is. Two items turn out
+/// to be one when an event gives the id of the first with the place of the
+/// second. Without an index, match only when unambiguous. An unknown id
+/// arriving while unnamed items exist waits until an event pairs it.
 #[derive(Default)]
 struct OutputPositions {
+    items: BTreeMap<u64, OutputItem>,
     by_id: BTreeMap<String, u64>,
-    by_index: BTreeMap<u64, String>,
-    open_unnamed: std::collections::BTreeSet<u64>,
-    /// All indices (open or closed) that have never been bound to an item_id.
-    unnamed: std::collections::BTreeSet<u64>,
-    open: std::collections::BTreeSet<u64>,
+    by_position: BTreeMap<u64, u64>,
     next: u64,
+    /// Items found to be another, each with the one it is now part of.
+    merged: Vec<(u64, u64)>,
 }
 
 impl OutputPositions {
@@ -505,31 +516,154 @@ impl OutputPositions {
             .filter(|id| !id.is_empty()))
     }
 
-    fn is_unnamed(&self, index: u64) -> bool {
-        !self.by_index.contains_key(&index)
+    fn is_unnamed(&self, key: u64) -> bool {
+        self.items.get(&key).is_none_or(|item| item.id.is_none())
     }
 
-    fn bind(&mut self, index: u64, id: &str) -> Result<(), String> {
-        if let Some(&prev) = self.by_id.get(id)
-            && prev != index
+    /// Whether both of an item's names are known, so that it can be no other.
+    fn is_known(&self, key: u64) -> bool {
+        self.items
+            .get(&key)
+            .is_some_and(|item| item.id.is_some() && item.position.is_some())
+    }
+
+    fn unnamed(&self, open: bool) -> impl Iterator<Item = u64> {
+        self.items
+            .iter()
+            .filter(move |(_, item)| item.id.is_none() && item.open == open)
+            .map(|(&key, _)| key)
+    }
+
+    fn add(&mut self, position: Option<u64>, id: Option<&str>) -> u64 {
+        let key = position
+            .filter(|place| !self.items.contains_key(place))
+            .unwrap_or(self.next);
+        self.next = self.next.max(key.saturating_add(1));
+        self.items.insert(key, OutputItem::default());
+        self.learn(key, position, id);
+        key
+    }
+
+    fn learn(&mut self, key: u64, position: Option<u64>, id: Option<&str>) {
+        let item = self.items.entry(key).or_default();
+        if let Some(position) = position {
+            item.position = Some(position);
+            self.by_position.insert(position, key);
+            self.next = self.next.max(position.saturating_add(1));
+        }
+        if let Some(id) = id {
+            item.id = Some(id.to_owned());
+            self.by_id.insert(id.to_owned(), key);
+        }
+    }
+
+    /// The item with this id at this place.
+    fn bind(
+        &mut self,
+        position: u64,
+        id: &str,
+        tools: Option<&crate::provider::ToolBlocks>,
+    ) -> Result<u64, String> {
+        let there = self.by_position.get(&position).copied();
+        let Some(&named) = self.by_id.get(id) else {
+            let Some(there) = there else {
+                return Ok(self.add(Some(position), Some(id)));
+            };
+            self.check_free(there, position, id)?;
+            self.learn(there, None, Some(id));
+            return Ok(there);
+        };
+        if let Some(previous) = self.items.get(&named).and_then(|item| item.position)
+            && previous != position
         {
             return Err(format!(
-                "Responses stream moved item '{id}' from output_index {prev} to {index}"
+                "Responses stream moved item '{id}' from output_index {previous} to {position}"
             ));
         }
-        if let Some(prev_id) = self.by_index.get(&index)
-            && prev_id != id
-        {
+        let Some(there) = there.filter(|there| *there != named) else {
+            self.learn(named, Some(position), None);
+            return Ok(named);
+        };
+        self.check_free(there, position, id)?;
+        let sent = |key| tools.is_some_and(|tools| tools.emitted(key).is_some());
+        if sent(named) && sent(there) {
             return Err(format!(
-                "Responses stream reused output_index {index} for item '{id}' (was '{prev_id}')"
+                "Responses stream gave one call as two, item '{id}' and the one at output_index {position}"
             ));
         }
-        self.by_id.insert(id.to_owned(), index);
-        self.by_index.insert(index, id.to_owned());
-        self.open_unnamed.remove(&index);
-        self.unnamed.remove(&index);
-        self.next = self.next.max(index.saturating_add(1));
-        Ok(())
+        // Keep the one already sent, or else the one already shown by name.
+        let shown = |key| {
+            tools
+                .and_then(|tools| tools.slot_identity(key))
+                .is_some_and(|(_, name)| !name.is_empty())
+        };
+        let (from, into) = if sent(there) || (!sent(named) && shown(there) && !shown(named)) {
+            (named, there)
+        } else {
+            (there, named)
+        };
+        let open = self.items.remove(&from).is_some_and(|item| item.open);
+        self.learn(into, Some(position), Some(id));
+        if let Some(item) = self.items.get_mut(&into) {
+            item.open |= open;
+        }
+        self.merged.push((from, into));
+        Ok(into)
+    }
+
+    fn check_free(&self, key: u64, position: u64, id: &str) -> Result<(), String> {
+        match self.items.get(&key).and_then(|item| item.id.as_deref()) {
+            Some(previous) if previous != id => Err(format!(
+                "Responses stream reused output_index {position} for item '{id}' (was '{previous}')"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether what is known of a call leaves it free to be this one.
+    fn may_be(key: u64, call: &Value, tools: &crate::provider::ToolBlocks) -> bool {
+        let Some((call_id, name)) = tools.slot_identity(key) else {
+            return false;
+        };
+        let agrees = |known: &str, said: &Value| {
+            let said = said.as_str().unwrap_or_default();
+            known.is_empty() || said.is_empty() || known == said
+        };
+        let whole = |arguments: &str| serde_json::from_str::<Value>(arguments).ok();
+        let known = match tools.get(key) {
+            Some(crate::provider::BlockSlot::Emitted(call)) => Some(call.arguments.clone()),
+            Some(crate::provider::BlockSlot::Pending(call)) => whole(&call.arguments),
+            None => None,
+        };
+        let said = call["arguments"].as_str().and_then(whole);
+        agrees(call_id, &call["call_id"])
+            && agrees(name, &call["name"])
+            && (known.is_none() || said.is_none() || known == said)
+    }
+
+    /// The one item that this call completes: of its id and its place, each
+    /// has what the other leaves out, and they share a call_id.
+    fn complement(
+        &self,
+        position: Option<u64>,
+        id: Option<&str>,
+        call: &Value,
+        tools: Option<&crate::provider::ToolBlocks>,
+    ) -> Option<u64> {
+        let call_id = call["call_id"].as_str().filter(|id| !id.is_empty())?;
+        let tools = tools?;
+        let mut fitting = self.items.iter().filter(|(key, item)| {
+            (position.is_none() || item.position.is_none())
+                && (id.is_none() || item.id.is_none())
+                && tools
+                    .slot_identity(**key)
+                    .is_some_and(|(known, _)| known == call_id)
+                && Self::may_be(**key, call, tools)
+        });
+        fitting
+            .next()
+            .filter(|_| fitting.next().is_none())
+            .map(|(&key, _)| key)
     }
 
     fn match_closed_function_call(
@@ -557,35 +691,96 @@ impl OutputPositions {
             [_, _, ..] => Err(format!(
                 "Responses output_item.done{id_label} omitted output_index while multiple closed calls matched"
             )),
-            [] => {
-                let item_call_id = item["call_id"].as_str().unwrap_or("");
-                let item_name = item["name"].as_str().unwrap_or("");
-                let id_matches: Vec<u64> = if !item_call_id.is_empty() {
-                    candidates
-                        .iter()
-                        .copied()
-                        .filter(|&idx| {
-                            tools
-                                .slot_identity(idx)
-                                .is_some_and(|(stored_id, stored_name)| {
-                                    stored_id == item_call_id
-                                        && (stored_name.is_empty()
-                                            || item_name.is_empty()
-                                            || stored_name == item_name)
-                                })
-                        })
-                        .collect()
+            [] => match Self::with_call_id(item, tools, candidates).as_slice() {
+                [only] => Ok(Some(*only)),
+                [_, _, ..] => Err(format!(
+                    "Responses output_item.done{id_label} omitted output_index while multiple closed calls shared call_id {}",
+                    item["call_id"]
+                )),
+                [] => Ok(None),
+            },
+        }
+    }
+
+    fn with_call_id(
+        item: &Value,
+        tools: &crate::provider::ToolBlocks,
+        candidates: &[u64],
+    ) -> Vec<u64> {
+        let call_id = item["call_id"].as_str().unwrap_or_default();
+        let name = item["name"].as_str().unwrap_or_default();
+        let shares = |key: &u64| {
+            tools
+                .slot_identity(*key)
+                .is_some_and(|(known, known_name)| {
+                    !call_id.is_empty()
+                        && known == call_id
+                        && (known_name.is_empty() || name.is_empty() || known_name == name)
+                })
+        };
+        candidates.iter().copied().filter(shares).collect()
+    }
+
+    /// An item can open, and even confirm once, without an id, and have it
+    /// only on output_item.done without output_index. Match it to the unnamed
+    /// item it finishes, so that the call is confirmed and not repeated.
+    fn match_unnamed(
+        &self,
+        id: &str,
+        item: &Value,
+        tools: Option<&crate::provider::ToolBlocks>,
+    ) -> Result<Option<u64>, String> {
+        let open: Vec<u64> = self.unnamed(true).collect();
+        let Some(tools) = tools else {
+            return Ok(open.first().copied().filter(|_| open.len() == 1));
+        };
+        let is_call = item["type"].as_str() == Some("function_call");
+        let identity = call_identity(item);
+        let fitting: Vec<u64> = open
+            .into_iter()
+            .filter(|&key| {
+                if is_call {
+                    Self::may_be(key, &identity, tools)
                 } else {
-                    Vec::new()
-                };
-                match id_matches.as_slice() {
-                    [only] => Ok(Some(*only)),
-                    [_, _, ..] => Err(format!(
-                        "Responses output_item.done{id_label} omitted output_index while multiple closed calls shared call_id '{item_call_id}'"
+                    tools.get(key).is_none()
+                }
+            })
+            .collect();
+        match fitting.as_slice() {
+            // Other arguments make it another call, met here first, unless
+            // it goes by the same call_id and so contradicts that one.
+            [only]
+                if is_call
+                    && !Self::may_be(*only, item, tools)
+                    && Self::with_call_id(item, tools, &fitting).is_empty() =>
+            {
+                Ok(None)
+            }
+            [only] => Ok(Some(*only)),
+            [] if is_call => {
+                let closed: Vec<u64> = self
+                    .unnamed(false)
+                    .filter(|&key| Self::may_be(key, &identity, tools))
+                    .collect();
+                Self::match_closed_function_call(item, tools, &closed, &format!(" for item '{id}'"))
+            }
+            [] => Ok(None),
+            several if is_call => {
+                let all_identified = several.iter().all(|&key| {
+                    tools
+                        .slot_identity(key)
+                        .is_some_and(|(call_id, _)| !call_id.is_empty())
+                });
+                match Self::with_call_id(item, tools, several).as_slice() {
+                    [only] if all_identified => Ok(Some(*only)),
+                    _ => Err(format!(
+                        "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed calls were open"
                     )),
-                    [] => Ok(None),
                 }
             }
+            _ => Err(format!(
+                "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed items were open"
+            )),
         }
     }
 
@@ -597,234 +792,191 @@ impl OutputPositions {
         tools: Option<&crate::provider::ToolBlocks>,
     ) -> Result<Option<u64>, String> {
         let id = Self::item_id(payload)?;
-        let explicit = payload["output_index"].as_u64();
-        let index = match (explicit, id) {
-            (Some(idx), Some(id)) => {
-                self.bind(idx, id)?;
-                idx
-            }
-            (Some(idx), None) => {
-                if !self.by_index.contains_key(&idx) {
-                    self.unnamed.insert(idx);
-                    if !done {
-                        self.open_unnamed.insert(idx);
-                    }
-                }
-                idx
-            }
+        let position = payload["output_index"].as_u64();
+        let item = if payload["item"].is_object() {
+            &payload["item"]
+        } else {
+            payload
+        };
+        let known = id.is_some_and(|id| self.by_id.contains_key(id))
+            || position.is_some_and(|position| self.by_position.contains_key(&position));
+        // An opening is of an item not met before.
+        let complement = (!known && !opening && position.is_some())
+            .then(|| self.complement(position, id, item, tools))
+            .flatten();
+        if let Some(key) = complement {
+            self.learn(key, position, id);
+        }
+        let key = match (position, id) {
+            (Some(position), Some(id)) => self.bind(position, id, tools)?,
+            (Some(position), None) => match self.by_position.get(&position) {
+                Some(&key) => key,
+                None => self.add(Some(position), None),
+            },
             (None, Some(id)) => {
-                if let Some(&idx) = self.by_id.get(id) {
-                    idx
-                } else if done && !self.unnamed.is_empty() {
-                    // An item can open (and even confirm once) without an item
-                    // id and supply item.id on output_item.done without
-                    // output_index. Bind it to the matching unnamed slot when
-                    // unambiguous so we confirm rather than duplicate the call.
-                    let matched = if let Some(tools) = tools {
-                        let is_fn = payload["item"]["type"].as_str() == Some("function_call");
-                        let open_candidates: Vec<u64> = self
-                            .open_unnamed
-                            .iter()
-                            .copied()
-                            .filter(|&idx| tools.get(idx).is_some() == is_fn)
-                            .collect();
-                        if open_candidates.len() == 1 {
-                            Some(open_candidates[0])
-                        } else if open_candidates.len() > 1 && is_fn {
-                            let item_call_id = payload["item"]["call_id"].as_str().unwrap_or("");
-                            let item_name = payload["item"]["name"].as_str().unwrap_or("");
-                            let any_missing_id = open_candidates.iter().any(|&idx| {
-                                tools
-                                    .slot_identity(idx)
-                                    .is_some_and(|(stored_id, _)| stored_id.is_empty())
-                            });
-                            let matches: Vec<u64> = if !item_call_id.is_empty() && !any_missing_id {
-                                open_candidates
-                                    .iter()
-                                    .copied()
-                                    .filter(|&idx| {
-                                        tools.slot_identity(idx).is_some_and(
-                                            |(stored_id, stored_name)| {
-                                                stored_id == item_call_id
-                                                    && (stored_name.is_empty()
-                                                        || item_name.is_empty()
-                                                        || stored_name == item_name)
-                                            },
-                                        )
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            if matches.len() == 1 {
-                                Some(matches[0])
-                            } else {
-                                return Err(format!(
-                                    "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed calls were open"
-                                ));
-                            }
-                        } else if open_candidates.len() > 1 {
-                            return Err(format!(
-                                "Responses output_item.done for item '{id}' omitted output_index while multiple unnamed items were open"
-                            ));
-                        } else if is_fn {
-                            let closed_candidates: Vec<u64> = self
-                                .unnamed
-                                .iter()
-                                .copied()
-                                .filter(|idx| {
-                                    !self.open_unnamed.contains(idx) && tools.get(*idx).is_some()
-                                })
-                                .collect();
-                            Self::match_closed_function_call(
-                                &payload["item"],
-                                tools,
-                                &closed_candidates,
-                                &format!(" for item '{id}'"),
-                            )?
-                        } else {
-                            None
-                        }
-                    } else if self.open_unnamed.len() == 1 {
-                        self.open_unnamed.iter().next().copied()
-                    } else {
-                        None
-                    };
-                    let idx = matched.unwrap_or(self.next);
-                    self.bind(idx, id)?;
-                    idx
-                } else if !opening && !done && !self.unnamed.is_empty() {
-                    // Ambiguous: one or more unnamed items exist, so an unknown
-                    // item_id without output_index must wait until an event
-                    // binds it unambiguously.
+                if let Some(&key) = self.by_id.get(id) {
+                    key
+                } else if opening || self.items.values().all(|item| item.id.is_some()) {
+                    self.add(None, Some(id))
+                } else if !done {
+                    // It can be of any unnamed item, or of one not met yet.
                     return Ok(None);
+                } else if let Some(key) = self.match_unnamed(id, item, tools)? {
+                    self.learn(key, None, Some(id));
+                    key
                 } else {
-                    let idx = self.next;
-                    self.bind(idx, id)?;
-                    idx
+                    self.add(None, Some(id))
                 }
             }
+            (None, None) if opening => self.add(None, None),
             (None, None) => {
-                if opening {
-                    let idx = self.next;
-                    self.unnamed.insert(idx);
-                    self.open_unnamed.insert(idx);
-                    idx
-                } else if self.open.len() == 1 {
-                    *self.open.iter().next().expect("one open item")
-                } else if self.open.is_empty() {
-                    let matched = if done
-                        && payload["item"]["type"].as_str() == Some("function_call")
-                        && let Some(tools) = tools
-                    {
-                        let closed_tools: Vec<u64> = tools
-                            .all_identities()
-                            .map(|(idx, _, _)| idx)
-                            .filter(|idx| !self.open.contains(idx))
-                            .collect();
-                        Self::match_closed_function_call(
-                            &payload["item"],
-                            tools,
-                            &closed_tools,
-                            "",
-                        )?
-                    } else {
-                        None
-                    };
-                    if let Some(idx) = matched {
-                        idx
-                    } else {
-                        let idx = self.next;
-                        self.unnamed.insert(idx);
-                        if !done {
-                            self.open_unnamed.insert(idx);
+                let open: Vec<u64> = self
+                    .items
+                    .iter()
+                    .filter_map(|(&key, item)| item.open.then_some(key))
+                    .collect();
+                let finished_call = tools
+                    .filter(|_| done && payload["item"]["type"].as_str() == Some("function_call"));
+                match (open.as_slice(), finished_call) {
+                    ([only], _) => *only,
+                    ([], None) => self.add(None, None),
+                    ([], Some(tools)) => {
+                        let closed: Vec<u64> =
+                            tools.all_identities().map(|(key, _, _)| key).collect();
+                        match Self::match_closed_function_call(item, tools, &closed, "")? {
+                            Some(key) => key,
+                            None => self.add(None, None),
                         }
-                        idx
                     }
-                } else if done {
-                    return Err(
-                        "Responses output_item.done omitted output_index and item_id while multiple items were open"
-                            .to_owned(),
-                    );
-                } else {
-                    return Ok(None);
+                    (several, finished_call) => {
+                        if !done {
+                            return Ok(None);
+                        }
+                        let shared = finished_call
+                            .map(|tools| Self::with_call_id(item, tools, several))
+                            .unwrap_or_default();
+                        let [only] = shared.as_slice() else {
+                            return Err(
+                                "Responses output_item.done omitted output_index and item_id while multiple items were open"
+                                    .to_owned(),
+                            );
+                        };
+                        *only
+                    }
                 }
             }
         };
-        self.next = self.next.max(index.saturating_add(1));
-        if done {
-            self.open.remove(&index);
-            self.open_unnamed.remove(&index);
-        } else {
-            self.open.insert(index);
+        if let Some(item) = self.items.get_mut(&key) {
+            item.open = !done;
         }
-        Ok(Some(index))
+        Ok(Some(key))
     }
 
-    fn final_index(&self, index: u64, item: &Value) -> u64 {
-        item["id"]
-            .as_str()
-            .and_then(|id| self.by_id.get(id))
-            .copied()
-            .unwrap_or(index)
+    /// The item at this place in the reply's final output. One whose place
+    /// the stream left out is taken to be where it was first met, for want of
+    /// anything better.
+    fn listed_at(&self, index: u64) -> Option<u64> {
+        self.by_position.get(&index).copied().or_else(|| {
+            self.items
+                .get(&index)
+                .is_some_and(|item| item.position.is_none())
+                .then_some(index)
+        })
     }
 
-    fn final_index_for_tool(
+    fn final_item(&mut self, index: u64, item: &Value) -> u64 {
+        let id = item["id"].as_str().filter(|id| !id.is_empty());
+        if let Some(&key) = id.and_then(|id| self.by_id.get(id)) {
+            return key;
+        }
+        match self.listed_at(index) {
+            Some(key) if id.is_none() || self.is_unnamed(key) => {
+                self.learn(key, None, id);
+                key
+            }
+            _ => self.add(None, id),
+        }
+    }
+
+    /// The items that the calls in the final output are, in its order. Those
+    /// listed under an id the stream gave come first, and then those whose
+    /// own id can be an unnamed item's, so that a call listed without an id
+    /// takes none of theirs. Others are new.
+    fn final_calls(
         &mut self,
-        index: u64,
-        item: &Value,
+        output: &[Value],
         tools: &crate::provider::ToolBlocks,
-        claimed: &std::collections::BTreeSet<u64>,
-    ) -> u64 {
-        let item_id = item["id"].as_str().filter(|s| !s.is_empty());
-        if let Some(idx) = item_id.and_then(|id| self.by_id.get(id)).copied() {
-            return idx;
-        }
-        let eligible = |idx: u64| {
-            !claimed.contains(&idx)
-                && (item_id.is_none()
-                    || self
-                        .by_index
-                        .get(&idx)
-                        .is_none_or(|existing| Some(existing.as_str()) == item_id))
-        };
-        let item_call_id = item["call_id"].as_str().unwrap_or("");
-        let item_name = item["name"].as_str().unwrap_or("");
-        if eligible(index)
-            && let Some((stored_id, stored_name)) = tools.slot_identity(index)
-            && (stored_id.is_empty() || item_call_id.is_empty() || stored_id == item_call_id)
-            && (stored_name.is_empty() || item_name.is_empty() || stored_name == item_name)
-        {
-            return index;
-        }
-        if !item_call_id.is_empty() {
-            let matches: Vec<u64> = tools
-                .all_identities()
-                .filter_map(|(idx, stored_id, stored_name)| {
-                    (eligible(idx)
-                        && stored_id == item_call_id
-                        && (stored_name.is_empty()
-                            || item_name.is_empty()
-                            || stored_name == item_name))
-                        .then_some(idx)
-                })
-                .collect();
-            if matches.len() == 1 {
-                return matches[0];
+    ) -> BTreeMap<usize, u64> {
+        let calls: Vec<(usize, &Value, Option<&str>)> = output
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["type"] == "function_call")
+            .map(|(at, item)| (at, item, item["id"].as_str().filter(|id| !id.is_empty())))
+            .collect();
+        let mut found: BTreeMap<usize, u64> = calls
+            .iter()
+            .filter_map(|&(at, _, id)| Some((at, *self.by_id.get(id?)?)))
+            .collect();
+        for named in [true, false] {
+            // An account of a call already sent outweighs the place, and both
+            // outweigh a shared call_id alone.
+            for rule in 0..4 {
+                for &(at, item, id) in &calls {
+                    if found.contains_key(&at) || id.is_some() != named {
+                        continue;
+                    }
+                    // Listed twice, and the first was matched by this.
+                    if let Some(&key) = id.and_then(|id| self.by_id.get(id)) {
+                        found.insert(at, key);
+                        continue;
+                    }
+                    let free: Vec<u64> = tools
+                        .all_identities()
+                        .map(|(key, _, _)| key)
+                        .filter(|key| {
+                            (id.is_none() || self.is_unnamed(*key))
+                                && !found.values().any(|taken| taken == key)
+                        })
+                        .collect();
+                    let here = self.listed_at(at as u64).filter(|key| free.contains(key));
+                    let same = |key: &u64| {
+                        tools.emitted(*key).is_some()
+                            && tools.emitted(*key)
+                                == ResponsesProvider::parse_function_call_item(item)
+                                    .ok()
+                                    .as_ref()
+                    };
+                    let key = match rule {
+                        0 => here.filter(same),
+                        1 => free.into_iter().find(same),
+                        2 => here.filter(|key| Self::may_be(*key, &call_identity(item), tools)),
+                        _ => match Self::with_call_id(item, tools, &free).as_slice() {
+                            [only] => Some(*only),
+                            _ => None,
+                        },
+                    };
+                    if let Some(key) = key {
+                        self.learn(key, None, id);
+                        found.insert(at, key);
+                    }
+                }
             }
         }
-        let resolved = if !claimed.contains(&index)
-            && tools.get(index).is_none()
-            && !self.by_index.contains_key(&index)
-        {
-            index
-        } else {
-            self.next
-                .max(claimed.last().map_or(0, |last| last.saturating_add(1)))
-        };
-        self.next = self.next.max(resolved.saturating_add(1));
-        resolved
+        for (at, _, id) in calls {
+            found
+                .entry(at)
+                .or_insert_with(|| match id.and_then(|id| self.by_id.get(id)) {
+                    Some(&key) => key,
+                    None => self.add(None, id),
+                });
+        }
+        found
     }
+}
+
+/// What a call's item says it is, without what it says to do.
+fn call_identity(item: &Value) -> Value {
+    serde_json::json!({"call_id": item["call_id"], "name": item["name"]})
 }
 
 /// Why what the stream says of a call's arguments cannot all be true.
@@ -1001,8 +1153,8 @@ struct SeenOutput {
     /// Arguments arriving with an item_id whose output_index is not yet
     /// unambiguous while unnamed items exist.
     unplaced_args: BTreeMap<String, StreamedArgs>,
-    /// The same for each output_index, until its call has gone out and its
-    /// item_id is known.
+    /// The same for each item met, until its call has gone out and both its
+    /// item_id and its output_index are known.
     placed_args: BTreeMap<u64, StreamedArgs>,
     next_delta_seq: u64,
     /// Observed Responses item type per output index, to reject type changes.
@@ -1015,6 +1167,8 @@ struct SeenOutput {
     unreadable: Option<String>,
     error: Option<Value>,
     positions: OutputPositions,
+    /// An event brought together what had been said of one call two ways.
+    joined: bool,
     summaries: std::collections::BTreeSet<(u64, u64)>,
     current_part: BTreeMap<u64, u64>,
 }
@@ -1082,6 +1236,7 @@ impl SeenOutput {
         let index = self
             .positions
             .resolve(payload, opening, done, Some(&self.tools))?;
+        self.merge()?;
         let id = OutputPositions::item_id(payload)?;
         index
             .map(|index| Ok((index, self.join(index, id)?)))
@@ -1093,8 +1248,56 @@ impl SeenOutput {
     fn identify(&mut self, payload: &Value) -> Result<(), String> {
         let id = OutputPositions::item_id(payload)?;
         if let (Some(index), Some(id)) = (payload["output_index"].as_u64(), id) {
-            self.positions.bind(index, id)?;
+            let index = self.positions.bind(index, id, Some(&self.tools))?;
+            self.merge()?;
             self.join(index, Some(id))?;
+        }
+        Ok(())
+    }
+
+    /// Bring together what was said of items found to be one.
+    fn merge(&mut self) -> Result<(), String> {
+        for (from, into) in std::mem::take(&mut self.positions.merged) {
+            self.joined = true;
+            if let Some(kind) = self.item_types.remove(&from) {
+                let known = self.item_types.entry(into).or_insert_with(|| kind.clone());
+                if *known != kind {
+                    return Err(format!(
+                        "Responses stream changed item type at index {into} from '{known}' to '{kind}'"
+                    ));
+                }
+            }
+            if let Some(part) = self.current_part.remove(&from) {
+                self.current_part.entry(into).or_insert(part);
+            }
+            let parts: Vec<u64> = self
+                .summaries
+                .range((from, 0)..=(from, u64::MAX))
+                .map(|(_, part)| *part)
+                .collect();
+            self.summaries
+                .extend(parts.into_iter().map(|part| (into, part)));
+            let other = self.tools.remove(from);
+            if let Some(said) = self.placed_args.remove(&from) {
+                self.placed_args.entry(into).or_default().absorb(said);
+            }
+            if self.tools.emitted(into).is_some() {
+                if let Some(fault) = self.placed_args.get(&into).and_then(|args| args.fault) {
+                    return Err(self.fault_at(into, fault));
+                }
+            } else if let Some(crate::provider::BlockSlot::Pending(other)) = other
+                && let Some(call) = self.tools.pending(into)
+            {
+                if call.call_id.is_empty() {
+                    call.call_id = other.call_id;
+                }
+                if call.name.is_empty() {
+                    call.name = other.name;
+                }
+                if let Some(args) = self.placed_args.get(&into) {
+                    call.arguments = args.latest();
+                }
+            }
         }
         Ok(())
     }
@@ -1103,6 +1306,7 @@ impl SeenOutput {
         let Some(buffered) = id.and_then(|id| self.unplaced_args.remove(id)) else {
             return Ok(None);
         };
+        self.joined = true;
         let said = buffered.latest();
         if self.tools.emitted(index).is_some() {
             self.check_against_sent(index, buffered)?;
@@ -1135,11 +1339,11 @@ impl SeenOutput {
     }
 
     /// A call that has gone out is finished. What was said at its place is
-    /// kept while an id may still turn out to be its own.
+    /// kept while an id or a place may still turn out to be its own.
     fn sent(&mut self, index: u64) {
         self.tool_call = true;
         let seq = self.next_seq();
-        if !self.positions.is_unnamed(index) {
+        if self.positions.is_known(index) {
             self.placed_args.remove(&index);
         } else if let Some(call) = self.tools.emitted(index) {
             self.placed_args
@@ -1158,11 +1362,22 @@ impl SeenOutput {
         if all.all(|args| args.fault.is_none()) {
             return None;
         }
-        let (places, known): (Vec<_>, Vec<_>) = self
+        let (known, partly): (Vec<_>, Vec<_>) = self
             .placed_args
             .iter()
+            .partition(|(index, _)| self.positions.is_known(**index));
+        let (places, named): (Vec<_>, Vec<_>) = partly
+            .into_iter()
             .partition(|(index, _)| self.positions.is_unnamed(**index));
-        let ids: Vec<_> = self.unplaced_args.iter().collect();
+        let mut ids: Vec<(&str, &StreamedArgs)> = self
+            .unplaced_args
+            .iter()
+            .map(|(id, args)| (id.as_str(), args))
+            .collect();
+        ids.extend(named.into_iter().filter_map(|(index, args)| {
+            let id = self.positions.items.get(index)?.id.as_deref()?;
+            Some((id, args))
+        }));
         if let Some((&index, args)) = StreamedArgs::beyond_pairing::<_, ()>(&known, &[])
             .or_else(|| StreamedArgs::beyond_pairing(&places, &ids))
             && let Some(fault) = args.fault
@@ -1180,6 +1395,64 @@ impl SeenOutput {
         })
     }
 
+    /// Whether arguments said another way may still be part of this call.
+    fn may_gain(&self, index: u64) -> bool {
+        if self.positions.is_known(index) {
+            return false;
+        }
+        let unnamed = self.positions.is_unnamed(index);
+        if unnamed && !self.unplaced_args.is_empty() {
+            return true;
+        }
+        let nothing = StreamedArgs::default();
+        let args = self.placed_args.get(&index).unwrap_or(&nothing);
+        self.placed_args.iter().any(|(&other, said)| {
+            other != index
+                && !self.positions.is_known(other)
+                && self.positions.is_unnamed(other) != unnamed
+                && self.tools.emitted(other).is_none()
+                && said.has_content()
+                && args.fits(said)
+        })
+    }
+
+    /// At the reply's end, one call that was only named and one lot of
+    /// arguments that no call was named for belong together.
+    fn match_leftovers(&mut self, listed: &std::collections::BTreeSet<u64>) -> Result<(), String> {
+        let left = self.tools.pending_indices().into_iter();
+        let (calls, pieces): (Vec<u64>, Vec<u64>) = left
+            .filter(|index| !listed.contains(index))
+            .filter(|index| !self.positions.is_known(*index))
+            .partition(|&index| {
+                self.tools
+                    .slot_identity(index)
+                    .is_some_and(|(_, name)| !name.is_empty())
+            });
+        if let ([call], [piece]) = (calls.as_slice(), pieces.as_slice())
+            && self.positions.is_unnamed(*piece)
+            && !self
+                .placed_args
+                .get(call)
+                .is_some_and(StreamedArgs::has_content)
+        {
+            self.positions.merged.push((*piece, *call));
+            self.merge()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the reply ends with a call that arguments said another way may
+    /// have been part of, so that it was held back or never made whole.
+    fn left_unmatched(&self, listed: &std::collections::BTreeSet<u64>) -> bool {
+        self.tools.pending_indices().into_iter().any(|index| {
+            let identified = self
+                .tools
+                .slot_identity(index)
+                .is_some_and(|(_, name)| !name.is_empty());
+            !listed.contains(&index) && identified && self.may_gain(index)
+        })
+    }
+
     /// Emit any pending calls that are now complete and no longer risk missing
     /// buffered fragments from an unbound `item_id`. Where the arguments still
     /// waiting contradict one another, the reply has failed, and that is all
@@ -1192,19 +1465,16 @@ impl SeenOutput {
             *chunks = vec![StreamChunk::Error { message }];
             return;
         }
-        if let Some(index) = focus
-            && (self.unplaced_args.is_empty() || !self.positions.is_unnamed(index))
-            && let Some(call) = self.tools.ready(index)
-        {
-            self.sent(index);
-            chunks.push(call);
-        }
+        let mut ready: Vec<u64> = focus.into_iter().collect();
         if self.unplaced_args.is_empty() {
-            for index in self.tools.pending_indices() {
-                if let Some(call) = self.tools.ready(index) {
-                    self.sent(index);
-                    chunks.push(call);
-                }
+            ready.extend(self.tools.pending_indices());
+        }
+        for index in ready {
+            if !self.may_gain(index)
+                && let Some(call) = self.tools.ready(index)
+            {
+                self.sent(index);
+                chunks.push(call);
             }
         }
     }
@@ -1680,7 +1950,6 @@ impl SeenOutput {
     }
 
     fn finished_summary(&mut self, index: u64, item: &Value) -> Vec<StreamChunk> {
-        let index = self.positions.final_index(index, item);
         summary_parts(item)
             .filter_map(|(part, text)| self.summary(index, part, text, false))
             .collect()
@@ -2163,7 +2432,7 @@ impl ResponsesProvider {
         event: &SseEvent,
         seen: &mut SeenOutput,
     ) -> Vec<StreamChunk> {
-        let unplaced = seen.unplaced_args.len();
+        seen.joined = false;
         let mut chunks = Self::read_event(provider, event, seen);
         // The reply's end judges them itself, with the rest of its outcome.
         if chunks.iter().any(settles) || seen.calls_closed() {
@@ -2178,8 +2447,10 @@ impl ResponsesProvider {
         }
         // What came under an id can make a call whole, and no longer holds
         // back the others.
-        if seen.unplaced_args.len() < unplaced {
-            seen.emit_ready(payload["output_index"].as_u64(), &mut chunks);
+        if seen.joined {
+            let place = payload["output_index"].as_u64();
+            let item = place.and_then(|place| seen.positions.by_position.get(&place).copied());
+            seen.emit_ready(item, &mut chunks);
         }
         chunks
     }
@@ -2393,19 +2664,24 @@ impl ResponsesProvider {
                 let mut added: Vec<(u64, &str)> = Vec::new();
                 let mut non_tool_positions: Vec<(u64, String)> = Vec::new();
                 if let Some(items) = response["output"].as_array() {
+                    let calls = seen.positions.final_calls(items, &seen.tools);
+                    let mut kinds: BTreeMap<&str, &Value> = BTreeMap::new();
+                    for item in items {
+                        if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty())
+                            && *kinds.entry(id).or_insert(&item["type"]) != &item["type"]
+                            && allow_calls
+                        {
+                            output_error.get_or_insert_with(|| {
+                                format!("Responses {kind} listed item '{id}' as two types")
+                            });
+                        }
+                    }
                     for (index, item) in items.iter().enumerate() {
                         let item_type = item
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
-                        chunks.extend(seen.finished_summary(index as u64, item));
-                        if item_type == "function_call" {
-                            let resolved = seen.positions.final_index_for_tool(
-                                index as u64,
-                                item,
-                                &seen.tools,
-                                &claimed_tool_indices,
-                            );
+                        if let Some(&resolved) = calls.get(&index) {
                             claimed_tool_indices.insert(resolved);
                             if seen.tools.get(resolved).is_none() {
                                 added.push((
@@ -2414,12 +2690,6 @@ impl ResponsesProvider {
                                 ));
                             }
                             let item_id = item["id"].as_str().filter(|s| !s.is_empty());
-                            if let Some(id) = item_id
-                                && let Err(message) = seen.positions.bind(resolved, id)
-                                && output_error.is_none()
-                            {
-                                output_error = Some(message);
-                            }
                             if output_error.is_some() {
                                 continue;
                             }
@@ -2486,7 +2756,16 @@ impl ResponsesProvider {
                                     Err(message) => output_error = Some(message),
                                 }
                             }
-                        } else if output_error.is_none() {
+                        } else {
+                            let known = item["id"]
+                                .as_str()
+                                .and_then(|id| seen.positions.by_id.get(id))
+                                .copied();
+                            let resolved = seen.positions.final_item(index as u64, item);
+                            chunks.extend(seen.finished_summary(resolved, item));
+                            if output_error.is_some() {
+                                continue;
+                            }
                             if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
                                 if seen
                                     .unplaced_args
@@ -2496,7 +2775,7 @@ impl ResponsesProvider {
                                     output_error = Some(format!(
                                         "Responses {kind} bound tool arguments to non-function item '{id}'"
                                     ));
-                                } else if let Some(&resolved) = seen.positions.by_id.get(id) {
+                                } else if let Some(resolved) = known {
                                     if seen.tools.get(resolved).is_some() {
                                         output_error = Some(format!(
                                             "Responses {kind} changed item type at index {resolved} from 'function_call' to '{item_type}'"
@@ -2512,7 +2791,10 @@ impl ResponsesProvider {
                     }
                 }
                 if output_error.is_none() {
-                    for (idx, item_type) in non_tool_positions {
+                    for (place, item_type) in non_tool_positions {
+                        let Some(&idx) = seen.positions.by_position.get(&place) else {
+                            continue;
+                        };
                         if !claimed_tool_indices.contains(&idx) && seen.tools.get(idx).is_some() {
                             output_error = Some(format!(
                                 "Responses {kind} changed item type at index {idx} from 'function_call' to '{item_type}'"
@@ -2528,7 +2810,7 @@ impl ResponsesProvider {
                     let replaced = seen.tools.all_identities().find(|(known, call_id, _)| {
                         !claimed_tool_indices.contains(known)
                             && added.iter().any(|(listed, listed_id)| {
-                                listed == known
+                                seen.positions.by_position.get(listed) == Some(known)
                                     || (!call_id.is_empty()
                                         && call_id == listed_id
                                         && seen.tools.emitted(*known).is_some())
@@ -2541,11 +2823,15 @@ impl ResponsesProvider {
                     });
                 }
                 if allow_calls && output_error.is_none() {
-                    output_error = seen.contradiction();
+                    output_error = seen
+                        .match_leftovers(&claimed_tool_indices)
+                        .err()
+                        .or_else(|| seen.contradiction());
                 }
                 if allow_calls
                     && output_error.is_none()
-                    && seen.unplaced_args.values().any(StreamedArgs::has_content)
+                    && (seen.unplaced_args.values().any(StreamedArgs::has_content)
+                        || seen.left_unmatched(&claimed_tool_indices))
                 {
                     output_error =
                         Some("Responses stream finished with unbound tool arguments".to_owned());
@@ -2555,6 +2841,11 @@ impl ResponsesProvider {
                         seen.tool_call = true;
                         finish = Ok(FinishReason::ToolUse);
                         chunks.push(seen.tools.finished(resolved, call));
+                    }
+                    let given = chunks.len();
+                    seen.emit_ready(None, &mut chunks);
+                    if chunks.len() > given {
+                        finish = Ok(FinishReason::ToolUse);
                     }
                 }
                 if let Some(usage) = response.get("usage").and_then(ResponsesUsage::from_event) {
@@ -3098,7 +3389,7 @@ impl ResponsesStreamWitness {
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
                         let item_type = item_type(item);
-                        let index = self.positions.final_index(index as u64, item);
+                        let index = self.positions.final_item(index as u64, item);
                         let tally = self.item(index, &item_type);
                         tally.item_type = item_type;
                         tally.bytes = tally.bytes.max(content_bytes(item));
@@ -3121,6 +3412,11 @@ impl ResponsesStreamWitness {
                 }
             }
             _ => {}
+        }
+        for (from, into) in std::mem::take(&mut self.positions.merged) {
+            if let Some(other) = self.items.remove(&from) {
+                self.item(into, &other.item_type).bytes += other.bytes;
+            }
         }
         true
     }

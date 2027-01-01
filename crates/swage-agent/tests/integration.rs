@@ -7415,6 +7415,13 @@ mod concurrent_calls {
         let change = |id: &str| responses_call(id, "change", "counting", "{}");
         let (b, d) = (change("b"), change("d"));
         let other = responses_call("d", "change-2", "counting", "{}");
+        let mut nameless = b.clone();
+        nameless.as_object_mut().unwrap().remove("id");
+        let message = json!({"type":"message","id":"b","content":[]});
+        let opened = json!({"type":"response.output_item.added","item":
+            {"type":"function_call","id":"b","call_id":"change","name":"counting"}});
+        let elsewhere = json!({"type":"response.output_text.done","output_index":1,
+            "item_id":"said","text":""});
         let beside = |id: &str, item: &serde_json::Value| {
             let mut event = finished_item(1, item);
             event["item_id"] = json!(id);
@@ -7444,6 +7451,36 @@ mod concurrent_calls {
                 2,
                 true,
             ),
+            // One listed without an id is another where both are listed.
+            (vec![finished_item(4, &b)], 1, vec![&nameless, &b], 2, true),
+            (vec![finished_item(4, &b)], 1, vec![&b, &nameless], 2, true),
+            (vec![finished_item(4, &b)], 1, vec![&nameless], 1, true),
+            // An id that is a message's too is no call's.
+            (vec![], 0, vec![&message, &b], 0, false),
+            (vec![], 0, vec![&b, &message], 0, false),
+            // Text at a place that the open call was never given.
+            (
+                vec![opened.clone(), elsewhere.clone()],
+                0,
+                vec![&b],
+                1,
+                true,
+            ),
+            (
+                vec![opened.clone(), elsewhere, finished_item(4, &b)],
+                1,
+                vec![&b],
+                1,
+                true,
+            ),
+            // A call that was begun and left does not take the next one's turn.
+            (
+                vec![opened, finished_item(4, &other)],
+                0,
+                vec![&other],
+                1,
+                true,
+            ),
         ] {
             let mut listed = vec![first_fetch()];
             listed.extend(output.into_iter().cloned());
@@ -7453,7 +7490,7 @@ mod concurrent_calls {
             let (closed, outcome, changes) = changes_behind_a_fetch(&said, in_the_gap, &rest).await;
             assert_eq!(changes, in_all, "{said:?} {rest:?}");
             assert_eq!(outcome.is_ok(), done, "{said:?} {rest:?} {outcome:?}");
-            assert_eq!(closed, in_all == 0, "{said:?} {rest:?}");
+            assert_eq!(closed, in_all == 0 && !said.is_empty(), "{said:?} {rest:?}");
         }
     }
 

@@ -452,6 +452,10 @@ impl RoundCallsRunner<'_> {
             }
             CallCommand::FinishRound { reply } => {
                 self.pending_wait = Some(PendingWait::FinishRound(reply));
+                // Nothing more comes of a call the reply began and left. It
+                // must not keep the whole ones after it from their turn.
+                self.slots
+                    .retain(|_, slot| !matches!(slot, Slot::Preparing { .. }));
                 self.start_ready();
                 self.try_resolve_wait();
             }
