@@ -423,7 +423,7 @@
                 <option value={way}>{WAYS_OF_RUNNING[way].name}</option>
               {/each}
             </select>
-            {#if chosen}<WayMeaning id="security-preset-meaning" choice={chosen} sandboxEnabled={sandbox === "inherit" ? inheritedSandbox : sandbox === "on"} />{/if}
+            {#if chosen}<WayMeaning id="security-preset-meaning" choice={chosen} sandboxEnabled={sandbox === "inherit" ? inheritedSandbox : sandbox === "on"} questionsSkipped={security.effective.questions_skipped} />{/if}
             {#if presetDefault !== "inherit"}
               <AskBeforeChanges
                 checked={asksBeforeChanges}

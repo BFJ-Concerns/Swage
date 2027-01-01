@@ -237,7 +237,7 @@ function agentWords(id: string, agents: readonly LoginAgent[]): string {
 
 /** Who may use a login: "Any agent", "Researcher and Writer only". */
 export function whoWords(details: LoginDetails, agents: readonly LoginAgent[]): string {
-  const asks = details.waits_for_yes ? ", asking you first" : "";
+  const asks = details.waits_for_yes ? ", asking you first when prompts apply" : "";
   if (details.agents == null) return `Any agent${asks}`;
   if (details.agents.length === 0) return "No agent";
   const names = details.agents.map((id) => agentWords(id, agents));

@@ -344,8 +344,8 @@
   </div>
   <p class="settings-group-lead">
     Agents use these to sign in to websites, and programs they run can fetch
-    them by name. Models never see stored values, and Swage masks values
-    printed by programs (unless shorter than 4 characters).
+    them by name. Swage keeps stored values out of tool results and masks
+    values printed by programs, unless a value is shorter than 4 characters.
   </p>
   {#if adding}
     <LoginForm

@@ -25,6 +25,9 @@ export interface WayOfRunning {
   /** The same where each change waits for the person's yes, if that makes
    *  the sentence above untrue. */
   meaningWhereChangesWait?: string;
+  /** The same where `dangerously_skip_permissions` skips prompts (and
+   *  `ask_before_changes` is off). */
+  meaningWhenQuestionsSkipped?: string;
   /** Whether it asks before what is on the short list. */
   asksAboutTheShortList: boolean;
 }
@@ -34,6 +37,8 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
     name: "Only what you gave it",
     meaning:
       "Asks before using files outside the folders you gave it. Commands can write only in those folders, and can read the rest of this machine except private keys, stored logins, and Swage's data.",
+    meaningWhenQuestionsSkipped:
+      "Questions are skipped in this scope, so it can open files, folders, sites, and non-denied tools without asking. Commands still run in the sandbox unless it is off.",
     asksAboutTheShortList: false,
   },
   takes_what_it_needs: {
@@ -42,6 +47,8 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
       "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them, without asking. Asks only about items on the short list.",
     meaningWhereChangesWait:
       "Has its own folders and can read this machine except private keys, stored logins, and Swage's data. It can use other folders, local services, or sites for the current run by naming them. Asks before each change and before items on the short list.",
+    meaningWhenQuestionsSkipped:
+      "Questions are skipped in this scope, so it can use folders, local services, sites, non-denied tools, and items on the short list without asking.",
     asksAboutTheShortList: true,
   },
   unrestricted_but_asks: {
@@ -49,6 +56,8 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
     meaning: "Can do anything you can do on this machine. Asks only about items on the short list.",
     meaningWhereChangesWait:
       "Can do anything you can do on this machine, asking before each change and before items on the short list.",
+    meaningWhenQuestionsSkipped:
+      "Can do anything you can do on this machine. Questions are skipped in this scope, so items on the short list run without asking.",
     asksAboutTheShortList: true,
   },
   unrestricted: {
@@ -66,8 +75,14 @@ export const THE_SHORT_LIST =
 export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
 
 /** What an agent running as chosen can do, in a sentence. */
-export function meaningOf({ preset, ask_before_changes }: PermissionChoice): string {
-  const { meaning, meaningWhereChangesWait } = WAYS_OF_RUNNING[preset];
+export function meaningOf(
+  { preset, ask_before_changes }: PermissionChoice,
+  questionsSkipped = false,
+): string {
+  const { meaning, meaningWhereChangesWait, meaningWhenQuestionsSkipped } = WAYS_OF_RUNNING[preset];
+  if (questionsSkipped && !ask_before_changes && meaningWhenQuestionsSkipped) {
+    return meaningWhenQuestionsSkipped;
+  }
   return (ask_before_changes ? meaningWhereChangesWait : null) ?? meaning;
 }
 

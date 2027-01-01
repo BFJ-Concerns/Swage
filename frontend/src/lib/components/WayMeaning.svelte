@@ -11,19 +11,24 @@
   interface Props {
     choice: PermissionChoice;
     sandboxEnabled: boolean;
+    /** Whether `dangerously_skip_permissions` skips prompts in this scope. */
+    questionsSkipped?: boolean;
     /** The program the session's model runs in, where it confines its own commands. */
     program?: SelfConfiningProgram | null;
     id?: string;
   }
 
-  let { choice, sandboxEnabled, program = null, id }: Props = $props();
+  let { choice, sandboxEnabled, questionsSkipped = false, program = null, id }: Props = $props();
+  const promptsSkipped = $derived(
+    questionsSkipped && !choice.ask_before_changes && choice.preset !== "unrestricted"
+  );
   const programHolds = $derived(heldByProgram(choice.preset, program));
   const warning = $derived(limitWarning(choice.preset, sandboxEnabled, $hostSandboxFound));
 </script>
 
 <div {id} class="meaning">
-  <p>{meaningOf(choice)}</p>
-  {#if WAYS_OF_RUNNING[choice.preset].asksAboutTheShortList}<p>{THE_SHORT_LIST}</p>{/if}
+  <p>{meaningOf(choice, questionsSkipped)}</p>
+  {#if WAYS_OF_RUNNING[choice.preset].asksAboutTheShortList && !promptsSkipped}<p>{THE_SHORT_LIST}</p>{/if}
   {#if warning}<p class="notice warning"><span>{warning}</span></p>{/if}
   {#if programHolds?.inFull}
     <p>{programHolds.says}</p>

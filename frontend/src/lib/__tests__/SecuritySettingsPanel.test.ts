@@ -803,6 +803,12 @@ it("keeps Actions that always ask and Questions accurate across presets and rest
     "asked (including model, voice, and provider confirmations) (now skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations))"
   );
   expect(document.body.textContent).toContain("asks first in sessions that review that list");
+  expect(document.querySelector("#security-preset-meaning")!.textContent).toContain(
+    "Questions are skipped in this scope"
+  );
+  expect(document.querySelector("#security-preset-meaning")!.textContent).not.toContain(
+    "Asks before using files outside the folders you gave it."
+  );
   unmount(component);
 
   // 1b. workspace, ask_before_changes=false, adding bypass (false -> true)

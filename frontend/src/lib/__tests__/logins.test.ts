@@ -93,7 +93,7 @@ describe("a stored login in words", () => {
     expect(whoWords({}, agents)).toBe("Any agent");
     expect(whoWords({ agents: [] }, agents)).toBe("No agent");
     expect(whoWords({ agents: ["writer", "researcher"], waits_for_yes: true }, agents))
-      .toBe("Writer and Researcher only, asking you first");
+      .toBe("Writer and Researcher only, asking you first when prompts apply");
     expect(whoWords({ agents: ["gone"] }, agents)).toBe("gone only");
   });
 

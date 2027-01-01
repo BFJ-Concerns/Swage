@@ -192,8 +192,10 @@ short list**, **No limits**, or [skipping questions](#skipping-questions)
 (without **Ask me before it changes anything**), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 `require_approval`, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow` and `workflow_question` grants always need naming in the rules,
-and acting in your place on a workflow board or conversation still waits for
+and **No limits, but asks about the short list**). The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants always need naming in the rules, and
+acting in your place on a workflow run (`workflow_question`), on a workflow
+board (`workflow_board_post_for_person`), or in a conversation still waits for
 your yes each time. Once the agent has the tool, making the call still waits
 when the tool is on `require_approval` (including read-only tools such as
 `file_read`), or needs something on **Actions that always ask** (in any session
@@ -207,9 +209,10 @@ anything** is off (when it is on, switching off questions skips nothing in that
 conversation, so change approvals and keep-change confirmations still apply
 under every preset, and — under presets other than **No limits** —
 `require_approval` even for read-only calls, **Actions that always ask**, and
-any folder or site read prompts their preset requires still apply). `deny`, **Ask me before it
-changes anything** (for calls that change or act and for keep-change
-confirmations), named-only grants (`workflow`, `workflow_question`), and acting
+any folder or site read prompts their preset requires still apply). `deny`,
+**Ask me before it changes anything** (for calls that change or act and for
+keep-change confirmations), named-only grants (`workflow`, `workflow_question`,
+`workflow_board_read_for_person`, `workflow_board_post_for_person`), and acting
 in your place still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
 what you gave it** with questions enabled and/or turn on **Ask me before it
 changes anything**, alongside any specific `deny` rules you want enforced
@@ -985,9 +988,9 @@ where **Ask me before it changes anything** is off, and under **No limits**
 that the preset itself still bypasses tool, folder, and site reviews).
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
-have other tools by calling them. The `workflow` and `workflow_question`
-grants still need naming and acting in your place on a workflow run
-still waits for your yes each time. A session that asks before changes skips
+have other tools by calling them. The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants still need naming, and acting in your
+place on a workflow run or board still waits for your yes each time. A session that asks before changes skips
 nothing from this setting: it still asks before each change, for keep-change
 confirmations, and for any tool, folder, or site prompt its preset requires
 (including reads). Where **Ask me
@@ -1202,8 +1205,10 @@ short list**, **No limits**, or [skipping questions](#skipping-questions)
 (without **Ask me before it changes anything**), the
 agent gets any non-denied tool by name without asking (unless that tool is on
 `require_approval`, which still waits under **Gets what it needs**
-and **No limits, but asks about the short list**). The `workflow` and `workflow_question` grants always need naming in the rules,
-and acting in your place on a workflow board or conversation still waits for
+and **No limits, but asks about the short list**). The `workflow`, `workflow_question`, `workflow_board_read_for_person`, and
+`workflow_board_post_for_person` grants always need naming in the rules, and
+acting in your place on a workflow run (`workflow_question`), on a workflow
+board (`workflow_board_post_for_person`), or in a conversation still waits for
 your yes each time. Once the agent has the tool, making the call still waits if
 the tool is on `require_approval` (including read-only tools such as
 `file_read`), or needs something on **Actions that always ask**, and the
@@ -1217,9 +1222,10 @@ is off (when it is on, switching off questions skips nothing in that
 conversation, so change approvals and keep-change confirmations still hold
 under every preset, and — under presets other than **No limits** —
 `require_approval` even for read-only calls, **Actions that always ask**, and
-any folder or site read prompts their preset requires still hold). `deny`, **Ask me before it
-changes anything** (for calls that change or act and for keep-change
-confirmations), named-only grants (`workflow`, `workflow_question`), and acting
+any folder or site read prompts their preset requires still hold). `deny`,
+**Ask me before it changes anything** (for calls that change or act and for
+keep-change confirmations), named-only grants (`workflow`, `workflow_question`,
+`workflow_board_read_for_person`, `workflow_board_post_for_person`), and acting
 in your place still hold under every preset.
 
 To keep a specific tool or bundle from an agent however it runs, add it to the
