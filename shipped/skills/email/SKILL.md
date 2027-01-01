@@ -131,15 +131,44 @@ they mention ("tell Bob 12:30 is fine"), find that message and reply to it. For
 an address you don't have, search for the name with `with:`, in `-m sent` too,
 and read it from a message's headers.
 
-The command answers with a receipt:
+The command answers with a receipt. Which of three things happened decides
+what you do next:
 
-- `"sent": true` means the message has gone, even if the exit code is 3 or
-  `errors` lists something. That is only the copy for the Sent folder failing.
-  Don't send again, because it would arrive twice.
-- An error with code `recipient-refused` means that it went to nobody,
-  including any good addresses. Correct the address and send again.
-- If the command was cut off before a receipt, the message may have gone. Look
-  in `-m sent` before sending again.
+- **It has gone.** The receipt says `"sent": true`. That holds even if the exit
+  code is 3 or `errors` lists something, which is only a step after sending
+  that failed: the copy for the Sent folder, or marking the original as
+  answered. Don't send again, because it would arrive twice. If the copy
+  failed, tell the person that none was kept.
+- **It went to nobody.** There is no receipt, and the error shows that no mail
+  server took the message. It has the code `recipient-refused`, which means
+  that nobody received it, including any good addresses. Or it has the word
+  `rejected` with the server's reply number, where the server turned the
+  message down. Or it says that the program could not connect or sign in, or
+  that the command itself was wrong. The person's request is still the
+  go-ahead, so put the cause right and send again without asking. If you can't
+  put it right, tell them that it didn't go, and why.
+- **It may have gone.** Anything else: the command was cut off before a
+  receipt, at its time limit or by Stop, or it ended with an error of any other
+  kind, such as `Reached unexpected EOF on SMTP stream`, where the connection
+  was lost. A mail server can take a message and deliver it although its answer
+  never reached the program, and one that never answers holds the command until
+  the time limit.
+
+A message that may have gone is sent again only when the person says so,
+because a second send could reach the recipient twice. Running the same command
+with a longer time limit is a second send. First look in `-m sent`. The copy is
+filed there only after the message has gone, so a copy to the same recipient
+with the same subject, dated when you sent, shows that it went. Finding none
+shows nothing either way: filing the copy can fail, or be cut off with the
+command, after the message has gone. With no copy there, tell the person who
+the message was for, that it may or may not have reached them, and in everyday
+words why that can't be settled, including that their Sent folder doesn't show
+it. Ask whether to send it again and risk a second copy, or leave it. When they
+say to send again, do so without a further question.
+
+Answer from the earlier conversation in the same way when the person asks later
+whether a message went, for instance after they pressed Stop or Swage
+restarted: a send command with no receipt after it may have gone.
 
 If the person asks for a draft, use `--save drafts` in place of `--send`.
 
@@ -166,3 +195,11 @@ in, bring up the sign-in page and call `browser_hand_over` for the person to
 sign in. The site stays signed in for later conversations. Then read, search,
 write and send there with `browser_act`. A request to send is the go-ahead
 there too.
+
+After a click on Send, the page that the click returns shows what happened. The
+site saying that the message was sent, or that it could not be, settles it as a
+receipt does. If you never saw that page, or it says neither, the message may
+have gone, so don't click Send again. Look in the site's Sent folder, where
+finding the message shows that it went and not finding it shows nothing, since
+a site may file it only later. If it isn't there, do as *Send* says for a
+message that may have gone.
