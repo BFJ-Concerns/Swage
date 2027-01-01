@@ -166,9 +166,11 @@ session reviews calls, or — for any non-`Observe` call (not read-only tools
 such as `file_read`) — whenever `ask_before_changes` is on. `unrestricted`
 passes over `waits_for_yes` and `require_approval`;
 `dangerously_skip_permissions` passes over them only when `ask_before_changes`
-is off (with `ask_before_changes` on, `session_policy` skips no questions, so
-`require_approval` — even for `Observe` calls — `waits_for_yes`, and other
-prompts still apply under presets that review calls). `deny` and
+is off (with `ask_before_changes` on, `session_policy` sets `skip_questions`
+to `false`, so `require_approval` — even for `Observe` calls — `waits_for_yes`,
+and folder or site prompts still apply under presets that review calls;
+keep-change confirmations for model, voice, or provider edits are still
+skipped). `deny` and
 `ask_before_changes` (for non-`Observe` calls) still apply under every preset. To keep an agent read-only as tools are added, run it under
 `workspace` with questions enabled and/or `ask_before_changes`, alongside any
 specific `deny` entries.
@@ -1091,8 +1093,10 @@ progress under its starting choice.
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,
 written above the first table. It skips questions about approvals, locations,
 sites and hooks. The allow list and its bundles set the
-starting tools. Explicit denies still apply, and when `ask_before_changes` is
-on, no questions are skipped.
+starting tools. Explicit denies still apply. When `ask_before_changes` is on,
+tool, folder, and site prompts are not skipped (`session_policy` sets
+`skip_questions` to `false`), though keep-change confirmations for model,
+voice, or provider edits are still skipped (`question::switched_off_in`).
 
 | File | Covers | Takes effect |
 |---|---|---|
@@ -1101,8 +1105,8 @@ on, no questions are skipped.
 
 No tool and no Settings control sets it. `security_settings` answers it as
 `questions_skipped`, and **Settings → Security** says **Questions: skipped**
-(or notes that **Ask me before it changes anything** overrides it for new
-sessions when both are on).
+(or notes that tool, folder, and site prompts stay on for new sessions when
+**Ask me before it changes anything** is also on).
 
 ### Resolution order
 
@@ -1269,9 +1273,11 @@ and the session reviews calls, or — for any non-`Observe` call (not read-only
 tools such as `file_read`) — whenever `ask_before_changes` is on.
 `unrestricted` passes over `waits_for_yes` and `require_approval`;
 `dangerously_skip_permissions` passes over them only when `ask_before_changes`
-is off (with `ask_before_changes` on, `session_policy` skips no questions, so
-`require_approval` — even for `Observe` calls — `waits_for_yes`, and other
-prompts still hold under presets that review calls). `deny` and
+is off (with `ask_before_changes` on, `session_policy` sets `skip_questions`
+to `false`, so `require_approval` — even for `Observe` calls — `waits_for_yes`,
+and folder or site prompts still hold under presets that review calls;
+keep-change confirmations for model, voice, or provider edits are still
+skipped). `deny` and
 `ask_before_changes` (for non-`Observe` calls) still hold under every preset. A `deny` list withholds only the tools and bundles it
 names, not tools or plugins added later.
 

@@ -201,9 +201,11 @@ calls), or — for a call that changes or acts, rather than a read-only observat
 such as `file_read` — whenever **Ask me before it changes anything** is on. **No
 limits** passes over **Actions that always ask** and `require_approval`;
 skipping questions passes over them only when **Ask me before it changes
-anything** is off (when it is on, switching off questions skips no prompts, so
-`require_approval` — even for read-only calls — **Actions that always ask**,
-and other prompts still apply under presets that review calls). `deny` and
+anything** is off (when it is on, tool, folder, and site prompts are not
+skipped, so `require_approval` — even for read-only calls — **Actions that
+always ask**, and folder or site prompts still apply under presets that review
+calls; keep-change confirmations for model, voice, or provider edits are still
+skipped). `deny` and
 **Ask me before it changes anything** (for calls that change or act) still hold
 under every preset. To keep an agent read-only as tools are added, run it under **Only
 what you gave it** with questions enabled and/or turn on **Ask me before it
@@ -975,15 +977,17 @@ In the install's `config.toml` it covers every session, once the gateway has
 restarted. In a topic's or an agent's `config.toml` it covers the sessions
 there, from their next turn. A topic cannot turn it off while the install has
 it on. Settings has no control for it, but **Settings → Security** says
-**Questions: skipped** where it is on (or notes that **Ask me before it changes
-anything** overrides it for new sessions when both are on).
+**Questions: skipped** where it is on (or notes that tool, folder, and site
+prompts stay on for new sessions when **Ask me before it changes anything** is
+also on).
 
 What you ruled out still holds: a tool you deny stays denied. An agent can
 have other tools by calling them. The `workflow` and `workflow_question`
 grants still need naming and acting in your place on a workflow run
-still waits for your yes each time. A session that
-asks before changes still asks. A change an agent makes to a model or a voice
-then stays without your saying so.
+still waits for your yes each time. A session that asks before changes still
+asks before each change and for any tool, folder, or site it is not already
+allowed (including reads). Even then, a change an agent makes to a model,
+voice, or provider setting stays without a keep-change confirmation.
 
 ### Default grants
 
@@ -1202,9 +1206,11 @@ or — for a call that changes or acts, rather than a read-only observation such
 `file_read` — whenever **Ask me before it changes anything** is on. **No limits**
 passes over **Actions that always ask** and `require_approval`; skipping
 questions passes over them only when **Ask me before it changes anything** is
-off (when it is on, switching off questions skips no prompts, so
+off (when it is on, tool, folder, and site prompts are not skipped, so
 `require_approval` — even for read-only calls — **Actions that always ask**,
-and other prompts still hold under presets that review calls). `deny` and
+and folder or site prompts still hold under presets that review calls;
+keep-change confirmations for model, voice, or provider edits are still
+skipped). `deny` and
 **Ask me before it changes anything** (for calls that change or act) still hold
 under every preset.
 

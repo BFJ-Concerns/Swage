@@ -816,10 +816,10 @@ it("keeps Actions that always ask and Questions accurate when Ask before changes
   expect(text).toContain("administrator");
   expect(text).not.toContain("Questions: skipped");
   expect(text).toContain(
-    "Questions: asked in new sessions (Ask me before it changes anything overrides dangerously_skip_permissions)"
+    "Questions: asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions)"
   );
   expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
   expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
-    "asked (now asked in new sessions (Ask me before it changes anything overrides dangerously_skip_permissions))"
+    "asked (now asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions))"
   );
 });

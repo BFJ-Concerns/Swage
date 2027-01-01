@@ -103,7 +103,7 @@
   function questionsWords(checks: EffectiveSecurityChecks): string {
     if (!checks.questions_skipped) return "asked";
     if (checks.ask_before_changes) {
-      return `asked in new sessions (${ASK_BEFORE_CHANGES} overrides dangerously_skip_permissions)`;
+      return "asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions)";
     }
     return "skipped (dangerously_skip_permissions)";
   }
