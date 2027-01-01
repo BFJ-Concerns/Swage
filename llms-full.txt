@@ -2633,8 +2633,10 @@ or `single-summary`, the one instruction and frame used for both before.
   turned off, the request leaves room for it beside the text
   (`compaction/writing.rs`).
 - A model call is on the compaction's record once its request has left,
-  with its answer or without one. That holds for a plugin's calls and for a
-  turn stopped while one was waiting. Where nothing was written,
+  with its answer or without one. That holds for a plugin's calls, for those
+  a diagnosis is written from, for a turn stopped while one was waiting, and
+  for a request that failed and was sent again or to another provider: each
+  is listed by itself (`complete_recorded`). Where nothing was written,
   `actual_strategy` is `saved-summaries` and the turn names no summariser as
   having served it.
 - A saved stretch names the message or call it came after (`follows`), so

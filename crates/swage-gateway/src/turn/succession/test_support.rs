@@ -120,6 +120,18 @@ impl LlmProvider for SummarisingCapturingProvider {
         Ok(None)
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: request.model.as_deref().unwrap_or(self.model_id()).into(),
+            request: swage_context::succession::summary_request_record(&request),
+        });
+        self.complete(request).await
+    }
+
     async fn complete(
         &self,
         request: CompletionRequest,

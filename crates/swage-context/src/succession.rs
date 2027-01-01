@@ -174,69 +174,98 @@ pub async fn complete_summary(
     request: CompletionRequest,
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
-    let model = request.model.clone();
     let form = request
         .messages
         .first()
         .filter(|m| m.role() == Role::System)
         .and_then(|m| compacting::ReplyForm::for_instruction(&m.text_content()));
-    let started = std::time::Instant::now();
-    let mut waiting = Waiting {
-        capture: SummaryCapture::default(),
-        calls,
-        started,
-        answered: false,
-    };
-    let response = swage_provider::attribution::made_for(
+    let (response, call) = swage_provider::attribution::made_for(
         swage_provider::attribution::MadeFor::purpose(
             swage_provider::attribution::ModelCallPurpose::ConversationSummary,
         ),
-        provider.complete_reporting(request, &|observation| waiting.capture.observe(observation)),
+        complete_recorded(provider, SuccessionStage::Summary, request, calls),
     )
     .await;
-    waiting.answered = true;
-    let mut call = recorded_call(
-        provider,
-        SuccessionStage::Summary,
-        model.as_deref(),
-        &response,
-    );
-    call.duration_ms = Some(elapsed_ms(started));
-    waiting.capture.apply(&mut call);
-    let unusable = response.as_ref().ok().and_then(|response| {
-        if let Some(model) = &response.model {
-            call.model.clone_from(model);
-        }
-        call.response = Some(response.content.clone());
-        call.provider_stop_reason = response.provider_stop_reason.clone();
-        UnusableSummary::of(&response.finish_reason, &response.content)
-            .map(SuccessionError::from)
-            .or_else(|| form?.check(&response.content).err())
-    });
-    if let Some(unusable) = &unusable {
-        call.failure_reason = Some(unusable.to_string());
-    }
-    waiting.calls.push(call);
     let response = response?;
+    call.response = Some(response.content.clone());
+    call.provider_stop_reason = response.provider_stop_reason;
+    let unusable = UnusableSummary::of(&response.finish_reason, &response.content)
+        .map(SuccessionError::from)
+        .or_else(|| form?.check(&response.content).err());
     match unusable {
-        Some(unusable) => Err(unusable),
+        Some(unusable) => {
+            call.failure_reason = Some(unusable.to_string());
+            Err(unusable)
+        }
         None => Ok(response.content),
     }
+}
+
+/// Send a request to `provider` for one stage of a compaction. Everything
+/// that leaves for it goes on `calls`, even where a Stop drops this before
+/// an answer. The answer comes with its own call, for what its stage makes
+/// of it.
+pub async fn complete_recorded<'a>(
+    provider: &dyn LlmProvider,
+    stage: SuccessionStage,
+    request: CompletionRequest,
+    calls: &'a mut Vec<SuccessionCall>,
+) -> (
+    Result<swage_core::CompletionResponse, ProviderError>,
+    &'a mut SuccessionCall,
+) {
+    let model = request.model.clone();
+    let started = std::time::Instant::now();
+    let mut waiting = Waiting {
+        capture: SummaryCapture::default(),
+        stage,
+        calls,
+        answered: false,
+    };
+    let response = provider
+        .complete_reporting(request, &|observation| waiting.capture.observe(observation))
+        .await;
+    waiting.answered = true;
+    let mut call = recorded_call(provider, stage, model.as_deref(), &response);
+    call.duration_ms = Some(elapsed_ms(started));
+    waiting.capture.apply(&mut call);
+    if let Ok(response) = &response
+        && let Some(model) = &response.model
+    {
+        call.model.clone_from(model);
+    }
+    let resent = waiting.capture.resent();
+    waiting.record(resent);
+    drop(waiting);
+    calls.push(call);
+    (response, calls.last_mut().expect("the call just added"))
 }
 
 /// A Stop drops a call where it stands. One whose request had gone out was
 /// made all the same, and stays on record without an answer.
 struct Waiting<'a> {
     capture: SummaryCapture,
+    stage: SuccessionStage,
     calls: &'a mut Vec<SuccessionCall>,
-    started: std::time::Instant,
     answered: bool,
+}
+
+impl Waiting<'_> {
+    fn record(&mut self, calls: Vec<SuccessionCall>) {
+        let stage = self.stage;
+        self.calls.extend(
+            calls
+                .into_iter()
+                .map(|call| SuccessionCall { stage, ..call }),
+        );
+    }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         if !self.answered {
-            self.calls.extend(self.capture.unanswered(self.started));
+            let unanswered = self.capture.unanswered();
+            self.record(unanswered);
         }
     }
 }
@@ -266,45 +295,49 @@ pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value 
 }
 
 /// The request and response facts observed while a summary call is in flight.
+/// One call can send more than one request, where a failed one is sent again
+/// or another provider is tried.
 #[derive(Default)]
-pub struct SummaryCapture(std::sync::Mutex<SummaryExchange>);
+pub struct SummaryCapture(std::sync::Mutex<SummaryExchanges>);
+
+#[derive(Default)]
+struct SummaryExchanges {
+    /// Requests that failed and were followed by another.
+    resent: Vec<SuccessionCall>,
+    last: SummaryExchange,
+}
 
 #[derive(Default)]
 struct SummaryExchange {
     model: Option<String>,
     request: Option<serde_json::Value>,
     usage: Option<swage_core::TokenUsage>,
+    refused: Option<String>,
+    left: Option<std::time::Instant>,
+    /// Another request of the same call went before it.
+    again: bool,
 }
 
-impl SummaryCapture {
-    pub fn observe(&self, observation: swage_provider::CallObservation) {
-        use swage_provider::CallObservation;
-
-        let mut exchange = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        match observation {
-            CallObservation::RequestSent { model, request } => {
-                // Retries and failover report each send in order. Keep the
-                // latest request together with its own response facts.
-                *exchange = SummaryExchange {
-                    model: Some(model),
-                    request: Some(request),
-                    usage: None,
-                };
-            }
-            CallObservation::ResponseModel(model) => exchange.model = Some(model),
-            CallObservation::Usage(usage) => exchange.usage = Some(usage),
-            CallObservation::Reasoning(_) | CallObservation::Refused { .. } => {}
+impl SummaryExchange {
+    fn apply(self, call: &mut SuccessionCall) {
+        if let Some(model) = self.model {
+            call.model = model;
+        }
+        call.request = self.request;
+        if let Some(usage) = self.usage {
+            call.input_tokens = usage.input_tokens;
+            call.output_tokens = usage.output_tokens;
+        }
+        if let Some(left) = self.left.filter(|_| self.again) {
+            call.duration_ms = Some(elapsed_ms(left));
         }
     }
 
-    /// The call as it stands while no answer has come, once its request has
-    /// left.
-    pub fn unanswered(&self, started: std::time::Instant) -> Option<SuccessionCall> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .request
-            .as_ref()?;
+    /// The call as it stands with no answer, for the reason the provider
+    /// gave or else `reason`. None where no request had left.
+    fn unanswered(mut self, reason: &str) -> Option<SuccessionCall> {
+        let left = self.left?;
+        let refused = self.refused.take();
         let mut call = SuccessionCall {
             stage: SuccessionStage::Summary,
             model: String::new(),
@@ -312,27 +345,60 @@ impl SummaryCapture {
             output_tokens: None,
             cost: None,
             report: None,
-            failure_reason: Some("The turn ended before this was answered.".into()),
+            failure_reason: Some(refused.unwrap_or_else(|| reason.to_owned())),
             request: None,
             response: None,
             provider_stop_reason: None,
-            duration_ms: Some(elapsed_ms(started)),
+            duration_ms: Some(elapsed_ms(left)),
         };
         self.apply(&mut call);
         Some(call)
     }
+}
 
+impl SummaryCapture {
+    fn exchanges(&self) -> std::sync::MutexGuard<'_, SummaryExchanges> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn observe(&self, observation: swage_provider::CallObservation) {
+        use swage_provider::CallObservation;
+
+        let mut exchanges = self.exchanges();
+        let last = &mut exchanges.last;
+        match observation {
+            CallObservation::RequestSent { model, request } => {
+                // Keep each request together with its own response facts.
+                let before = std::mem::take(last);
+                let earlier = before.unanswered("This failed, and the request was sent again.");
+                last.model = Some(model);
+                last.request = Some(request);
+                last.left = Some(std::time::Instant::now());
+                last.again = earlier.is_some();
+                exchanges.resent.extend(earlier);
+            }
+            CallObservation::ResponseModel(model) => last.model = Some(model),
+            CallObservation::Usage(usage) => last.usage = Some(usage),
+            CallObservation::Refused { message, .. } => last.refused = Some(message),
+            CallObservation::Reasoning(_) => {}
+        }
+    }
+
+    /// The requests that another one followed, in order, each once.
+    pub fn resent(&self) -> Vec<SuccessionCall> {
+        std::mem::take(&mut self.exchanges().resent)
+    }
+
+    /// Every request that has left, while no answer has come.
+    pub fn unanswered(&self) -> Vec<SuccessionCall> {
+        let SummaryExchanges { mut resent, last } = std::mem::take(&mut *self.exchanges());
+        resent.extend(last.unanswered("The turn ended before this was answered."));
+        resent
+    }
+
+    /// What was seen of the last request, for the record of its answer.
     pub fn apply(&self, call: &mut SuccessionCall) {
-        let exchange =
-            std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()));
-        if let Some(model) = exchange.model {
-            call.model = model;
-        }
-        call.request = exchange.request;
-        if let Some(usage) = exchange.usage {
-            call.input_tokens = usage.input_tokens;
-            call.output_tokens = usage.output_tokens;
-        }
+        std::mem::take(&mut self.exchanges().last).apply(call);
     }
 }
 
@@ -341,10 +407,8 @@ pub fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Record a completion's destination, usage and provider failure. The caller
-/// records any stage-specific failure, any reader report and how long the
-/// call took afterwards.
-pub fn recorded_call(
+/// Record a completion's destination, usage and provider failure.
+fn recorded_call(
     provider: &dyn LlmProvider,
     stage: SuccessionStage,
     model: Option<&str>,

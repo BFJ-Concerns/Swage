@@ -9,7 +9,11 @@ use swage_context::{
     tokeniser::{TiktokenTokeniser, Tokeniser},
 };
 use swage_core::ContentPart;
-use swage_provider::CallObservation;
+use swage_provider::{
+    CallObservation,
+    failover::FailoverProvider,
+    retry::{RetryConfig, RetryProvider},
+};
 
 /// What the writer does with a request for a summary.
 #[derive(Clone, Copy, PartialEq)]
@@ -210,7 +214,7 @@ impl Chat {
 
     fn agent(
         &self,
-        model: &Arc<Model>,
+        model: &Arc<impl LlmProvider + 'static>,
         window: Option<u64>,
         configure: impl FnOnce(&mut AgentConfig),
         results: fn(usize) -> serde_json::Value,
@@ -479,6 +483,80 @@ async fn a_stopped_turn_records_the_calls_that_left_and_no_others() {
         if let Some(stopped) = calls.get(1) {
             assert!(stopped.response.is_none() && stopped.failure_reason.is_some());
         }
+    }
+}
+
+/// A provider that takes each request and then fails.
+struct Down;
+
+#[async_trait]
+impl LlmProvider for Down {
+    fn model_id(&self) -> &str {
+        "down"
+    }
+
+    fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        unreachable!("it is passed over once it has failed")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("summaries use plain completions")
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("a summary is asked for with a report of what was sent")
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(CallObservation::RequestSent {
+            model: self.model_id().into(),
+            request: json!(request.messages.last().expect("material").text_content()),
+        });
+        Err(ProviderError::Overloaded {
+            provider: self.model_id().into(),
+            message: "busy".into(),
+            retry_after: None,
+        })
+    }
+}
+
+/// A failed request is sent again, and then to another provider. Each one
+/// left the machine, whether or not the last is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_sent_again_are_all_recorded_whether_or_not_one_is_answered() {
+    for writing in [Writing::Answers, Writing::StoppedAt(1)] {
+        let mut chat = Chat::new().await;
+        chat.said(Role::Assistant, &" minutes".repeat(9000)).await;
+        let mut model = Model::new(16_384, vec![done()]);
+        model.writing = writing;
+        let stop = model.stop.clone();
+        let down = RetryProvider::new(
+            Down,
+            RetryConfig {
+                max_retries: 1,
+                initial_backoff: std::time::Duration::from_millis(1),
+                max_backoff: std::time::Duration::from_millis(1),
+            },
+        );
+        let both = FailoverProvider::with_defaults(vec![Arc::new(down), Arc::new(model)]);
+        let agent = chat.agent(&Arc::new(both), Some(8192), |_| {}, long_result);
+        let (result, records) = chat.ask(&agent, &stop, "What was decided?").await;
+        let answered = writing == Writing::Answers;
+        assert_eq!(result.is_ok(), answered);
+        let calls = &records[0].calls;
+        let models: Vec<_> = calls.iter().map(|call| call.model.as_str()).collect();
+        assert_eq!(models[..3], ["down", "down", "streaming-mock"]);
+        assert!(calls.iter().all(|call| call.request.is_some()));
+        assert!(calls[..2].iter().all(|call| call.failure_reason.is_some()));
+        assert_eq!(calls[2].response.is_some(), answered);
+        assert_eq!(calls[2].failure_reason.is_none(), answered);
     }
 }
 

@@ -39,6 +39,55 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
     ]
 }
 
+/// Takes each plain completion's request and then fails as too busy. It says
+/// what it was sent: the text of the last message.
+pub(crate) struct OverloadedProvider;
+
+#[async_trait]
+impl LlmProvider for OverloadedProvider {
+    fn model_id(&self) -> &str {
+        "overloaded"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let asked = request.messages.last().map(|m| m.text_content());
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().into(),
+            request: serde_json::json!(asked),
+        });
+        Err(ProviderError::Overloaded {
+            provider: self.model_id().into(),
+            message: "busy".into(),
+            retry_after: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("plain completions only")
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        unimplemented!("plain completions only")
+    }
+}
+
 /// A mock provider that streams a fixed sequence of chunks.
 pub(crate) struct MockProvider {
     chunks: std::sync::Mutex<Vec<StreamChunk>>,

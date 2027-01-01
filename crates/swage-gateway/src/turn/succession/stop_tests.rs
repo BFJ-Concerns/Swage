@@ -271,6 +271,11 @@ async fn stop_during_preparation(preparation: Preparation, answered: usize) {
                 .unwrap()
                 .contains("stopped")
         );
-        assert_eq!(records[0]["calls"].as_array().unwrap().len(), answered);
+        // Every request had left. Stop says so of each it cut off.
+        let calls = records[0]["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), started);
+        assert!(calls.iter().all(|call| call["request"].is_object()));
+        let unanswered = calls.iter().filter(|c| c["failure_reason"].is_string());
+        assert_eq!(unanswered.count(), started - answered);
     }
 }

@@ -47,8 +47,8 @@ use super::invocation::{InvocationLifetime, TurnStop};
 struct CompletionRecorder {
     inner: Arc<dyn PluginHost>,
     completions: std::sync::Mutex<Vec<RecordedSummaryCall>>,
-    /// The completions under way, by when each was asked for.
-    waiting: std::sync::Mutex<Vec<(Arc<completion::SummaryAttempt>, std::time::Instant)>>,
+    /// The completions under way.
+    waiting: std::sync::Mutex<Vec<Arc<completion::SummaryAttempt>>>,
     attribution: Option<CompletionAttribution>,
     model: Option<String>,
 }
@@ -68,7 +68,7 @@ impl Drop for RecordedCalls<'_> {
         self.calls.extend(
             locked(&self.recorder.waiting)
                 .drain(..)
-                .filter_map(|(attempt, started)| attempt.exchange.unanswered(started)),
+                .flat_map(|attempt| attempt.exchange.unanswered()),
         );
     }
 }
@@ -110,13 +110,13 @@ impl PluginHost for CompletionRecorder {
         let capture = Arc::new(completion::SummaryAttempt::default());
         let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let started = std::time::Instant::now();
-        locked(&self.waiting).push((Arc::clone(&capture), started));
+        locked(&self.waiting).push(Arc::clone(&capture));
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
         };
         let duration_ms = succession::elapsed_ms(started);
-        locked(&self.waiting).retain(|(attempt, _)| !Arc::ptr_eq(attempt, &capture));
+        locked(&self.waiting).retain(|attempt| !Arc::ptr_eq(attempt, &capture));
         let mut recorded = match &reply {
             Ok(reply) => summary_call(reply, form),
             Err(error) => RecordedSummaryCall {
@@ -143,7 +143,13 @@ impl PluginHost for CompletionRecorder {
         };
         recorded.call.duration_ms = Some(duration_ms);
         capture.exchange.apply(&mut recorded.call);
-        locked(&self.completions).push(recorded);
+        let resent = capture.exchange.resent();
+        let resent = resent.into_iter().map(|call| RecordedSummaryCall {
+            form: None,
+            call,
+            fails_pass: None,
+        });
+        locked(&self.completions).extend(resent.chain([recorded]));
         reply
     }
 
@@ -2493,6 +2499,55 @@ mod tests {
         assert_eq!(calls[0].response.as_deref(), Some("the first answer"));
         assert!(calls[0].failure_reason.is_none());
         assert!(calls[1].response.is_none() && calls[1].failure_reason.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_requests_that_went_on_to_another_provider_are_all_on_record() {
+        use swage_provider::failover::{FailoverConfig, FailoverProvider};
+        let answers = Arc::new(AnswersOnce::default());
+        let both = FailoverProvider::new(
+            vec![
+                Arc::new(crate::test_support::OverloadedProvider),
+                answers.clone(),
+            ],
+            FailoverConfig {
+                cooldown_duration: std::time::Duration::ZERO,
+            },
+        );
+        let summariser = summariser_on(
+            Arc::new(both),
+            r#"swage.provide.slot("succession", async input => {
+                await swage.complete({ messages: [{ role: "user", content: "first" }] });
+                await swage.complete({ messages: [{ role: "user", content: "second" }] });
+                return { summary: "both" };
+            });"#,
+        )
+        .await;
+        let mut calls = Vec::new();
+        tokio::select! {
+            result = summariser.summarise(short_request(), None, &mut calls) => {
+                panic!("the second answer never came: {result:?}")
+            }
+            () = answers.waiting.notified() => {}
+        }
+        let made: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let asked = call.request.as_ref().and_then(Value::as_str);
+                (call.model.as_str(), asked, call.response.is_some())
+            })
+            .collect();
+        assert_eq!(
+            made,
+            [
+                ("overloaded", Some("first"), false),
+                ("chat", Some("first"), true),
+                ("overloaded", Some("second"), false),
+                ("chat", Some("second"), false),
+            ]
+        );
+        let failed = calls.iter().map(|call| call.failure_reason.is_some());
+        assert_eq!(failed.collect::<Vec<_>>(), [true, false, true, true]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1006,7 +1006,14 @@ async fn succeed_on_degradation(
         }
     }
     let mut calls = Vec::new();
-    let outcome = diagnose(site, degradation, &request, &mut diagnosis, &mut calls).await;
+    let outcome = Box::pin(diagnose(
+        site,
+        degradation,
+        &request,
+        &mut diagnosis,
+        &mut calls,
+    ))
+    .await;
     (outcome, diagnosis, calls)
 }
 
@@ -1051,34 +1058,33 @@ async fn diagnose(
     let findings = futures::future::join_all(slices.iter().map(|slice| async {
         // Race each reader separately so the record keeps completed
         // reports even when Stop drops another reader in the same batch.
-        let started = std::time::Instant::now();
+        let mut made = Vec::new();
+        let reading = succession::complete_recorded(
+            site.diagnosis_providers.reader,
+            SuccessionStage::Reader,
+            diagnosis_request(
+                READER_INSTRUCTIONS,
+                format!(
+                    "<conversation_part>\n{}\n</conversation_part>{focus}",
+                    succession::transcript(slice)
+                ),
+                reader_model,
+            ),
+            &mut made,
+        );
         let finding = site
-            .prepare(made_for_diagnosis(
-                site.diagnosis_providers.reader.complete(diagnosis_request(
-                    READER_INSTRUCTIONS,
-                    format!(
-                        "<conversation_part>\n{}\n</conversation_part>{focus}",
-                        succession::transcript(slice)
-                    ),
-                    reader_model,
-                )),
-            ))
+            .prepare(made_for_diagnosis(async { reading.await.0 }))
             .await;
-        (finding, succession::elapsed_ms(started))
+        (finding, made)
     }))
     .await;
     let mut reports = Vec::new();
     let mut failed_reader = false;
     let stopped = findings.iter().any(|(finding, _)| finding.is_err());
-    for (finding, duration_ms) in findings {
+    for (finding, made) in findings {
+        calls.extend(made);
         let Ok(finding) = finding else { continue };
-        let mut call = succession::recorded_call(
-            site.diagnosis_providers.reader,
-            SuccessionStage::Reader,
-            reader_model,
-            &finding,
-        );
-        call.duration_ms = Some(duration_ms);
+        let call = calls.last_mut().expect("an answered call is on record");
         match finding {
             Ok(response) => {
                 if let Some(why) = withheld(&response.finish_reason) {
@@ -1107,7 +1113,6 @@ async fn diagnose(
                 failed_reader = true;
             }
         }
-        calls.push(call);
     }
     if stopped {
         return Err(SuccessionError::Stopped);
@@ -1140,18 +1145,18 @@ async fn diagnose(
         site.model,
     );
     let mut notes_calls = Vec::new();
-    let ((synthesis, synthesis_ms), notes) = futures::join!(
-        async {
-            let started = std::time::Instant::now();
-            let synthesis = site
-                .prepare(made_for_diagnosis(
-                    site.diagnosis_providers
-                        .synthesis
-                        .complete(synthesis_request),
-                ))
-                .await;
-            (synthesis, succession::elapsed_ms(started))
-        },
+    let synthesising = async {
+        let (synthesis, call) = made_for_diagnosis(succession::complete_recorded(
+            site.diagnosis_providers.synthesis,
+            SuccessionStage::Synthesis,
+            synthesis_request,
+            calls,
+        ))
+        .await;
+        usable_synthesis(synthesis, call)
+    };
+    let (synthesis, notes) = futures::join!(
+        site.prepare(synthesising),
         site.prepare(succession::complete_summary(
             site.provider,
             notes_request,
@@ -1160,23 +1165,8 @@ async fn diagnose(
     );
     // The synthesis's call first, then the notes', as the record orders
     // its stages.
-    let synthesis = match synthesis {
-        Ok(synthesis) => {
-            let mut call = succession::recorded_call(
-                site.diagnosis_providers.synthesis,
-                SuccessionStage::Synthesis,
-                synthesis_model,
-                &synthesis,
-            );
-            call.duration_ms = Some(synthesis_ms);
-            let usable = usable_synthesis(synthesis, &mut call);
-            calls.push(call);
-            Some(usable)
-        }
-        Err(_) => None,
-    };
     calls.append(&mut notes_calls);
-    let (Some(synthesis), Ok(notes)) = (synthesis, notes) else {
+    let (Ok(synthesis), Ok(notes)) = (synthesis, notes) else {
         return Err(SuccessionError::Stopped);
     };
     if let Err(SuccessionError::Provider(error)) = &notes
@@ -1802,6 +1792,48 @@ mod tests {
         };
         let result = pass_over_eight_messages(&provider, true).await.unwrap();
         assert_eq!(result.report.compaction_applied[0].actual_strategy, "none");
+    }
+
+    #[tokio::test]
+    async fn a_diagnosis_records_the_requests_that_went_on_to_another_provider() {
+        use swage_provider::failover::{FailoverConfig, FailoverProvider};
+        let provider = FailoverProvider::new(
+            vec![
+                std::sync::Arc::new(crate::test_support::OverloadedProvider),
+                std::sync::Arc::new(RecordingProvider {
+                    rewrite_model: true,
+                    ..Default::default()
+                }),
+            ],
+            FailoverConfig {
+                cooldown_duration: std::time::Duration::ZERO,
+            },
+        );
+        let result = pass_over_eight_messages(&provider, true).await.unwrap();
+        let calls = &result.report.compaction_applied[0].calls;
+        let stages: Vec<_> = calls.iter().map(|call| call.stage).collect();
+        let (reader, synthesis, summary) = (
+            SuccessionStage::Reader,
+            SuccessionStage::Synthesis,
+            SuccessionStage::Summary,
+        );
+        assert_eq!(
+            stages,
+            [
+                [reader; 2],
+                [reader; 2],
+                [reader; 2],
+                [synthesis; 2],
+                [summary; 2]
+            ]
+            .concat()
+        );
+        for sent in calls.chunks(2) {
+            assert!(sent.iter().all(|call| call.request.is_some()));
+            assert_eq!(sent[0].model, "overloaded");
+            assert!(sent[0].failure_reason.is_some());
+            assert!(sent[1].failure_reason.is_none());
+        }
     }
 
     /// A record made under a wording that has since been retired still
