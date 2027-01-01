@@ -1257,9 +1257,10 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "Approval, folder, and site prompts are skipped in this scope (including folder \
-                 and site reads). Denied tools stay denied, and sessions with Ask before changes \
-                 on still ask before each change."
+                "Approval, folder, and site prompts are skipped in this scope. Denied tools stay \
+                 denied. Sessions with Ask before changes on skip no prompts: they still ask \
+                 before each change and for any tool, folder, or site they are not already \
+                 allowed (including reads)."
                     .into(),
         });
     } else if !missing.is_empty() {

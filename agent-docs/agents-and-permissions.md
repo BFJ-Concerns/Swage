@@ -158,9 +158,10 @@ narrows only the tools the agent starts with: under `workspace` with questions
 enabled, Swage asks before the agent gets a non-denied tool outside `allow`;
 under `takes_what_it_needs`, `unrestricted_but_asks`, `unrestricted` or
 `dangerously_skip_permissions`, the agent gets any non-denied tool by name
-without asking (unless it is listed in `waits_for_yes`, which still waits
+without asking (unless it is listed in `require_approval`, which still waits
 under `takes_what_it_needs` and `unrestricted_but_asks`). Making the call then
-still waits if the tool is in `waits_for_yes` or `require_approval` when the
+still waits if the tool is in `require_approval`, or needs something in
+`waits_for_yes`, when the
 session reviews calls, or — for any non-`Observe` call (not read-only tools
 such as `file_read`) — whenever `ask_before_changes` is on. `unrestricted`
 and `dangerously_skip_permissions` pass over `waits_for_yes` and
@@ -1252,9 +1253,10 @@ tools. Getting a missing tool by name is separate from permission to make the
 call: only `workspace` with questions enabled asks before granting a
 non-denied tool outside `allow`, while `takes_what_it_needs`,
 `unrestricted_but_asks`, `unrestricted` and `dangerously_skip_permissions`
-grant it by name without asking (unless it is in `waits_for_yes`, which still
+grant it by name without asking (unless it is in `require_approval`, which still
 waits under `takes_what_it_needs` and `unrestricted_but_asks`). Once granted,
-the call still waits if the tool is in `waits_for_yes` or `require_approval`
+the call still waits if the tool is in `require_approval`, or needs something
+in `waits_for_yes`,
 and the session reviews calls, or — for any non-`Observe` call (not read-only
 tools such as `file_read`) — whenever `ask_before_changes` is on.
 `unrestricted` and `dangerously_skip_permissions` pass over `waits_for_yes`

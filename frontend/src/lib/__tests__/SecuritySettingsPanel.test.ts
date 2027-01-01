@@ -775,3 +775,26 @@ it("does not call a save refused, or lost, when Swage says it is in force", asyn
   expect(alert).not.toMatch(/not (have been )?saved/i);
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
 });
+
+it("keeps Actions that always ask active for new sessions when Ask before changes overrides skipped questions", async () => {
+  const skippedOnly = installReading(true);
+  skippedOnly.effective.questions_skipped = true;
+  skippedOnly.effective.ask_before_changes = false;
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(skippedOnly);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain(
+    "Actions that always ask in new sessions: nothing"
+  );
+  unmount(component);
+
+  const asking = installReading(true);
+  asking.effective.questions_skipped = true;
+  asking.effective.ask_before_changes = true;
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(asking);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const text = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(text).not.toContain("Actions that always ask in new sessions: nothing");
+  expect(text).toContain("administrator");
+});

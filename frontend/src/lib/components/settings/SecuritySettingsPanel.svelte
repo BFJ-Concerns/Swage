@@ -367,7 +367,7 @@
       {:else}
         <p>Tools new sessions ask about: none</p>
       {/if}
-      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
+      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped && !security.effective.ask_before_changes ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (installation setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
