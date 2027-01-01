@@ -72,11 +72,14 @@ pub(super) const NOBODY_THERE: &str = "Nobody is there to ask while this work ru
      If it is a sign-in, they can do it in Settings, under Security, and the website will \
      then be signed in the next time this work runs.";
 
-/// The person chose not to, or closed the page without finishing. What
-/// follows from it is said after this (`swage_tool::person_said_no`).
-pub(super) const NOT_DONE: &str = "The person was asked and the step was not taken: they declined, or closed the page \
-     without finishing. If they had opened the page, it is now closed and `browser_navigate` \
-     opens the website again; otherwise it is as you left it";
+/// The person chose not to, or closed the page without finishing, which is
+/// told as a no because they chose that too. What follows from it is said
+/// after this (`swage_tool::person_said_no`), so this has no final full stop
+/// and names what was asked of them: what follows speaks of what they said
+/// no to, which is the step and not the website.
+pub(super) const NOT_DONE: &str = "The person was asked to take the step on the page themselves and did not: they said no, \
+     or opened the page and closed it without finishing. A page they opened is now closed, and \
+     `browser_navigate` opens the website again; otherwise the page is as you left it";
 
 /// The question's time ran out, or the person opened the page and left it.
 pub(super) const UNANSWERED: &str = "The person was asked, and the time for an answer ran out before they said the step was \

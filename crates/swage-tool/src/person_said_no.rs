@@ -17,21 +17,30 @@ pub enum Work {
     StoppedByAnEarlierNo,
 }
 
-/// What the no leaves the model to do.
-pub const WHAT_FOLLOWS: &str = "Do not ask again, or reach the same thing another way, unless \
-    they tell you to. Do what does not depend on it, and say in your reply what that leaves undone.";
+/// What the no leaves the model to do. It speaks of what the person said no
+/// to and never of "the call" or of asking: the same words follow a no where
+/// no call failed, and one where the model is told to ask the person for
+/// something else.
+pub const WHAT_FOLLOWS: &str = "Their no covers every way of getting the same thing done, so do \
+    not try for it again, by this route or any other, unless they tell you to. Go on with the \
+    work that does not depend on it, and say in your reply what is left undone because of it.";
 
 /// The whole of what the model reads of a no. `asked` says what the person
 /// was asked and that they said no, since the model never saw the question;
 /// it has no final full stop.
 pub fn told(asked: &str, work: Work) -> String {
     let done = match work {
-        Work::NotRun => "The call did not run.",
+        // A call that exists to ask the person did ask, so this does not say
+        // that it never ran.
+        Work::NotRun => "The call did none of its work.",
         Work::MayHaveRun => {
             "The call may already have done part of its work before they were asked, and that part \
              has not been undone."
         }
-        Work::StoppedByAnEarlierNo => "That was before this call, which did not run because of it.",
+        Work::StoppedByAnEarlierNo => {
+            "That no was given to an earlier call and still stands in the way of this one: none \
+             of this call was done, and the person was not asked again."
+        }
     };
     format!("{asked}. {done} {WHAT_FOLLOWS}")
 }
