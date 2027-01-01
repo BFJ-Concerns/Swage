@@ -8,7 +8,9 @@ use super::{
 };
 use std::collections::VecDeque;
 use swage_context::succession::SuccessionError;
-use swage_context::succession::compacting::{Beside, CompactionWording, Piece, PieceKind};
+use swage_context::succession::compacting::{
+    Beside, CompactionWording, Piece, PieceKind, unindented,
+};
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_core::{Effort, EffortCapability, EffortControl, ResolvedEffort, Role, resolve_effort};
 use swage_storage::model::ConversationStretch;
@@ -561,7 +563,7 @@ impl<'a> Writer<'a> {
         };
         match answer {
             Err(SuccessionError::Provider(error)) if error.is_key_failure() => Err(error.into()),
-            answer => Ok(answer.map(|text| self.agent.scan_output(text.trim()))),
+            answer => Ok(answer.map(|text| self.agent.scan_output(&unindented(&text)))),
         }
     }
 }

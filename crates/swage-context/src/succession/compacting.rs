@@ -192,22 +192,104 @@ enum Heading {
     Beside(&'static str),
 }
 
-impl Heading {
-    fn of(line: &str) -> Option<Self> {
-        // An indented line belongs to the point above it.
-        if line.starts_with(char::is_whitespace) {
-            return None;
+/// A line of a summary or an account, and where it stands.
+struct Line<'a> {
+    start: usize,
+    /// What sets it in: spaces, and the marks of a quotation.
+    lead: &'a str,
+    bullet: bool,
+    heading: Option<Heading>,
+    /// The lead of the bullet it is a part of, where it goes on with one.
+    inside: Option<&'a str>,
+}
+
+/// The lines of `text` that say something. A model may set a whole summary
+/// in, so that a label is no less a heading for the space before it, and
+/// only a line set in from a bullet belongs to that bullet's point.
+fn outline(text: &str) -> Vec<Line<'_>> {
+    let mut bullets: Vec<&str> = Vec::new();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let words = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        let lead = &line[..line.len() - words.len()];
+        if !words.is_empty() {
+            while bullets.last().is_some_and(|b| b.len() >= lead.len()) {
+                bullets.pop();
+            }
+            let inside = bullets.last().copied();
+            let number = words.trim_start_matches(|c: char| c.is_ascii_digit());
+            let bullet = words.starts_with('-')
+                || ["* ", "+ ", "• "]
+                    .iter()
+                    .any(|mark| words.starts_with(mark))
+                || (number.len() < words.len() && number.starts_with(['.', ')']));
+            let label = [&wording::SUMMARY_LABELS, &wording::ACCOUNT_LABELS]
+                .into_iter()
+                .find_map(|labels| labelled(words.trim_end(), labels))
+                .filter(|_| inside.is_none());
+            let heading = label.map(|(label, point)| {
+                if bullet && !point.is_empty() {
+                    Heading::Beside(label)
+                } else {
+                    Heading::Over(label)
+                }
+            });
+            if bullet && !matches!(heading, Some(Heading::Over(_))) {
+                bullets.push(lead);
+            }
+            lines.push(Line {
+                start,
+                lead,
+                bullet,
+                heading,
+                inside,
+            });
         }
-        let (label, point) = [&wording::SUMMARY_LABELS, &wording::ACCOUNT_LABELS]
-            .into_iter()
-            .find_map(|labels| labelled(line, labels))?;
-        let bullet = line.starts_with('-') || line.starts_with("* ");
-        Some(if bullet && !point.is_empty() {
-            Self::Beside(label)
-        } else {
-            Self::Over(label)
-        })
+        start += line.len();
     }
+    // Where labels stand over their points, a bullet that opens with the
+    // same word is a point: a rule can begin "Details:".
+    let over = |line: &Line<'_>| matches!(line.heading, Some(Heading::Over(_)));
+    if lines.iter().any(over) {
+        for line in &mut lines {
+            line.heading = line.heading.filter(|h| matches!(h, Heading::Over(_)));
+        }
+    }
+    lines
+}
+
+/// A model's reply without the space around it, or what all its lines are
+/// set in by. Trimmed alone, the first would seem to hold the others.
+pub fn unindented(reply: &str) -> String {
+    let reply = reply.trim_end();
+    let blank = reply.len() - reply.trim_start().len();
+    let text = &reply[reply[..blank].rfind('\n').map_or(0, |at| at + 1)..];
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let said = |line: &&str| !line.trim().is_empty();
+    let first = text.lines().next().unwrap_or_default();
+    let others = || text.lines().skip(1).filter(said);
+    let others_by = others().map(depth).min().unwrap_or_default();
+    // Whoever passed the reply on may have trimmed it already. Its labels
+    // then seem to be in the point of the first bullet.
+    let opens =
+        |line: &str, as_wanted: fn(&Line<'_>) -> bool| outline(line).first().is_some_and(as_wanted);
+    let trimmed = depth(first) == 0
+        && opens(first, |line| line.bullet)
+        && others()
+            .any(|line| depth(line) == others_by && opens(line, |line| line.heading.is_some()));
+    let by = if trimmed {
+        others_by
+    } else {
+        others().chain([first]).map(depth).min().unwrap_or_default()
+    };
+    if by == 0 {
+        return text.to_owned();
+    }
+    let lines = text
+        .lines()
+        .map(|line| line.get(by.min(depth(line))..).unwrap_or(line.trim_start()));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 impl CompactionWording {
@@ -220,60 +302,52 @@ impl CompactionWording {
         let text = [head, tail].concat();
         let opens = text.len() - tail.trim_start().len();
         let starts = text[..opens].rfind('\n').map_or(0, |at| at + 1);
-        let line = text[starts..].lines().next().unwrap_or_default();
-        let begun = starts < head.len();
-        let mut above = Vec::new();
-        let mut at = 0;
-        for line in text.split_inclusive('\n') {
-            if at >= head.len() {
-                break;
-            }
-            at += line.len();
-            above.push(line.trim_end());
-        }
-
+        let begun = starts < head.len() && !text[starts..head.len()].trim().is_empty();
+        let rest = if begun {
+            format!("… {}", tail.trim_start())
+        } else {
+            text[starts..].to_owned()
+        };
         // A text is either messages, each under its speaker, or points, each
         // under a label. A message can hold a line that reads as a label.
-        let under = if swage_core::speaker_opening(text.trim_start()).is_some() {
-            let speaker = |line| swage_core::speaker_opening(line);
-            if !begun && speaker(line).is_some() {
-                return Some(tail.to_owned());
+        let messages = swage_core::speaker_opening(text.trim_start()).is_some();
+        let rest = if self.form == Form::Single {
+            rest
+        } else if messages {
+            let speaker = swage_core::speaker_opening;
+            let own = speaker(&text[starts..]);
+            match own.or_else(|| text[..starts].lines().rev().find_map(speaker)) {
+                Some(speaker) if begun || own.is_none() => {
+                    format!("{speaker} continued: {}", tail.trim_start())
+                }
+                _ => rest,
             }
-            let speaker = above.into_iter().rev().find_map(speaker);
-            speaker.map(|speaker| format!("{speaker} continued: "))
         } else {
-            // Where labels stand over their points, a bullet that opens with
-            // the same word is a point: a rule can begin "Details:".
-            let over = text
-                .lines()
-                .any(|line| matches!(Heading::of(line), Some(Heading::Over(_))));
-            let heading =
-                |line| Heading::of(line).filter(|h| !over || matches!(h, Heading::Over(_)));
-            if !begun && heading(line).is_some() {
-                return Some(tail.to_owned());
-            }
-            above
-                .into_iter()
+            let lines = outline(&text);
+            let above = lines.iter().take_while(|line| line.start <= starts);
+            let above: Vec<_> = above.collect();
+            let line = above.last()?;
+            let heading = above
+                .iter()
                 .rev()
-                .find_map(heading)
-                .map(|heading| match heading {
-                    Heading::Over(label) => format!("{label}:\n"),
-                    Heading::Beside(label) => format!("- {label}: "),
-                })
-        };
-        let under = under
-            .filter(|_| self.form == Form::Apart)
-            .unwrap_or_default();
-        // The rest of a line that has begun can read as the start of another.
-        let rest = tail.trim_start();
-        let first = rest.lines().next().unwrap_or_default();
-        let misread = begun
-            && (under.is_empty() || under.ends_with('\n'))
-            && (swage_core::speaker_opening(first).is_some() || Heading::of(first).is_some());
-        let rest = if misread {
-            format!("{under}… {rest}")
-        } else {
-            under + tail
+                .find_map(|line| Some((line.lead, line.heading?)));
+            match heading {
+                _ if !begun && line.heading.is_some() => rest,
+                None => rest,
+                Some((_, Heading::Over(label))) => {
+                    // The rest of a point stays a point, with what is set in
+                    // from it.
+                    let point = line.inside.or((begun && line.bullet).then_some(line.lead));
+                    match point.filter(|_| line.heading.is_none()) {
+                        Some(lead) if begun => format!("{label}:\n{lead}- {rest}"),
+                        Some(lead) => format!("{label}:\n{lead}- …\n{rest}"),
+                        None => format!("{label}:\n{rest}"),
+                    }
+                }
+                Some((lead, Heading::Beside(label))) => {
+                    format!("{lead}- {label}: {}", tail.trim_start())
+                }
+            }
         };
         (rest.len() < text.len()).then_some(rest)
     }
@@ -759,6 +833,20 @@ mod tests {
                 "- Done: w1 w2 Details: w3\n- Rules from the user: w4 w5\n  - w6 w7\n- Details: w8 w9",
                 &["- Done:", "- Rules from the user:", "- Details:"],
             ),
+            // A whole summary can be set in, with its first line trimmed.
+            (
+                "Rules from the user:\n  - w1 w2\n    Done: w3\n  Asked for:\n  - w4 w5\n  - Done: \
+                 w6\n\n  Details:\n    - w7\n      - Done: w8 w9\n    - w10",
+                &["Rules from the user:", "  Asked for:", "  Details:"],
+            ),
+            (
+                "> Done:\n> - w1 w2\n> - Details: w3\n>   w4\n>\n> Rules from the user:\n> - w5 w6",
+                &["> Done:", "> Rules from the user:"],
+            ),
+            (
+                "\tDone: w1 w2\n\t1. w3\n\t   Details: w4 w5\n\tAsked for: w6 w7\n\tw8",
+                &["\tDone:", "\tAsked for:"],
+            ),
         ] {
             let whole = places(text, headings);
             let cuts = |text: &str| -> Vec<usize> {
@@ -791,6 +879,33 @@ mod tests {
                     check(&SUMMARY_AND_ACCOUNT, &rest, again);
                 }
             }
+        }
+    }
+
+    /// A reply keeps its shape when the space that sets all of it in goes.
+    #[test]
+    fn a_reply_set_in_as_a_whole_loses_only_that() {
+        for flush in [
+            "Done:\n- Sawn.\n  - Twice.\n\nAsked for:\n- A door.",
+            "- Done: Sawn.\n  Twice.\n- Asked for: A door.",
+        ] {
+            let set_in = flush.replace('\n', "\n   ").replace("\n   \n", "\n\n");
+            for reply in [flush.to_owned(), format!("\n   {set_in}\n")] {
+                assert_eq!(unindented(&reply), flush);
+            }
+        }
+        // Already trimmed, by a plugin.
+        for (trimmed, flush) in [
+            (
+                "- Done: Sawn.\n    Twice.\n  - Asked for: A door.",
+                "- Done: Sawn.\n  Twice.\n- Asked for: A door.",
+            ),
+            (
+                "- No glue.\n  Done:\n  - Sawn.",
+                "- No glue.\nDone:\n- Sawn.",
+            ),
+        ] {
+            assert_eq!(unindented(trimmed), flush);
         }
     }
 

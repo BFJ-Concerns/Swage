@@ -603,10 +603,21 @@ async fn a_line_divided_for_the_writer_never_opens_as_a_request() {
     }
 }
 
-/// A rule is kept because it stands under the rules. One that opens with a
-/// word that is also a heading is still a rule.
+/// A rule is kept because it stands under the rules, and a request for one
+/// thing is no rule. A point that opens with a word that is also a heading
+/// is still a point, and a heading may be set in with the rest.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_stays_under_its_heading_when_a_long_summary_is_divided() {
+async fn each_point_stays_under_its_heading_when_a_long_summary_is_divided() {
+    let quoted = "- Details: always quote the original wording.\n".repeat(400);
+    let flush = format!("Done:\n- Sawn.\n\nRules from the user:\n{quoted}");
+    let set_in = format!("Rules from the user:\n- No glue.\nAsked for:\n{quoted}");
+    let set_in = set_in.trim_end().replace('\n', "\n  ");
+    for (summary, heading) in [(flush, "Rules from the user:"), (set_in, "Asked for:")] {
+        a_long_summary_is_divided_under(summary, heading).await;
+    }
+}
+
+async fn a_long_summary_is_divided_under(summary: String, heading: &str) {
     let mut chat = Chat::new().await;
     let turn = chat
         .storage
@@ -621,7 +632,6 @@ async fn a_rule_stays_under_its_heading_when_a_long_summary_is_divided() {
         .expect("the earlier turn");
     let question = chat.said(Role::User, "Read the deeds.").await;
     let reply = chat.said(Role::Assistant, "Read.").await;
-    let rules = "- Details: always quote the original wording.\n".repeat(400);
     chat.storage
         .save_stretch(swage_storage::ConversationStretch {
             thread_id: chat.thread.id,
@@ -629,7 +639,7 @@ async fn a_rule_stays_under_its_heading_when_a_long_summary_is_divided() {
             turn_id: turn.id,
             round: 1,
             covered: vec![reply],
-            summary: format!("Done:\n- Sawn.\n\nRules from the user:\n{rules}"),
+            summary,
             account: None,
             reason: "Low space".into(),
             follows: Some(question),
@@ -645,12 +655,13 @@ async fn a_rule_stays_under_its_heading_when_a_long_summary_is_divided() {
     let divided = asked.iter().filter(|body| body.contains("always quote"));
     assert!(divided.clone().count() > 1);
     for body in divided {
-        let heading = body
+        let nearest = body
             .lines()
+            .map(str::trim)
             .take_while(|line| !line.contains("always quote"))
             .filter(|line| line.ends_with(':'))
             .last();
-        assert_eq!(heading, Some("Rules from the user:"), "{body}");
+        assert_eq!(nearest, Some(heading), "{body}");
     }
 }
 
