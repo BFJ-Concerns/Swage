@@ -269,22 +269,37 @@ impl Conversation {
         }
         // A summary has no boundary at which we could insert a new
         // message. Replay both sides when the original stretch is present.
-        let positions: HashMap<_, _> = rounds(messages)
-            .filter(|range| {
-                let first = &messages[range.start];
-                first.role() != Role::System && !self.pinned.contains(&first.id())
-            })
-            .enumerate()
-            .map(|(at, range)| (messages[range.start].id(), at))
+        let replay: Vec<_> = rounds(messages)
+            .map(|range| &messages[range.start])
+            .filter(|first| first.role() != Role::System && !self.pinned.contains(&first.id()))
             .collect();
-        for stretch in &stretches {
-            if stretch.covered.iter().all(|id| positions.contains_key(id))
-                && stretch
-                    .covered
-                    .windows(2)
-                    .any(|pair| positions[&pair[0]] + 1 < positions[&pair[1]])
-            {
-                self.divided.insert(stretch.sequence);
+        let positions: HashMap<_, _> = replay
+            .iter()
+            .enumerate()
+            .map(|(at, first)| (first.id(), at))
+            .collect();
+        'stretch: for stretch in &stretches {
+            if !stretch.covered.iter().all(|id| positions.contains_key(id)) {
+                continue;
+            }
+            for pair in stretch.covered.windows(2) {
+                let gap = positions[&pair[0]] + 1..positions[&pair[1]];
+                for message in replay.get(gap).unwrap_or_default() {
+                    // A request kept whole when the stretch was saved
+                    // can sit between its records. Unlike a new note, it
+                    // already guided the writer of the saved summary.
+                    if message.role() == Role::User
+                        && agent
+                            .storage
+                            .get_message(message.id())
+                            .await?
+                            .is_some_and(|row| row.thread_id == thread_id && row.role == Role::User)
+                    {
+                        continue;
+                    }
+                    self.divided.insert(stretch.sequence);
+                    continue 'stretch;
+                }
             }
         }
         self.stretches = stretches;
@@ -1291,13 +1306,7 @@ impl Conversation {
                     || (group.last().is_some_and(ChatMessage::carries_tool_result)
                         && agent.storage.get_tool_call(first.id()).await?.is_some());
                 let record = (recorded && !self.apart).then_some(first.id());
-                cut.take(
-                    range,
-                    record,
-                    on,
-                    after.filter(|_| replayed || !recorded),
-                    on == self.current && self.tail_inputs.is_empty(),
-                );
+                cut.take(range, record, on, after.filter(|_| replayed || !recorded));
             }
         }
         Ok(cut)
@@ -1366,17 +1375,11 @@ impl Cut {
         record: Option<Uuid>,
         on: Option<Uuid>,
         after: Option<usize>,
-        can_span_request: bool,
     ) {
-        // Only an uninterrupted first stretch can share a summary with
-        // the live work. After a gap the reply may need inputs from an
-        // earlier stretch, which do not belong with the current request.
+        // The request stays visible but its ID is not covered. Keep each
+        // stretch on one side so it still has one place on the next turn.
         if self.parts.last().is_none_or(|run| {
-            let spans_request =
-                can_span_request && self.parts.len() == 1 && run.on.is_none() && record.is_some();
-            run.after != after
-                || run.stored() != record.is_some()
-                || (run.on != on && !spans_request)
+            run.after != after || run.stored() != record.is_some() || run.on != on
         }) {
             self.parts.push(Run::default());
         }

@@ -7332,10 +7332,7 @@ mod conversation_compaction {
                         .contains("invoice-18-paid")
                 );
             }
-            assert_eq!(
-                history.len(),
-                1 + usize::from(earlier_cut || (stored && note))
-            );
+            assert_eq!(history.len(), 1 + usize::from(stored));
             for stretch in &history {
                 for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
                     assert!(
@@ -7480,6 +7477,13 @@ mod conversation_compaction {
             assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
             if earlier > 0 {
                 assert_eq!(transcript.matches("previous deliveries").count(), 1);
+                assert!(
+                    transcript
+                        .split_once(task)
+                        .unwrap()
+                        .0
+                        .contains("previous deliveries")
+                );
             }
             if note {
                 let (before, after) = transcript.split_once(marker).unwrap();
@@ -7502,7 +7506,7 @@ mod conversation_compaction {
                 }
             };
             check_receipts(&transcript);
-            if earlier_cut || note {
+            if stored || note {
                 // On the next turn the complete record stands alone.
                 let next = AgentBuilder::new()
                     .config(resolved_config("agent-a"))
@@ -9120,6 +9124,7 @@ mod conversation_compaction {
         const REFERENCE: &str = "carton-ref-44";
         const NOTE: &str = "A temporary instruction.";
         const CURRENT: &str = "What arrived?";
+        const SEAL: &str = "seal-88-checked";
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let mut history = Vec::new();
         for (role, text) in [
@@ -9188,7 +9193,7 @@ mod conversation_compaction {
         let writer = Arc::new(CountHistory {
             wording,
             follow_up,
-            new_inputs: vec![NOTE],
+            new_inputs: vec![NOTE, SEAL],
             requested_detail: (ASK, "packing list", REFERENCE),
             requests: Mutex::default(),
         });
@@ -9197,9 +9202,16 @@ mod conversation_compaction {
             .config(config)
             .provider(provider.clone())
             .storage(storage.clone())
-            .tool_dispatcher(ToolDispatcher::allow_all([
-                Arc::new(CountingTool::new()) as Arc<dyn Tool>
-            ]))
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+                result: |call| {
+                    if call == 1 {
+                        json!({"call": call, "packing": " paper".repeat(600), "seal": SEAL})
+                    } else {
+                        json!({"call": call})
+                    }
+                },
+                ..CountingTool::new()
+            }) as Arc<dyn Tool>]))
             .compaction_summariser(writer.clone())
             .build()
             .expect("agent");
@@ -9217,24 +9229,17 @@ mod conversation_compaction {
             .filter(|body| body.contains("packing list"))
             .collect::<Vec<_>>();
         assert_eq!(answers.len(), 1 + usize::from(retry));
-        let separate = speaker.is_some() || follow_up == FollowUp::Restore;
         for answer in answers {
             assert_eq!(answer.matches(ASK).count(), 1, "{answer}");
             assert!(!answer.contains(NOTE));
-            if separate {
-                assert!(!answer.contains(CURRENT));
-            }
+            assert!(!answer.contains(CURRENT));
         }
         let work = requests
             .iter()
             .find(|body| body.contains("count-1") && body.contains(CURRENT))
             .expect("current work");
-        if separate {
-            assert!(!work.contains(ASK) && !work.contains(REFERENCE));
-        } else {
-            assert_eq!(saved.len(), 1);
-            assert!(saved[0].account.is_none());
-        }
+        assert!(!work.contains(ASK) && !work.contains(REFERENCE));
+        assert!(saved[0].account.is_none());
         let covered: Vec<_> = saved.iter().flat_map(|s| &s.covered).copied().collect();
         assert_eq!(covered.len(), 3);
         assert_eq!(&covered[..2], &[history[0].id(), history[1].id()]);
@@ -9263,26 +9268,145 @@ mod conversation_compaction {
             ChatMessage::new(Role::Assistant, result.response),
         )
         .await;
+        // A real follow-up unpins the earlier request. The stored tool
+        // preview lacks the seal, so only the saved work can supply it.
+        assert!(!swage_core::transcript_for_model_context(&history).contains(SEAL));
+        assert!(saved.iter().any(|s| s.summary.contains(SEAL)));
+        let mut next = test_request(
+            topic.id,
+            session.id,
+            thread.id,
+            "Was the seal checked?",
+            None,
+        );
+        next.assembled_context.splice(..0, history.iter().cloned());
+        let provider_next = Arc::new(StreamingProvider::new(vec![done()]));
+        AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .storage(storage.clone())
+            .provider(provider_next.clone())
+            .compaction_summariser(writer.clone())
+            .build()
+            .expect("follow-up agent")
+            .process_turn_streaming(next, mpsc::unbounded_channel().0)
+            .await
+            .expect("ask about the seal");
+        let follow_up = provider_next.requests();
+        let continued = swage_core::transcript_for_model_context(&follow_up[0].messages);
+        assert_eq!(continued.matches(SEAL).count(), 1, "{continued}");
+        assert!(!continued.contains("three large boxes"));
+        assert!(!continued.contains("paper paper"));
+        // An unfinished account can be retried from the summaries.
+        // The original exchange and tool rounds must not be rewritten.
+        for body in &writer.requests.lock().expect("requests")[requests.len()..] {
+            assert!(body.contains(REFERENCE) && body.contains(SEAL), "{body}");
+            assert!(!body.contains("packing list") && !body.contains("paper paper"));
+        }
+
         let replay = agent
             .restored_conversation(thread.id, history)
             .await
             .expect("replay");
         let sent = provider.requests();
         let last = &sent.last().expect("continuing request").messages;
-        for (messages, notes) in [(last, usize::from(speaker.is_some())), (&replay, 0)] {
+        for (messages, notes) in [
+            (last, usize::from(speaker.is_some())),
+            (&replay, 0),
+            (&follow_up[0].messages, 0),
+        ] {
             let text = swage_core::transcript_for_model_context(messages);
             assert_eq!(text.matches(NOTE).count(), notes);
             assert_eq!(text.matches(REFERENCE).count(), 1);
             assert_eq!(text.matches("count-1").count(), 1);
             let (before, after) = text.split_once(CURRENT).expect("current request");
             assert!(after.contains("count-1"));
-            if separate {
-                assert!(before.contains(REFERENCE));
-            }
+            assert!(before.contains(REFERENCE));
             if notes == 1 {
                 assert!(before.split_once(NOTE).expect("note").1.contains(REFERENCE));
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_account_can_span_a_recorded_request_on_a_later_turn() {
+        let (storage, _, _, thread) = setup_conversation("agent-a").await;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Check the seal.".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("completed turn");
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, "Count the boxes."),
+            (Role::Assistant, "I found three."),
+            (Role::User, "Check the seal."),
+            (Role::Assistant, "The seal was intact."),
+            (Role::Assistant, "All done."),
+            (Role::User, "What is left?"),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
+                .await
+                .expect("recorded message");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        // The first summary was written while the request to check
+        // the seal was still live, so that request stays visible.
+        for (sequence, covered, summary, account) in [
+            (
+                1,
+                vec![history[0].id(), history[1].id(), history[3].id()],
+                "Three boxes, seal 88 intact.",
+                None,
+            ),
+            (
+                2,
+                vec![history[4].id()],
+                "Finished.",
+                Some("All three boxes checked with seal 88 intact.".into()),
+            ),
+        ] {
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    thread_id: thread.id,
+                    sequence,
+                    turn_id: turn.id,
+                    round: sequence,
+                    covered,
+                    summary: summary.into(),
+                    account,
+                    reason: "Low space".into(),
+                })
+                .await
+                .expect("saved work");
+        }
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![])))
+            .storage(storage)
+            .build()
+            .expect("agent");
+        let restored = agent
+            .restored_conversation(thread.id, history)
+            .await
+            .expect("replay");
+        let body = swage_core::transcript_for_model_context(&restored);
+        assert!(!body.contains("I found three."), "{body}");
+        let after = body.split_once("Check the seal.").expect("request").1;
+        assert_eq!(
+            after
+                .matches("All three boxes checked with seal 88 intact.")
+                .count(),
+            1
+        );
+        assert_eq!(body.matches("seal 88").count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
