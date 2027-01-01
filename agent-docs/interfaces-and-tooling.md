@@ -4319,8 +4319,13 @@ and login permissions. For Himalaya 3, see **Send** in the `email` skill’s
 `--send` with `--save drafts`.
 
 `"sent": true` confirms sending even if filing the Sent copy fails.
-An interrupted send with no receipt is uncertain. A missing Sent copy
-alone does not establish failure.
+`recipient-refused`, a server reply with `rejected`, or a failure to
+connect or sign in means that nobody received it: correct the cause and
+send again without asking. This still holds when the person asks later.
+
+A send cut off before its receipt, or ended by any other error such as a
+lost connection, may have gone. A missing Sent copy does not establish
+failure. Send again only if the person chooses to.
 
 ### Delegation
 

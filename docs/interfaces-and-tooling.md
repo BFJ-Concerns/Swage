@@ -950,8 +950,14 @@ open webmail and [hand you the browser](#using-a-website-yourself) to
 sign in.
 
 The skill has been tried with test mail servers only. Check the account
-and recipients before asking it to send. If a send is interrupted, the
-message may have gone even if no copy appears in Sent.
+and recipients before asking it to send.
+
+If a send is cut off or the connection drops, the message may have gone
+even if no copy appears in Sent. The agent should tell you so and ask
+whether to send it again, since the recipient could then get it twice. If
+the mail server refused the message or the agent couldn’t sign in, nobody
+received it, and the agent can correct the problem and send again without
+asking.
 
 ## Image attachments
 
