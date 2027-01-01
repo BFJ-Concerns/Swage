@@ -5,7 +5,7 @@ use crate::model::{
     ResultInAnswer,
 };
 use crate::request_input::{DelegationOffer, InputOffer, InputOrigin, InputReceipt, ReceivedBy};
-use crate::store::{AgentMessageStore, ToolCallStore};
+use crate::store::{AgentMessageStore, ApprovalStore, ToolCallStore};
 use serde_json::json;
 use swage_core::{MessageKind, MessageStatus};
 
@@ -839,4 +839,96 @@ async fn a_turn_swage_closed_on_ends_as_stopped_with_the_work_it_was_for() {
     let earlier = Utc::now() - chrono::Duration::hours(1);
     assert_eq!(stop(earlier).await, (false, TurnState::Processing));
     assert_eq!(stop(Utc::now()).await, (true, TurnState::Cancelled));
+}
+
+/// Stopping a single turn holds messages queued before that Stop, across a
+/// restart as well as live, until the person sends another. A turn Stop marked
+/// `hold_queue = false` (Interrupt-and-send, or a helper that had not claimed
+/// its conversation) leaves the queue free to run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stop_holds_its_conversations_queue_unless_left_open() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("store.db");
+    let (storage, session, thread) =
+        session_and_thread_in(SqliteStorage::open(&file).unwrap()).await;
+    let running = turn(&storage, thread, TurnState::Processing, None).await;
+    storage
+        .enqueue_turn_input(queued(session, thread, "Also weigh it."))
+        .await
+        .unwrap();
+    storage
+        .record_turn_stop(running, "stopped by the person", Utc::now(), true)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(running, TurnState::Cancelled)
+        .await
+        .unwrap();
+    drop(storage);
+
+    let storage = SqliteStorage::open(&file).unwrap();
+    assert!(
+        storage
+            .sessions_with_queue_to_run()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a restart keeps the waiting message held after a turn Stop"
+    );
+    assert!(
+        storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .is_none(),
+        "the held message does not drain before the person writes again"
+    );
+
+    storage
+        .enqueue_turn_input(queued(session, thread, "Now weigh it."))
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.sessions_with_queue_to_run().await.unwrap(),
+        [session]
+    );
+    let drained = storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .expect("a post-Stop message runs both");
+    assert_eq!(
+        drained.turn.user_input.as_deref(),
+        Some("Also weigh it.\n\nNow weigh it.")
+    );
+    storage
+        .update_turn_state(drained.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    // A turn Stop that does not hold the queue (Interrupt-and-send, or a
+    // helper that had not claimed the conversation) leaves queued work free.
+    let interrupted = turn(&storage, thread, TurnState::Processing, None).await;
+    storage
+        .enqueue_turn_input(queued(session, thread, "Do this instead."))
+        .await
+        .unwrap();
+    storage
+        .record_turn_stop(interrupted, "stopped by the person", Utc::now(), false)
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(interrupted, TurnState::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.sessions_with_queue_to_run().await.unwrap(),
+        [session]
+    );
+    let drained = storage
+        .drain_queued_turn_inputs(session, "gateway")
+        .await
+        .unwrap()
+        .expect("the replacement message drains at once");
+    assert_eq!(drained.turn.user_input.as_deref(), Some("Do this instead."));
 }

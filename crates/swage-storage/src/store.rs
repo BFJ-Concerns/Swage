@@ -2739,6 +2739,20 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Record each question `turn_id` asked that is still pending as expired
+    /// for `reason`, and record the Stop at `at` in the same write. When
+    /// `hold_queue` is `true`, messages queued in the turn's conversation
+    /// before `at` wait for the person's next one; pass `false` when the Stop
+    /// is to run a replacement message right away or stops a task that had not
+    /// claimed its conversation.
+    async fn record_turn_stop(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        hold_queue: bool,
+    ) -> Result<u64, StorageError>;
+
+    /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
     /// decision and reason. Returns how many questions were recorded.
     ///
@@ -2749,7 +2763,10 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<u64, StorageError>;
+    ) -> Result<u64, StorageError> {
+        self.record_turn_stop(turn_id, reason, chrono::Utc::now(), true)
+            .await
+    }
 
     /// Mark as Expired any pending approval whose parent turn no longer exists.
     ///
@@ -5848,10 +5865,12 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn record_turn_questions_stopped(
+        async fn record_turn_stop(
             &self,
             _: Uuid,
             _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+            _: bool,
         ) -> Result<u64, StorageError> {
             unimplemented!()
         }

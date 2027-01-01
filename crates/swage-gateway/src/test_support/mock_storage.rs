@@ -834,6 +834,19 @@ impl InMemoryDb {
         })
     }
 
+    /// Whether the conversation's queue is held by a Stop at or after `since`.
+    fn queue_stopped_since(&self, session_id: Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
+        let session = session_id.to_string();
+        self.audit_events.iter().any(|event| {
+            event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= since
+                && ((event.entity_kind == "session" && event.entity_id == session)
+                    || (event.entity_kind == "turn"
+                        && event.session_id == Some(session_id)
+                        && event.metadata["hold_queue"] != false))
+        })
+    }
+
     fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
         let mut queued: Vec<_> = self
             .turn_queue
@@ -5470,10 +5483,12 @@ impl ApprovalStore for MockStorage {
         Ok(())
     }
 
-    async fn record_turn_questions_stopped(
+    async fn record_turn_stop(
         &self,
         turn_id: Uuid,
         reason: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        hold_queue: bool,
     ) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
         let session_id = db
@@ -5481,6 +5496,11 @@ impl ApprovalStore for MockStorage {
             .get(&turn_id)
             .and_then(|turn| db.threads.get(&turn.thread_id))
             .map(|thread| thread.session_id);
+        let metadata = if hold_queue {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "hold_queue": false })
+        };
         let stop = swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
             session_id,
@@ -5488,15 +5508,15 @@ impl ApprovalStore for MockStorage {
             entity_id: turn_id.to_string(),
             event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
             summary: reason.to_owned(),
-            metadata: serde_json::json!({}),
+            metadata,
         };
-        let stop = self.prepare_audit_event(stop, chrono::Utc::now())?;
+        let stop = self.prepare_audit_event(stop, at)?;
         let mut recorded = 0;
         for approval in db.approvals.values_mut().filter(|approval| {
             approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
                 && approval.state == ApprovalState::Pending
         }) {
-            approval.decided_at = Some(chrono::Utc::now());
+            approval.decided_at = Some(at);
             approval.state = ApprovalState::Expired;
             approval.decision_reason = Some(reason.to_owned());
             recorded += 1;
@@ -6705,7 +6725,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             let db = self.db.lock().await;
             if !queued
                 .iter()
-                .any(|item| !db.stopped_since(item.session_id, item.created_at))
+                .any(|item| !db.queue_stopped_since(item.session_id, item.created_at))
             {
                 return Ok(None);
             }
@@ -6814,7 +6834,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let mut sessions: Vec<Uuid> = db
             .turn_queue
             .iter()
-            .filter(|queued| !db.stopped_since(queued.session_id, queued.created_at))
+            .filter(|queued| !db.queue_stopped_since(queued.session_id, queued.created_at))
             .map(|queued| queued.session_id)
             .collect();
         sessions.sort();

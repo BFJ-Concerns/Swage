@@ -1913,20 +1913,22 @@ impl ApprovalStore for SqliteStorage {
             .await
     }
 
-    async fn record_turn_questions_stopped(
+    async fn record_turn_stop(
         &self,
         turn_id: Uuid,
         reason: &str,
+        at: DateTime<Utc>,
+        hold_queue: bool,
     ) -> Result<u64, StorageError> {
         let reason = reason.to_owned();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let now_str = Utc::now().to_rfc3339();
+            let at_str = at.to_rfc3339();
             let rows_changed = tx.execute(
                 "UPDATE approval_requests
                  SET state = 'expired', decision_reason = ?1, decided_at = ?2
                  WHERE turn_id = ?3 AND state = 'pending'",
-                params![&reason, &now_str, turn_id.to_string()],
+                params![&reason, &at_str, turn_id.to_string()],
             )?;
             let session_id = tx
                 .query_row(
@@ -1936,7 +1938,12 @@ impl ApprovalStore for SqliteStorage {
                     |row| parse_uuid(&row.get::<_, String>(0)?),
                 )
                 .optional()?;
-            super::audit::insert_audit_event(
+            let metadata = if hold_queue {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "hold_queue": false })
+            };
+            super::audit::insert_audit_event_at(
                 &tx,
                 crate::model::NewAuditEvent {
                     id: Uuid::new_v4().to_string(),
@@ -1945,8 +1952,9 @@ impl ApprovalStore for SqliteStorage {
                     entity_id: turn_id.to_string(),
                     event_kind: super::turn_queue::TURN_STOP_REQUESTED.into(),
                     summary: reason,
-                    metadata: serde_json::json!({}),
+                    metadata,
                 },
+                at,
             )?;
             tx.commit()?;
             Ok(rows_changed as u64)

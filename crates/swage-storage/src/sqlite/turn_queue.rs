@@ -333,6 +333,19 @@ fn conversation_stopped_since(conversation: &str, since: &str) -> String {
     )
 }
 
+/// Whether `conversation`'s queue is held by a Stop at or after `since`:
+/// either a Stop of the whole conversation or a Stop of one of its turns that
+/// holds its queue (`hold_queue` absent or true).
+fn queue_stopped_since(conversation: &str, since: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM audit_events s
+                 WHERE s.event_kind = '{TURN_STOP_REQUESTED}' AND s.created_at >= {since}
+                   AND ((s.entity_kind = 'session' AND s.entity_id = {conversation})
+                        OR (s.entity_kind = 'turn' AND s.session_id = {conversation}
+                            AND COALESCE(json_extract(s.metadata_json, '$.hold_queue'), 1) != 0)))"
+    )
+}
+
 /// Recheck the recorded chain in the transaction that takes the next step.
 /// A Stop is effective as soon as it is accepted, before the work has ended.
 pub(super) fn resumption_stopped(
@@ -1016,7 +1029,7 @@ impl TurnQueueStore for SqliteStorage {
             let mut has_after_stop = false;
             for item in &queued {
                 let stopped: bool = tx.query_row(
-                    &format!("SELECT {}", conversation_stopped_since("?1", "?2")),
+                    &format!("SELECT {}", queue_stopped_since("?1", "?2")),
                     params![item.session_id.to_string(), item.created_at.to_rfc3339()],
                     |row| row.get(0),
                 )?;
@@ -1462,7 +1475,7 @@ impl TurnQueueStore for SqliteStorage {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT DISTINCT q.session_id FROM turn_queue q WHERE NOT {} ORDER BY q.session_id",
-                conversation_stopped_since("q.session_id", "q.created_at")
+                queue_stopped_since("q.session_id", "q.created_at")
             ))?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;

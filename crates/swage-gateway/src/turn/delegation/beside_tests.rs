@@ -1637,10 +1637,11 @@ async fn a_message_sent_to_a_helper_after_a_task_stop_is_answered() {
                 .unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
         } else {
-            crate::turn::stop_helper_turn(
+            let _ = crate::turn::stop_helper_turn(
                 &conversation.state,
                 &helper,
                 crate::turn::STOPPED_BY_PERSON.into(),
+                chrono::Utc::now(),
             )
             .await;
         }
@@ -1793,5 +1794,189 @@ async fn a_message_sent_to_a_helper_after_a_task_stop_is_answered() {
         })
         .await
         .expect("the post-Stop message runs after a single-task Stop");
+    }
+}
+
+/// A message waiting in a helper's conversation when the person stops that
+/// helper — through its own conversation Stop, its per-task Stop, the parent
+/// conversation's Stop, or `stop_helper_turn` — stays waiting after Swage
+/// restarts, and runs only once the person writes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_message_in_a_helpers_conversation_waits_through_restart_after_stop() {
+    use tower::ServiceExt;
+
+    #[derive(Clone, Copy, Debug)]
+    enum How {
+        HelperConversationRoute,
+        HelperTaskRoute,
+        ParentConversationRoute,
+        StopHelperTurn,
+    }
+    for how in [
+        How::HelperConversationRoute,
+        How::HelperTaskRoute,
+        How::ParentConversationRoute,
+        How::StopHelperTurn,
+    ] {
+        let conversation = Beside::new().await;
+        let listed = conversation
+            .state
+            .active_helpers
+            .list_for_session(conversation.session);
+        assert_eq!(listed.len(), 1);
+        let helper = listed[0].clone();
+
+        crate::turn_queue::queue_input(
+            &conversation.state,
+            helper.child_session_id,
+            helper.child_thread_id,
+            "Also weigh it.".to_string().into(),
+            Some(helper.child_turn_id),
+        )
+        .await
+        .unwrap();
+
+        match how {
+            How::HelperConversationRoute => {
+                let response = crate::server::build_router(conversation.state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri(format!(
+                                "/api/conversations/{}/cancel",
+                                helper.child_session_id
+                            ))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+            }
+            How::HelperTaskRoute => {
+                let response = crate::server::build_router(conversation.state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri(format!(
+                                "/api/conversations/{}/cancel?turn_id={}",
+                                helper.child_session_id, helper.child_turn_id
+                            ))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+            }
+            How::ParentConversationRoute => {
+                let response = crate::server::build_router(conversation.state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri(format!(
+                                "/api/conversations/{}/cancel",
+                                conversation.session
+                            ))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+            }
+            How::StopHelperTurn => {
+                assert!(
+                    crate::turn::stop_helper_turn(
+                        &conversation.state,
+                        &helper,
+                        crate::turn::STOPPED_BY_PERSON.into(),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                );
+            }
+        }
+
+        // Wait for the stopped helper turn to settle as Cancelled.
+        observe_until(async || {
+            let turn = conversation
+                .storage
+                .get_turn(helper.child_turn_id)
+                .await
+                .unwrap()?;
+            (turn.state == TurnState::Cancelled).then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("{how:?}: helper turn settles as Cancelled"));
+
+        assert!(
+            !conversation
+                .storage
+                .sessions_with_queue_to_run()
+                .await
+                .unwrap()
+                .contains(&helper.child_session_id),
+            "{how:?}: helper conversation must not be scheduled to run after Stop"
+        );
+
+        let restarted = conversation.restarted().await;
+        crate::turn_queue::drain_queues_at_startup(&restarted.state)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let turns = restarted
+            .storage
+            .list_turns_by_thread(helper.child_thread_id)
+            .await
+            .unwrap();
+        let waiting = restarted
+            .storage
+            .list_queued_turn_inputs(helper.child_session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            turns.len(),
+            1,
+            "{how:?}: waiting message must not start helper on restart"
+        );
+        assert_eq!(
+            waiting.len(),
+            1,
+            "{how:?}: waiting message must stay queued across restart"
+        );
+
+        // Sending another message after restart runs both together.
+        restarted.model.helper_may_finish.notify_waiters();
+        crate::turn_queue::queue_input(
+            &restarted.state,
+            helper.child_session_id,
+            helper.child_thread_id,
+            "Now weigh it.".to_string().into(),
+            None,
+        )
+        .await
+        .unwrap();
+        observe_until(async || {
+            let turns = restarted
+                .storage
+                .list_turns_by_thread(helper.child_thread_id)
+                .await
+                .unwrap();
+            let waiting = restarted
+                .storage
+                .list_queued_turn_inputs(helper.child_session_id)
+                .await
+                .unwrap();
+            (turns.len() == 2
+                && turns[1].user_input.as_deref().is_some_and(|text| {
+                    text.contains("Also weigh it.") && text.contains("Now weigh it.")
+                })
+                && waiting.is_empty())
+            .then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("{how:?}: post-restart message runs the held one with it"));
     }
 }

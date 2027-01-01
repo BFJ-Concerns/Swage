@@ -458,7 +458,13 @@ impl Tool for DelegateStopTool {
             })?;
 
         if let Some(snapshot) = state.active_helpers.stop_helper(thread_id, id) {
-            crate::turn::stop_helper_turn(&state, &snapshot, STOPPED_DELEGATE.into()).await;
+            let _ = crate::turn::stop_helper_turn(
+                &state,
+                &snapshot,
+                STOPPED_DELEGATE.into(),
+                chrono::Utc::now(),
+            )
+            .await;
             announce_active_helpers(&state, session_id);
             // The child may have ended by itself just before. Its result says
             // which came first, and is there once it is no longer at work.

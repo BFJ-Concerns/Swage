@@ -1376,8 +1376,6 @@ async fn a_stop_that_cannot_be_saved_says_so_and_is_saved_later() {
         .await
         .expect("the Stop is saved in the end");
         assert_eq!(saved.entity_id, expected_id);
-        if !one_task {
-            assert!(pressed <= saved.created_at && saved.created_at < mended);
-        }
+        assert!(pressed <= saved.created_at && saved.created_at < mended);
     }
 }

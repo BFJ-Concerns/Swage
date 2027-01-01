@@ -223,17 +223,28 @@ async fn interrupt_and_send(
         Ok(view)
     };
     let mut helpers = Vec::new();
+    let mut interrupted_at = chrono::Utc::now();
     let view = state
         .turn_ownership
         .session(session_id)
         .interrupt(target, reserve, async |id| {
-            if !crate::turn::record_questions_stopped(state, id, crate::turn::STOPPED_BY_PERSON)
-                .await
+            let at = chrono::Utc::now();
+            interrupted_at = at;
+            if !crate::turn::record_turn_stop_once(
+                state,
+                id,
+                crate::turn::STOPPED_BY_PERSON,
+                at,
+                false,
+            )
+            .await
             {
                 crate::turn::keep_recording_turn_stop(
                     state,
                     id,
                     crate::turn::STOPPED_BY_PERSON.into(),
+                    at,
+                    false,
                 );
             }
             // Before the turn ends, which would record them as cut off.
@@ -241,7 +252,13 @@ async fn interrupt_and_send(
         })
         .await?;
     for helper in &helpers {
-        crate::turn::stop_helper_turn(state, helper, crate::turn::STOPPED_BY_PERSON.into()).await;
+        let _ = crate::turn::stop_helper_turn(
+            state,
+            helper,
+            crate::turn::STOPPED_BY_PERSON.into(),
+            interrupted_at,
+        )
+        .await;
     }
     if !helpers.is_empty() {
         crate::turn::announce_active_helpers(state, session_id);

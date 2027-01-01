@@ -1367,17 +1367,59 @@ async fn a_message_run_again_after_a_stop_is_answered() {
         .await
         .unwrap()
         .expect("the message waits again");
+    assert!(
+        state
+            .storage
+            .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)
+            .await
+            .unwrap()
+            .is_none(),
+        "a restored message waits for the person's next one after a Stop"
+    );
+    state
+        .storage
+        .enqueue_turn_input(NewQueuedTurnInput {
+            limits_handed_on: None,
+            session_id: conversation,
+            thread_id: thread,
+            origin: MessageOrigin::User,
+            content: "go on".into(),
+            attended: true,
+            turn_options: None,
+            delivery_targets: Vec::new(),
+            own_turn: false,
+            client_id: None,
+            requested_model: None,
+            skill_names: Vec::new(),
+            attachments: Vec::new(),
+            schedule_run_id: None,
+            channel_message_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
     let again = taken(&state, conversation).await.turn.id;
     assert_eq!(again, message.id);
     let request = ask_in(&state, conversation, again).await;
     crate::login::request::decline(&state, request)
         .await
         .unwrap();
-    assert_eq!(waiting(&state, conversation).await.len(), 1);
+    assert_eq!(
+        waiting(&state, conversation)
+            .await
+            .into_iter()
+            .filter(|item| item.turn_options.is_some())
+            .count(),
+        1
+    );
 
     // A Stop of this attempt counts.
     stopped_by_the_person(&state, again).await;
-    assert!(waiting(&state, conversation).await.is_empty());
+    assert!(
+        waiting(&state, conversation)
+            .await
+            .into_iter()
+            .all(|item| item.turn_options.is_none())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
