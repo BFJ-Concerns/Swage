@@ -1006,6 +1006,98 @@ async fn private_questions_are_answered_both_ways_and_each_arrives_once() {
     .await;
 }
 
+/// A script is given what its workers replied, a private message they repeat
+/// included, and the run's page marks each reply that may hold one. The
+/// script here fails, so that its page also lists the replies it recovered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_private_message_reaches_the_script_and_is_marked_on_the_page() {
+    journey(async {
+        const ASIDE: &str = "The cover price is still a secret.";
+        const SCRIPT: &str = r#"
+            const tools = ["workflow_board_read", "workflow_board_post"];
+            const writer = await session({agent: "editor", label: "writer", tools});
+            const checker = await session({agent: "editor", label: "checker", tools});
+            await openBoard({workers: [
+                {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"},
+                {worker_id: checker.workerId, address: "checker", responsibility: "Check the proofs"}
+            ]});
+            const before = await send(checker, "Look over the page", {maxAttempts: 1});
+            await send(writer, "Draft the page", {maxAttempts: 1});
+            const after = await send(checker, "Check the page", {maxAttempts: 1});
+            throw new Error(JSON.stringify({before, after}));
+        "#;
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::open(&root.path().join("board.db")).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let repeated = format!("The writer told me this: {ASIDE}");
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![
+                text_round("Nothing to check yet"),
+                call(
+                    "tell",
+                    "workflow_control",
+                    json!({
+                        "action":"message_member", "to":"checker", "body":ASIDE, "send_id":"price"
+                    }),
+                ),
+                text_round("Drafted"),
+                text_round(&repeated),
+            ],
+        )
+        .await;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source":SCRIPT, "args":{}, "budget":null})),
+            )
+            .await;
+        let path = format!("/api/workflow-runs/{}", started["id"].as_str().unwrap());
+        let page = loop {
+            let page = gateway.request(&path, None).await;
+            if page["run"]["terminal_account"].is_object() {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let error = page["run"]["error_message"].as_str().unwrap();
+        assert!(error.contains("Nothing to check yet"), "{error}");
+        assert!(error.contains(&repeated), "{error}");
+
+        let marks = |replies: Vec<&Value>, said: fn(&Value) -> &Value| -> Vec<(String, Value)> {
+            let mark = |reply: &&Value| {
+                (
+                    said(reply).as_str().unwrap().to_owned(),
+                    reply["private_exchange"].clone(),
+                )
+            };
+            replies.iter().map(mark).collect()
+        };
+        let journal = page["journal"].as_array().unwrap();
+        let calls = journal
+            .iter()
+            .filter(|entry| entry["kind"] == "agent_call")
+            .collect();
+        let recovered = page["run"]["terminal_account"]["partial_results"]["results"]
+            .as_array()
+            .unwrap();
+        let expected = [
+            ("Nothing to check yet".to_owned(), Value::Null),
+            ("Drafted".to_owned(), json!("reply_may_repeat")),
+            (repeated, json!("reply_may_repeat")),
+        ];
+        assert_eq!(marks(calls, |entry| &entry["result"]["output"]), expected);
+        assert_eq!(
+            marks(recovered.iter().collect(), |result| &result["output"]),
+            expected
+        );
+        gateway.server.abort();
+    })
+    .await;
+}
+
 /// A question to a worker that could not answer is still sent, and whoever
 /// asks learns that it could not, whether or not it has had a turn yet.
 #[tokio::test(flavor = "multi_thread")]

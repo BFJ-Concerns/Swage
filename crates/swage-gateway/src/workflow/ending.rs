@@ -469,6 +469,7 @@ pub(super) fn terminal_account_from_journal(
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         output,
+                        private_exchange: None,
                         placement: worker_placement_of(entry, &placements),
                     });
                 }

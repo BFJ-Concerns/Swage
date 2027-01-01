@@ -7,7 +7,7 @@ use swage_protocol::client::workflow::WorkflowRunTerminalAccount;
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
-use crate::{state::AppState, tool::Tool, tool_executor::GatewayToolContext};
+use crate::{state::AppState, tool::Tool, tool_executor::GatewayToolContext, workflow::RunReader};
 
 pub const WORKFLOW_RUN_ACCOUNT_TOOL: &str = "workflow_run_account";
 
@@ -34,12 +34,13 @@ pub async fn account_for_run(
         .filter(|record| record.topic_id == session.topic_id)
         .ok_or_else(|| format!("workflow run {run_id} was not found"))?;
 
-    account(state, record).await
+    account(state, record, RunReader::Session(session_id)).await
 }
 
 pub(super) async fn account(
     state: &AppState,
     record: swage_storage::WorkflowRunRecord,
+    reader: RunReader,
 ) -> Result<Value, String> {
     let run_id = record.id;
     let account = record
@@ -50,17 +51,18 @@ pub(super) async fn account(
             format!("workflow run {run_id} terminal account does not match the recorded contract: {error}")
         })?;
 
-    let Some(account) = account else {
+    let Some(mut account) = account else {
         let entries = state
             .storage
             .list_workflow_journal(run_id)
             .await
             .map_err(|error| error.to_string())?;
-        let workers = crate::workflow::journal_with_live_workers(state, run_id, entries, true)
-            .await?
-            .into_iter()
-            .filter(|entry| entry.agent_call.is_some())
-            .collect::<Vec<_>>();
+        let workers =
+            crate::workflow::journal_with_live_workers(state, run_id, entries, true, reader)
+                .await?
+                .into_iter()
+                .filter(|entry| entry.agent_call.is_some())
+                .collect::<Vec<_>>();
         return Ok(json!({
             "workers": workers,
             "run_id": run_id,
@@ -70,6 +72,7 @@ pub(super) async fn account(
             "note": "This run has not ended; worker activity is recorded below.",
         }));
     };
+    crate::workflow::keep_partial_results_from(state, run_id, reader, &mut account).await;
 
     Ok(json!({
         "run_id": run_id,

@@ -371,9 +371,28 @@ asked it, follower or not. The page and the tools show the asker whether each
 recipient is still waiting, was sent the post, missed it or answered, with a
 link to the answer.
 
-The person and the workers can also write to one another in private. Only the
-two of them see such a message on the page or through a tool. The script
-cannot send or receive one. The run's stored record keeps it with the rest.
+The person and the workers can also write to one another in private. The
+board shows such a message only to the two of them, and to an agent the
+person lets read the board for them. The script cannot send or receive one.
+The run's stored record keeps it with the rest.
+
+A worker can still repeat a private message in its reply to the script,
+whatever its prompt asks. So once a worker has sent or been sent one, its
+replies are treated as though they might:
+
+- **The script** gets every reply whole. Anything it returns, logs, throws
+  or gives another worker is then open to whoever can read the run.
+- **An agent reading the run** who was not in the exchange is told that the
+  reply is withheld: `output` is null and `private_exchange` is
+  `reply_withheld`. This holds for the journal, a worker's own entry and the
+  partial results of a run that never returned.
+- **The person** sees on the run's page that a reply may repeat messages they
+  were not part of, and can open it. In the run's JSON, `private_exchange` is
+  `reply_may_repeat`.
+
+Replies the worker gave before its first private message stay as they were.
+An agent allowed to read conversations can also find what a worker wrote or
+was told in that worker's own conversation.
 
 `openBoard({ workers, addressed_turns })` creates the empty board once. Each
 entry of `workers` names a held worker by `worker_id` (its `workerId` from
@@ -400,7 +419,8 @@ for (;;) {
 ```
 
 Here `workers` maps each `workerId` to its worker. The reply to `send()` stays
-in the run's journal, so keep private messages out of it. A worker needs
+in the run's journal, and the script may pass it on, so ask for private
+messages to be kept out of it. A worker needs
 `workflow_board_post`, and a model that can call tools, to answer. A question
 to one without them is still sent and stays open. The page and the tools tell
 whoever asks that no answer can come, going by the worker's settings at that

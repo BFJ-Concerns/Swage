@@ -5,6 +5,9 @@ use super::{
 };
 use swage_protocol::client::workflow::WorkflowRunStatusRequest;
 use swage_storage::WorkflowRunRecord;
+use uuid::Uuid;
+
+use crate::workflow::RunReader;
 
 const NAME: &str = WORKFLOW_INSPECT;
 
@@ -54,15 +57,21 @@ pub(super) fn validate(p: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn session(ctx: &dyn ToolContext) -> Result<Uuid, ToolError> {
+    ctx.session_id().parse().map_err(|e| invalid(NAME, e))
+}
+
 async fn ending(
     state: &AppState,
     run: WorkflowRunRecord,
     anywhere: bool,
+    session_id: Uuid,
 ) -> Result<Value, ToolError> {
     let output = run.final_output.clone();
-    let mut value = super::super::workflow_run_account::account(state, run)
-        .await
-        .map_err(|e| failed(NAME, e))?;
+    let mut value =
+        super::super::workflow_run_account::account(state, run, RunReader::Session(session_id))
+            .await
+            .map_err(|e| failed(NAME, e))?;
     let fields = value.as_object_mut().expect("run account");
     if let Some(Value::Object(mut account)) = fields.remove("account") {
         fields.append(&mut account);
@@ -82,7 +91,7 @@ async fn read(
     request: &WorkflowRunStatusRequest,
     only: Option<&Value>,
 ) -> Result<Value, ToolError> {
-    let mut value = status::run_value(state, run, request)
+    let mut value = status::run_value(state, run, request, session(ctx)?)
         .await
         .map_err(|e| failed(NAME, e))?;
     value["view_url"] = json!(format!("/workflow-runs/{}", run.id));
@@ -205,7 +214,7 @@ async fn execute(op: &Operation, p: Value, ctx: &dyn ToolContext) -> Result<Valu
             return route("get_workflow_run", run_id, ctx).await;
         }
         if p["view"] == "ending" {
-            return ending(state, run, anywhere).await;
+            return ending(state, run, anywhere, session(ctx)?).await;
         }
         runs.push(
             read(
@@ -262,7 +271,7 @@ async fn execute(op: &Operation, p: Value, ctx: &dyn ToolContext) -> Result<Valu
             .map_err(|e| failed(NAME, e.message()))?;
         (notices, false)
     } else {
-        let session = ctx.session_id().parse().map_err(|e| invalid(NAME, e))?;
+        let session = session(ctx)?;
         if let Some(ids) = request.acknowledge_run_ids {
             state
                 .storage

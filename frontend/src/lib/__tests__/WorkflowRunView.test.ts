@@ -312,6 +312,43 @@ describe("WorkflowRunView", () => {
     expect(text).toContain("the survey text");
   });
 
+  it.each(["still going", "ended"])("keeps a reply that may repeat a private exchange folded until it is opened (run %s)", (standing) => {
+    const reply = (id: string, output: string, private_exchange?: "reply_may_repeat") => ({
+      id, seq: 1, kind: "agent_call", status: "completed", label: id, private_exchange,
+      request: {}, result: { kind: "agent_call", output }, agent_call: { session_id: `session-${id}` },
+    });
+    const worker = (id: string) => ({ journal_entry_id: id, seq: 1, label: id, redispatch_causes: [] });
+    const account: WorkflowRunTerminalAccount = {
+      ...emptyAccount({ ending: "cancelled" }),
+      workers: { done: [worker("writer"), worker("printer")], failed: [], cut_short: [], unsettled: [] },
+      partial_results: { reason: "cancelled", results: [
+        { journal_entry_id: "writer", seq: 1, label: "writer", output: "The price is a secret", private_exchange: "reply_may_repeat" },
+        { journal_entry_id: "printer", seq: 1, label: "printer", output: "Plates ready" },
+      ] },
+    };
+    component = mount(WorkflowRunView, { target: document.body, props: {
+      detail: {
+        ...detail(run(standing === "ended" ? account : null)),
+        journal: [reply("writer", "The price is a secret", "reply_may_repeat"), reply("printer", "Plates ready")],
+      } as unknown as WorkflowRunDetailResponse,
+      loadState: "loaded", errorMessage: "",
+    } });
+    const shown = (text: string) => [...document.querySelectorAll("li")].filter((item) => item.textContent?.includes(text));
+    const places = standing === "ended" ? 2 : 1;
+    const folded = shown("The price is a secret");
+    expect(folded).toHaveLength(places);
+    for (const item of folded) {
+      const fold = item.querySelector("details")!;
+      expect(fold.open).toBe(false);
+      expect(fold.textContent).toContain("The price is a secret");
+      fold.remove();
+      expect(item.textContent).not.toContain("The price is a secret");
+    }
+    const open = shown("Plates ready");
+    expect(open).toHaveLength(places);
+    for (const item of open) expect(item.querySelector("details")).toBeNull();
+  });
+
   it("shows each interruption the run lived through and marks workers redispatched after one", async () => {
     const account: WorkflowRunTerminalAccount = {
       ...emptyAccount({ ending: "returned" }),

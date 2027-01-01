@@ -3039,6 +3039,17 @@ pub trait WorkflowStore: Send + Sync {
         run_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>;
 
+    /// The journal entries of these runs whose worker replied after a
+    /// private exchange that `reader` was not part of. Such a reply may
+    /// repeat what was said there. `reader` is a session, or `None` for the
+    /// person. Every later reply of that worker counts too, since the worker
+    /// still has the exchange in its conversation.
+    async fn workflow_private_replies(
+        &self,
+        run_ids: &[Uuid],
+        reader: Option<Uuid>,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError>;
+
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
     /// Snapshot visible to `viewer` (`None` returns the full local record;
@@ -5933,6 +5944,14 @@ mod tests {
             _: &[Uuid],
         ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>
         {
+            unimplemented!()
+        }
+
+        async fn workflow_private_replies(
+            &self,
+            _: &[Uuid],
+            _: Option<Uuid>,
+        ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
             unimplemented!()
         }
 
