@@ -901,6 +901,47 @@ async fn a_diagnosis_that_cannot_be_written_is_recorded_and_the_turn_goes_on() {
     );
 }
 
+/// A refused key ends the turn. What had been asked by then was asked, and
+/// some of it answered.
+#[tokio::test]
+async fn a_turn_ended_by_a_refused_key_keeps_the_record_of_its_diagnosis() {
+    // One of the readers, the synthesis, and the notes beside it.
+    for (refused_at, made) in [(0, 3), (3, 5), (4, 5)] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider {
+            key_refused_at: Some(refused_at),
+            ..Default::default()
+        });
+        let (state, session_id) =
+            make_state_with_provider_and_root(provider.clone(), Arc::clone(&storage), None).await;
+        let thread_id = seed_history(&storage, session_id, 8).await;
+        seed_three_failed_reads(&storage, thread_id).await;
+        run_continue_turn(&state, session_id).await;
+
+        assert!(provider.streamed.lock().unwrap().is_empty());
+        let conversation =
+            crate::service::ConversationService::new(storage.clone(), storage.clone())
+                .get_conversation(session_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            conversation.messages.last().unwrap().turn_state,
+            Some(swage_protocol::client::conversation::TurnState::Failed)
+        );
+        let db = storage.db.lock().await;
+        let records = only_snapshot_records(&db);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(records[0]["failure_reason"].is_string());
+        let calls = records[0]["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), made);
+        assert!(calls.iter().all(|call| call["request"].is_object()));
+        let failed = calls.iter().filter(|c| c["failure_reason"].is_string());
+        assert_eq!(failed.count(), 1);
+        let synthesis = &records[0]["diagnosis"]["synthesis"];
+        assert_eq!(synthesis.is_string(), refused_at == 4, "what was written");
+    }
+}
+
 #[tokio::test]
 async fn provider_failures_are_not_walls_so_no_diagnosis_runs() {
     let storage = Arc::new(MockStorage::new());

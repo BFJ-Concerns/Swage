@@ -24,8 +24,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DiagnosisProviders, DiagnosisSite, Shadow, ShadowOutcome, Summariser, apply_diagnosis,
-    diagnosis_models, diagnosis_stage_provider, recent_degradation, session_wording, summary_text,
+    DiagnosisProviders, DiagnosisSite, PreparationEnded, Shadow, ShadowOutcome, Summariser,
+    apply_diagnosis, diagnosis_models, diagnosis_stage_provider, recent_degradation,
+    session_wording, summary_text,
 };
 use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
@@ -65,7 +66,7 @@ pub(in crate::turn) async fn apply_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, swage_agent::AgentError> {
+) -> Result<SuccessionOutcome, PreparationEnded> {
     // The session provider and each diagnosis stage may need a check
     // before it can serve a call. Include resolution in the turn.
     Box::pin(COMPLETION_ATTRIBUTION.scope(
@@ -83,7 +84,7 @@ async fn attributed_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, swage_agent::AgentError> {
+) -> Result<SuccessionOutcome, PreparationEnded> {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return Ok(SuccessionOutcome {
             output,

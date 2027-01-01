@@ -84,6 +84,8 @@ pub(super) struct SummarisingCapturingProvider {
     pub(super) first_reply: Option<&'static str>,
     pub(super) reply: Option<&'static str>,
     pub(super) completions: AtomicUsize,
+    /// The plain completion, counted from nought, that the key is refused for.
+    pub(super) key_refused_at: Option<usize>,
     pub(super) hold_counts: bool,
     pub(super) hold_stream: bool,
     /// Each held count or completion waits for a reply. Closing the
@@ -136,7 +138,14 @@ impl LlmProvider for SummarisingCapturingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let first = self.completions.fetch_add(1, Ordering::SeqCst) == 0;
+        let number = self.completions.fetch_add(1, Ordering::SeqCst);
+        if self.key_refused_at == Some(number) {
+            return Err(ProviderError::Auth {
+                model: None,
+                provider: "mock".into(),
+            });
+        }
+        let first = number == 0;
         let reply = if first {
             self.first_reply.or(self.reply)
         } else {

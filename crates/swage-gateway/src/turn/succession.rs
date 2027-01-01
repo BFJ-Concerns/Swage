@@ -397,6 +397,23 @@ pub(crate) fn diagnosis_models(
     })
 }
 
+/// Why the turn ends before its runtime starts, with the assembly's report
+/// where calls were made by then, so that the turn's record can show them.
+#[derive(Debug)]
+pub(super) struct PreparationEnded {
+    pub(super) error: AgentError,
+    pub(super) report: Option<Box<swage_context::report::AssemblyReport>>,
+}
+
+impl From<AgentError> for PreparationEnded {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            report: None,
+        }
+    }
+}
+
 /// Only a diagnosis replaces history at assembly. If one cannot be
 /// written, preserve the assembly and the record of the attempt.
 async fn apply_diagnosis(
@@ -404,7 +421,7 @@ async fn apply_diagnosis(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn super::context_selection::TurnAssembler,
-) -> Result<AssemblyOutput, AgentError> {
+) -> Result<AssemblyOutput, PreparationEnded> {
     let mut output = output;
 
     if let Some(degradation) = &site.degradation
@@ -421,37 +438,42 @@ async fn apply_diagnosis(
         if let Some(visit) = &site.graph_visit {
             visit.compacting(false).await;
         }
-        match outcome {
+        let duration_ms = Some(succession::elapsed_ms(started));
+        // The turn can end here, or go on without the diagnosis. What was
+        // asked for it is on record in both.
+        let (reason, ends) = match outcome {
             Ok(mut succession) => {
-                succession.record.calls = calls;
-                succession.record.diagnosis = Some(diagnosis);
-                succession.record.duration_ms = Some(succession::elapsed_ms(started));
-                return reassemble(
-                    elements,
-                    succession,
-                    assembler,
-                    std::mem::take(&mut output.report.compaction_applied),
-                )
-                .await
-                .map_err(AgentError::RequiredStepFailed);
+                succession.record.calls.clone_from(&calls);
+                succession.record.diagnosis = Some(diagnosis.clone());
+                succession.record.duration_ms = duration_ms;
+                let earlier = output.report.compaction_applied.clone();
+                match reassemble(elements, succession, assembler, earlier).await {
+                    Ok(output) => return Ok(output),
+                    Err(reason) => (reason.clone(), Some(AgentError::RequiredStepFailed(reason))),
+                }
             }
             Err(SuccessionError::Provider(error)) if error.is_key_failure() => {
-                return Err(error.into());
+                (error.to_string(), Some(error.into()))
             }
-            Err(error) => {
-                tracing::warn!(%error, "degradation succession did not run");
-                let mut record = succession::failure_record(
-                    &history,
-                    site.tokeniser,
-                    site.focus,
-                    DEGRADATION_STRATEGY,
-                    &error,
-                );
-                record.calls = calls;
-                record.diagnosis = Some(diagnosis);
-                record.duration_ms = Some(succession::elapsed_ms(started));
-                output.report.compaction_applied.push(record);
-            }
+            Err(error) => (error.to_string(), None),
+        };
+        tracing::warn!(%reason, "degradation succession did not run");
+        let mut record = succession::failure_record(
+            &history,
+            site.tokeniser,
+            site.focus,
+            DEGRADATION_STRATEGY,
+            reason,
+        );
+        record.calls = calls;
+        record.diagnosis = Some(diagnosis);
+        record.duration_ms = duration_ms;
+        output.report.compaction_applied.push(record);
+        if let Some(error) = ends {
+            return Err(PreparationEnded {
+                error,
+                report: Some(Box::new(output.report)),
+            });
         }
     }
     Ok(output)
@@ -1080,6 +1102,7 @@ async fn diagnose(
     .await;
     let mut reports = Vec::new();
     let mut failed_reader = false;
+    let mut key_failure = None;
     let stopped = findings.iter().any(|(finding, _)| finding.is_err());
     for (finding, made) in findings {
         calls.extend(made);
@@ -1106,13 +1129,18 @@ async fn diagnose(
                 if error.is_key_failure()
                     && site.uses_turn_provider(site.diagnosis_providers.reader) =>
             {
-                return Err(error.into());
+                // The other readers were asked beside it, and their calls
+                // belong on the record as well.
+                key_failure = key_failure.or(Some(error));
             }
             Err(error) => {
                 tracing::warn!(%error, "a reader failed");
                 failed_reader = true;
             }
         }
+    }
+    if let Some(error) = key_failure {
+        return Err(error.into());
     }
     if stopped {
         return Err(SuccessionError::Stopped);
@@ -1166,6 +1194,11 @@ async fn diagnose(
     // The synthesis's call first, then the notes', as the record orders
     // its stages.
     calls.append(&mut notes_calls);
+    // What was written is on record even where the turn ends before the
+    // other half of it came.
+    if let Ok(Ok(written)) = &synthesis {
+        diagnosis.synthesis = Some(written.clone());
+    }
     let (Ok(synthesis), Ok(notes)) = (synthesis, notes) else {
         return Err(SuccessionError::Stopped);
     };
@@ -1183,7 +1216,6 @@ async fn diagnose(
         }
         result => result?,
     };
-    diagnosis.synthesis = Some(synthesis.clone());
     let notes = notes?;
     diagnosis.notes = Some(notes.clone());
     succession::successor(
@@ -1677,14 +1709,10 @@ mod tests {
     async fn pass_over_eight_messages(
         provider: &dyn LlmProvider,
         degradation: bool,
-    ) -> Result<AssemblyOutput, AgentError> {
-        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
-        let variables = BTreeMap::new();
-        let history: Vec<_> = (0..8)
-            .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
-            .collect();
-        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
-        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
+    ) -> Result<AssemblyOutput, PreparationEnded> {
+        pass_assembled_by(provider, degradation, &mut |elements: &[Box<
+            dyn ContextElement,
+        >]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -1692,8 +1720,28 @@ mod tests {
                     .collect(),
                 swage_context::report::AssemblyReport::default(),
             )
-        };
-        let output = assemble(&elements);
+        })
+        .await
+    }
+
+    async fn pass_assembled_by(
+        provider: &dyn LlmProvider,
+        degradation: bool,
+        assembler: &mut dyn super::super::context_selection::TurnAssembler,
+    ) -> Result<AssemblyOutput, PreparationEnded> {
+        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
+        let variables = BTreeMap::new();
+        let history: Vec<_> = (0..8)
+            .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
+            .collect();
+        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
+        let output = AssemblyOutput::new_unchecked(
+            elements
+                .iter()
+                .flat_map(|element| element.content())
+                .collect(),
+            swage_context::report::AssemblyReport::default(),
+        );
         apply_diagnosis(
             DiagnosisSite {
                 provider,
@@ -1720,7 +1768,7 @@ mod tests {
             },
             elements,
             output,
-            &mut assemble,
+            assembler,
         )
         .await
     }
@@ -1746,6 +1794,7 @@ mod tests {
             let result = pass_over_eight_messages(&provider, true).await;
             let failure = result
                 .expect_err("preparation failed")
+                .error
                 .key_failure("turn-default", None)
                 .unwrap();
             assert_eq!(failure.model, expected);
@@ -1768,13 +1817,42 @@ mod tests {
             };
             let result = pass_over_eight_messages(&provider, true).await;
             assert!(matches!(
-                result,
-                Err(AgentError::ProviderFailed(
-                    swage_core::ProviderError::Auth { .. }
-                ))
+                result.expect_err("the turn ends").error,
+                AgentError::ProviderFailed(swage_core::ProviderError::Auth { .. })
             ));
             assert_eq!(provider.requests.lock().unwrap().len(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_diagnosis_the_turn_could_not_be_assembled_on_is_on_record() {
+        struct Refuses;
+
+        #[async_trait::async_trait]
+        impl crate::turn::context_selection::TurnAssembler for Refuses {
+            async fn assemble(
+                &mut self,
+                _: &[Box<dyn ContextElement>],
+            ) -> Result<AssemblyOutput, String> {
+                Err("the required step failed".into())
+            }
+
+            fn carries_every_element(&self) -> bool {
+                true
+            }
+        }
+
+        let provider = RecordingProvider::default();
+        let ended = pass_assembled_by(&provider, true, &mut Refuses)
+            .await
+            .expect_err("the turn ends");
+        assert!(matches!(ended.error, AgentError::RequiredStepFailed(_)));
+        let report = ended.report.expect("the calls were made");
+        let record = &report.compaction_applied[0];
+        assert_eq!(record.calls.len(), READER_COUNT + 2);
+        assert_eq!(record.actual_strategy, "none");
+        assert!(record.failure_reason.is_some());
+        assert!(record.diagnosis.as_ref().unwrap().synthesis.is_some());
     }
 
     #[tokio::test]

@@ -2352,15 +2352,21 @@ async fn coordinate_turn(
     .await
     {
         Ok(outcome) => outcome,
-        Err(reason) => {
+        Err(succession::PreparationEnded { error, report }) => {
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
+            if let Some(report) = report {
+                heap_future::build(|| {
+                    record_ended_preparation(state, session_id, prepared_turn_id, *report)
+                })
+                .await;
+            }
             return heap_future::build(|| {
                 end_before_runtime(
                     state,
                     session_id,
                     prepared_turn_id,
                     &config,
-                    &reason,
+                    &error,
                     &ws_tx,
                     !reuse_persisted_input,
                     prepared_turn_slot,
@@ -2901,6 +2907,37 @@ async fn end_before_runtime(
     )
     .await;
     Ok(())
+}
+
+/// Record the context of a turn that ends before its runtime starts, for the
+/// calls that were made while it was prepared.
+async fn record_ended_preparation(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    mut report: swage_context::report::AssemblyReport,
+) {
+    redact_report_texts(state, &mut report).await;
+    let stored = match serde_json::to_string(&report) {
+        Ok(text) => state.storage.store_snapshot(turn_id, &text).await,
+        Err(error) => Err(swage_core::StorageError::Serialisation {
+            message: error.to_string(),
+        }),
+    };
+    let Err(error) = stored else { return };
+    // Reconstructive record (record_durability.rs). The turn fails already.
+    tracing::warn!(%turn_id, %error, "failed to persist context snapshot");
+    if let Err(audit_error) = record_durability::record_reconstruction_gap(
+        state.storage.as_ref(),
+        Some(session_id),
+        turn_id,
+        "context_snapshot",
+        &error,
+    )
+    .await
+    {
+        tracing::error!(%turn_id, %audit_error, "the loss of a context snapshot went unrecorded");
+    }
 }
 
 /// Publish the ending of a turn that settled on its own, hand its session

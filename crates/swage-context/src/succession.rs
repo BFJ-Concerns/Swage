@@ -570,7 +570,7 @@ pub fn failure_record(
     tokeniser: &dyn Tokeniser,
     focus: Option<&str>,
     strategy: &str,
-    error: &SuccessionError,
+    reason: String,
 ) -> CompactionRecord {
     let tokens = tokeniser.count_messages(history);
     CompactionRecord {
@@ -582,7 +582,7 @@ pub fn failure_record(
         tokens_after: tokens,
         source_message_range: None,
         budget: None,
-        failure_reason: Some(error.to_string()),
+        failure_reason: Some(reason),
         focus: focus.map(str::to_owned),
         wording: None,
         diagnosis: None,
@@ -1043,7 +1043,13 @@ mod tests {
         .expect_err("the provider failed");
         assert!(matches!(error, SuccessionError::Provider(_)));
 
-        let record = failure_record(&history, &CharTokeniser, None, THRESHOLD_STRATEGY, &error);
+        let record = failure_record(
+            &history,
+            &CharTokeniser,
+            None,
+            THRESHOLD_STRATEGY,
+            error.to_string(),
+        );
         assert_eq!(record.actual_strategy, "none");
         assert_eq!(record.messages_removed, 0);
         assert_eq!(record.tokens_before, record.tokens_after);

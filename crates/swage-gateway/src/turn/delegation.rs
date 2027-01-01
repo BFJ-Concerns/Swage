@@ -824,7 +824,10 @@ impl GatewayDelegatedContextAssembler {
             output,
             &mut context_program,
         ))
-        .await?;
+        .await
+        // A delegated turn opens without a diagnosis, so there is no call
+        // by now for its record to show.
+        .map_err(|ended| ended.error)?;
         let mut assembly_report = output.report;
         let opened = settled
             .record(
