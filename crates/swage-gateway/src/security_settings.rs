@@ -1258,7 +1258,7 @@ fn relaxations(
             relaxed_by: scope,
             detail:
                 "Approval, folder, and site prompts are skipped in this scope. Denied tools stay \
-                 denied, and Ask before changes still asks before each change."
+                 denied, and sessions with Ask before changes on still ask before each change."
                     .into(),
         });
     } else if !missing.is_empty() {
@@ -1266,7 +1266,8 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
             detail: format!(
-                "Approval prompts are off for: {}. Ask before changes still asks before each change.",
+                "Approval prompts are off for: {}. Sessions with Ask before changes on still ask \
+                 before each change.",
                 missing.join(", ")
             ),
         });
