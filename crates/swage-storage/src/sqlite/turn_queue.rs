@@ -67,10 +67,11 @@ pub(super) fn record_discarded_requests(
     // inbox. Retain only the addresses for a notice, never the question.
     tx.execute(
         &format!(
-            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids)
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids, question_links)
              SELECT q.id, session_id, delivery_targets,
                     (SELECT json_group_array(message_id) FROM turn_queue_channel_messages
-                     WHERE queued_id = q.id)
+                     WHERE queued_id = q.id),
+                    json_extract(turn_options, '$.question_links')
              FROM turn_queue q WHERE ({}) AND origin = 'user'
                AND (delivery_targets <> '[]' OR EXISTS (
                     SELECT 1 FROM turn_queue_channel_messages WHERE queued_id = q.id))",

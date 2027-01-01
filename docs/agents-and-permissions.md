@@ -1748,7 +1748,8 @@ Clearing the run history leaves the question with the same destinations.
 If the chat has a separate conversation, deleting that conversation leaves
 the chat linked. You can still answer there and receive the report.
 Unlinking a chat or linking it to another conversation stops further parts
-of a question and the reply to your answer going there.
+of a question and the reply to your answer going there, and any notice that no
+reply will come.
 Helpers and workflow workers cannot ask you.
 
 Every agent in a conversation can ask, whatever tools it was given. To switch

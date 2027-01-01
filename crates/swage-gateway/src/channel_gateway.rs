@@ -871,6 +871,19 @@ impl ReplyTargets {
     }
 }
 
+/// Those of `required` that authorise a copy for `target`. One named for its
+/// own sake needs none.
+fn links_to(
+    required: &[(DeliveryTarget, QuestionLink)],
+    target: &DeliveryTarget,
+) -> Vec<QuestionLink> {
+    required
+        .iter()
+        .filter(|(address, _)| address == target)
+        .map(|(_, link)| link.clone())
+        .collect()
+}
+
 /// Whether `input` goes on with work begun earlier, so that where its reply
 /// goes is asked again as it is sent.
 pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSource) -> bool {
@@ -1039,11 +1052,16 @@ async fn resolve_chats(
                     .await?
             }
         };
-        let hears = !goes_on
-            || match live.as_ref().and_then(|current| current.session_id) {
+        let hears = if goes_on {
+            match live.as_ref().and_then(|current| current.session_id) {
                 Some(session) => session == conversation,
                 None => !linked && link.is_none(),
-            };
+            }
+        } else {
+            // The chat wrote the message itself, unless it answered a
+            // question: that goes by the link the question was put through.
+            question_links.is_none() || live.is_some() || !linked
+        };
         let own = origin.home_target();
         let mut configured = None;
         let resolved = if hears {
@@ -1432,7 +1450,8 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 .turn_shutdown_started
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            break;
+            // Word that Swage is closing can stand behind this one.
+            continue;
         }
         if let Some(item) = pending
             && !item.sending
@@ -1470,8 +1489,14 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             {
                 recording_failure.get_or_insert(GatewayError::from(error));
             }
-            break;
+            continue;
         }
+        let continue_sending = || {
+            !stop_on_shutdown
+                || !state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+        };
         let result = if pending.is_some_and(|item| item.sending)
             && *target != DeliveryTarget::LocalStorage
         {
@@ -1491,7 +1516,16 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 conversation,
             } = target
         {
-            send_resumed_telegram(state, item, target, account, conversation, content).await
+            send_resumed_telegram(
+                state,
+                item,
+                target,
+                account,
+                conversation,
+                content,
+                continue_sending,
+            )
+            .await
         } else {
             send_to_target(
                 state,
@@ -1501,12 +1535,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 content,
                 question,
                 resumed_schedule_id,
-                || {
-                    !stop_on_shutdown
-                        || !state
-                            .turn_shutdown_started
-                            .load(std::sync::atomic::Ordering::Acquire)
-                },
+                continue_sending,
             )
             .await
         };
@@ -1516,7 +1545,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             {
                 recording_failure.get_or_insert(GatewayError::from(error));
             }
-            break;
+            continue;
         }
         let (status, delivery_error) = match result {
             Ok(DeliveryOutcome::Sent {
@@ -1986,6 +2015,7 @@ async fn send_resumed_telegram(
     account: &str,
     conversation: &str,
     content: &str,
+    continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
     let telegram = state.telegram.as_ref().ok_or_else(|| {
         GatewayError::ValidationError(
@@ -2000,10 +2030,7 @@ async fn send_resumed_telegram(
     let mut checked_secrets = None;
 
     while sent_bytes < text.len() || (text.is_empty() && confirmed_parts == 0) {
-        if state
-            .turn_shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !continue_sending() {
             if confirmed_parts == 0 {
                 return Ok(DeliveryOutcome::Stopped);
             }
@@ -2083,10 +2110,7 @@ async fn send_resumed_telegram(
                 confirmed_parts,
             });
         }
-        if state
-            .turn_shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !continue_sending() {
             if confirmed_parts == 0 {
                 return Ok(DeliveryOutcome::Stopped);
             }
@@ -2099,11 +2123,7 @@ async fn send_resumed_telegram(
             });
         }
         let sent = telegram
-            .send_prepared(&token, conversation, part, || {
-                !state
-                    .turn_shutdown_started
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
+            .send_prepared(&token, conversation, part, &continue_sending)
             .await;
         match sent {
             Ok(None) => {

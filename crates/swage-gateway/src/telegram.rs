@@ -3908,6 +3908,129 @@ mod tests {
         assert_eq!(stored.unwrap().unwrap().state, ApprovalState::Approved);
     }
 
+    /// The chat answered a question of its conversation's, and the answer is
+    /// in the queue.
+    async fn answered_from_the_chat() -> (
+        crate::question::fixture::Fixture,
+        Arc<TelegramClient>,
+        MockTelegramState,
+    ) {
+        let (gateway, client, telegram) = linked_questions().await;
+        let state = &gateway.state;
+        let turn = crate::question::fixture::running(&gateway, false)
+            .await
+            .turn_id;
+        ask_in_telegram(state, turn, "Where next?".into()).await;
+        state.drain_sends().await;
+        state
+            .storage
+            .update_turn_state(turn, TurnState::Completed)
+            .await
+            .unwrap();
+        state
+            .occupy_session(gateway.session_id, Default::default())
+            .await;
+        let code = telegram.sent.lock().unwrap()[0]
+            .text
+            .split_whitespace()
+            .find(|word| word.starts_with("#q"))
+            .unwrap()
+            .to_owned();
+        say_in_chat(&telegram, &format!("{code} Bath"));
+        Box::pin(poll_once(state, &client)).await.unwrap();
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(gateway.session_id)
+            .await;
+        assert_eq!(queued.unwrap().len(), 1);
+        (gateway, client, telegram)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn word_that_the_asking_conversation_went_reaches_only_the_link_that_answered() {
+        for change in ["none", "unlinked", "moved"] {
+            let (gateway, _client, telegram) = answered_from_the_chat().await;
+            let state = &gateway.state;
+            let home = |chat: &str| DeliveryTarget::Channel {
+                integration: ExternalChannelIntegration::Telegram,
+                account: "12345".into(),
+                conversation: chat.into(),
+            };
+            match change {
+                "unlinked" => {
+                    let gone = state
+                        .storage
+                        .delete_channel_link("telegram", "12345", "777")
+                        .await;
+                    assert!(gone.unwrap());
+                }
+                "moved" => {
+                    crate::onboarding::create_channel_link(
+                        state,
+                        CreateChannelLinkRequest {
+                            integration: "telegram".into(),
+                            account: "12345".into(),
+                            conversation: "777".into(),
+                            topic_id: None,
+                            agent_id: Some(gateway.agent_id.clone()),
+                            home_target: Some(home("999")),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let before = telegram.sent.lock().unwrap().len();
+            let deleted = state.storage.delete_session(gateway.session_id).await;
+            assert!(deleted.unwrap());
+            for _ in 0..2 {
+                crate::channel_gateway::drain_channel_queue_checked(state)
+                    .await
+                    .unwrap();
+            }
+            {
+                let sent = telegram.sent.lock().unwrap();
+                let chats: Vec<_> = sent[before..].iter().map(|m| m.chat_id.as_str()).collect();
+                let expected: &[&str] = if change == "none" { &["777"] } else { &[] };
+                assert_eq!(chats, expected, "{change}");
+            }
+            assert!(
+                state
+                    .storage
+                    .discarded_chat_inputs()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_that_answered_hears_that_swage_is_closing_before_it_closes() {
+        for linked in [true, false] {
+            let (gateway, _client, telegram) = answered_from_the_chat().await;
+            let state = &gateway.state;
+            if !linked {
+                let gone = state
+                    .storage
+                    .delete_channel_link("telegram", "12345", "777")
+                    .await;
+                assert!(gone.unwrap());
+            }
+            let before = telegram.sent.lock().unwrap().len();
+            state.turn_shutdown_started.store(true, Ordering::Release);
+            crate::agent_questions::tests::shut_down_answer(&gateway).await;
+            {
+                let sent = telegram.sent.lock().unwrap();
+                assert_eq!(sent.len() - before, usize::from(linked));
+                assert!(sent[before..].iter().all(|m| m.chat_id == "777"));
+            }
+            let left = state.storage.pending_chat_deliveries().await.unwrap();
+            assert!(left.is_empty(), "nothing is said again at the next start");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_stops_between_parts_and_before_another_chat() {
         use crate::agent_questions::tests::{change_destinations, scheduled_run};

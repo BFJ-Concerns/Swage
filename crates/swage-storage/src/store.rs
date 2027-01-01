@@ -461,6 +461,8 @@ pub struct DiscardedChatInput {
     pub session_id: Uuid,
     pub targets: Vec<serde_json::Value>,
     pub message_ids: Vec<Uuid>,
+    /// Where it answered an agent's question, the links that exchange used.
+    pub question_links: Option<Vec<crate::agent_questions::QuestionLink>>,
 }
 
 /// A settled turn still owing its chats an answer.

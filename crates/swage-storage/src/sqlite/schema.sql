@@ -371,12 +371,14 @@ CREATE TABLE schedule_deliveries (
     PRIMARY KEY (run_id, position)
 );
 
--- Keep only the return addresses of a message deleted while queued.
+-- Keep only the return addresses of a message deleted while queued, and for an
+-- answer to an agent's question the links those addresses depend on.
 CREATE TABLE discarded_chat_inputs (
     id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
     targets TEXT NOT NULL,
-    message_ids TEXT NOT NULL
+    message_ids TEXT NOT NULL,
+    question_links TEXT
 );
 
 -- A reply leaves here in the same transaction that logs the receipt.

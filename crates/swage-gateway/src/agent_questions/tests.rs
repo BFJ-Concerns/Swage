@@ -1039,6 +1039,31 @@ pub(crate) async fn finish_answer(gateway: &Fixture, report: &str) {
     .unwrap();
 }
 
+/// Shutdown ends the turn that took the answer up.
+pub(crate) async fn shut_down_answer(gateway: &Fixture) {
+    use swage_storage::model::TurnEnding;
+    let state = &gateway.state;
+    let store = state.storage.as_ref();
+    let id = admit_answer(gateway).await;
+    let turn = store.get_turn(id).await.unwrap().unwrap();
+    let ending = TurnEnding::ShutDown(crate::shutdown::TURN_SHUTDOWN_REASON.into());
+    store
+        .end_turn(turn.thread_id, id, None, Vec::new(), ending)
+        .await
+        .unwrap();
+    let turn = store.get_turn(id).await.unwrap().unwrap();
+    let accounts = store.turn_input_accounts(id).await.unwrap();
+    Box::pin(crate::turn_queue::settle_inputs(
+        state,
+        gateway.session_id,
+        &turn,
+        accounts,
+        None,
+    ))
+    .await
+    .unwrap();
+}
+
 async fn admit_answer(gateway: &Fixture) -> Uuid {
     let store = gateway.state.storage.as_ref();
     let batch = store

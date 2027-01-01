@@ -165,12 +165,7 @@ pub(crate) async fn answer_batch(
                     session_id: Some(session_id),
                     turn_id: Some(turn.id),
                     schedule_id,
-                    required_links: targets
-                        .required_links
-                        .iter()
-                        .filter(|(address, _)| *address == target)
-                        .map(|(_, link)| link.clone())
-                        .collect(),
+                    required_links: super::links_to(&targets.required_links, &target),
                     target: Some(target),
                     content: reply.text.clone(),
                     sending: false,
@@ -190,13 +185,21 @@ pub(crate) async fn answer_batch(
 /// were one write. Only the addresses remain, for this notice.
 pub(super) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError> {
     for input in state.storage.discarded_chat_inputs().await? {
+        // The conversation is gone and its chats may have opened another.
+        // Theirs is still the link the question went through.
+        let links = input.question_links.map(|mut links| {
+            for link in &mut links {
+                link.asking_session = None;
+            }
+            links
+        });
         let targets = super::resolve_chats(
             state,
             input.session_id,
             input.targets,
             &input.message_ids,
             false,
-            None,
+            links.as_deref(),
         )
         .await?;
         if targets.unresolved {
@@ -204,7 +207,17 @@ pub(super) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError>
         }
         let planned = for_targets(None, &targets.replied, &Reply::conversation_deleted().text)
             .into_iter()
-            .map(|row| (row, false))
+            .zip(&targets.replied)
+            .map(|(row, target)| {
+                let required_links = super::links_to(&targets.required_links, target);
+                (
+                    ChatDelivery {
+                        required_links,
+                        ..row
+                    },
+                    false,
+                )
+            })
             .collect();
         if let Some(error) = prepare_and_send(state, ReplySource::Discarded(input.id), planned)
             .await?
