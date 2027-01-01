@@ -27,7 +27,7 @@
 //! ended, or it took another way than it first did. A run never stands still
 //! for that. A position the script has gone past is waited for no longer,
 //! and where the script asks for nothing in the time its engine would let it
-//! think, the order is given up and every waiting answer goes.
+//! think, skip missing calls while keeping the order of the rest.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -63,6 +63,9 @@ struct Unheard {
     due: VecDeque<u64>,
     /// Those the script has asked for in this generation.
     asked: HashSet<u64>,
+    /// After a gap times out, only requested answers hold up the script.
+    /// Keep the other positions in case hearing one leads it to ask for more.
+    skip_unasked: bool,
     /// An answer is with the script, which may not be done with it.
     giving: Option<u64>,
     /// Once the script has gone, draining commands can settle their work
@@ -77,10 +80,16 @@ struct Unheard {
 }
 
 impl Unheard {
-    /// The journal's answer in its turn, a new one after them all, and
-    /// neither while the script is at another.
-    fn is_turn_of(&self, seq: u64) -> bool {
-        self.giving.is_none() && self.due.front().is_none_or(|first| *first == seq)
+    /// A timeout can skip a missing command, never a hand-off or an
+    /// answer whose task has yet to run.
+    fn missing_command(&self) -> Option<u64> {
+        if self.ended || self.giving.is_some() || self.skip_unasked {
+            return None;
+        }
+        self.due
+            .front()
+            .copied()
+            .filter(|seq| !self.asked.contains(seq))
     }
 
     /// The script has heard the answer at `seq`, or is about to.
@@ -97,11 +106,20 @@ impl Unheard {
             // journal position and release all waiting tasks together.
             return Some(true);
         }
-        self.is_turn_of(seq).then(|| {
-            self.giving = Some(seq);
-            self.is_heard(seq);
-            !self.due.is_empty()
-        })
+        if self.giving.is_some() {
+            return None;
+        }
+        let first = self
+            .due
+            .iter()
+            .copied()
+            .find(|due| !self.skip_unasked || self.asked.contains(due));
+        if first.is_some_and(|due| due != seq) {
+            return None;
+        }
+        self.giving = Some(seq);
+        self.is_heard(seq);
+        Some(first.is_some())
     }
 }
 
@@ -151,10 +169,10 @@ impl ReplayOrder {
         });
     }
 
-    /// Whether the journal holds an answer the script has yet to ask for.
+    /// Whether the run must stay awake for a command still to come.
     pub(super) fn expects_a_command(&self) -> bool {
         let unheard = self.state.lock().expect("replay order");
-        unheard.due.iter().any(|seq| !unheard.asked.contains(seq))
+        !unheard.skip_unasked && unheard.due.iter().any(|seq| !unheard.asked.contains(seq))
     }
 
     /// The script has asked for the answer at `seq`, which may be entered in
@@ -206,23 +224,29 @@ impl ReplayOrder {
         loop {
             // Made before the check, so a change between the two is heard.
             let moved = self.moved.notified();
-            if let Some(ready) = ready(&mut self.state.lock().expect("replay order")) {
-                return ready;
-            }
+            let missing = {
+                let mut unheard = self.state.lock().expect("replay order");
+                if let Some(result) = ready(&mut unheard) {
+                    return result;
+                }
+                unheard.missing_command()
+            };
+            let Some(missing) = missing else {
+                moved.await;
+                continue;
+            };
             if tokio::time::timeout(self.longest_thought, moved)
                 .await
                 .is_err()
             {
-                // Do not break into the middle of a hand-off (including
-                // the time spent writing a timer's confirmation).
                 let mut unheard = self.state.lock().expect("replay order");
-                if !unheard.ended && unheard.giving.is_none() && !unheard.due.is_empty() {
+                if unheard.missing_command() == Some(missing) {
                     tracing::warn!(
                         seq,
+                        missing,
                         "a workflow script did not ask for its next recorded answer"
                     );
-                    unheard.due.clear();
-                    unheard.asked.clear();
+                    unheard.skip_unasked = true;
                     self.moved.notify_waiters();
                 }
             }

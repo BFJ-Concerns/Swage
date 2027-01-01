@@ -25,6 +25,41 @@ async fn an_answer_does_not_wait_for_ever_for_one_never_asked_for() {
         .expect("the answer goes to the script");
 }
 
+/// The first task to time out may be a new timer or the last recorded
+/// one. Neither can pass a requested answer whose task has yet to run.
+#[tokio::test(start_paused = true)]
+async fn skipping_an_unasked_call_keeps_recorded_answers_ahead_of_a_new_timer() {
+    let order = ReplayOrder::first_heard([4, 2, 3, 1].into(), None);
+    order.ask(2);
+    let new = fire(&order, 0);
+    let last = fire(&order, 1);
+    tokio::pin!(new, last);
+    tokio::select! {
+        biased;
+        () = &mut new => panic!("a new firing overtook the recorded answers"),
+        () = &mut last => panic!("the last recorded answer came first"),
+        () = tokio::time::sleep(Duration::from_secs(120)) => {}
+    }
+    fire(&order, 2).await;
+    // Hearing 2 leads the script to ask for 3. Only 4 is omitted.
+    order.ask(3);
+    order.heard(2, None).await;
+    tokio::select! {
+        biased;
+        () = &mut new => panic!("a new firing came before 3"),
+        () = &mut last => panic!("the last recorded answer came before 3"),
+        () = fire(&order, 3) => {}
+    }
+    order.heard(3, None).await;
+    tokio::select! {
+        biased;
+        () = &mut new => panic!("a new firing came before 1"),
+        () = &mut last => {}
+    }
+    order.heard(1, None).await;
+    new.await;
+}
+
 /// While the script goes on asking, an answer keeps its place, however long
 /// the whole of it takes.
 #[tokio::test(start_paused = true)]

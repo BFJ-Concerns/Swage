@@ -3163,8 +3163,8 @@ async fn repeated_shutdown_during_replay_keeps_the_way_the_script_took() {
     );
 }
 
-/// The script no longer asks for the second worker. Rechecking the hold
-/// cannot keep the first worker's completed answer waiting indefinitely.
+/// The script no longer asks for the worker it heard first. Polling a
+/// decision cannot stall the others or change which one wins the race.
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_another_way() {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -3173,16 +3173,20 @@ async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_ano
         &storage,
         r#"
         const decision = hold({ content: "Ready?", verdicts: ["ship", "hold"] });
-        const answer = agent("ready");
-        return await Promise.race([answer, decision]);
+        const later = agent("later");
+        const ready = agent("ready");
+        const winner = await Promise.race([later, ready, decision]);
+        await Promise.all([later, ready]);
+        return winner;
     "#,
         WorkflowBudget::default(),
         vec![
             Recorded::hold(&decision_hold("Ready?")),
+            Recorded::agent("later", Some(Ok(()))),
             Recorded::agent("ready", Some(Ok(()))),
             Recorded::agent("skipped", Some(Ok(()))),
         ],
-        &[2, 1],
+        &[3, 2, 1],
     )
     .await;
     resume_run(State(state.clone()), Path(id)).await.unwrap();
@@ -3190,6 +3194,13 @@ async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_ano
     wait_for_terminal(&state, id).await;
     let run = storage.get_workflow_run(id).await.unwrap().unwrap();
     assert_eq!(run.final_output, Some(serde_json::json!("ready")));
+    let mut journal = storage.list_workflow_journal(id).await.unwrap();
+    journal.retain(|row| row.kind == "agent_call");
+    journal.sort_by_key(|row| row.completed_order);
+    assert_eq!(
+        journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
 }
 
 /// A firing keeps its turn through confirmation. The other answer may
