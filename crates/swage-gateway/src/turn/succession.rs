@@ -27,7 +27,7 @@
 
 use crate::state::AppState;
 use std::collections::BTreeMap;
-use swage_agent::repeated_failures::{CallProgress, FailureRun, attempt};
+use swage_agent::repeated_failures::{CallProgress, FailureRun, Failures, attempt};
 use swage_protocol::client::conversation::ToolOutcome;
 
 use swage_core::{CompletionRequest, Role, UnusableSummary};
@@ -574,10 +574,10 @@ struct RecordedCall {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WallSignal {
     /// One tool, called with the same arguments, failed again and again.
-    RepeatedFailingCall { tool: String, failures: usize },
+    RepeatedFailingCall { tool: String, failures: Failures },
     /// Failed tool calls and failed turns together reached the threshold.
     RepeatedFailures {
-        failed_calls: usize,
+        failed_calls: Failures,
         failed_turns: usize,
     },
 }
@@ -589,8 +589,7 @@ impl WallSignal {
     /// [`attempt`] reads as failed, rejected or refused, and a refused call
     /// never ran, so the text says "did not succeed" of the figure and names
     /// both kinds, with the calls `attempt` passes over: a person's no and a
-    /// call cut short. The signal carries one figure for both kinds, so the
-    /// text gives one. Neither variant knows whether a success cleared the
+    /// call cut short. Neither variant knows whether a success cleared the
     /// counts or what came before one, so the text says where counting
     /// begins in both cases and nothing about earlier calls. Nested calls
     /// are not replayed, so a success among them clears nothing, and the
@@ -620,22 +619,28 @@ impl WallSignal {
         match self {
             Self::RepeatedFailingCall { tool, failures } => format!(
                 "Calls the assistant made to the `{tool}` tool with identical arguments that \
-                 did not succeed: {failures}. Other calls of the assistant's may have come \
-                 between these, but none that succeeded. {what_counts} {counted_over} The same \
-                 call may therefore have succeeded before counting starts."
+                 did not succeed: {}. Of these, ended in an error: {}; stopped before they \
+                 ran: {}. Other calls of the assistant's may have come between these, but none \
+                 that succeeded. {what_counts} {counted_over} The same call may therefore have \
+                 succeeded before counting starts.",
+                failures.count,
+                failures.ended_in_error(),
+                failures.not_run,
             ),
             Self::RepeatedFailures {
                 failed_calls,
                 failed_turns,
             } => format!(
-                "Tool calls that did not succeed: {failed_calls}. Turns counted as ending in \
-                 failure: {failed_turns}. {what_counts} {counted_over} A turn is counted as \
+                "Tool calls that ended in an error: {}. Tool calls stopped before they ran: {}. \
+                 Turns counted as ending in failure: {failed_turns}. {what_counts} {counted_over} A turn is counted as \
                  ending in failure only where it ended in an error, the record of its last \
                  request to the model can be read, and that record does not read as an \
                  interruption or as trouble reaching the model or with the model's service, \
                  such as a rate limit, a timeout or a server error. A turn the user stopped, or \
                  in which the model refused to reply, did not end in failure. More turns may \
-                 have ended in failure than that figure gives."
+                 have ended in failure than that figure gives.",
+                failed_calls.ended_in_error(),
+                failed_calls.not_run,
             ),
         }
     }
@@ -647,13 +652,14 @@ impl WallSignal {
 struct Walls {
     repeats: FailureRun,
     ids: Vec<String>,
+    failed_calls: Failures,
     failed_turns: usize,
 }
 
 impl Walls {
     fn signal(&self) -> Option<WallSignal> {
         if let Some((tool, failures)) = self.repeats.most_repeated()
-            && failures >= REPEATED_FAILING_CALL_THRESHOLD
+            && failures.count >= REPEATED_FAILING_CALL_THRESHOLD
         {
             return Some(WallSignal::RepeatedFailingCall {
                 tool: tool.to_owned(),
@@ -661,7 +667,7 @@ impl Walls {
             });
         }
         (self.ids.len() >= WALL_THRESHOLD).then_some(WallSignal::RepeatedFailures {
-            failed_calls: self.ids.len() - self.failed_turns,
+            failed_calls: self.failed_calls,
             failed_turns: self.failed_turns,
         })
     }
@@ -678,9 +684,13 @@ fn detect_walls(turns: &[TurnWalls]) -> Walls {
             {
                 CallProgress::Success => {
                     walls.ids.clear();
+                    walls.failed_calls = Failures::default();
                     walls.failed_turns = 0;
                 }
-                CallProgress::Failure { .. } => walls.ids.push(format!("tool_call:{}", call.id)),
+                CallProgress::Failure { .. } => {
+                    walls.ids.push(format!("tool_call:{}", call.id));
+                    walls.failed_calls.add(call.outcome);
+                }
                 CallProgress::Ignored => {}
             }
         }
@@ -1402,6 +1412,7 @@ fn diagnosis_request(
 
 #[cfg(test)]
 mod tests {
+    use super::degradation_tests::errors;
     use super::*;
     use serde_json::json;
     use swage_context::succession::SUMMARY_INSTRUCTIONS;
@@ -1697,7 +1708,7 @@ mod tests {
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             })
         );
     }
@@ -1724,7 +1735,7 @@ mod tests {
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             })
         );
     }
@@ -1762,7 +1773,7 @@ mod tests {
         assert_eq!(
             detect_walls(&turns).signal(),
             Some(WallSignal::RepeatedFailures {
-                failed_calls: 3,
+                failed_calls: errors(3),
                 failed_turns: 2,
             })
         );
@@ -1846,7 +1857,7 @@ mod tests {
                 tokeniser: &tokeniser,
                 degradation: degradation.then(|| Degradation {
                     signal: WallSignal::RepeatedFailures {
-                        failed_calls: 5,
+                        failed_calls: errors(5),
                         failed_turns: 0,
                     },
                     walls: vec!["tool_call:a".into()],
@@ -2171,7 +2182,7 @@ mod tests {
         let degradation = Degradation {
             signal: WallSignal::RepeatedFailingCall {
                 tool: "file_read".to_string(),
-                failures: 3,
+                failures: errors(3),
             },
             walls: vec!["tool_call:a".to_string()],
             previous: None,
@@ -2358,7 +2369,7 @@ mod tests {
         };
         let degradation = Degradation {
             signal: WallSignal::RepeatedFailures {
-                failed_calls: 5,
+                failed_calls: errors(5),
                 failed_turns: 0,
             },
             walls: vec!["tool_call:a".to_string()],
@@ -2433,7 +2444,7 @@ mod tests {
                 .collect();
             let degradation = Degradation {
                 signal: WallSignal::RepeatedFailures {
-                    failed_calls: 5,
+                    failed_calls: errors(5),
                     failed_turns: 0,
                 },
                 walls: vec!["tool_call:a".into()],
@@ -2513,7 +2524,7 @@ mod tests {
             tokeniser: &tokeniser,
             degradation: Some(Degradation {
                 signal: WallSignal::RepeatedFailures {
-                    failed_calls: 5,
+                    failed_calls: errors(5),
                     failed_turns: 0,
                 },
                 walls: vec!["tool_call:a".into()],

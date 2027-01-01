@@ -138,10 +138,15 @@ async fn rejected_and_interrupted_calls_are_not_walls() {
             .map(|degradation| degradation.signal),
         Some(WallSignal::RepeatedFailingCall {
             tool: "file_read".to_string(),
-            failures: 3,
+            failures: errors(3),
         }),
         "failed executions of the same call are"
     );
+}
+
+/// `count` calls that all ran and ended in an error.
+pub(super) fn errors(count: usize) -> Failures {
+    Failures { count, not_run: 0 }
 }
 
 /// The limit on a running turn counts a call Swage refuses, so the replay
@@ -172,7 +177,10 @@ async fn calls_swage_refused_count_beside_those_that_failed() {
             .map(|degradation| degradation.signal),
         Some(WallSignal::RepeatedFailingCall {
             tool: "shell".to_string(),
-            failures: 3,
+            failures: Failures {
+                count: 3,
+                not_run: 2,
+            },
         }),
         "the person's no is the one call of the four that counts nothing"
     );
@@ -270,7 +278,7 @@ async fn repairing_tests_keeps_history_until_a_new_loop_starts() {
         diagnosis.signal,
         WallSignal::RepeatedFailingCall {
             tool: "shell".into(),
-            failures: 3
+            failures: errors(3)
         }
     );
 }
@@ -298,7 +306,7 @@ async fn a_diagnosis_sent_and_saved_after_a_repair_counts_only_later_failures() 
             &storage,
             thread,
             TurnState::Failed,
-            &[read(0, "error")],
+            &[read(0, "blocked")],
             false,
         )
         .await;
@@ -344,14 +352,20 @@ async fn a_diagnosis_sent_and_saved_after_a_repair_counts_only_later_failures() 
                 vec![read(0, "error"); 2],
                 WallSignal::RepeatedFailingCall {
                     tool: "file_read".into(),
-                    failures: 3,
+                    failures: errors(3),
                 },
             )
         } else {
             (
-                (1..=4).map(|n| read(n, "error")).collect(),
+                (1..=4)
+                    .map(|n| read(n, if n == 4 { "blocked" } else { "error" }))
+                    .collect(),
                 WallSignal::RepeatedFailures {
-                    failed_calls: 5,
+                    // Nothing from before the success, whichever way it ended.
+                    failed_calls: Failures {
+                        count: 5,
+                        not_run: 1,
+                    },
                     failed_turns: 0,
                 },
             )
