@@ -967,7 +967,7 @@ async fn project_runtime(
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     runtime: impl Future<Output = ()> + Send + 'static,
-) {
+) -> Option<String> {
     let report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],
@@ -992,6 +992,7 @@ async fn project_runtime(
             workflow_run_id: None,
             prepared_turn_id: turn_id,
             report: TurnReport::new(report_json),
+            recording: state.record_writes.token(),
             assembly_report: &assembly_report,
             ws_tx: &ws_tx,
             activity_tracker: &activity,
@@ -1004,10 +1005,11 @@ async fn project_runtime(
         event_rx,
         tokio::spawn(runtime),
     );
-    let (_, joined) = tokio::time::timeout(std::time::Duration::from_secs(5), projection)
+    let (projected, joined) = tokio::time::timeout(std::time::Duration::from_secs(5), projection)
         .await
         .expect("the projection ends with the runtime");
     joined.unwrap();
+    projected.record_integrity_lost
 }
 
 /// A turn on a real store, with the value its one request holds.
@@ -1022,7 +1024,11 @@ impl Late {
     const VALUE: &'static str = "token-given-with-the-answer";
 
     async fn new() -> Arc<Self> {
-        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        Self::on(swage_storage::SqliteStorage::in_memory().unwrap()).await
+    }
+
+    async fn on(storage: swage_storage::SqliteStorage) -> Arc<Self> {
+        let storage = Arc::new(storage);
         let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
             vec![],
             Arc::clone(&storage),
@@ -1192,67 +1198,128 @@ async fn a_last_request_whose_write_failed_is_stored_before_the_turn_is_said_to_
     project_runtime(&state, session_id, turn_id, event_rx, views, runtime).await;
 }
 
+/// A failing ending or final report write must not escalate to failing the
+/// turn, even when audit writes fail alongside it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shutdown_waits_for_the_last_of_a_returned_turns_report() {
-    let turn = Late::new().await;
+async fn a_failing_ending_or_final_report_write_does_not_fail_the_turn() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (views, mut shown) = mpsc::unbounded_channel();
+    let runtime = {
+        let storage = Arc::clone(&storage);
+        async move {
+            event_tx.send(AgentEvent::TurnStarted { turn_id }).unwrap();
+            event_tx
+                .send(AgentEvent::ProviderRequestPrepared {
+                    turn_id,
+                    round: 1,
+                    at: chrono::Utc::now(),
+                    request: serde_json::json!({"messages": ["stored"]}),
+                })
+                .unwrap();
+            while storage.snapshot_write_count() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            storage.fail_snapshot_writes();
+            storage.fail_audit_writes();
+            event_tx.send(completed(turn_id)).unwrap();
+            while !matches!(
+                shown.recv().await.unwrap(),
+                ServerEvent::TurnComplete { .. }
+            ) {}
+        }
+    };
+    let lost = project_runtime(&state, session_id, turn_id, event_rx, views, runtime).await;
+    assert_eq!(lost, None);
+}
+
+/// The value comes after the turn's ending is stored. Then the runtime
+/// returns and Swage is stopped, while the store keeps the last request
+/// waiting. Nothing of this process is there after its shutdown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_a_report_behind_an_event_still_being_handled() {
+    use futures::poll;
+    use swage_storage::TurnStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("swage.db");
+    let turn = Late::on(swage_storage::SqliteStorage::open(&path).unwrap()).await;
     let turn_id = turn.turn_id;
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     for event in turn.request() {
         event_tx.send(event).unwrap();
     }
-    event_tx
-        .send(AgentEvent::ProviderReasoningCaptured {
-            turn_id,
-            round: 1,
-            content: "the last of it".into(),
-            details: None,
-        })
-        .unwrap();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let (holding, held) = tokio::sync::oneshot::channel();
-    let runtime = {
-        let turn = Arc::clone(&turn);
-        async move {
-            turn.register_once_stored().await;
-            // Another writer has the store as the runtime returns.
-            let storage = Arc::clone(&turn.storage);
-            tokio::spawn(async move {
-                storage
-                    .with_conn(move |_| {
-                        holding.send(()).unwrap();
-                        released.recv().unwrap();
-                        Ok(())
-                    })
-                    .await
-            });
-        }
+    let (may_return, told) = tokio::sync::oneshot::channel::<()>();
+    let (returning, returned) = tokio::sync::oneshot::channel::<()>();
+    let runtime = async move {
+        let _gone_with_the_runtime = returning;
+        told.await.unwrap();
     };
-    let projection = {
-        let turn = Arc::clone(&turn);
-        tokio::spawn(async move {
-            let (views, _) = mpsc::unbounded_channel();
-            turn.project(event_rx, views, runtime).await;
-        })
-    };
-    held.await.unwrap();
-    let writes = &turn.state.record_writes;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while writes.is_empty() {
+    let (views, _) = mpsc::unbounded_channel();
+    let mut projection = Box::pin(turn.project(event_rx, views, runtime));
+    let first_stored = async {
+        while !turn.stored().await.contains(Late::VALUE) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-    })
-    .await
-    .expect("shutdown is told of the write");
-    writes.close();
-    let brief = std::time::Duration::from_millis(50);
-    assert!(tokio::time::timeout(brief, writes.wait()).await.is_err());
+    };
+    tokio::select! {
+        () = &mut projection => unreachable!("its runtime has yet to return"),
+        () = first_stored => {}
+    }
+    turn.storage
+        .update_turn_state(turn_id, swage_storage::TurnState::Completed)
+        .await
+        .unwrap();
 
+    let (holding, held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let storage = Arc::clone(&turn.storage);
+    let holder = tokio::spawn(async move {
+        storage
+            .with_conn(move |_| {
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            })
+            .await
+    });
+    held.await.unwrap();
+    event_tx
+        .send(AgentEvent::ProviderRequestPrepared {
+            turn_id,
+            round: 2,
+            at: chrono::Utc::now(),
+            request: serde_json::json!({"messages": ["the last"]}),
+        })
+        .unwrap();
+    // It takes the event up, and waits for the store.
+    assert!(poll!(projection.as_mut()).is_pending());
+    swage_storage::SecretStore::registered_secret_values(turn.storage.as_ref())
+        .keep_given(Late::VALUE);
+    may_return.send(()).unwrap();
+    returned.await.unwrap_err();
+
+    let mut shutdown = Box::pin(crate::shutdown::shutdown_active_turns(&turn.state));
+    assert!(poll!(shutdown.as_mut()).is_pending());
     release.send(()).unwrap();
-    writes.wait().await;
-    let stored = turn.stored().await;
-    assert!(stored.contains("the last of it"));
-    turn.assert_masked().await;
-    projection.await.unwrap();
+    let mut projected = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            () = &mut projection, if !projected => projected = true,
+        }
+    }
+    drop(projection);
+    holder.await.unwrap().unwrap();
+
+    let reopened = swage_storage::SqliteStorage::open(&path).unwrap();
+    let stored = reopened.get_snapshot(turn_id).await.unwrap().unwrap();
+    assert!(!stored.contains(Late::VALUE));
+    assert!(stored.contains("the last"));
+    assert!(reopened.unfinished_snapshots().await.unwrap().is_empty());
 }
 
 #[tokio::test]

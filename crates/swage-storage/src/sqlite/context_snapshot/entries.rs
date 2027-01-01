@@ -120,8 +120,9 @@ fn shortened_history(record: &Value) -> bool {
 fn write_base(tx: &Connection, id: &str, text: &str, now: &str) -> rusqlite::Result<()> {
     let shared = text.len() >= record_content::MIN_BYTES;
     tx.execute(
-        "INSERT INTO context_snapshots (turn_id, report_json, created_at, shared_bytes)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO context_snapshots
+             (turn_id, report_json, created_at, shared_bytes, unfinished)
+         VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT (turn_id) DO UPDATE SET report_json = excluded.report_json,
              created_at = excluded.created_at, shared_bytes = excluded.shared_bytes",
         params![
@@ -175,6 +176,20 @@ fn write_entry(
     } else {
         Record::ReportEntry(id).remove(tx)
     }
+}
+
+/// Note that the report of `turn_id` has had its last write. A turn that has
+/// yet to end still has a write to come, its ending's, and a crash before it
+/// would leave the report as it is now.
+pub(super) fn finish(tx: &Connection, turn_id: Uuid) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE context_snapshots SET unfinished = 0
+         WHERE turn_id = ?1 AND unfinished AND (
+             SELECT state NOT IN ('pending', 'processing', 'awaiting_approval', 'delegating')
+             FROM turns WHERE id = ?1)",
+        [turn_id.to_string()],
+    )?;
+    Ok(())
 }
 
 /// Mask what is stored of the report of `turn_id`, and write what held one of

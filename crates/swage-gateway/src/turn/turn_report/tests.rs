@@ -4,10 +4,10 @@ use serde_json::{Value, json};
 use swage_protocol::client::context::{
     CompactionRecord, ProviderAttemptOutcome, ProviderAttemptRecord,
 };
-use swage_storage::{ContextSnapshotStore, SecretStore, SqliteStorage};
+use swage_storage::{ContextSnapshotStore, SecretStore, SqliteStorage, TurnStore};
 use uuid::Uuid;
 
-use super::TurnReport;
+use super::{TurnReport, UnfinishedReports};
 use crate::state::AppState;
 use crate::test_support::{make_state_with_storage_and_root, snapshot_turn};
 use crate::turn::{
@@ -20,6 +20,25 @@ struct Running {
     state: AppState,
     turn: Uuid,
     report: TurnReport,
+}
+
+/// Whether the reports' rows hold `text`, in any form it is stored in.
+async fn rows_hold(storage: &SqliteStorage, text: &str) -> bool {
+    storage
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM context_snapshots
+                                WHERE instr(report_json, ?1))
+                     OR EXISTS (SELECT 1 FROM context_report_entries
+                                WHERE instr(entry_json, ?1))
+                     OR EXISTS (SELECT 1 FROM record_chunks
+                                WHERE instr(content, CAST(?1 AS BLOB)))",
+                [text],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap()
 }
 
 /// A turn whose report has been written as it was assembled.
@@ -44,23 +63,8 @@ impl Running {
         serde_json::from_str(&stored.unwrap().unwrap()).unwrap()
     }
 
-    /// Whether the report's rows hold `text`, in any form it is stored in.
     async fn rows_hold(&self, text: &str) -> bool {
-        self.storage
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM context_snapshots
-                                    WHERE instr(report_json, ?1))
-                         OR EXISTS (SELECT 1 FROM context_report_entries
-                                    WHERE instr(entry_json, ?1))
-                         OR EXISTS (SELECT 1 FROM record_chunks
-                                    WHERE instr(content, CAST(?1 AS BLOB)))",
-                    [text],
-                    |row| row.get(0),
-                )
-            })
-            .await
-            .unwrap()
+        rows_hold(&self.storage, text).await
     }
 
     /// Write, with `value` registered as a secret while the write waits for
@@ -294,4 +298,202 @@ async fn what_a_failed_write_left_out_goes_with_the_next() {
     let stored = storage.get_snapshot(turn).await;
     let stored: Value = serde_json::from_str(&stored.unwrap().unwrap()).unwrap();
     assert_eq!(stored, *report.value());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_only_replaces_whole_reports_masks_one_when_nothing_else_changed() {
+    const VALUE: &str = "token-given-after-the-last-request";
+    let storage = Arc::new(crate::test_support::MockStorage::new());
+    let (state, session) =
+        make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
+    let turn = snapshot_turn(&state, session).await;
+    let mut report = TurnReport::new(json!({"assembly_name": VALUE}));
+    report.store(storage.as_ref(), turn).await.unwrap();
+    storage.registered_secret_values().keep_given(VALUE);
+
+    report.store(storage.as_ref(), turn).await.unwrap();
+    let stored = storage.get_snapshot(turn).await.unwrap().unwrap();
+    assert_eq!(stored, r#"{"assembly_name":"[REDACTED_SECRET]"}"#);
+}
+
+/// A gateway started on a store, as far as having recovered what the one
+/// before it left.
+struct Started {
+    storage: Arc<SqliteStorage>,
+    secrets: Arc<crate::secret::SecretManager>,
+    reading: tokio::task::JoinHandle<()>,
+    finishing: tokio::task::JoinHandle<()>,
+}
+
+impl Started {
+    async fn on(path: &std::path::Path) -> Self {
+        let storage = Arc::new(SqliteStorage::open(path).unwrap());
+        let (state, _) = make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
+        let secrets = Arc::clone(&state.secret_manager);
+        secrets.read_registered_values_at_start().await.unwrap();
+        let reading = tokio::spawn({
+            let secrets = Arc::clone(&secrets);
+            async move { secrets.read_other_stores().await }
+        });
+        crate::shutdown::recover_orphaned_turns_at_startup(&state)
+            .await
+            .unwrap();
+        let left =
+            UnfinishedReports::left_by_the_last_run(state.storage.clone(), Arc::clone(&secrets))
+                .await;
+        Self {
+            storage,
+            secrets,
+            reading,
+            finishing: tokio::spawn(left.finish()),
+        }
+    }
+
+    async fn stop(self) {
+        for task in [self.reading, self.finishing] {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+/// Neither the crash nor a start at which the password store stays locked
+/// ends what is owed to the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_cut_off_by_a_crash_is_masked_once_the_password_store_opens() {
+    const VALUE: &str = "token-kept-in-the-persons-own-store";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("swage.db");
+    let opened = root.path().join("opened");
+    let turn = {
+        let storage = Arc::new(SqliteStorage::open(&path).unwrap());
+        let (state, session) =
+            make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
+        let turn = snapshot_turn(&state, session).await;
+        let mut report = TurnReport::new(json!({"assembly_name": "default"}));
+        report.push(
+            swage_storage::ReportList::Requests,
+            json!({"round": 1, "request": {"body": {"messages": [VALUE]}}}),
+        );
+        report.store(storage.as_ref(), turn).await.unwrap();
+        // The command waits, as one does that asks for a store to be unlocked.
+        let read = format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done; echo {VALUE}",
+            opened.display()
+        );
+        let login = json!({
+            "name": "mail", "material_kind": "password", "owner_kind": "user",
+            "backend_kind": "command", "scope_kind": "global", "external_reference": read,
+        });
+        std::fs::write(&opened, "").unwrap();
+        state
+            .secret_manager
+            .create_secret(serde_json::from_value(login).unwrap())
+            .await
+            .unwrap();
+        state.secret_manager.read_other_stores().await;
+        assert!(storage.registered_secret_values().holds_any(VALUE));
+        turn
+    };
+    std::fs::remove_file(&opened).unwrap();
+
+    for opens in [false, true] {
+        let gateway = Started::on(&path).await;
+        let ended = gateway.storage.get_turn(turn).await.unwrap().unwrap();
+        assert!(ended.state.is_terminal());
+        assert!(!gateway.reading.is_finished(), "the start waited for it");
+        assert!(!gateway.finishing.is_finished());
+        assert!(rows_hold(&gateway.storage, VALUE).await);
+        if !opens {
+            gateway.stop().await;
+            continue;
+        }
+        std::fs::write(&opened, "").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gateway.finishing)
+            .await
+            .expect("the report is masked when the store opens")
+            .unwrap();
+        assert!(!rows_hold(&gateway.storage, VALUE).await);
+        let left = gateway.storage.unfinished_snapshots().await.unwrap();
+        assert!(left.is_empty());
+    }
+    let storage = SqliteStorage::open(&path).unwrap();
+    let stored = storage.get_snapshot(turn).await.unwrap().unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored["provider_visible"]["requests"][0]["request"]["body"]["messages"],
+        json!(["[REDACTED_SECRET]"])
+    );
+}
+
+/// Settling a password-store login whose value adds nothing to the masked set
+/// (too short to mask, or revoked while locked) still finishes waiting reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn settling_an_unread_login_without_changing_masked_values_finishes_waiting_reports() {
+    for outcome in ["short-value", "revoked"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("swage.db");
+        let opened = root.path().join("opened");
+        let (turn, login_id) = {
+            let storage = Arc::new(SqliteStorage::open(&path).unwrap());
+            let (state, session) =
+                make_state_with_storage_and_root(vec![], Arc::clone(&storage), None).await;
+            let turn = snapshot_turn(&state, session).await;
+            let mut report = TurnReport::new(json!({"assembly_name": "default"}));
+            report.store(storage.as_ref(), turn).await.unwrap();
+            let read = if outcome == "short-value" {
+                format!(
+                    "while [ ! -e '{}' ]; do sleep 0.02; done; echo 123",
+                    opened.display()
+                )
+            } else {
+                "exit 1".to_owned()
+            };
+            let login = json!({
+                "name": "pin", "material_kind": "password", "owner_kind": "user",
+                "backend_kind": "command", "scope_kind": "global", "external_reference": read,
+            });
+            let created = state
+                .secret_manager
+                .create_secret(serde_json::from_value(login).unwrap())
+                .await
+                .unwrap();
+            (turn, created.id)
+        };
+
+        let mut gateway = Started::on(&path).await;
+        if outcome == "short-value" {
+            assert!(!gateway.finishing.is_finished());
+            std::fs::write(&opened, "").unwrap();
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut gateway.reading)
+                .await
+                .expect("a failing locked command ends promptly")
+                .unwrap();
+            assert!(!gateway.finishing.is_finished());
+            gateway.secrets.revoke_secret(login_id).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), gateway.finishing)
+            .await
+            .expect("waiting reports finish once the login settles")
+            .unwrap();
+        assert!(
+            gateway
+                .storage
+                .unfinished_snapshots()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            gateway
+                .storage
+                .get_turn(turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .is_terminal()
+        );
+    }
 }

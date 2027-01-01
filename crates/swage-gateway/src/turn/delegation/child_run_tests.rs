@@ -2308,4 +2308,8 @@ async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
         .is_some(),
         "nothing more is kept of a child that has ended"
     );
+    state.record_writes.close();
+    state.record_writes.wait().await;
+    let unfinished = fixture.storage.unfinished_snapshots().await.unwrap();
+    assert!(unfinished.is_empty(), "its report has had its last write");
 }

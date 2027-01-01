@@ -601,12 +601,27 @@ changed since (`provider_attempts`, `compaction_applied`, and
 `provider_visible`'s `requests`, `responses` and `reasoning`). A running turn
 writes only the entries that changed (`TurnReport` in the gateway,
 `ContextSnapshotStore::update_snapshot`), so recording a request costs what
-that request does however long the turn has been. A value registered as a
-secret is taken out of all that is stored of a running turn's report by the
-next write, in its transaction, and at the latest by the write that ends the
-turn (`SqliteStorage::ending_turn`), start-up recovery's included. The report
-is stored once more after the runtime has returned. Read a report through the
-store, never from `report_json` alone: a
+that request does however long the turn has been.
+
+A value registered as a secret while the turn runs is taken out of all that is
+stored of its report by the report's next write, in that write's transaction.
+The write that ends the turn does the same (`SqliteStorage::ending_turn`), so a
+turn that reads as ended has its report masked of every value registered until
+then. Once the runtime has returned, `ContextSnapshotStore::finish_snapshot`
+writes the report a last time, and it is no longer `unfinished`. A value
+registered later than that stays in the stored report, and is hidden only
+where the report is shown. So does any value in a stored report too damaged to
+be read, which is logged and keeps no turn from ending.
+
+Shutdown waits up to five seconds for reports to be finished. One it could not
+wait for, or that a crash cut off, stays `unfinished` and is the next start's
+to mask (`UnfinishedReports`). That gateway knows only the values it can read:
+a login in a [password store](#another-password-store) that is still locked
+stays in the stored report until the store has given it, however many starts
+later, and a value Swage was given but never saved stays there for good. The
+same is so of a login changed or removed in between.
+
+Read a report through the store, never from `report_json` alone: a
 large text is held as shared parts in `record_documents`. The endpoint returns
 `TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
 empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or

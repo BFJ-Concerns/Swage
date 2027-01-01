@@ -408,3 +408,83 @@ async fn a_report_that_cannot_be_read_does_not_keep_its_turn_from_ending() {
     let ended = store.get_turn(turn).await.unwrap().unwrap();
     assert_eq!(ended.state, TurnState::Completed);
 }
+
+/// Two values reach the registry, the second while a write is taking the
+/// first out, from a part of the report that has already been looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_registered_while_a_report_is_masked_is_out_of_it_once_written() {
+    const SECOND: &str = "another-value-given-since";
+    for write in ["an ending", "an update", "the whole report"] {
+        let store = SqliteStorage::in_memory().unwrap();
+        let turn = turn_holding_a_value(&store).await;
+        let base = json!({"assembly_name": SECOND});
+        let update = ReportUpdate {
+            base: Some(base.clone()),
+            ..Default::default()
+        };
+        store.update_snapshot(turn, update).await.unwrap();
+        let values = store.registered_secret_values();
+        store
+            .with_conn(move |conn| {
+                conn.create_scalar_function(
+                    "register_second",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        values.keep_given(SECOND);
+                        Ok(1)
+                    },
+                )?;
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER during_masking AFTER UPDATE ON main.context_report_entries
+                     BEGIN SELECT register_second(); END;
+                     CREATE TEMP TRIGGER during_writing AFTER INSERT ON main.context_snapshots
+                     BEGIN SELECT register_second(); END;",
+                )
+            })
+            .await
+            .unwrap();
+        store.registered_secret_values().keep_given(LATE);
+
+        match write {
+            "an ending" => store.update_turn_state(turn, TurnState::Completed).await,
+            "an update" => store.update_snapshot(turn, ReportUpdate::default()).await,
+            _ => store.store_snapshot(turn, &base.to_string()).await,
+        }
+        .unwrap();
+
+        assert!(store.registered_secret_values().holds_any(SECOND));
+        assert_eq!(rows_holding(&store, SECOND).await, 0, "{write}");
+        assert_eq!(rows_holding(&store, LATE).await, 0, "{write}");
+        let stored = report(&store, turn).await;
+        assert_eq!(stored["assembly_name"], "[REDACTED_SECRET]", "{write}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_is_unfinished_until_the_last_write_of_its_ended_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("swage.db");
+    let store = SqliteStorage::open(&path).unwrap();
+    let turn = turn_holding_a_value(&store).await;
+    let nothing = ReportUpdate::default;
+    assert_eq!(store.unfinished_snapshots().await.unwrap(), [turn]);
+
+    // Its ending is still to be written, and a crash can come before that.
+    store.finish_snapshot(turn, nothing()).await.unwrap();
+    assert_eq!(store.unfinished_snapshots().await.unwrap(), [turn]);
+    store
+        .update_turn_state(turn, TurnState::Completed)
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = SqliteStorage::open(&path).unwrap();
+    assert_eq!(store.unfinished_snapshots().await.unwrap(), [turn]);
+    store.registered_secret_values().keep_given(LATE);
+    store.update_snapshot(turn, nothing()).await.unwrap();
+    assert_eq!(rows_holding(&store, LATE).await, 0);
+    assert_eq!(store.unfinished_snapshots().await.unwrap(), [turn]);
+    store.finish_snapshot(turn, nothing()).await.unwrap();
+    assert!(store.unfinished_snapshots().await.unwrap().is_empty());
+}

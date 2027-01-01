@@ -4151,7 +4151,9 @@ impl ContextSnapshotStore for MockStorage {
                 "injected snapshot write failure".into(),
             ));
         }
-        let report: serde_json::Value = serde_json::from_str(report_json)
+        let mut report_json = report_json.to_owned();
+        self.secret_values.mask(&mut report_json);
+        let report: serde_json::Value = serde_json::from_str(&report_json)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let history_compacted = report["compaction_applied"]
             .as_array()
@@ -4173,7 +4175,7 @@ impl ContextSnapshotStore for MockStorage {
             });
         }
         db.snapshots
-            .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
+            .insert(turn_id, (report_json, chrono::Utc::now()));
         if history_compacted {
             db.history_compacted.insert(turn_id);
         } else {
