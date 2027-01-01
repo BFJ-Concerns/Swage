@@ -1665,9 +1665,12 @@ impl Drop for RegisteredChild {
             announce_delegated_outcome(&state, session_id, turn_id, &cause, &Err(AgentError::Cancelled))
                 .await;
             super::turn_release::forget_turn_events(&state, turn_id).await;
-            // A stopped child leaves its queue standing.
-            if let Some(owner) = owner {
-                let _ = owner.release(TurnState::Cancelled).await;
+            // A stopped child leaves its queue standing unless new work arrived
+            // after the Stop.
+            if let Some(owner) = owner
+                && let Some(permission) = owner.release(TurnState::Cancelled).await
+            {
+                crate::turn_queue::spawn_drain_after(state.clone(), permission);
             }
             crate::service::announce_session_updated(&state.broadcast, session_id);
         })));

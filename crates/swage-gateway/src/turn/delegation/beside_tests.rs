@@ -1603,3 +1603,195 @@ async fn a_helpers_stop_that_cannot_be_saved_says_so_and_stands_after_recovery()
         }
     }
 }
+
+/// Stopping a single helper task (through the helper's own Stop route or
+/// `stop_helper_turn`) still lets a message the person sends afterwards to
+/// that helper's conversation run, whether the stopped task is still running,
+/// already ending, or just released.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_to_a_helper_after_a_task_stop_is_answered() {
+    use tower::ServiceExt;
+
+    // 1. Live helper stopped by its own Stop route, and by `stop_helper_turn`.
+    for via_route in [true, false] {
+        let conversation = Beside::new().await;
+        let listed = conversation
+            .state
+            .active_helpers
+            .list_for_session(conversation.session);
+        assert_eq!(listed.len(), 1);
+        let helper = listed[0].clone();
+        if via_route {
+            let response = crate::server::build_router(conversation.state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/conversations/{}/cancel?turn_id={}",
+                            helper.child_session_id, helper.child_turn_id
+                        ))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+        } else {
+            crate::turn::stop_helper_turn(
+                &conversation.state,
+                &helper,
+                crate::turn::STOPPED_BY_PERSON.into(),
+            )
+            .await;
+        }
+        let holder = conversation
+            .state
+            .turn_ownership
+            .session(helper.child_session_id)
+            .holder()
+            .await;
+        crate::turn_queue::queue_input(
+            &conversation.state,
+            helper.child_session_id,
+            helper.child_thread_id,
+            "Do this instead.".to_string().into(),
+            holder,
+        )
+        .await
+        .unwrap();
+        // Let the helper's follow-up turn finish without waiting for the
+        // helper barrier used by its first task.
+        conversation.model.helper_may_finish.notify_waiters();
+        observe_until(async || {
+            let turns = conversation
+                .storage
+                .list_turns_by_thread(helper.child_thread_id)
+                .await
+                .unwrap();
+            let waiting = conversation
+                .storage
+                .list_queued_turn_inputs(helper.child_session_id)
+                .await
+                .unwrap();
+            (turns.len() == 2
+                && turns[1].user_input.as_deref() == Some("Do this instead.")
+                && waiting.is_empty())
+            .then_some(())
+        })
+        .await
+        .expect("the post-Stop message to the helper is answered");
+    }
+
+    // 2. Claimed turn stopped via `/cancel?turn_id=` while Running, while
+    // already concluded, or released right before the post-Stop arrival commits.
+    #[derive(Clone, Copy)]
+    enum Phase {
+        Running,
+        Concluded,
+        ReleasedBeforeCommit,
+    }
+    for phase in [
+        Phase::Running,
+        Phase::Concluded,
+        Phase::ReleasedBeforeCommit,
+    ] {
+        let conversation = Beside::new().await;
+        conversation.work_ends().await;
+        conversation.ended(2).await;
+        let (state, session) = (&conversation.state, conversation.session);
+        let held = state.turn_ownership.session(session);
+        let owner = held
+            .claim_when_free(&CancellationToken::new())
+            .await
+            .unwrap()
+            .start(Uuid::new_v4(), CancellationToken::new());
+        let holder = owner.id();
+        crate::turn_queue::queue_input(
+            state,
+            session,
+            conversation.thread,
+            "Held before task Stop.".to_string().into(),
+            Some(holder),
+        )
+        .await
+        .unwrap();
+        let response = crate::server::build_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/conversations/{session}/cancel?turn_id={holder}"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        match phase {
+            Phase::Running => {
+                crate::turn_queue::queue_input(
+                    state,
+                    session,
+                    conversation.thread,
+                    "Do this instead.".to_string().into(),
+                    Some(holder),
+                )
+                .await
+                .unwrap();
+                if let Some(drain) = owner.release(TurnState::Cancelled).await {
+                    crate::turn_queue::spawn_drain_after(state.clone(), drain);
+                }
+            }
+            Phase::Concluded => {
+                assert_eq!(
+                    owner.conclude(TurnState::Cancelled).await,
+                    TurnState::Cancelled
+                );
+                crate::turn_queue::queue_input(
+                    state,
+                    session,
+                    conversation.thread,
+                    "Do this instead.".to_string().into(),
+                    Some(holder),
+                )
+                .await
+                .unwrap();
+                if let Some(drain) = owner.release(TurnState::Cancelled).await {
+                    crate::turn_queue::spawn_drain_after(state.clone(), drain);
+                }
+            }
+            Phase::ReleasedBeforeCommit => {
+                assert_eq!(
+                    owner.conclude(TurnState::Cancelled).await,
+                    TurnState::Cancelled
+                );
+                assert!(owner.release(TurnState::Cancelled).await.is_none());
+                crate::turn_queue::queue_input(
+                    state,
+                    session,
+                    conversation.thread,
+                    "Do this instead.".to_string().into(),
+                    Some(holder),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        observe_until(async || {
+            let asked: String = conversation
+                .turns()
+                .await
+                .into_iter()
+                .filter_map(|turn| turn.user_input)
+                .collect();
+            (asked.contains("Held before task Stop.") && asked.contains("Do this instead."))
+                .then_some(())
+        })
+        .await
+        .expect("the post-Stop message runs after a single-task Stop");
+    }
+}

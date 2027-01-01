@@ -3157,8 +3157,8 @@ pub(crate) async fn cancel_task(
 ) -> Result<Option<Stopped>, GatewayError> {
     let state = state.clone();
     tokio::spawn(async move {
-        let helper = state.active_helpers.stop_task(session_id, turn);
         let stopped = stop_turn_recording(&state, session_id, Some(turn), reason.clone()).await;
+        let helper = state.active_helpers.stop_task(session_id, turn);
         if !helper && stopped.is_none() {
             return Ok(None);
         }

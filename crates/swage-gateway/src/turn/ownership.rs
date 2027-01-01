@@ -378,9 +378,9 @@ impl SessionTurns {
         }
         if whole_conversation {
             *interrupted_for_message = false;
-            *stopped_at = Some(at);
-            *arrived_after_stop = false;
         }
+        *stopped_at = Some(at);
+        *arrived_after_stop = false;
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = Some(reason);
         stopped.cancel();
@@ -570,7 +570,8 @@ impl SessionTurns {
                     state: state.clone(),
                     failure,
                     queue_held: false,
-                    stopped_at: *stopped_at,
+                    stopped_at: (*stopped_at)
+                        .or_else(|| (state == TurnState::Cancelled).then(chrono::Utc::now)),
                     arrived_after_stop: *arrived_after_stop,
                 };
                 state
