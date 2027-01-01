@@ -3952,20 +3952,33 @@ async fn arguments_reach_a_call_that_the_final_output_leaves_out() {
         let mut nameless = about(own, "added", "");
         nameless["item"].as_object_mut().unwrap().remove("call_id");
         let opened = || about(own, "added", "");
-        for said in [
+        let fragment = |own: bool, text: &str| arguments(own, "delta", "delta", text);
+        // The second way can open the call again, and say as much of it.
+        let mut opened_twice = Vec::new();
+        for left_out in [&[][..], &["name"], &["call_id"], &["name", "call_id"]] {
+            let mut again = about(!own, "added", "");
+            for field in left_out {
+                again["item"].as_object_mut().unwrap().remove(*field);
+            }
+            let both = || vec![opened(), again.clone()];
+            opened_twice.push([both(), vec![confirmed(&[])]].concat());
+            for first in [own, !own] {
+                let texts = [r#"{"n""#, ":", "1}"].into_iter().enumerate();
+                let parts = texts.map(|(at, text)| fragment((at % 2 == 0) == first, text));
+                opened_twice.push(both().into_iter().chain(parts).collect());
+            }
+        }
+        let once = [
             vec![opened(), confirmed(&[])],
             vec![opened(), confirmed(&["name"])],
             vec![opened(), confirmed(&["call_id"])],
             vec![opened(), confirmed(&["name", "call_id"])],
             vec![nameless.clone(), confirmed(&["call_id"])],
             vec![nameless, confirmed(&["name", "call_id"])],
-            vec![opened(), arguments(!own, "delta", "delta", B)],
-            vec![
-                opened(),
-                arguments(own, "delta", "delta", r#"{"n":"#),
-                arguments(!own, "delta", "delta", "1}"),
-            ],
-        ] {
+            vec![opened(), fragment(!own, B)],
+            vec![opened(), fragment(own, r#"{"n":"#), fragment(!own, "1}")],
+        ];
+        for said in once.into_iter().chain(opened_twice) {
             for finished in [false, true] {
                 for output in &outputs {
                     let mut frames = vec![done(0, &a)];
@@ -4029,6 +4042,190 @@ async fn arguments_reach_a_call_that_the_final_output_leaves_out() {
                 assert!(
                     matches!(chunks.last(), Some(StreamChunk::Error { .. })),
                     "{frames:#?} {chunks:?}"
+                );
+            }
+        }
+        // Halves that name two calls make neither.
+        let mut another = about(!own, "added", "");
+        another["item"]["call_id"] = json!("x");
+        for response in [
+            json!({"status":"completed"}),
+            json!({"status":"completed","output":[]}),
+        ] {
+            let chunks = responses_chunks(&[
+                opened(),
+                another.clone(),
+                fragment(own, r#"{"n":"#),
+                fragment(!own, "1}"),
+                json!({"type":"response.completed","response":response}),
+            ])
+            .await;
+            assert_eq!(delivered_calls(&chunks), [], "{chunks:?}");
+        }
+    }
+}
+
+/// However many calls a reply has, one that is told of by its id in one event
+/// and by its place in the next is given once, with its own arguments,
+/// whatever the final output leaves out.
+#[tokio::test]
+async fn every_call_of_a_long_reply_is_given_however_it_was_told() {
+    for count in [11, 20] {
+        let arguments = |at: usize| json!({ "n": at }).to_string();
+        let listed: Vec<Value> = (0..count)
+            .map(|at| json!({"type":"function_call","id":format!("item_{at}"),"call_id":format!("call_{at}"),"name":"write","arguments":arguments(at)}))
+            .collect();
+        let nameless = |items: &[Value]| -> Vec<Value> {
+            let mut items = items.to_vec();
+            for item in &mut items {
+                item.as_object_mut().unwrap().remove("id");
+            }
+            items
+        };
+        let every_other: Vec<Value> = listed.iter().step_by(2).cloned().collect();
+        let outputs = [
+            None,
+            Some(vec![]),
+            Some(listed[..1].to_vec()),
+            Some(nameless(&listed[..1])),
+            Some(listed[count - 1..].to_vec()),
+            Some(every_other.clone()),
+            Some(nameless(&every_other)),
+            Some(listed[1..].to_vec()),
+            Some(nameless(&listed[1..])),
+            Some(listed.clone()),
+            Some(nameless(&listed)),
+        ];
+        for by_id in [true, false] {
+            let named = |id: bool, at: usize, mut event: Value| {
+                if !id {
+                    event["output_index"] = json!(at);
+                } else if event["item"].is_object() {
+                    event["item"]["id"] = listed[at]["id"].clone();
+                } else {
+                    event["item_id"] = listed[at]["id"].clone();
+                }
+                event
+            };
+            let opened = |id: bool, at: usize| {
+                let mut item = nameless(&listed[at..=at]).remove(0);
+                item["arguments"] = json!("");
+                named(
+                    id,
+                    at,
+                    json!({"type":"response.output_item.added","item":item}),
+                )
+            };
+            let finished = |at: usize| {
+                let mut event = json!({"type":"response.function_call_arguments.done","arguments":arguments(at)});
+                event["call_id"] = listed[at]["call_id"].clone();
+                vec![opened(by_id, at), named(!by_id, at, event)]
+            };
+            let in_halves = |at: usize| {
+                let whole = arguments(at);
+                let (start, rest) = whole.split_at(5);
+                let fragment = |id, text: &str| {
+                    let event =
+                        json!({"type":"response.function_call_arguments.delta","delta":text});
+                    named(id, at, event)
+                };
+                vec![
+                    opened(by_id, at),
+                    opened(!by_id, at),
+                    fragment(by_id, start),
+                    fragment(!by_id, rest),
+                ]
+            };
+            let told: [&dyn Fn(usize) -> Vec<Value>; 2] = [&finished, &in_halves];
+            for told in told {
+                let calls: Vec<Vec<Value>> = (0..count).map(told).collect();
+                let in_turn = calls.concat();
+                let together = (0..calls[0].len())
+                    .flat_map(|step| calls.iter().map(move |call| call[step].clone()))
+                    .collect();
+                for frames in [in_turn, together] {
+                    for output in &outputs {
+                        let mut frames = frames.clone();
+                        let mut response = json!({"status":"completed"});
+                        if let Some(output) = output {
+                            response["output"] = json!(output);
+                        }
+                        frames.push(json!({"type":"response.completed","response":response}));
+                        let chunks = responses_chunks(&frames).await;
+                        let mut given = delivered_calls(&chunks);
+                        given.sort_by_key(|(_, arguments)| arguments["n"].as_u64());
+                        let context = || format!("{count} {by_id} {output:?} {:?}", chunks.last());
+                        assert_eq!(given.len(), count, "{}", context());
+                        for (at, (call_id, arguments)) in given.iter().enumerate() {
+                            assert_eq!(*call_id, listed[at]["call_id"], "{}", context());
+                            assert_eq!(arguments["n"], at, "{}", context());
+                        }
+                        assert!(
+                            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                            "{}",
+                            context()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Arguments that do not say which of many calls they are of need not, where
+/// all of them are the same. Where they differ, only the final output tells,
+/// and without it nothing is started on a guess.
+#[tokio::test]
+async fn arguments_of_many_calls_are_matched_only_where_it_is_plain() {
+    const COUNT: usize = 24;
+    for same in [true, false] {
+        let item = |at: usize, arguments: &str| json!({"type":"function_call","call_id":format!("call_{at}"),"name":"write","arguments":arguments});
+        let arguments = |at: usize| json!({ "n": if same { 0 } else { at } }).to_string();
+        let listed: Vec<Value> = (0..COUNT).map(|at| item(at, &arguments(at))).collect();
+        for by_id in [true, false] {
+            let named = |id: bool, at: usize, mut event: Value| {
+                if !id {
+                    event["output_index"] = json!(at);
+                } else if event["item"].is_object() {
+                    event["item"]["id"] = json!(format!("item_{at}"));
+                } else {
+                    event["item_id"] = json!(format!("item_{at}"));
+                }
+                event
+            };
+            let opened = (0..COUNT).map(|at| {
+                let event = json!({"type":"response.output_item.added","item":item(at, "")});
+                named(by_id, at, event)
+            });
+            let finished = (0..COUNT).map(|at| {
+                let event = json!({"type":"response.function_call_arguments.done","arguments":arguments(at)});
+                named(!by_id, at, event)
+            });
+            let frames: Vec<Value> = opened.chain(finished).collect();
+            for output in [None, Some(&[][..]), Some(&listed)] {
+                let mut response = json!({"status":"completed"});
+                if let Some(output) = output {
+                    response["output"] = json!(output);
+                }
+                let end = json!({"type":"response.completed","response":response});
+                let chunks = responses_chunks(&[&frames[..], &[end]].concat()).await;
+                let mut given = delivered_calls(&chunks);
+                given
+                    .sort_by_key(|(call_id, _)| call_id["call_".len()..].parse::<usize>().unwrap());
+                let plain = same || output.is_some_and(|output| !output.is_empty());
+                let asked = (0..if plain { COUNT } else { 0 }).map(|at| {
+                    (
+                        format!("call_{at}"),
+                        json!({ "n": if same { 0 } else { at } }),
+                    )
+                });
+                let given = given.into_iter().map(|(id, said)| (id.to_owned(), said));
+                let last = chunks.last();
+                assert!(given.eq(asked), "{same} {by_id} {output:?} {last:?}");
+                assert_eq!(
+                    matches!(last, Some(StreamChunk::Done { .. })),
+                    plain,
+                    "{same} {by_id} {output:?} {last:?}"
                 );
             }
         }

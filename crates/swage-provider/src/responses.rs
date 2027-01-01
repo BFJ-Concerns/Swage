@@ -1077,6 +1077,16 @@ impl StreamedArgs {
         fragments.trim().is_empty() || serde_json::from_str::<Value>(&fragments).is_ok()
     }
 
+    /// Whether the fragments are in this text, in their order.
+    fn written_in(&self, text: &str) -> bool {
+        let mut left = text;
+        self.deltas.iter().all(|(_, part)| {
+            let rest = left.find(part.as_str()).map(|at| &left[at + part.len()..]);
+            left = rest.unwrap_or_default();
+            rest.is_some()
+        })
+    }
+
     /// Whether nothing else said of the call can make this right. Fragments
     /// that are wrong as they are can still have others between them.
     fn refuted(&self) -> bool {
@@ -1168,24 +1178,114 @@ fn pair_in_order(mut options: Vec<Vec<usize>>, count: usize) -> Vec<Option<usize
         .collect()
 }
 
-/// Which calls the pieces left at a reply's end are of.
-#[derive(Clone, Default)]
-struct Binding {
-    /// Calls these make whole, each with its piece and what it then asks for.
-    made: BTreeMap<u64, (u64, ToolCall)>,
-    /// Pieces of calls already given out.
+/// What something left at a reply's end can be part of.
+struct Joined {
+    /// The other part.
+    with: u64,
+    /// The call that the two then make, by the number that stands for it. None
+    /// if the other part is a call already given out.
+    makes: Option<(u64, ToolCall)>,
+}
+
+/// Everything left that has to be part of a call, with what it can be joined to.
+type Joins = BTreeMap<u64, Vec<Joined>>;
+
+/// Join everything left to something, each to one other at most, without making
+/// the call of the number `barred`. Gives the joins made, by their number in
+/// the list of the one joined.
+fn join_all(
+    joins: &Joins,
+    used: &std::collections::BTreeSet<u64>,
+    barred: Option<u64>,
+    tries: &mut u32,
+) -> Option<Vec<(u64, usize)>> {
+    *tries = tries.checked_sub(1)?;
+    let left: Vec<(u64, Vec<usize>)> = joins
+        .iter()
+        .filter(|(one, _)| !used.contains(one))
+        .map(|(&one, joins)| {
+            let free = |&at: &usize| {
+                let Joined { with, makes } = &joins[at];
+                !used.contains(with)
+                    && (barred.is_none() || makes.as_ref().map(|(number, _)| *number) != barred)
+            };
+            (one, (0..joins.len()).filter(free).collect())
+        })
+        .collect();
+    // Those with the fewest ways come first.
+    let Some((one, ways)) = left.iter().min_by_key(|(_, ways)| ways.len()) else {
+        return Some(Vec::new());
+    };
+    // Each needs another to itself.
+    let others: std::collections::BTreeSet<u64> = left
+        .iter()
+        .flat_map(|(one, ways)| ways.iter().map(|&at| joins[one][at].with))
+        .collect();
+    let others: Vec<u64> = others.into_iter().collect();
+    let options: Vec<Vec<usize>> = left
+        .iter()
+        .map(|(one, ways)| {
+            let found = ways
+                .iter()
+                .map(|&at| others.binary_search(&joins[one][at].with));
+            found.filter_map(Result::ok).collect()
+        })
+        .collect();
+    if pair_up(&options, others.len())
+        .into_iter()
+        .flatten()
+        .count()
+        < left.len()
+    {
+        return None;
+    }
+    ways.iter().find_map(|&at| {
+        let mut used = used.clone();
+        used.extend([*one, joins[one][at].with]);
+        let mut made = join_all(joins, &used, barred, tries)?;
+        made.push((*one, at));
+        Some(made)
+    })
+}
+
+/// Whether every other way to join everything makes the same calls. One that
+/// does not makes a call that this way does not, or leaves one out.
+fn only_way(joins: &Joins, made: &[(u64, usize)], tries: &mut u32) -> bool {
+    let calls: BTreeMap<u64, &ToolCall> = made
+        .iter()
+        .filter_map(|(one, at)| joins[one][*at].makes.as_ref())
+        .map(|(number, call)| (*number, call))
+        .collect();
+    let others = joins.iter().flat_map(|(&one, joins)| {
+        let different = joins.iter().filter(|join| {
+            let makes = join.makes.as_ref();
+            makes.is_some_and(|(number, call)| calls.get(number) != Some(&call))
+        });
+        different.map(move |join| [one, join.with].into())
+    });
+    let mut can_be = |used, barred| join_all(joins, &used, barred, tries).is_some();
+    let other = others.into_iter().any(|used| can_be(used, None))
+        || calls
+            .keys()
+            .any(|&call| can_be(Default::default(), Some(call)));
+    !other && *tries > 0
+}
+
+/// How what is left at a reply's end is joined.
+#[derive(Default)]
+struct Way {
+    /// Pairs that make a call.
+    made: Vec<(u64, u64)>,
+    /// Parts of calls already given out.
     sent: Vec<u64>,
-    /// Those have to make the call's arguments in full. Otherwise they can be
-    /// fragments that its finished arguments replaced.
+    /// Fragments have to make the call's arguments in full. Otherwise they can
+    /// be progress that its finished arguments replaced.
     in_full: bool,
 }
 
-impl Binding {
-    fn asks(&self) -> Vec<(u64, &ToolCall)> {
-        let made = self.made.iter();
-        made.map(|(&call, (_, asked))| (call, asked)).collect()
-    }
-}
+/// How often a search for what belongs together can go on before the reply is
+/// taken to be unclear.
+const TRIES: u32 = 10_000;
 
 /// How closely the final output has to agree with the stream.
 #[derive(Clone, Copy)]
@@ -1206,6 +1306,8 @@ struct Listed<'a> {
     at: usize,
     id: Option<&'a str>,
     call: Option<ToolCall>,
+    /// Its arguments as written.
+    text: &'a str,
     /// What the output and those items say of it, taken together.
     said: StreamedArgs,
     items: Vec<u64>,
@@ -1576,7 +1678,8 @@ impl SeenOutput {
                 })
     }
 
-    /// The listings that can be of this item, by its own account alone.
+    /// The listings that can be of this item, by its own account alone, the
+    /// likeliest first.
     fn listings_for(&self, listed: &[Listed], all_there: bool, key: u64) -> Vec<usize> {
         let args = &self.args[&key];
         let free = |at: &usize| self.can_be_listed(&listed[*at], key);
@@ -1589,15 +1692,18 @@ impl SeenOutput {
             .map_or(0..listed.len(), |own| own..own + 1)
             .filter(free)
             .filter(|&at| {
-                listed[at].call.as_ref().is_some_and(|call| {
-                    args.call_ids.iter().all(|id| *id == call.call_id)
-                        && args.names.iter().all(|name| *name == call.name)
-                })
+                let mut both = listed[at].said.clone();
+                both.absorb(args.clone());
+                listed[at].call.is_some() && !both.refuted()
             })
             .collect();
-        fitting.sort_by_key(|&at| {
+        fitting.sort_by_cached_key(|&at| {
             let entry = &listed[at];
-            (!self.listed_there(entry, key), !entry.items.is_empty())
+            (
+                !args.written_in(entry.text),
+                !self.listed_there(entry, key),
+                !entry.items.is_empty(),
+            )
         });
         fitting
     }
@@ -1609,7 +1715,6 @@ impl SeenOutput {
         listed: &mut [Listed],
         said: &[(u64, Vec<usize>)],
         fit: Fit,
-        left_out: &mut Vec<u64>,
         tries: &mut u32,
     ) -> bool {
         // What is wrong with a call so far, others of those left may mend.
@@ -1627,7 +1732,7 @@ impl SeenOutput {
             };
             return hopeful
                 && (!fit.whole || listed.iter().all(in_full))
-                && self.bind_unlisted(left_out, listed, tries);
+                && self.rest_is_whole(listed, tries);
         };
         let sent = |key: u64| self.tools.emitted(key).is_some();
         for &at in listings {
@@ -1646,29 +1751,20 @@ impl SeenOutput {
             }
             let before = entry.said.clone();
             entry.take(*key, &self.args);
-            if self.fit_listed(listed, rest, fit, left_out, tries) {
+            if self.fit_listed(listed, rest, fit, tries) {
                 return true;
             }
             listed[at].items.pop();
             listed[at].said = before;
         }
-        let piece = fit.leave_pieces && self.is_piece(*key);
-        if piece {
-            left_out.push(*key);
-        }
-        let found = (piece || (fit.leave_sent && sent(*key)))
-            && self.fit_listed(listed, rest, fit, left_out, tries);
-        if piece {
-            left_out.pop();
-        }
-        found
+        let can_leave = (fit.leave_pieces && self.is_piece(*key)) || (fit.leave_sent && sent(*key));
+        can_leave && self.fit_listed(listed, rest, fit, tries)
     }
 
-    /// Whether each of these pieces, which have no listing, is of a call that
-    /// the output leaves out.
-    fn bind_unlisted(&self, pieces: &[u64], listed: &[Listed], tries: &mut u32) -> bool {
+    /// Whether all that has no listing is of calls that the output leaves out.
+    fn rest_is_whole(&self, listed: &[Listed], tries: &mut u32) -> bool {
         let unlisted = |key: &u64| !listed.iter().any(|entry| entry.items.contains(key));
-        pieces.is_empty() || self.bind_pieces(pieces, &unlisted, tries).is_some()
+        self.join_left(&unlisted, tries).is_some()
     }
 
     /// Whether this is of a call that is not given out, and does not say all
@@ -1717,6 +1813,7 @@ impl SeenOutput {
                 at,
                 id,
                 call,
+                text: item["arguments"].as_str().unwrap_or_default(),
                 said,
                 items: Vec::new(),
             };
@@ -1790,7 +1887,7 @@ impl SeenOutput {
             (&said, fit(false, false, true, true)),
         ]
         .into_iter()
-        .any(|(said, fit)| self.fit_listed(&mut listed, said, fit, &mut Vec::new(), &mut 2000));
+        .any(|(said, fit)| self.fit_listed(&mut listed, said, fit, &mut { TRIES }));
         if !found && allow_calls {
             return Err(format!(
                 "Responses {kind} listed no function_call that fits the arguments of each in the stream"
@@ -1922,16 +2019,14 @@ impl SeenOutput {
         }
         self.merge()?;
         let unlisted = |key: &u64| !listed.contains(key);
-        let mut pieces = left(self);
-        pieces.retain(|&key| self.is_piece(key) && self.has_content(key));
         let way = self
-            .bind_pieces(&pieces, &unlisted, &mut 2000)
+            .join_left(&unlisted, &mut { TRIES })
             .ok_or_else(unbound)?;
-        for (piece, call) in self.sent_for(way.sent, way.in_full, &unlisted) {
-            self.positions.unite(piece, call);
+        for (part, call) in self.sent_for(way.sent, way.in_full, &unlisted) {
+            self.positions.unite(part, call);
         }
-        for (call, (piece, _)) in way.made {
-            self.positions.unite(piece, call);
+        for (part, call) in way.made {
+            self.positions.unite(part, call);
         }
         self.merge()?;
         if left(self)
@@ -1955,80 +2050,101 @@ impl SeenOutput {
         self.args.get(&key).is_some_and(StreamedArgs::has_content)
     }
 
-    /// Find the call that each of these pieces is of, if it is plain: one that
-    /// they make whole, or one already given out that they agree with.
-    fn bind_pieces(
-        &self,
-        pieces: &[u64],
-        unlisted: &dyn Fn(&u64) -> bool,
-        tries: &mut u32,
-    ) -> Option<Binding> {
-        for in_full in [true, false] {
-            let mut way = Binding {
-                in_full,
-                ..Default::default()
-            };
-            let found = self.ways_to_bind(pieces, unlisted, &mut way, tries).ok()?;
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
+    /// Find what everything that is left and has no listing is part of, if it is
+    /// plain: of a call it makes whole with something else left, or of one
+    /// already given out. Nothing is found if it could start different calls.
+    fn join_left(&self, unlisted: &dyn Fn(&u64) -> bool, tries: &mut u32) -> Option<Way> {
+        let mut left = self.tools.pending_indices();
+        left.retain(|key| {
+            unlisted(key)
+                && !self.given(*key)
+                && !self.accounts_of(*key).any(|other| self.given(other))
+        });
+        let mut given: Vec<u64> = self.args.keys().copied().filter(unlisted).collect();
+        given.retain(|&key| self.given(key));
+        [true, false]
+            .into_iter()
+            .find_map(|in_full| {
+                let joins = self.joins(&left, &given, in_full);
+                let made = join_all(&joins, &Default::default(), None, tries)?;
+                Some((in_full, joins, made))
+            })
+            .filter(|(_, joins, made)| only_way(joins, made, tries))
+            .map(|(in_full, joins, made)| {
+                let mut way = Way {
+                    in_full,
+                    ..Default::default()
+                };
+                for (one, at) in made {
+                    let join = &joins[&one][at];
+                    match &join.makes {
+                        Some((call, _)) if *call == one => way.made.push((join.with, one)),
+                        Some(_) => way.made.push((one, join.with)),
+                        None => way.sent.push(one),
+                    }
+                }
+                way
+            })
     }
 
-    /// None if there is no way to bind the pieces. Fails if two ways would
-    /// start different calls, or if there are too many to try.
-    fn ways_to_bind(
-        &self,
-        pieces: &[u64],
-        unlisted: &dyn Fn(&u64) -> bool,
-        way: &mut Binding,
-        tries: &mut u32,
-    ) -> Result<Option<Binding>, ()> {
-        *tries = tries.checked_sub(1).ok_or(())?;
-        let Some((&piece, rest)) = pieces.split_first() else {
-            let of_sent = self.sent_for(way.sent.clone(), way.in_full, unlisted);
-            return Ok((of_sent.len() == way.sent.len()).then(|| way.clone()));
-        };
-        // One before it can have been the rest of this one.
-        if way.made.contains_key(&piece) {
-            return self.ways_to_bind(rest, unlisted, way, tries);
-        }
-        way.sent.push(piece);
-        let mut found = self.ways_to_bind(rest, unlisted, way, tries)?;
-        way.sent.pop();
-        for call in self.tools.pending_indices().into_iter().filter(unlisted) {
-            let settled = self.is_piece(call) && self.has_content(call) && !rest.contains(&call);
-            if settled
-                || way.made.contains_key(&call)
-                || !self.may_be_one(piece, call)
-                || self.given(call)
-                || self.accounts_of(call).any(|other| self.given(other))
-            {
+    /// What each thing left can be joined to. A call that is whole needs
+    /// nothing. Nor does one that names its call and is not all there, if
+    /// nothing makes it whole: it can have been begun and given up.
+    fn joins(&self, left: &[u64], given: &[u64], in_full: bool) -> Joins {
+        let mut all = Joins::new();
+        for &one in left.iter().filter(|&&one| self.has_content(one)) {
+            let others = left.iter().filter(|&&other| self.may_be_one(one, other));
+            let made: Vec<(u64, ToolCall, bool)> = others
+                .filter_map(|&other| {
+                    let (call, full) = self.made_whole(one, other)?;
+                    Some((other, call, full))
+                })
+                .collect();
+            if !self.is_piece(one) && (made.is_empty() || self.whole(one).is_some()) {
                 continue;
             }
-            let Some(asked) = self.made_whole(call, piece) else {
-                continue;
-            };
-            way.made.insert(call, (piece, asked));
-            let other = self.ways_to_bind(rest, unlisted, way, tries)?;
-            way.made.remove(&call);
-            match (&found, other) {
-                (Some(known), Some(other)) if known.asks() != other.asks() => return Err(()),
-                (None, other) => found = other,
-                _ => {}
-            }
+            let made = made.into_iter().filter(|(.., full)| *full || !in_full);
+            let made = made.map(|(other, call, _)| {
+                let number = match (self.is_piece(one), self.is_piece(other)) {
+                    (true, false) => other,
+                    (false, true) => one,
+                    _ => one.min(other),
+                };
+                Joined {
+                    with: other,
+                    makes: Some((number, call)),
+                }
+            });
+            let given = given
+                .iter()
+                .filter(|&&call| self.part_of(one, call, in_full));
+            let given = given.map(|&call| Joined {
+                with: call,
+                makes: None,
+            });
+            all.insert(one, made.chain(given).collect());
         }
-        Ok(found)
+        all
     }
 
-    /// The call that what was said in two ways makes, if that is all of it.
-    fn made_whole(&self, one: u64, other: u64) -> Option<ToolCall> {
+    /// Whether this can be part of a call already given out.
+    fn part_of(&self, one: u64, call: u64, in_full: bool) -> bool {
+        self.may_be_one(one, call) && {
+            let mut both = self.args[&call].clone();
+            both.absorb(self.args.get(&one).cloned().unwrap_or_default());
+            both.fault.is_none() && (!in_full || both.in_full())
+        }
+    }
+
+    /// The call that what was said in two ways makes, if that is all of it, and
+    /// whether any fragments are all of its arguments.
+    fn made_whole(&self, one: u64, other: u64) -> Option<(ToolCall, bool)> {
         let mut said = self.args.get(&one).cloned().unwrap_or_default();
         said.absorb(self.args.get(&other)?.clone());
         let (call_id, name) = (said.call_ids.first()?, said.names.first()?);
         crate::provider::complete_object(call_id, name, &said.latest())
             .filter(|_| said.fault.is_none())
+            .map(|call| (call, said.in_full()))
     }
 
     /// Find each of these a call of its own, already given out, that it can be
@@ -2047,18 +2163,11 @@ impl SeenOutput {
         let mut sent: Vec<u64> = self.args.keys().copied().filter(unlisted).collect();
         sent.retain(|&key| self.given(key) && !these.contains(&key));
         sent.sort_by_key(|key| order.get(key));
-        let nothing = StreamedArgs::default();
         let options = these
             .iter()
             .map(|&key| {
-                let said = self.args.get(&key).unwrap_or(&nothing);
                 (0..sent.len())
-                    .filter(|&at| self.may_be_one(key, sent[at]))
-                    .filter(|&at| {
-                        let mut both = self.args[&sent[at]].clone();
-                        both.absorb(said.clone());
-                        both.fault.is_none() && (!in_full || both.in_full())
-                    })
+                    .filter(|&at| self.part_of(key, sent[at], in_full))
                     .collect()
             })
             .collect();
@@ -5908,7 +6017,16 @@ mod tests {
             if choices.of(4) != 0 {
                 let mut opened = self.item.clone();
                 opened["arguments"] = "".into();
-                self.tell(choices, "output_item.added", "item", opened);
+                self.tell(choices, "output_item.added", "item", opened.clone());
+                // It can be opened again, with as much said of it or less.
+                if choices.of(3) == 0 {
+                    for field in ["name", "call_id"] {
+                        if choices.of(3) == 0 {
+                            opened.as_object_mut().unwrap().remove(field);
+                        }
+                    }
+                    self.tell(choices, "output_item.added", "item", opened);
+                }
             }
             let pieces = match choices.of(4) {
                 0 => vec![],
