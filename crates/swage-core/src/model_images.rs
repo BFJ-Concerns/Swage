@@ -21,6 +21,13 @@ pub const AUTHORED_RECENT_RESULT_IMAGES: u32 = 3;
 /// to a message.
 pub const IMAGE_NOT_SENT: &str = "[An image was attached here; this model is not sent images.]";
 
+/// What a reader of messages as text is given in place of an image attached
+/// to one of them. The reader may be a model that reads images, and the
+/// model the image was first sent to may have seen it, so this speaks of
+/// the text alone.
+pub const IMAGE_LEFT_OUT_OF_TEXT: &str =
+    "[An image was attached here; it is left out of this text.]";
+
 /// What a model is given in place of an image attached by a web address its
 /// provider does not open, as an earlier turn on another provider may have
 /// attached one.
@@ -254,11 +261,17 @@ impl ChatMessage {
     /// tool-result images are read as their text reference alone.
     #[must_use]
     pub fn without_images(self) -> Self {
+        self.with_images_replaced(IMAGE_NOT_SENT)
+    }
+
+    /// This message with `note` in place of each image in its content, and
+    /// its tool-result images read as their text reference alone.
+    pub(crate) fn with_images_replaced(self, note: &str) -> Self {
         let mut message = self.without_result_image_data();
         for part in message.content_mut().iter_mut() {
             if matches!(part, ContentPart::ImageUrl { .. }) {
                 *part = ContentPart::Text {
-                    text: IMAGE_NOT_SENT.to_owned(),
+                    text: note.to_owned(),
                 };
             }
         }

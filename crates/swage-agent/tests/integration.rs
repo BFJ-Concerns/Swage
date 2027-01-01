@@ -7048,18 +7048,23 @@ mod conversation_compaction {
         const FIRST: &str = "Use the signed copies.";
         const LAST: &str = "Check all eighteen invoices. Preserve the exact terms of clause seven.";
         const ALSO: &str = "Include the June invoices as well.";
+        // As long a question as can go whole with some of the work, however
+        // long the writer's own instruction is.
+        let instruction = swage_context::succession::wording::STRETCH_SUMMARY_INSTRUCTIONS;
+        let whole = 2945 - TiktokenTokeniser::new("test-model").count_text(instruction);
+        let close = whole - 15;
         for (window, items, corrected, wording, terms_before_receipt) in [
-            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 190),
-            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 189),
-            (Some(4096), 1185, false, &SUMMARY_AND_ACCOUNT, 188),
-            (None, 1185, false, &SUMMARY_AND_ACCOUNT, 190),
-            (Some(32768), 1185, false, &SUMMARY_AND_ACCOUNT, 190),
-            (Some(4096), 1185, false, &SINGLE_SUMMARY, 190),
-            (Some(4096), 1200, false, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 189),
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 188),
+            (None, close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(32768), close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), close, false, &SINGLE_SUMMARY, 190),
+            (Some(4096), whole, false, &SUMMARY_AND_ACCOUNT, 0),
             (Some(4096), 600, true, &SUMMARY_AND_ACCOUNT, 0),
             (Some(4096), 2100, true, &SUMMARY_AND_ACCOUNT, 0),
-            (None, 1200, true, &SUMMARY_AND_ACCOUNT, 0),
-            (Some(32768), 1200, false, &SUMMARY_AND_ACCOUNT, 0),
+            (None, whole, true, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(32768), whole, false, &SUMMARY_AND_ACCOUNT, 0),
             (Some(4096), 2100, true, &SINGLE_SUMMARY, 0),
             (None, 2100, false, &SINGLE_SUMMARY, 0),
         ] {
@@ -7118,7 +7123,7 @@ mod conversation_compaction {
                     parts += 1;
                     results.push_str(&body);
                     results.push('\n');
-                    if items <= 1200 {
+                    if items <= whole {
                         assert!(body.contains(&task));
                     }
                     for fact in [FIRST, LAST].into_iter().chain(corrected.then_some(ALSO)) {
@@ -8059,12 +8064,14 @@ mod conversation_compaction {
         for sequence in 1..=20 {
             assert_eq!(combined.matches(&format!("Volume #{sequence}:")).count(), 1);
         }
+        // However many steps the parts are joined in, each is joined once.
         for index in 1..requests.len() {
-            assert!(
-                requests
-                    .last()
-                    .expect("final join")
-                    .contains(&format!("Progress {index}"))
+            let part = format!("Progress {index}");
+            let uses = |request: &String| request.lines().filter(|line| *line == part).count();
+            assert_eq!(
+                requests[index..].iter().map(uses).sum::<usize>(),
+                1,
+                "{part}"
             );
         }
     }
@@ -8697,7 +8704,7 @@ mod conversation_compaction {
         let mut request = test_request(topic.id, session.id, thread.id, task, None);
         request
             .assembled_context
-            .insert(0, ChatMessage::new(Role::System, " guidance".repeat(1930)));
+            .insert(0, ChatMessage::new(Role::System, " guidance".repeat(1780)));
         let opening = request.assembled_context.clone();
         let result = agent
             .process_turn_streaming(request, mpsc::unbounded_channel().0)

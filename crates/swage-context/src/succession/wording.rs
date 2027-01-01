@@ -347,13 +347,14 @@
 /// of the pasted log was written as a rule of the user's in 4 of 6
 /// summaries, and 3 of 6 said that the assistant had not been sent the
 /// picture, or gave what the assistant said of it as unchecked: the line
-/// that marks a picture says "this model is not sent images", and the
+/// that marks a picture then said "this model is not sent images", and the
 /// writer took the model to be the assistant. Under this text the pasted
 /// line was a rule in 1 of 12. A first wording said only that it is the
 /// writer the picture is not sent to, and 4 of 6 summaries still said that
 /// the assistant was not sent it or gave its description as unchecked. With
 /// the sentence that the line says nothing of the assistant, none of 6
-/// did. No summary put the rest of the tool's result down to the user,
+/// did. Nor did any of 6 with the line as it reads now, which says only
+/// that the image is left out of the text. No summary put the rest of the tool's result down to the user,
 /// under either instruction.
 ///
 /// The join of a stretch's parts was put to the two models as well, three

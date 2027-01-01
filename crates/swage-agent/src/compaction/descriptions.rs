@@ -233,6 +233,9 @@ fn plan(
     (total, views)
 }
 
+/// Messages standing as themselves are left alone, since the words round a
+/// shared text speak of summaries.
+///
 /// The biggest saving in one group can leave several smaller groups
 /// repeating their descriptions. Compare two complete plans, favouring
 /// either the total saving or the saving per report at each choice.
@@ -245,7 +248,8 @@ pub(super) fn abbreviate(
     let count = |entry: Shown<'_>| codec.count_text(&wording.render(entry));
     // Limit both the number of peers tried per report and how far
     // a candidate has to look for matches in a long history.
-    for block in reports.chunks(64) {
+    let summaries = reports.iter().filter(|r| !r.verbatim).copied();
+    for block in summaries.collect::<Vec<_>>().chunks(64) {
         let priced = block
             .iter()
             .map(|&r| (r, count(r.shown(None))))
@@ -253,5 +257,44 @@ pub(super) fn abbreviate(
         let (broad, together) = plan(&priced, wording, count, false);
         let (specific, separate) = plan(&priced, wording, count, true);
         views.extend(if specific > broad { separate } else { together });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_context::{
+        succession::compacting::SUMMARY_AND_ACCOUNT, tokeniser::TiktokenTokeniser,
+    };
+
+    /// What stands round a shared text calls each user of it a summary.
+    #[test]
+    fn only_summaries_share_their_wording() {
+        let text = |n: usize, said: &str| {
+            format!(
+                "{said} Shelf {n} was checked against the register of the north store, \
+                 every label was read twice, and nothing on it was missing or out of place. \
+                 The key went back to the porter with a note of the time."
+            )
+        };
+        let texts = (1..=8)
+            .map(|n| text(n, if n % 2 == 0 { "Done:" } else { "[user]" }))
+            .collect::<Vec<_>>();
+        let reports = texts.iter().zip(1..).map(|(text, n)| Report {
+            first: n,
+            last: n,
+            text,
+            verbatim: n % 2 == 1,
+        });
+        let mut views = Views::new();
+        abbreviate(
+            &reports.collect::<Vec<_>>(),
+            &mut views,
+            &TiktokenTokeniser::new("gpt-4o"),
+            &SUMMARY_AND_ACCOUNT,
+        );
+        let mut shared = views.into_keys().collect::<Vec<_>>();
+        shared.sort_unstable();
+        assert_eq!(shared, [2, 4, 6, 8]);
     }
 }

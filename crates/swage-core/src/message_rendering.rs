@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::{ChatMessage, ContentPart, Role, ToolReplayPart};
+use crate::{ChatMessage, ContentPart, Role, ToolReplayPart, model_images::IMAGE_LEFT_OUT_OF_TEXT};
 
 pub fn render_message_for_model_context(message: &ChatMessage) -> String {
     let mut rendered = text_content(message);
@@ -36,7 +36,7 @@ pub fn transcript_for_model_context(messages: &[ChatMessage]) -> String {
                 "[{}] {}",
                 speaker_label_for_model_context(message),
                 quote_speakers(&render_message_for_model_context(
-                    &message.clone().without_images()
+                    &message.clone().with_images_replaced(IMAGE_LEFT_OUT_OF_TEXT)
                 ))
             )
         })

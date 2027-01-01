@@ -426,8 +426,9 @@ impl CompactionWording {
         let messages = shown()
             .filter(|text| matches!(text, Shown::Messages { .. }))
             .count();
+        let kept = shown().any(|text| matches!(text, Shown::Verbatim { .. }));
         let stands = match (account, summaries) {
-            (None, 0) if messages > 0 => wording::OPENING_MESSAGES_ALONE.to_owned(),
+            (None, 0) if messages > 0 || kept => wording::OPENING_MESSAGES_ALONE.to_owned(),
             (None, 0) => wording::OPENING_UNSTORED_ALONE.to_owned(),
             (None, 1) => wording::OPENING_ONE_SUMMARY.to_owned(),
             (None, _) => wording::OPENING_SUMMARIES.to_owned(),

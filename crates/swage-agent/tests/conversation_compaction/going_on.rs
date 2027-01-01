@@ -4,7 +4,10 @@
 
 use super::*;
 use swage_agent::Agent;
-use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+use swage_context::{
+    succession::wording,
+    tokeniser::{TiktokenTokeniser, Tokeniser},
+};
 use swage_core::ContentPart;
 use swage_provider::CallObservation;
 
@@ -359,6 +362,12 @@ async fn a_picture_gives_way_to_its_words_where_nothing_else_can() {
         &model.sent()[0],
         &["What is this?", "A red door.", "Paint it blue."],
     );
+    // The agent is told that it has the messages, and nothing untrue of
+    // the picture or of a summary it was not given.
+    let sent = &model.sent()[0];
+    assert!(sent.contains(wording::OPENING_MESSAGES_ALONE));
+    assert!(!sent.contains(wording::OPENING_UNSTORED_ALONE));
+    assert!(!sent.contains(swage_core::model_images::IMAGE_NOT_SENT));
     assert!(chat.saved().await.is_empty());
     let record = records.last().expect("the exchange was shortened");
     assert_ne!(record.actual_strategy, record.requested_strategy);
@@ -410,7 +419,9 @@ async fn a_cut_that_gains_nothing_is_not_paid_for_on_every_round() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_for_the_replys_room_leaves_the_writer_the_whole_question() {
     let mut chat = Chat::new().await;
-    let model = Arc::new(Model::new(6300, counting_rounds(2)));
+    let instruction =
+        TiktokenTokeniser::new("gpt-4o").count_text(wording::STRETCH_SUMMARY_INSTRUCTIONS);
+    let model = Arc::new(Model::new(instruction + 4555, counting_rounds(2)));
     let few = |config: &mut AgentConfig| {
         config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(3);
     };
@@ -484,7 +495,7 @@ async fn a_direction_in_the_middle_of_a_long_request_guides_every_summary() {
         |call| json!({ "clause": format!("clause-{call}"), "terms": " paragraph".repeat(1200) }),
     );
     // More than half the window.
-    let list = " item".repeat(2200);
+    let list = " item".repeat(2060);
     let question = format!("Check these.{list} {KEEP_CLAUSES}{list} Begin.");
     let (result, _) = chat.ask(&agent, &model.stop, &question).await;
     result.expect("the results can be summarised");
