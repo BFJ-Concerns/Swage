@@ -207,7 +207,7 @@ anything** is off (when it is on, switching off questions skips nothing in that
 conversation, so change approvals and keep-change confirmations still apply
 under every preset, and — under presets other than **No limits** —
 `require_approval` even for read-only calls, **Actions that always ask**, and
-outside folder or site read prompts still apply). `deny`, **Ask me before it
+any folder or site read prompts their preset requires still apply). `deny`, **Ask me before it
 changes anything** (for calls that change or act and for keep-change
 confirmations), named-only grants (`workflow`, `workflow_question`), and acting
 in your place still hold under every preset. To keep an agent read-only as tools are added, run it under **Only
@@ -988,9 +988,9 @@ What you ruled out still holds: a tool you deny stays denied. An agent can
 have other tools by calling them. The `workflow` and `workflow_question`
 grants still need naming and acting in your place on a workflow run
 still waits for your yes each time. A session that asks before changes skips
-nothing from this setting: it still asks before each change and for keep-change
-confirmations, and — under presets other than **No limits** — for any tool,
-folder, or site it is not already allowed (including reads). Where **Ask me
+nothing from this setting: it still asks before each change, for keep-change
+confirmations, and for any tool, folder, or site prompt its preset requires
+(including reads). Where **Ask me
 before it changes anything** is off, a change an agent makes to a model, voice,
 or provider setting stays without a keep-change confirmation.
 
@@ -1217,7 +1217,7 @@ is off (when it is on, switching off questions skips nothing in that
 conversation, so change approvals and keep-change confirmations still hold
 under every preset, and — under presets other than **No limits** —
 `require_approval` even for read-only calls, **Actions that always ask**, and
-outside folder or site read prompts still hold). `deny`, **Ask me before it
+any folder or site read prompts their preset requires still hold). `deny`, **Ask me before it
 changes anything** (for calls that change or act and for keep-change
 confirmations), named-only grants (`workflow`, `workflow_question`), and acting
 in your place still hold under every preset.

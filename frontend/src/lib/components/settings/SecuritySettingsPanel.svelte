@@ -101,8 +101,12 @@
     return approvalList(asked) + (asked.length && !newSessionsAsk ? " (none in new sessions)" : "");
   }
   function questionsWords(checks: EffectiveSecurityChecks): string {
-    if (!checks.questions_skipped) return "asked";
-    if (!checks.ask_before_changes) return "skipped (dangerously_skip_permissions)";
+    if (!checks.questions_skipped) {
+      return "asked (including model, voice, and provider confirmations)";
+    }
+    if (!checks.ask_before_changes) {
+      return "skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations)";
+    }
     return checks.permission_preset === "unrestricted"
       ? "skipped where Ask me before it changes anything is off (new sessions still ask before changes and keep-change confirmations; No limits bypasses tool, folder, and site reviews)"
       : "skipped where Ask me before it changes anything is off (new sessions still ask)";
@@ -450,9 +454,9 @@
         </div>
         {@render reachList("local_sockets", "Local sockets or socket folders sandboxed commands may connect to (such as Docker or a database), one per line. Services listening on these sockets run outside the sandbox and can act as you.", "/run/docker.sock")}
         {#if proxied}
-          {@render reachList("egress_hosts", `Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains. If a host is also on the "${labels.waits_for_yes}" list, the proxy refuses it until the run has prior permission (an agent can ask by naming the site in its needs).`, "*.example.org")}
+          {@render reachList("egress_hosts", `Hosts commands may reach through the recording proxy without approval, one per line. *.example.org matches example.org and its subdomains. In sessions that review "${labels.waits_for_yes}", if a host is also on that list, the proxy refuses it until the run has prior permission (an agent can ask by naming the site in its needs).`, "*.example.org")}
         {/if}
-        {@render reachList("browser_hosts", `Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the "${labels.waits_for_yes}" list, Swage asks first.`, "wiki.example.org")}
+        {@render reachList("browser_hosts", `Sites the browser and page-fetch tools can open without asking (including local and LAN hosts), one per line. Enter the full hostname without https:// or *. If a site is also on the "${labels.waits_for_yes}" list, Swage asks first in sessions that review that list.`, "wiki.example.org")}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">
@@ -468,7 +472,7 @@
         <div class="setting" class:stacked={waitsMode === "own"}>
           <div class="setting-text">
             <label for="security-waits">{labels.waits_for_yes}</label>
-            <small>Under No limits, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
+            <small>Under No limits, or when questions are skipped with {ASK_BEFORE_CHANGES} off, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
           </div>
           <div class="setting-control stack">
             <select id="security-waits" class="input" aria-label={`${labels.waits_for_yes} for ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>

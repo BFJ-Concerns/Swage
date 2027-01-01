@@ -176,8 +176,8 @@ confirmations only when `ask_before_changes` is off (with `ask_before_changes`
 on, `session_policy` and `question::switched_off_in` set `skip_questions` to
 `false`, so change approvals and keep-change confirmations still apply under
 every preset, and — under presets other than `unrestricted` —
-`require_approval` even for `Observe` calls, `waits_for_yes`, and outside
-folder or site read prompts still apply). `deny`, `ask_before_changes` (for
+`require_approval` even for `Observe` calls, `waits_for_yes`, and any folder or
+site read prompts their preset requires still apply). `deny`, `ask_before_changes` (for
 non-`Observe` calls and keep-change confirmations), named-only grants
 (`workflow`, `workflow_question`), and stand-in actions still apply under every
 preset. To keep an agent read-only as tools are added, run it under
@@ -1294,8 +1294,8 @@ confirmations only when `ask_before_changes` is off (with `ask_before_changes`
 on, `session_policy` and `question::switched_off_in` set `skip_questions` to
 `false`, so change approvals and keep-change confirmations still hold under
 every preset, and — under presets other than `unrestricted` —
-`require_approval` even for `Observe` calls, `waits_for_yes`, and outside
-folder or site read prompts still hold). `deny`, `ask_before_changes` (for
+`require_approval` even for `Observe` calls, `waits_for_yes`, and any folder or
+site read prompts their preset requires still hold). `deny`, `ask_before_changes` (for
 non-`Observe` calls and keep-change confirmations), named-only grants
 (`workflow`, `workflow_question`), and stand-in actions still hold under every
 preset. A `deny` list withholds only the tools and bundles it

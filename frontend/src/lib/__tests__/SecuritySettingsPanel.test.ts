@@ -777,7 +777,7 @@ it("does not call a save refused, or lost, when Swage says it is in force", asyn
 });
 
 it("keeps Actions that always ask and Questions accurate across presets and restart directions under Ask before changes", async () => {
-  // 1. workspace, ask_before_changes=false, removing bypass
+  // 1a. workspace, ask_before_changes=false, removing bypass (true -> false)
   const skippedOnly = installReading(true);
   skippedOnly.effective.questions_skipped = true;
   skippedOnly.effective.ask_before_changes = false;
@@ -793,9 +793,37 @@ it("keeps Actions that always ask and Questions accurate across presets and rest
   await settle();
   const skippedText = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
   expect(skippedText).toContain("Actions that always ask in new sessions: nothing");
-  expect(skippedText).toContain("Questions: skipped (dangerously_skip_permissions)");
+  expect(skippedText).toContain(
+    "Questions: skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations)"
+  );
   expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toContain(
     "file_read (now none)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "asked (including model, voice, and provider confirmations) (now skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations))"
+  );
+  expect(document.body.textContent).toContain("asks first in sessions that review that list");
+  unmount(component);
+
+  // 1b. workspace, ask_before_changes=false, adding bypass (false -> true)
+  const addingBypassNoAsk = installReading(true);
+  addingBypassNoAsk.effective.questions_skipped = false;
+  addingBypassNoAsk.effective.ask_before_changes = false;
+  addingBypassNoAsk.effective.require_approval = ["file_read"];
+  addingBypassNoAsk.tools_asked_about = ["file_read"];
+  addingBypassNoAsk.after_restart = {
+    ...addingBypassNoAsk.effective,
+    questions_skipped: true,
+    tools_asked_about: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(addingBypassNoAsk);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toContain(
+    "none (now file_read)"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "skipped (dangerously_skip_permissions; includes model, voice, and provider confirmations) (now asked (including model, voice, and provider confirmations))"
   );
   unmount(component);
 
@@ -815,7 +843,7 @@ it("keeps Actions that always ask and Questions accurate across presets and rest
   await settle();
   expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
   expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
-    "skipped where Ask me before it changes anything is off (new sessions still ask) (now asked)"
+    "skipped where Ask me before it changes anything is off (new sessions still ask) (now asked (including model, voice, and provider confirmations))"
   );
   unmount(component);
 
@@ -841,7 +869,7 @@ it("keeps Actions that always ask and Questions accurate across presets and rest
   );
   expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
   expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
-    "asked (now skipped where Ask me before it changes anything is off (new sessions still ask))"
+    "asked (including model, voice, and provider confirmations) (now skipped where Ask me before it changes anything is off (new sessions still ask))"
   );
   unmount(component);
 
