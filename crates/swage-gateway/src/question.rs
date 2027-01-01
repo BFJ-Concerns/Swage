@@ -131,9 +131,9 @@ pub(crate) async fn workflow_place(
 }
 
 /// Whether questions are switched off where `session_id`'s are asked, for the
-/// installation or in the files of its topic or its agent
-/// (`crate::turn::load_session_config_from_root` reads the setting for every
-/// question).
+/// installation or in the files of its topic or its agent, using the same
+/// effective skip rule as a turn (`crate::turn::session_policy`). A
+/// conversation's own `ask_before_changes` choice overrides the scope default.
 pub(crate) async fn switched_off_in(
     state: &AppState,
     session_id: Uuid,
@@ -151,8 +151,12 @@ pub(crate) async fn switched_off_in(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    Ok(config.dangerously_skip_permissions)
+    let mut config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    let choice = session
+        .permission_choice()
+        .unwrap_or_else(|| config.permission_choice());
+    config.set_permission_choice(choice);
+    Ok(crate::turn::session_policy(&config).skip_questions)
 }
 
 /// Resolve both choices against the question as stored, before a yes can

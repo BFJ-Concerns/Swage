@@ -102,10 +102,10 @@
   }
   function questionsWords(checks: EffectiveSecurityChecks): string {
     if (!checks.questions_skipped) return "asked";
-    if (checks.ask_before_changes) {
-      return "asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions)";
-    }
-    return "skipped (dangerously_skip_permissions)";
+    if (!checks.ask_before_changes) return "skipped (dangerously_skip_permissions)";
+    return checks.permission_preset === "unrestricted"
+      ? "skipped where Ask me before it changes anything is off (new sessions still ask before changes and keep-change confirmations; No limits bypasses tool, folder, and site reviews)"
+      : "skipped where Ask me before it changes anything is off (new sessions still ask)";
   }
   // Each check by its name here, and what a set of checks makes of it.
   const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks, asked: RequireApprovalEntry[]) => string][] = [

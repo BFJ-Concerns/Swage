@@ -776,7 +776,8 @@ it("does not call a save refused, or lost, when Swage says it is in force", asyn
   expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
 });
 
-it("keeps Actions that always ask and Questions accurate when Ask before changes overrides skipped questions", async () => {
+it("keeps Actions that always ask and Questions accurate across presets and restart directions under Ask before changes", async () => {
+  // 1. workspace, ask_before_changes=false, removing bypass
   const skippedOnly = installReading(true);
   skippedOnly.effective.questions_skipped = true;
   skippedOnly.effective.ask_before_changes = false;
@@ -798,6 +799,27 @@ it("keeps Actions that always ask and Questions accurate when Ask before changes
   );
   unmount(component);
 
+  // 2. workspace, ask_before_changes=true, adding bypass (false -> true)
+  const addingBypass = installReading(true);
+  addingBypass.effective.questions_skipped = false;
+  addingBypass.effective.ask_before_changes = true;
+  addingBypass.effective.require_approval = ["file_read"];
+  addingBypass.tools_asked_about = ["file_read"];
+  addingBypass.after_restart = {
+    ...addingBypass.effective,
+    questions_skipped: true,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(addingBypass);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
+  expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
+    "skipped where Ask me before it changes anything is off (new sessions still ask) (now asked)"
+  );
+  unmount(component);
+
+  // 3. workspace, ask_before_changes=true, removing bypass (true -> false)
   const asking = installReading(true);
   asking.effective.questions_skipped = true;
   asking.effective.ask_before_changes = true;
@@ -814,12 +836,35 @@ it("keeps Actions that always ask and Questions accurate when Ask before changes
   const text = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
   expect(text).not.toContain("Actions that always ask in new sessions: nothing");
   expect(text).toContain("administrator");
-  expect(text).not.toContain("Questions: skipped");
   expect(text).toContain(
-    "Questions: asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions)"
+    "Questions: skipped where Ask me before it changes anything is off (new sessions still ask)"
   );
   expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
   expect(restartLines().find((line) => line!.startsWith("Questions:"))).toContain(
-    "asked (now asked in new sessions (tool, folder, and site prompts stay on despite dangerously_skip_permissions))"
+    "asked (now skipped where Ask me before it changes anything is off (new sessions still ask))"
   );
+  unmount(component);
+
+  // 4. unrestricted (No limits), ask_before_changes=true, bypass on: never promises tool/folder/site reviews
+  const unrestrictedAsking = installReading(true);
+  unrestrictedAsking.effective.permission_preset = "unrestricted";
+  unrestrictedAsking.effective.questions_skipped = true;
+  unrestrictedAsking.effective.ask_before_changes = true;
+  unrestrictedAsking.effective.require_approval = ["file_read"];
+  unrestrictedAsking.tools_asked_about = ["file_read"];
+  unrestrictedAsking.after_restart = {
+    ...unrestrictedAsking.effective,
+    questions_skipped: false,
+    tools_asked_about: ["file_read"],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(unrestrictedAsking);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const unrestrictedText = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(unrestrictedText).toContain("Actions that always ask in new sessions: nothing");
+  expect(unrestrictedText).not.toContain("tool, folder, and site prompts stay on");
+  expect(unrestrictedText).toContain(
+    "No limits bypasses tool, folder, and site reviews"
+  );
+  expect(restartLines().find((line) => line!.startsWith("Tools sessions ask about:"))).toBeUndefined();
 });

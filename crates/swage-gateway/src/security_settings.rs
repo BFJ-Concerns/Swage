@@ -1260,10 +1260,11 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "Approval, folder, and site prompts are skipped in this scope. Denied tools stay \
-                 denied. Sessions with Ask before changes on still ask before each change and for \
-                 any tool, folder, or site they are not already allowed (including reads); \
-                 keep-change confirmations for model, voice, or provider edits are still skipped."
+                "Approval, folder, site, and keep-change prompts are skipped in this scope. Denied \
+                 tools stay denied. Sessions with Ask before changes on skip no prompts from this \
+                 setting: they still ask before each change and for keep-change confirmations, \
+                 and — under presets other than No limits — for any tool, folder, or site they \
+                 are not already allowed (including reads)."
                     .into(),
         });
     } else if !missing.is_empty() {
@@ -4043,8 +4044,39 @@ mod tests {
             "removing dangerously_skip_permissions does not change which tools ask when ask_before_changes is on"
         );
 
-        // 2. Ask before changes off: file_read is skipped now and asks after restart.
+        // 2. Ask before changes on, adding bypass: file_read still asks now and after restart.
+        let mut started_no_bypass = state.active_config();
+        started_no_bypass.dangerously_skip_permissions = false;
+        started_no_bypass.ask_before_changes = true;
+        *state.runtime_config.write().unwrap() = started_no_bypass.clone();
+        state.config = started_no_bypass;
+        std::fs::write(
+            &path,
+            "dangerously_skip_permissions = true\nask_before_changes = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading
+            .after_restart
+            .as_ref()
+            .expect("adding dangerously_skip_permissions waits for restart");
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "file_read asks before restart: {now_tools:?}"
+        );
+        assert_eq!(
+            now_tools, after_tools,
+            "adding dangerously_skip_permissions does not change which tools ask when ask_before_changes is on"
+        );
+
+        // 3. Ask before changes off, removing bypass: file_read is skipped now and asks after restart.
         let mut without_ask = state.active_config();
+        without_ask.dangerously_skip_permissions = true;
         without_ask.ask_before_changes = false;
         *state.runtime_config.write().unwrap() = without_ask.clone();
         state.config = without_ask;
@@ -4063,6 +4095,33 @@ mod tests {
         assert!(
             after_tools.iter().any(|name| name == "file_read"),
             "after restart without dangerously_skip_permissions, file_read will ask: {after_tools:?}"
+        );
+
+        // 4. Ask before changes off, adding bypass: file_read asks now and is skipped after restart.
+        let mut without_ask_no_bypass = state.active_config();
+        without_ask_no_bypass.dangerously_skip_permissions = false;
+        without_ask_no_bypass.ask_before_changes = false;
+        *state.runtime_config.write().unwrap() = without_ask_no_bypass.clone();
+        state.config = without_ask_no_bypass;
+        std::fs::write(
+            &path,
+            "dangerously_skip_permissions = true\n\n[tools]\nrequire_approval = [\"file_read\"]\n",
+        )
+        .unwrap();
+
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        let now_tools = tool_names(reading.tools_asked_about.as_deref().unwrap_or(&[]));
+        let after = reading.after_restart.as_ref().unwrap();
+        let after_tools = tool_names(&after.tools_asked_about);
+        assert!(
+            now_tools.iter().any(|name| name == "file_read"),
+            "before restart without dangerously_skip_permissions, file_read asks: {now_tools:?}"
+        );
+        assert!(
+            after_tools.is_empty(),
+            "after restart with dangerously_skip_permissions and ask_before_changes=false, file_read is skipped: {after_tools:?}"
         );
     }
 
