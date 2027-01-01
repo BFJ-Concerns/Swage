@@ -6,6 +6,7 @@
 //! generation up and a resumed one starts another, so a generation removes
 //! only its own entry from the active runs.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -55,6 +56,11 @@ pub(crate) struct ActiveWorkflowRun {
     stop: CancellationToken,
     halt: CancellationToken,
     closed: CancellationToken,
+    // A specialist's children stop even on a normal return, while the
+    // script's own children can keep running. A wake can launch either
+    // independently, so keep their journal positions on the generation.
+    specialist_children: CancellationToken,
+    specialist_calls: Arc<StdMutex<HashSet<u64>>>,
     result_taken: Arc<AtomicBool>,
     requester: Arc<StdMutex<Option<StopRequester>>>,
 }
@@ -97,7 +103,9 @@ pub(super) async fn claim_run(
     if run
         .parent_run_id
         .and_then(|id| active.get(&id))
-        .is_some_and(ActiveWorkflowRun::dispatch_closed)
+        .is_some_and(|parent| {
+            parent.dispatch_closed() || parent.stop_for_child(run.parent_seq).is_cancelled()
+        })
     {
         return Ok(None);
     }
@@ -140,6 +148,8 @@ impl ActiveWorkflowRun {
         Self {
             stop: CancellationToken::new(),
             closed: halt.child_token(),
+            specialist_children: halt.child_token(),
+            specialist_calls: Default::default(),
             halt,
             result_taken: Arc::new(AtomicBool::new(false)),
             requester: Arc::new(StdMutex::new(None)),
@@ -172,6 +182,26 @@ impl ActiveWorkflowRun {
 
     fn requester(&self) -> Option<StopRequester> {
         self.requester.lock().expect("stop requester").clone()
+    }
+
+    pub(super) fn note_specialist_child(&self, seq: u64) {
+        self.specialist_calls
+            .lock()
+            .expect("specialist calls")
+            .insert(seq);
+    }
+
+    fn stop_for_child(&self, seq: Option<u64>) -> CancellationToken {
+        if seq.is_some_and(|seq| {
+            self.specialist_calls
+                .lock()
+                .expect("specialist calls")
+                .contains(&seq)
+        }) {
+            self.specialist_children.clone()
+        } else {
+            self.halt.clone()
+        }
     }
 
     pub(super) fn dispatch_closed(&self) -> bool {
@@ -329,6 +359,12 @@ async fn prepare_generation(
         .list_workflow_journal(record.id)
         .await
         .map_err(internal)?;
+    // A parked child can wake before the parent replays its call.
+    for entry in &journal {
+        if entry.kind == "workflow_call" && !entry.request["specialist_request"].is_null() {
+            generation.note_specialist_child(entry.seq);
+        }
+    }
     // A composed child whose parent was stopped before this never starts.
     // One whose parent is stopped after it finds the child's generation.
     if let Some(stop) = super::child_run::stop_of_its_parent(state, record).await? {
@@ -688,7 +724,7 @@ async fn start_generation(
     // Specialists cannot publish once the script returns. A slow inline
     // delivery must not delay their cancellation until the queue drains.
     let specialists = closed.child_token();
-    let specialist_children = halt.child_token();
+    let specialist_children = generation.specialist_children.clone();
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
         closed: closed.clone(),
         specialists: specialists.clone(),
@@ -778,62 +814,70 @@ async fn start_generation(
         }
         drop(active);
     }
-    // A limit can arrive while the child is being written or prepared,
-    // after its first parent check. Admit the script here only if the
-    // parent is still open. Wait outside the active-run lock for the
-    // parent to record its reason before stopping an existing child.
-    if let Some(parent_id) = record.parent_run_id {
-        #[cfg(test)]
-        super::staged_pauses::workflow_pause_test_hook::pause(
-            super::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT,
-            parent_id,
-        )
-        .await;
+    // The launch and a wake both pass here. Keep the parent's signal
+    // through thread creation: it can return while this child is starting.
+    let parent = if let Some(parent_id) = record.parent_run_id {
         let parent = state
             .active_workflow_runs
             .lock()
             .await
             .get(&parent_id)
             .cloned();
-        if let Some(parent) = parent.filter(ActiveWorkflowRun::dispatch_closed) {
-            parent.halt.cancelled().await;
-            if !state.workflow_shutdown.is_cancelled() && !generation.is_stopped() {
-                generation.request_stop(super::child_run::parent_stop(chrono::Utc::now()), false);
-            }
-        }
-    }
+        #[cfg(test)]
+        super::staged_pauses::workflow_pause_test_hook::pause(
+            super::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT,
+            parent_id,
+        )
+        .await;
+        parent
+    } else {
+        None
+    };
+    let launching = generation.clone();
+    let shutdown = state.workflow_shutdown.clone();
     let engine_halt = halt.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("workflow-{}", record.id))
         .spawn(move || {
             let ended = idle.clone();
-            // A Stop accepted before this point halted the generation under
-            // the active-run lock; the engine then never runs script code.
-            let result = if engine_halt.is_cancelled() {
-                Err(swage_workflow::WorkflowEngineError::Cancelled)
-            } else {
-                let busy = idle.clone();
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .on_thread_park(move || {
-                        idle.send_replace(true);
-                    })
-                    .on_thread_unpark(move || {
-                        busy.send_replace(false);
-                    })
-                    .enable_all()
-                    .build()
-                    .expect("workflow runtime");
-                runtime.block_on(
-                    WorkflowEngine::new(EngineLimits::default()).execute_with_models(
+            let busy = idle.clone();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .on_thread_park(move || {
+                    idle.send_replace(true);
+                })
+                .on_thread_unpark(move || {
+                    busy.send_replace(false);
+                })
+                .enable_all()
+                .build()
+                .expect("workflow runtime");
+            let result = runtime.block_on(async move {
+                if let Some(parent) = parent {
+                    let stop = parent.stop_for_child(record.parent_seq);
+                    // On an engine limit, admission closes before the
+                    // reason is durable. Only the later halt permits Stop.
+                    if parent.dispatch_closed() {
+                        stop.cancelled().await;
+                    }
+                    if stop.is_cancelled() && !shutdown.is_cancelled() && !launching.is_stopped() {
+                        launching
+                            .request_stop(super::child_run::parent_stop(chrono::Utc::now()), false);
+                    }
+                }
+                if engine_halt.is_cancelled() {
+                    return Err(swage_workflow::WorkflowEngineError::Cancelled);
+                }
+                WorkflowEngine::new(EngineLimits::default())
+                    .execute_with_models(
                         &source,
                         &args_json,
-                        engine_halt.clone(),
+                        engine_halt,
                         Some(host),
                         capabilities,
                         &models,
-                    ),
-                )
-            };
+                    )
+                    .await
+            });
             if matches!(
                 result,
                 Err(swage_workflow::WorkflowEngineError::Terminated(_))

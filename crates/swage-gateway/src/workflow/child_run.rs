@@ -53,6 +53,11 @@ pub(super) async fn complete_workflow_call_entry(
         .await
         .get(&parent_run_id)
         .cloned();
+    if request.specialist_request.is_some()
+        && let Some(parent) = &generation
+    {
+        parent.note_specialist_child(parent_seq);
+    }
     let halted = || {
         cancellation.is_cancelled()
             || generation
