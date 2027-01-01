@@ -388,8 +388,11 @@ shows who sent the post and where it arrived among the worker's calls. A post
 the worker has already read for itself is not announced again.
 
 The board shows whether the model received the full post or just a notice
-or excerpt. A reply to the request carrying it confirms delivery, as can
-a receipt from an installed program. The board keeps the outcome of that
+or excerpt. What the model says or does in answer to the request carrying
+it confirms delivery: words that the turn keeps, or a call, even one you
+then stop. Until then the post is waiting, though the worker may already
+have it. If the turn ends first, the worker is sent the post again, so it
+can arrive twice but is not lost. The board keeps the outcome of that
 turn even after its conversation is gone. A refusal, failure or cut-off reply
 may mean you need to ask someone else.
 

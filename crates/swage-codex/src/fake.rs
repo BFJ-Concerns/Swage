@@ -56,7 +56,8 @@ impl Opened {
 /// A thread opened under a named permission profile is reported to run under
 /// it, as the real server reports it, unless the scenario says otherwise.
 /// A userMessage with clientId `$client_user_message_id` echoes the id
-/// supplied on the request, including its absence.
+/// supplied with the last input, including its absence, and one whose
+/// content is `$input` echoes that input.
 pub async fn run_scenario<R, W>(
     scenario: &Value,
     mut input: R,
@@ -72,6 +73,7 @@ where
         .ok_or_else(|| "scenario.steps must be an array".to_string())?;
     let mut line = String::new();
     let mut opened = Opened::default();
+    let (mut user_message_id, mut user_input) = (None, None);
     let mut received = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let mut expected: Vec<&Value> = match step.get("anyOrder").and_then(Value::as_array) {
@@ -106,7 +108,10 @@ where
             };
             let step = expected.remove(at);
             let request_id = frame.get("id").cloned();
-            let user_message_id = frame.pointer("/params/clientUserMessageId").cloned();
+            if let Some(input) = frame.pointer("/params/input") {
+                user_input = Some(input.clone());
+                user_message_id = frame.pointer("/params/clientUserMessageId").cloned();
+            }
             let profile = frame.pointer("/params/permissions").cloned();
             received.push(frame);
             for scripted in step
@@ -136,6 +141,11 @@ where
                     && client_id.as_str() == Some("$client_user_message_id")
                 {
                     *client_id = user_message_id.clone().unwrap_or(Value::Null);
+                }
+                if let Some(content) = frame.pointer_mut("/params/item/content")
+                    && content.as_str() == Some("$input")
+                {
+                    *content = user_input.clone().unwrap_or(Value::Null);
                 }
                 if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
                     frame["id"] = request_id.clone().unwrap_or(Value::Null);

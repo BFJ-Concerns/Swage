@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::program::{Failure, Task};
-use super::requests::{Asked, Finished};
+use super::requests::{Asked, Caller, Finished};
 
 /// What the program knows the tools' server by. Its model may see the name
 /// beside each tool's.
@@ -155,7 +155,13 @@ impl ToolLink {
 impl Calls {
     async fn ask(&self, call: ToolCall) -> Option<Finished> {
         let (answer, answered) = oneshot::channel();
-        self.asks.send(Asked::Call { call, answer }).ok()?;
+        self.asks
+            .send(Asked::Call {
+                call,
+                by: Caller::Turn,
+                answer,
+            })
+            .ok()?;
         answered.await.ok()
     }
 

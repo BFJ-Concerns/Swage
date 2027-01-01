@@ -45,7 +45,7 @@ use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
 use super::process::Launcher;
 use super::program::{Failure, Heard, Program, Task, Worker, count};
-use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+use super::requests::{COMMAND_TOOL, Caller, EDIT_TOOL, WRITE_TOOL};
 use super::{CallsOf, ProgramTurn, account, record_audit};
 use crate::completion_record::turn_cost::TurnCosts;
 use crate::state::{AppState, codex_app_server};
@@ -406,7 +406,7 @@ impl Thread {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
             Some(Heard::Began(call)) if turns.is_asked_for(params) => {
                 if let Some(said) = &mut self.said {
-                    said.requested(Some(&call.id));
+                    said.requested(Some(&call.id), tell);
                 }
                 tell(Heard::Began(call));
             }
@@ -897,12 +897,19 @@ impl<'a> Codex<'a> {
                         thread.client.refuse_stray(request);
                         continue;
                     }
+                    // What the turn did not ask for is an agent's of Codex's.
+                    let by = if self.turns.is_asked_for(&request.params) {
+                        Caller::Turn
+                    } else {
+                        Caller::Helper
+                    };
                     if request.method == "item/tool/call"
-                        && self.turns.is_asked_for(&request.params)
+                        && by == Caller::Turn
                         && let Some(said) = &mut thread.said
                     {
-                        said.requested(request.params["callId"].as_str());
-                        said.served(&mut |heard| task.hear(heard));
+                        let tell = &mut |heard| task.hear(heard);
+                        said.served(tell);
+                        said.requested(request.params["callId"].as_str(), tell);
                     }
                     // The item was announced before the request about it.
                     let item = thread.work.asked_about(&request.params);
@@ -911,6 +918,7 @@ impl<'a> Codex<'a> {
                         &thread.client,
                         &self.limits,
                         request,
+                        by,
                         item.as_ref(),
                     ));
                 }
@@ -1112,11 +1120,12 @@ impl Said {
 
     // The raw call and the request to run it can both arrive. Count only
     // the first, on this turn's own thread, never a delayed completion.
-    fn requested(&mut self, id: Option<&str>) {
+    fn requested(&mut self, id: Option<&str>, tell: &mut dyn FnMut(Heard)) {
         if let Some(id) = id.filter(|id| !id.is_empty())
             && self.requested.insert(id.to_owned())
         {
             self.results.read();
+            tell(Heard::Called);
         }
     }
 
@@ -1152,14 +1161,14 @@ impl Said {
                     Some("function_call" | "custom_tool_call")
                 ) =>
             {
-                self.requested(params["item"]["call_id"].as_str());
+                self.requested(params["item"]["call_id"].as_str(), tell);
             }
             "item/agentMessage/delta" => {
                 if let Some(delta) = delta() {
                     self.served(tell);
                     let message = params["itemId"].as_str().unwrap_or_default().to_owned();
                     self.streamed.insert(message.clone());
-                    self.results.read();
+                    self.results.spoken();
                     tell(Heard::Text {
                         message,
                         text: delta.to_owned(),
@@ -1180,7 +1189,7 @@ impl Said {
                     && let Some(text) = item["text"].as_str()
                 {
                     self.served(tell);
-                    self.results.read();
+                    self.results.spoken();
                     tell(Heard::Text {
                         message: id.to_owned(),
                         text: text.to_owned(),

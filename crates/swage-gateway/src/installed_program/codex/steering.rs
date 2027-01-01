@@ -34,7 +34,7 @@ pub(super) struct Steering {
 impl Steering {
     pub(super) fn begin(&mut self, turn: &HostedTurn, params: &mut Value) {
         *self = Self::default();
-        if turn.request_inputs().next().is_some() {
+        if !turn.request_inputs().is_empty() {
             let id = Uuid::new_v4();
             self.opening = Some(id);
             params["clientUserMessageId"] = json!(id);
@@ -114,6 +114,7 @@ impl Steering {
                     tell(Heard::InputsAnswered {
                         request_id: id.to_owned(),
                         sequence: self.responses.len(),
+                        whole: true,
                     });
                 }
             }

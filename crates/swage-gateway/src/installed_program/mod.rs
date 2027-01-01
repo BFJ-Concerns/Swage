@@ -836,16 +836,16 @@ struct Round {
     inputs: Vec<(InputOffer, Option<i32>)>,
     sent: HashSet<Uuid>,
     unconfirmed_inputs: usize,
-    /// Posts of a board handed to a program that will not say which request
-    /// took them, until its model says something more.
-    submitted: Vec<(InputOffer, Option<i32>)>,
+    /// Posts of a board that the model has, or may have, and has yet to say
+    /// or do anything after. A turn cut off there leaves them waiting.
+    unanswered: Vec<InputReceipt>,
     /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
     /// The last model anything has come of, which has served the turn.
     served: Option<TurnServingModel>,
     /// Whether anything of a model's has reached the turn.
     contributed: bool,
-    /// Whether that was more than reasoning.
+    /// Whether that was words of the reply that the turn keeps.
     replied: bool,
     reasoning: String,
     /// Whether anything has come of the round: the prompt taken up, words, an
@@ -992,7 +992,7 @@ impl Work<'_> {
         let mut attempt = Attempt::open(request, round, body);
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
-        let taken_up = TakenUp::default();
+        let taken_up = TakenUp::of(turn, reply.awaits_steps);
         let task = Task {
             results: taken_up.results.clone(),
             turn,
@@ -1103,12 +1103,9 @@ impl Work<'_> {
             }
         }
         let calls = taken_up.calls.load(Ordering::Relaxed);
-        // The program tells of no call of the session's tools.
-        if calls > 0 {
-            now.replied = true;
-            if !now.contributed {
-                now.credit(request);
-            }
+        // Not every program tells of a call of the session's tools.
+        if taken_up.called.load(Ordering::Relaxed) && !now.contributed {
+            now.credit(request);
         }
         self.calls = self.calls.saturating_add(calls);
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
@@ -1135,6 +1132,7 @@ impl Work<'_> {
         }
         if outcome.is_ok() {
             taken_up.results.read();
+            now.replied = true;
             if let Err(error) = now.answered_so_far(self.state, request).await {
                 outcome = Err(Ended::Turn(error));
             }
@@ -1276,40 +1274,35 @@ impl Round {
             Heard::InputSubmitted(offer) => {
                 self.began = true;
                 self.sent.insert(offer.origin.message_id());
-                let after = last_finished_call(state, &offer).await?;
-                self.submitted.push((offer, after));
+                let after_call_position = last_finished_call(state, &offer).await?;
                 self.unconfirmed_inputs += 1;
-                // The person's own message must never be acted on twice, so
-                // the hand-off settles it. A post that turns out never to
-                // have been read is owed to its reader, and one read twice
-                // does no harm.
-                self.settle_submitted(state, request, |origin| {
-                    matches!(origin, InputOrigin::Person { .. })
-                })
-                .await?;
+                let request_of = ReceivedBy::SentToProgram {
+                    program: request.program.name().to_owned(),
+                    after_call_position,
+                };
+                self.received(state, request, vec![(offer, request_of)], false)
+                    .await?;
             }
             Heard::InputsAnswered {
                 request_id,
                 sequence,
+                whole,
             } => {
-                if self.inputs.is_empty() {
-                    return Ok(());
-                }
-                for (offer, after_call_position) in self.inputs.drain(..) {
-                    state
-                        .storage
-                        .confirm_program_steering(InputReceipt {
-                            offer,
-                            request: ReceivedBy::Program {
-                                request_id: request_id.clone(),
-                                sequence,
-                                after_call_position,
-                            },
-                        })
-                        .await?;
-                    self.unconfirmed_inputs -= 1;
-                }
-                request.turn.send(AgentEvent::RequestInputsSettled);
+                let taken = std::mem::take(&mut self.inputs).into_iter();
+                let taken = taken.map(|(offer, after_call_position)| {
+                    let by = ReceivedBy::Program {
+                        request_id: request_id.clone(),
+                        sequence,
+                        after_call_position,
+                    };
+                    (offer, by)
+                });
+                self.received(state, request, taken.collect(), whole)
+                    .await?;
+            }
+            Heard::Called => {
+                self.credit(request);
+                self.answered_so_far(state, request).await?;
             }
             Heard::Model { model, provider } => {
                 self.model = Some(TurnServingModel {
@@ -1320,7 +1313,12 @@ impl Round {
             }
             Heard::Text { message, text } => {
                 self.credit(request);
-                self.answered_so_far(state, request).await?;
+                // Steps have yet to settle these words, and a round cut off
+                // before they do keeps none of them.
+                if !reply.awaits_steps {
+                    self.replied = true;
+                    self.answered_so_far(state, request).await?;
+                }
                 reply.push(message, &text);
             }
             Heard::Reasoning(text) => {
@@ -1351,7 +1349,6 @@ impl Round {
                 }
                 if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
                     self.credit(request);
-                    self.replied = true;
                     self.own_calls.insert(call.id.clone());
                 }
                 let calls = &mut CallsOf::the(request);
@@ -1361,41 +1358,49 @@ impl Round {
         Ok(())
     }
 
-    /// The model has spoken, or ended the round, with everything handed to
-    /// the program so far behind it.
+    /// The program's model got these messages. The person's own must never be
+    /// acted on twice, so that alone settles them. A post is settled once the
+    /// model has `answered`: one it never got to is owed to its reader, and
+    /// one read twice does no harm.
+    async fn received(
+        &mut self,
+        state: &AppState,
+        request: &ProgramTurn,
+        inputs: Vec<(InputOffer, ReceivedBy)>,
+        answered: bool,
+    ) -> Result<(), AgentError> {
+        let (settled, unanswered): (Vec<_>, Vec<_>) = inputs
+            .into_iter()
+            .map(|(offer, request)| InputReceipt { offer, request })
+            .partition(|receipt| {
+                answered || matches!(receipt.offer.origin, InputOrigin::Person { .. })
+            });
+        self.unanswered.extend(unanswered);
+        self.settle(state, request, settled).await
+    }
+
+    /// The model has spoken, made a call or ended the round, with everything
+    /// it was handed so far behind it.
     async fn answered_so_far(
         &mut self,
         state: &AppState,
         request: &ProgramTurn,
     ) -> Result<(), AgentError> {
-        self.replied = true;
-        self.settle_submitted(state, request, |_| true).await
+        let answered = std::mem::take(&mut self.unanswered);
+        self.settle(state, request, answered).await
     }
 
-    async fn settle_submitted(
+    async fn settle(
         &mut self,
         state: &AppState,
         request: &ProgramTurn,
-        settles: fn(&InputOrigin) -> bool,
+        receipts: Vec<InputReceipt>,
     ) -> Result<(), AgentError> {
-        let (settled, waiting) = std::mem::take(&mut self.submitted)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(offer, _)| settles(&offer.origin));
-        self.submitted = waiting;
-        if settled.is_empty() {
+        if receipts.is_empty() {
             return Ok(());
         }
-        for (offer, after_call_position) in settled {
-            state
-                .storage
-                .confirm_program_steering(InputReceipt {
-                    offer,
-                    request: ReceivedBy::SentToProgram {
-                        program: request.program.name().to_owned(),
-                        after_call_position,
-                    },
-                })
-                .await?;
+        for receipt in receipts {
+            state.storage.confirm_program_steering(receipt).await?;
             self.unconfirmed_inputs -= 1;
         }
         request.turn.send(AgentEvent::RequestInputsSettled);

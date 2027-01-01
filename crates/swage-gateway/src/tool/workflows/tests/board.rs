@@ -898,7 +898,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
         if !contributed {
             // An adapter that encodes the entire request may have passed
             // the post on. Do not claim a read or tell the worker again.
-            let opaque = json!({"provider":"plugin/catalogue", "board_handover":[post],
+            let opaque = json!({"provider":"plugin/catalogue", "board_handover":[{"post_id":post}],
                                 "body":{"encoded":"opaque"}});
             assert!(matches!(
                 record("not_sent", false, false, opaque.clone()).await,
@@ -941,6 +941,36 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             // Keeping what the request said settles it, whichever is on
             // record first. Words of an earlier request do not.
             assert_eq!(sent(delivery().await), of_this_request);
+            if !of_this_request {
+                // A call does, though it waits for a yes that never came.
+                for round in [1, 0] {
+                    swage_storage::ToolCallStore::create_tool_call(
+                        store,
+                        swage_storage::NewToolCall {
+                            execution: None,
+                            turn_id: turn.id,
+                            agent_id: session.agent_id.clone(),
+                            call_id: format!("call-{round}"),
+                            tool: "shell".into(),
+                            arguments: "{}".into(),
+                            result: None,
+                            model_result: None,
+                            status: None,
+                            duration_ms: None,
+                            truncated: false,
+                            total_bytes: None,
+                            provider_round: round,
+                            position: 0,
+                            parent_call_id: None,
+                            display_summary: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let after = record(outcome, true, false, request.clone()).await;
+                    assert_eq!(sent(after), round == 0);
+                }
+            }
         }
         assert!(sent(
             record(outcome, contributed, contributed, request).await
@@ -1115,7 +1145,7 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
     let read = inspect(json!({"view":"discussions","post_id":third})).await;
     let report = json!({"provider_attempts":[
         {"id":"encoded","round":2,"outcome":"succeeded",
-         "request":{"provider":"adapter", "board_handover":[third], "body":{"encoded":"opaque"}}},
+         "request":{"provider":"adapter", "board_handover":[{"post_id":third}], "body":{"encoded":"opaque"}}},
         {"id":"read","round":3,"outcome":"succeeded",
          "request":{"body":{"messages":[{"role":"tool","content":read.to_string()}]}}}
     ]});
@@ -1768,4 +1798,138 @@ async fn a_question_arrives_whole_behind_a_long_followed_post() {
         .unwrap();
     assert!(turn.contains(question));
     assert!(turn.contains("detail detail") && !turn.contains(&long));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_long_posts_read_by_turns_through_workflow_inspect_are_both_carried() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, writer) = team(&state, topic).await;
+    let d = member_tools();
+    let ctx = context(&state, writer, &d);
+    let call = |tool, args| {
+        let (d, ctx) = (&d, &ctx);
+        async move { d.dispatch(tool, args, ctx, "gateway").await.unwrap().result }
+    };
+    let opened = call(WORKFLOW_CONTROL, open()).await;
+    let discussion = opened["discussion_id"].as_str().unwrap().to_owned();
+    let bodies = ["a".repeat(20_000), "b".repeat(20_000)];
+    let mut sent = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        sent.push(
+            call(
+                WORKFLOW_CONTROL,
+                json!({
+                    "action": "discussion_reply",
+                    "discussion_id": discussion,
+                    "send_id": format!("long-{i}"),
+                    "body": body,
+                }),
+            )
+            .await,
+        );
+    }
+    let run_id = run.to_string();
+    let posts: Vec<_> = sent
+        .iter()
+        .zip(&bodies)
+        .map(|(s, body)| swage_storage::board_evidence::Post {
+            run: &run_id,
+            discussion: Some(&discussion),
+            id: s["post_id"].as_str().unwrap(),
+            seq: s["seq"].as_u64().unwrap(),
+            body,
+        })
+        .collect();
+
+    // Read both single posts by post_id in alternating parts.
+    let mut nexts: Vec<Option<Value>> = sent
+        .iter()
+        .map(|s| Some(json!({"view": "discussions", "post_id": s["post_id"]})))
+        .collect();
+    let mut interleaved = Vec::new();
+    let mut counts = [0usize; 2];
+    while nexts.iter().any(Option::is_some) {
+        for i in 0..2 {
+            if let Some(args) = nexts[i].take() {
+                let page = call(WORKFLOW_INSPECT, args).await;
+                nexts[i] = page["follow_up"].get("arguments").cloned();
+                interleaved.push(json!({"role": "tool", "content": page.to_string()}));
+                counts[i] += 1;
+            }
+        }
+    }
+    assert!(counts[0] >= 2 && counts[1] >= 2, "{counts:?}");
+    assert!(posts.iter().all(|p| p.carried(&json!(interleaved)).whole));
+    assert!(
+        posts[0]
+            .carried(&json!(&interleaved[..interleaved.len() - 1]))
+            .whole
+    );
+    assert!(
+        !posts[1]
+            .carried(&json!(&interleaved[..interleaved.len() - 1]))
+            .is_any()
+    );
+
+    // Read both posts on one discussion page via follow_up cursors, cut
+    // into multiple parts per item by max_output_bytes.
+    let shorter = ["c".repeat(6_000), "d".repeat(6_000)];
+    let mut on_page_sent = Vec::new();
+    for (i, body) in shorter.iter().enumerate() {
+        on_page_sent.push(
+            call(
+                WORKFLOW_CONTROL,
+                json!({
+                    "action": "discussion_reply",
+                    "discussion_id": discussion,
+                    "send_id": format!("page-{i}"),
+                    "body": body,
+                }),
+            )
+            .await,
+        );
+    }
+    let page_posts: Vec<_> = on_page_sent
+        .iter()
+        .zip(&shorter)
+        .map(|(s, body)| swage_storage::board_evidence::Post {
+            run: &run_id,
+            discussion: Some(&discussion),
+            id: s["post_id"].as_str().unwrap(),
+            seq: s["seq"].as_u64().unwrap(),
+            body,
+        })
+        .collect();
+    let mut page = call(
+        WORKFLOW_INSPECT,
+        json!({
+            "view": "discussions",
+            "discussion_id": discussion,
+            "after_post_seq": sent[1]["seq"],
+            "page": {"max_output_bytes": 4_000},
+        }),
+    )
+    .await;
+    let mut paged = Vec::new();
+    loop {
+        paged.push(json!({"role": "tool", "content": page.to_string()}));
+        let Some(next) = page["follow_up"].get("arguments") else {
+            break;
+        };
+        page = call(WORKFLOW_INSPECT, next.clone()).await;
+    }
+    assert!(paged.len() >= 4, "{}", paged.len());
+    assert!(page_posts.iter().all(|p| p.carried(&json!(paged)).whole));
+    assert!(
+        page_posts[0]
+            .carried(&json!(&paged[..paged.len() - 1]))
+            .whole
+    );
+    assert!(
+        !page_posts[1]
+            .carried(&json!(&paged[..paged.len() - 1]))
+            .is_any()
+    );
 }

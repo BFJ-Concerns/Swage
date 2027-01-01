@@ -78,7 +78,16 @@ impl Gateway {
         requests: Arc<Mutex<Vec<CompletionRequest>>>,
         config: swage_config::ResolvedConfig,
     ) -> Self {
-        let state = AppState::new_with_config_root(
+        Self::of(Self::state(root, storage, provider, config), requests).await
+    }
+
+    fn state(
+        root: &Path,
+        storage: Arc<SqliteStorage>,
+        provider: Arc<dyn swage_provider::LlmProvider>,
+        config: swage_config::ResolvedConfig,
+    ) -> AppState {
+        AppState::new_with_config_root(
             storage.clone(),
             storage,
             provider,
@@ -89,7 +98,10 @@ impl Gateway {
             ]),
             None,
             root.to_owned(),
-        );
+        )
+    }
+
+    async fn of(state: AppState, requests: Arc<Mutex<Vec<CompletionRequest>>>) -> Self {
         let (address, server) = start_live_server(build_router(state)).await;
         Self {
             address,
@@ -1258,7 +1270,7 @@ struct HeldModel(tokio::sync::mpsc::UnboundedSender<Held>);
 
 struct Held {
     request: CompletionRequest,
-    answer: tokio::sync::oneshot::Sender<Vec<StreamChunk>>,
+    answer: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
 }
 
 impl Held {
@@ -1267,7 +1279,14 @@ impl Held {
     }
 
     fn answer(self, chunks: Vec<StreamChunk>) {
-        assert!(self.answer.send(chunks).is_ok());
+        self.say(chunks);
+    }
+
+    /// Part of an answer, with more to come.
+    fn say(&self, chunks: Vec<StreamChunk>) {
+        for chunk in chunks {
+            assert!(self.answer.send(chunk).is_ok());
+        }
     }
 }
 
@@ -1295,15 +1314,11 @@ impl swage_provider::LlmProvider for HeldModel {
         &self,
         request: CompletionRequest,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        use futures::StreamExt;
-        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (answer, answered) = tokio::sync::mpsc::unbounded_channel();
         let _ = self.0.send(Held { request, answer });
-        Box::pin(
-            futures::stream::once(async move {
-                futures::stream::iter(answered.await.unwrap_or_default())
-            })
-            .flatten(),
-        )
+        Box::pin(futures::stream::unfold(answered, async |mut answered| {
+            Some((answered.recv().await?, answered))
+        }))
     }
 }
 
@@ -1812,7 +1827,7 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
             0,
             StreamChunk::ProviderRequestSent {
                 request: json!({"provider":"test adapter","model_id":"writer","stream":false,
-                "body":{"document":"encoded"},"board_handover":[post.id]}),
+                "body":{"document":"encoded"},"board_handover":[{"post_id":post.id}]}),
                 destination: None,
             },
         );
@@ -1861,7 +1876,7 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
             0,
             StreamChunk::ProviderRequestSent {
                 request: json!({"provider":"test adapter","model_id":"writer","stream":false,
-                "body":{"messages":next.request.messages},"board_handover":[post.id]}),
+                "body":{"messages":next.request.messages},"board_handover":[{"post_id":post.id}]}),
                 destination: None,
             },
         );
@@ -1877,6 +1892,54 @@ async fn an_opaque_handover_is_visible_and_does_not_wake_the_worker_again() {
             "{latest:?}"
         );
         check_transcript(&gateway, &storage, first, post.id, true).await;
+
+        // One that comes with the task is kept in history as it was handed
+        // over, and is no less unconfirmed for that.
+        let post = gateway
+            .post(
+                run,
+                json!({
+                    "request_id":Uuid::new_v4(), "destination":{"kind":"direct"},
+                    "body":"Set it in indigo.",
+                    "addressed":[{"kind":"mention","member_id":member(&board,"writer")}]
+                }),
+            )
+            .await
+            .post;
+        let opening = desk.next("writer").await;
+        let task = opening.request.messages.last().unwrap().text_content();
+        assert!(task.contains(&post.post.body));
+        let mut reply = text_round("Indigo it is.");
+        reply.insert(
+            0,
+            StreamChunk::ProviderRequestSent {
+                request: json!({"provider":"test adapter","model_id":"writer","stream":false,
+                "body":{"document":"encoded"},"board_handover":[{
+                    "post_id":post.id, "shown_chars":post.post.body.chars().count()
+                }]}),
+                destination: None,
+            },
+        );
+        opening.answer(reply);
+        gateway.wait(run, "stage.next").await;
+        let receipt = delivery_to(&gateway.board(run).await, &post.post.body, "writer");
+        assert!(
+            matches!(receipt, BoardDeliveryState::Unconfirmed { .. }),
+            "{receipt:?}"
+        );
+        let event = json!({"kind":"stage.next","payload":null});
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/events"), Some(event))
+            .await;
+        let later = desk.next("writer").await;
+        let text = later.text();
+        assert_eq!(text.matches(&post.post.body).count(), 1, "{text}");
+        assert!(
+            text.find(&post.post.body) < text.find("Indigo it is."),
+            "{text}"
+        );
+        later.answer(text_round("All done."));
+        gateway.wait(run, "stage.next").await;
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     })
@@ -1970,4 +2033,308 @@ async fn a_post_that_reaches_the_fallback_appears_with_its_reply() {
         gateway.stage(run, "stage.finish", "completed").await;
         gateway.server.abort();
     }).await;
+}
+
+/// One worker, given a turn and then another for each `stage.next`, however
+/// the one before ended. It keeps its conversation from the first turn that
+/// it finishes, so a turn to stop has to come after one.
+const ONE_WORKER: &str = r#"
+    const writer = await session({agent: "editor", label: "writer", tools: ["workflow_board_read"]});
+    await openBoard({workers: [
+        {worker_id: writer.workerId, address: "writer", responsibility: "Copy"}
+    ]});
+    for (const task of ["Get ready.", "Draft the cover.", "Go on with the cover."]) {
+        try { await send(writer, task, {maxAttempts: 1}); } catch {}
+        await awaitEvent({kinds: ["stage.next"]});
+    }
+    return "done";
+"#;
+
+/// Have `script` provide a step beside each call of the model.
+async fn place_step(
+    state: &AppState,
+    root: &Path,
+    position: swage_protocol::client::turn_graph::StepPosition,
+    script: &str,
+) {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let plugin = root.join("beside-the-model");
+    std::fs::create_dir(&plugin).unwrap();
+    let manifest = "name = \"beside-the-model\"\nversion = \"1\"\ndescription = \"A step.\"\n\
+        script = \"plugin.js\"\n[[provides.slots]]\nname = \"beside\"\n";
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    let script = format!("swage.provide.slot(\"beside\", {script});");
+    std::fs::write(plugin.join("plugin.js"), script).unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    let name = "beside-the-model";
+    state
+        .plugins
+        .set_enablement(name, None, true, None)
+        .await
+        .unwrap();
+    // The fixture installs no shipped plugins, so every step is built in.
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks.clear();
+    let model_call = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        model_call + usize::from(position == StepPosition::After),
+        TurnStep {
+            id: "beside".into(),
+            slot: TurnSlot::ModelCall,
+            position,
+            filler: StepFiller::Plugin { name: name.into() },
+            placed_by: None,
+        },
+    );
+    state.turn_graph.load().await.unwrap();
+    let serving = state.turn_graph.active().revision;
+    let revision = state
+        .turn_graph
+        .propose_replacing(graph, serving, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+}
+
+/// A gateway with one worker, past its first turn and given its second.
+struct OneWorker {
+    gateway: Gateway,
+    storage: Arc<SqliteStorage>,
+    arriving: tokio::sync::mpsc::UnboundedReceiver<Held>,
+    run: Uuid,
+    _root: tempfile::TempDir,
+}
+
+impl OneWorker {
+    async fn with_step(
+        step: Option<(swage_protocol::client::turn_graph::StepPosition, &str)>,
+    ) -> Self {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        register_agent(storage.as_ref(), "editor").await;
+        let (asked, arriving) = tokio::sync::mpsc::unbounded_channel();
+        let provider = Arc::new(swage_provider::retry::RetryProvider::new(
+            HeldModel(asked),
+            Default::default(),
+        ));
+        let state = Gateway::state(root.path(), storage.clone(), provider, Default::default());
+        if let Some((position, script)) = step {
+            place_step(&state, root.path(), position, script).await;
+        }
+        let gateway = Gateway::of(state, Arc::default()).await;
+        let topic = storage.general_scope().await.unwrap().id;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": ONE_WORKER, "args": {}, "budget": null})),
+            )
+            .await;
+        let mut team = Self {
+            gateway,
+            storage,
+            arriving,
+            run: started["id"].as_str().unwrap().parse().unwrap(),
+            _root: root,
+        };
+        team.next().await.answer(text_round("Ready."));
+        team.gateway.wait(team.run, "stage.next").await;
+        team.stage_next().await;
+        team
+    }
+
+    async fn next(&mut self) -> Held {
+        self.arriving.recv().await.unwrap()
+    }
+
+    /// The turn's first round saves some words and a call, and the post
+    /// arrives for its second. Gives the post and that second request.
+    async fn corrected(&mut self, body: &str) -> (Uuid, Held) {
+        let drafting = self.next().await;
+        let board = self.gateway.board(self.run).await;
+        let post = self
+            .gateway
+            .post(
+                self.run,
+                json!({
+                    "request_id":Uuid::new_v4(), "destination":{"kind":"direct"}, "body":body,
+                    "addressed":[{"kind":"mention","member_id":member(&board,"writer")}]
+                }),
+            )
+            .await
+            .post;
+        let mut looking = look_around("page");
+        looking.insert(
+            0,
+            StreamChunk::Delta {
+                content: "Looking at the page.".into(),
+            },
+        );
+        drafting.answer(looking);
+        let going_on = self.next().await;
+        assert_eq!(going_on.text().matches(body).count(), 1);
+        (post.id, going_on)
+    }
+
+    async fn delivery(&self, body: &str) -> BoardDeliveryState {
+        delivery_to(&self.gateway.board(self.run).await, body, "writer")
+    }
+
+    async fn stage_next(&self) {
+        self.gateway
+            .request(
+                &format!("/api/workflow-runs/{}/events", self.run),
+                Some(json!({"kind":"stage.next","payload":null})),
+            )
+            .await;
+    }
+}
+
+/// A worker stopped as it answers has read the post where the turn keeps
+/// what it said. Where a plugin was still to go over those words they are
+/// dropped with the request, so nothing shows that the correction was acted
+/// on, whatever the turn had saved before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_is_read_by_a_stopped_worker_only_where_its_answer_is_kept() {
+    journey(async {
+        use swage_protocol::client::turn_graph::StepPosition;
+        use swage_storage::{SessionStore, ThreadStore, TurnStore};
+        const CHANGE: &str = "Change the title.";
+        let goes_over = (StepPosition::After, "(reply) => reply");
+        for (step, kept) in [(None, true), (Some(goes_over), false)] {
+            let mut team = OneWorker::with_step(step).await;
+            let (_, answering) = team.corrected(CHANGE).await;
+            answering.say(vec![
+                StreamChunk::Delta {
+                    content: "Changing it to".into(),
+                },
+                StreamChunk::Usage(swage_core::TokenUsage::new(10, 77)),
+            ]);
+            let topic = team.storage.general_scope().await.unwrap().id;
+            let sessions = SessionStore::list_by_topic(team.storage.as_ref(), topic)
+                .await
+                .unwrap();
+            let writer = sessions.iter().find(|s| s.agent_id == "editor").unwrap().id;
+            let thread = ThreadStore::list_by_session(team.storage.as_ref(), writer)
+                .await
+                .unwrap()[0]
+                .id;
+            // The counts come after the words, so once they are on record
+            // the turn has both.
+            let turn = loop {
+                let turns = team.storage.list_turns_by_thread(thread).await.unwrap();
+                let has_both = |count| count >= 77;
+                if let Some(turn) = turns.iter().find(|t| t.output_tokens.is_some_and(has_both)) {
+                    break turn.id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(matches!(
+                team.delivery(CHANGE).await,
+                BoardDeliveryState::Waiting
+            ));
+            let (status, _) = live_http_json(
+                team.gateway.address,
+                Method::POST,
+                &format!("/api/conversations/{writer}/cancel"),
+                None,
+            )
+            .await;
+            assert!(status.is_success(), "{status}");
+            team.gateway.wait(team.run, "stage.next").await;
+            let reply = team.storage.get_turn(turn).await.unwrap().unwrap();
+            let reply = reply.assistant_response.unwrap_or_default();
+            assert_eq!(reply.contains("Changing it to"), kept, "{reply}");
+
+            let delivery = team.delivery(CHANGE).await;
+            assert_eq!(
+                matches!(delivery, BoardDeliveryState::Sent { turn_id, .. } if turn_id == turn),
+                kept,
+                "{delivery:?}"
+            );
+            // The next turn has it either way: as history, or as new.
+            team.stage_next().await;
+            let next = team.next().await;
+            assert_eq!(next.text().matches(CHANGE).count(), 1, "{}", next.text());
+            let task = next.request.messages.last().unwrap().text_content();
+            assert_eq!(task.contains(CHANGE), !kept, "{task}");
+            next.answer(text_round("Changed."));
+            team.gateway.wait(team.run, "stage.next").await;
+            assert!(matches!(
+                team.delivery(CHANGE).await,
+                BoardDeliveryState::Sent { .. }
+            ));
+            team.stage_next().await;
+            team.gateway.wait(team.run, "completed").await;
+            team.gateway.server.abort();
+        }
+    })
+    .await;
+}
+
+/// A plugin that adds words to a message sends the worker that message all
+/// the same, in the conversation's own form or written anew. The worker's
+/// transcript and its later history show the post where it arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_a_step_adds_words_to_stays_where_it_arrived() {
+    journey(async {
+        use swage_protocol::client::turn_graph::StepPosition;
+        const CHANGE: &str = "Change the title.";
+        for changed in [
+            r#"{ ...message, content: [{ type: "text", text }] }"#,
+            r#"{ role: "user", content: text, delivered: true }"#,
+        ] {
+            let step = format!(
+                r#"({{ messages }}) => ({{ messages: messages.map((message) => {{
+                    const said = message.content.map((part) => part.text ?? "").join("");
+                    if (message.role !== "user" || !said.includes("Change the title.")) return message;
+                    const text = "For the cover:\n" + said + "\nSpelling checked.";
+                    return {changed};
+                }}) }})"#
+            );
+            let mut team = OneWorker::with_step(Some((StepPosition::Before, &step))).await;
+            let (post, answering) = team.corrected(CHANGE).await;
+            assert!(answering.text().contains("Spelling checked."));
+            answering.answer(text_round("Title changed."));
+            team.gateway.wait(team.run, "stage.next").await;
+            let delivery = team.delivery(CHANGE).await;
+            let BoardDeliveryState::Sent {
+                turn_id,
+                notice_only: false,
+                joined: true,
+                ..
+            } = delivery
+            else {
+                panic!("{delivery:?}");
+            };
+            check_transcript(&team.gateway, &team.storage, turn_id, post, false).await;
+
+            team.stage_next().await;
+            let next = team.next().await;
+            let text = next.text();
+            assert_eq!(text.matches(CHANGE).count(), 1, "{text}");
+            let worked = text.find("Looking at the page.").unwrap();
+            let corrected = text.find(CHANGE).unwrap();
+            let answered = text.find("Title changed.").unwrap();
+            assert!(worked < corrected && corrected < answered, "{text}");
+            next.answer(text_round("Done."));
+            team.gateway.wait(team.run, "stage.next").await;
+            team.stage_next().await;
+            team.gateway.wait(team.run, "completed").await;
+            team.gateway.server.abort();
+        }
+    })
+    .await;
 }

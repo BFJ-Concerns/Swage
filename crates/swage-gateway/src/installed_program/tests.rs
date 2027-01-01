@@ -3144,5 +3144,5 @@ async fn discovery_calls_over_the_program_link_keep_the_targets_questions_and_de
     );
 }
 
-mod board;
+pub(super) mod board;
 mod steering;

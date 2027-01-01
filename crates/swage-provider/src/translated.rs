@@ -21,7 +21,7 @@ use swage_core::{
     ProviderError, ProviderResponseWitness, StreamChunk, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
+use swage_protocol::client::provider_account::{HandedOverPost, TranslatedRequestEnvelope};
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
 use crate::http::{build_provider_client, map_keyed_http_error, provider_read_bound};
@@ -238,13 +238,21 @@ fn request_document(
                     ..
                 } = part
                 {
-                    board_handover.extend(swage_core::board_post::read_ids(content));
+                    let read = swage_core::board_post::read_ids(content).into_iter();
+                    board_handover.extend(read.map(|post_id| HandedOverPost {
+                        post_id,
+                        shown_chars: None,
+                    }));
                 }
             }
         } else {
             for part in message.content() {
                 if let swage_core::ContentPart::Text { text } = part {
-                    board_handover.extend(swage_core::board_post::delivery_ids(text));
+                    let given = swage_core::board_post::deliveries(text).into_iter();
+                    board_handover.extend(given.map(|(post_id, shown)| HandedOverPost {
+                        post_id,
+                        shown_chars: Some(shown as u64),
+                    }));
                 }
             }
         }

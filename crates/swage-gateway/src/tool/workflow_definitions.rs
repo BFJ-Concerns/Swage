@@ -160,7 +160,8 @@
 //!   A post by the member read as has `recipients`, which no other member is
 //!   shown.
 //! - **`recipients`**: each member a post went to, with `address` and
-//!   `status`: `waiting` (not yet given to that worker), `in_inbox` (in the
+//!   `status`: `waiting` (nothing shows yet that that worker's model has
+//!   it, though it may), `in_inbox` (in the
 //!   person's inbox, which does not say they have read it), `sent` (whole, in
 //!   a request the worker's model answered), `sent_in_part` (the model was
 //!   shown its beginning or its size alone), `turn_failed` (the turn that

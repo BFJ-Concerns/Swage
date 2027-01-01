@@ -87,6 +87,18 @@ pub enum ProviderCaptureErrorKind {
     SecretRedactionUnavailable,
 }
 
+/// One post of a workflow's board in what a translator was handed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct HandedOverPost {
+    pub post_id: uuid::Uuid,
+    /// How much of the post's text Swage's own delivery showed, from its
+    /// beginning. Absent where the worker read the post with a tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub shown_chars: Option<u64>,
+}
+
 /// The request envelope Swage records for a translated endpoint. Only the
 /// body is supplied by the translator, and it stays in the endpoint's format.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -95,7 +107,7 @@ pub struct TranslatedRequestEnvelope {
     /// body can prove delivery to the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
-    pub board_handover: Vec<uuid::Uuid>,
+    pub board_handover: Vec<HandedOverPost>,
     pub provider: String,
     pub model_id: String,
     pub stream: bool,

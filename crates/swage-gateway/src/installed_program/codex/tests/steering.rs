@@ -274,3 +274,125 @@ async fn yes_during_an_approval_goes_only_to_the_agent() {
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].id, id);
 }
+
+/// Codex can start a helper, and the helper can read a post for itself. Its
+/// reading is not the worker's: the worker is still sent the post, and where
+/// the turn ends before that the post goes on waiting, though the worker has
+/// made calls since. What the worker read for itself is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_only_codex_s_helper_was_handed_is_still_sent_to_the_worker() {
+    use super::super::super::tests::board::Team;
+    use swage_protocol::client::workflow::board::BoardDeliveryState;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ReadBy {
+        Worker,
+        Helper,
+        HelperBeforeTurnLost,
+    }
+    for read in [ReadBy::Worker, ReadBy::Helper, ReadBy::HelperBeforeTurnLost] {
+        let (team, session) = Team::new().await;
+        let post = team.post("Use wide gutters.").await;
+        let call = |id: &str, tool: &str, arguments: Value| {
+            json!({"jsonrpc":"2.0","id":id,"method":"item/tool/call","params":{
+                "threadId":"fake-thread","turnId":"fake-turn",
+                "tool":tool,"callId":id,"arguments":arguments
+            }})
+        };
+        let result = json!({
+            "run_id":team.run, "post":{"post_id":post.id,"body":"Use wide gutters."}
+        });
+        let mut reading = call("read", "workflow_inspect", result);
+        if read != ReadBy::Worker {
+            reading["params"]["threadId"] = json!("agent-thread");
+            reading["params"]["turnId"] = json!("agent-turn");
+        }
+        let started = |thread: &str, turn: &str| {
+            json!({"jsonrpc":"2.0","method":"turn/started","params":{
+                "threadId":thread,"turn":{"id":turn,"rootTurnId":"fake-turn"}
+            }})
+        };
+        let asked_to = |method: &str, params: Value| {
+            json!({
+                "receive":{"method":method,"params":params},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            })
+        };
+        let can_be_steered = user_item("opening", "scripted turn");
+        let mut steps = vec![
+            opening(),
+            turn_sending([
+                started("fake-thread", "fake-turn"),
+                started("agent-thread", "agent-turn"),
+                reading,
+            ]),
+            json!({"receive":{"id":"read"},"send":[call("next", "note", json!({}))]}),
+        ];
+        match read {
+            ReadBy::Worker => {
+                // Time for the post to be sent, if it were going to be.
+                let mut end = vec![can_be_steered, json!({"wait_ms":500})];
+                end.extend(successful_turn_notifications());
+                steps.push(json!({"receive":{"id":"next"},"send":end}));
+            }
+            ReadBy::Helper => {
+                steps.push(json!({"receive":{"id":"next"},"send":[can_be_steered]}));
+                let mut end = vec![
+                    json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}}),
+                    json!({"jsonrpc":"2.0","method":"item/completed","params":{
+                        "completedAtMs":1,"threadId":"fake-thread","turnId":"fake-turn","item":{
+                            "id":"correction","type":"userMessage",
+                            "clientId":"$client_user_message_id","content":"$input"
+                        }
+                    }}),
+                    response("answer"),
+                ];
+                end.extend(successful_turn_notifications());
+                steps.push(json!({
+                    "receive":{"method":"turn/steer","params":{
+                        "threadId":"fake-thread","clientUserMessageId":post.id
+                    }},
+                    "send":end
+                }));
+            }
+            ReadBy::HelperBeforeTurnLost => {
+                let lost = json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+                    "threadId":"fake-thread","turn":{
+                        "id":"fake-turn","status":"failed","error":{"message":"connection lost"}
+                    }
+                }});
+                steps.push(json!({"receive":{"id":"next"},"send":[lost]}));
+            }
+        }
+        let helper = json!({"threadId":"agent-thread"});
+        steps.extend([
+            asked_to(
+                "turn/interrupt",
+                json!({"threadId":"agent-thread","turnId":"agent-turn"}),
+            ),
+            asked_to("thread/backgroundTerminals/clean", helper),
+            commands_stopped("fake-thread"),
+        ]);
+        let mut scripted = Scripted::new(json!({"steps":steps}));
+        scripted.session = Some(session);
+        scripted.dispatcher = ToolDispatcher::allow_all(
+            ["workflow_inspect", "note"]
+                .map(|name| Arc::new(NamedTool::echoing(name)) as Arc<dyn Tool>),
+        );
+        let (state, _) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            team.storage.clone(),
+            None,
+        )
+        .await;
+        let arrivals = team.arrivals(&state);
+        let ran = scripted.run_on(team.storage.clone(), Some(arrivals)).await;
+        assert_eq!(ran.result.is_err(), read == ReadBy::HelperBeforeTurnLost);
+        let delivery = team.delivery_after(ran.turn_id, &ran.events).await;
+        let as_expected = match &delivery {
+            BoardDeliveryState::Waiting => read == ReadBy::HelperBeforeTurnLost,
+            BoardDeliveryState::Sent { joined, .. } => *joined == (read == ReadBy::Helper),
+            _ => false,
+        };
+        assert!(as_expected, "{read:?}: {delivery:?}");
+    }
+}

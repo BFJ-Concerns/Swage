@@ -61,6 +61,9 @@ pub(super) fn offers(
                 if source.offered(offers).await.is_ok() {
                     candidates.extend(batch);
                 } else {
+                    for candidate in &batch {
+                        sent.remove(&candidate.offer.origin.message_id());
+                    }
                     tracing::warn!("could not record offers for the running turn");
                 }
             }

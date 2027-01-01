@@ -3236,12 +3236,13 @@ impl Agent {
                                 )
                                 .await;
                         }
-                        if let Some(record) = settled_attempt {
-                            let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
-                        }
                         // Where steps after the model call hold the round's
                         // text, none of it is kept, held text included.
                         let held_text = if held.is_none() { held_by_stream.text() } else { "" };
+                        if let Some(mut record) = settled_attempt {
+                            record.contributed_reply &= !(text.is_empty() && held_text.is_empty());
+                            let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
+                        }
                         self.persist_terminal_reasoning_best_effort(
                             execution.turn_id,
                             round,
@@ -3441,6 +3442,7 @@ impl Agent {
                                     }
                                     Some(record.clone())
                                 } else {
+                                    record.contributed_reply &= !text.is_empty();
                                     None
                                 };
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });

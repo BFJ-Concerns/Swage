@@ -1554,7 +1554,7 @@
           "type": "boolean"
         },
         "contributed_reply": {
-          "description": "Some of that output was the model's reply or a call it made, and not\nreasoning alone.",
+          "description": "Some of that output was words of the reply, and the turn keeps them.\nWords held back for a step that never got to them are not kept. A call\nthe model made is in the turn's own record.",
           "type": "boolean"
         },
         "destination": {

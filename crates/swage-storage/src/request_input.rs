@@ -103,7 +103,8 @@ impl AnsweredRequest<'_> {
         !self.generic && self.record["outcome"] != "succeeded"
     }
 
-    /// Whether some of that was the model's reply or a call it made.
+    /// Whether some of that was words of the model's reply that the turn
+    /// keeps. A call it made is in the turn's own record.
     pub fn contributed_reply(&self) -> bool {
         self.record["contributed_reply"] == true
     }

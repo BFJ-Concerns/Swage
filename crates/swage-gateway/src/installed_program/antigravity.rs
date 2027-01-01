@@ -391,7 +391,7 @@ impl Work<'_> {
         let said = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => {
-                self.task.results.read();
+                self.task.results.spoken();
                 self.task.hear(Heard::Text {
                     message: update["messageId"].as_str().unwrap_or_default().to_owned(),
                     text: said().to_owned(),
@@ -508,6 +508,7 @@ impl Work<'_> {
         // refusal shows the model went on. A later completion would not.
         if call["toolCallId"].as_str().is_some_and(|id| !id.is_empty()) {
             self.task.results.read();
+            self.task.hear(Heard::Called);
         }
         // A call is not run where the program could not then be let make it.
         if is_session_call(call) && may_allow {

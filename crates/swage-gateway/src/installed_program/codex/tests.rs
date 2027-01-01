@@ -204,6 +204,8 @@ struct Scripted {
     /// Swage is gone this long after the turn began, whatever is going on,
     /// and what it had yet to write is not written.
     gone_after: Option<std::time::Duration>,
+    /// The session the turn is in, in place of one made for it.
+    session: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,6 +323,7 @@ impl Scripted {
             starts: None,
             price: None,
             gone_after: None,
+            session: None,
         }
     }
 
@@ -347,6 +350,7 @@ impl Scripted {
             None,
         )
         .await;
+        let session_id = self.session.unwrap_or(session_id);
         if let Some(price) = self.price {
             let mut config = state.active_config();
             for model in ["fake-codex", "fallback"] {

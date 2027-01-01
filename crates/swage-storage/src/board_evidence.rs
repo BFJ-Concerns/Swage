@@ -164,10 +164,29 @@ const PART: &str = "output";
 /// The tool that reads a board.
 const READER: &str = "workflow_inspect";
 
-/// A long read as it is put together again. Several can be under way, and
-/// one given up halfway never becomes whole.
+/// Long reads as they are put together again. Several can be under way, in
+/// any order, and one given up halfway never becomes whole.
 #[derive(Default)]
-struct Parts(Vec<String>);
+struct Parts(Vec<LongRead>);
+
+/// What there is so far of one long text, cut in parts. Each part but the
+/// last comes with the call that reads on, which names the text by its
+/// arguments and by its place among the items read, and says how far the
+/// reader has got in it.
+struct LongRead {
+    text: String,
+    arguments: Value,
+    item: u64,
+}
+
+/// The item that the call reading on goes on with, and where in it.
+fn reads_on(follow_up: &Value) -> Option<(Value, u64, usize)> {
+    let mut arguments = follow_up["arguments"].clone();
+    let page = arguments.as_object_mut()?.remove("page")?;
+    let (_, item, at): (String, u64, usize) =
+        serde_json::from_str(page["cursor"].as_str()?).ok()?;
+    Some((arguments, item, at))
+}
 
 impl Parts {
     /// Whether this answer completes a read of the post. Each part is JSON
@@ -182,25 +201,54 @@ impl Parts {
         };
         let goes_on = &answer["follow_up"]["tool"];
         let is_last = goes_on.is_null()
-            && (answer["run_id"] == post.run || answer.as_object().is_some_and(|a| a.len() == 1));
+            && (answer["run_id"] == post.run
+                || answer.as_object().is_some_and(|a| {
+                    a.keys()
+                        .all(|key| matches!(key.as_str(), PART | "offset_bytes" | "total_bytes"))
+                }));
         if goes_on != READER && !is_last {
             return false;
         }
-        if part.starts_with('{') {
-            self.0.push(String::new());
+        // The answer's own list says which item it is of, where it has one.
+        let listed = answer["first_item"].as_u64();
+        if let Some((arguments, item, at)) = reads_on(&answer["follow_up"])
+            && listed.is_none_or(|listed| listed == item)
+            && at > 0
+        {
+            if at == part.len() {
+                self.0.push(LongRead {
+                    text: part.to_owned(),
+                    arguments,
+                    item,
+                });
+            } else {
+                for read in &mut self.0 {
+                    if read.item == item
+                        && read.arguments == arguments
+                        && read.text.len() + part.len() == at
+                    {
+                        read.text.push_str(part);
+                    }
+                }
+            }
+            return false;
         }
-        let mut complete = false;
-        self.0.retain_mut(|read| {
-            read.push_str(part);
-            let Ok(read) = serde_json::from_str::<Value>(read) else {
-                return true;
-            };
-            let mut page = answer.clone();
-            page["posts"] = Value::Array(vec![read.clone()]);
-            complete |= post.is_read_in(&read) || post.is_read_in(&page);
-            false
-        });
-        complete
+        // The last part does not say what it is the end of. Joined to
+        // another read, it gives words that are not this post's.
+        let offset = answer["offset_bytes"].as_u64();
+        self.0
+            .iter()
+            .filter(|read| listed.is_none_or(|listed| listed == read.item))
+            .filter(|read| offset.is_none_or(|offset| offset == read.text.len() as u64))
+            .any(|read| {
+                let whole = format!("{}{part}", read.text);
+                let Ok(read) = serde_json::from_str::<Value>(&whole) else {
+                    return false;
+                };
+                let mut page = answer.clone();
+                page["posts"] = Value::Array(vec![read.clone()]);
+                post.is_read_in(&read) || post.is_read_in(&page)
+            })
     }
 }
 
@@ -275,6 +323,47 @@ mod tests {
         }
     }
 
+    /// One text read in three parts, each but the last with the call that
+    /// reads on from it, as the tool that reads a board gives them.
+    fn parts(written: &str, header: &Value, arguments: &Value, item: u64) -> [Value; 3] {
+        let ends = [1, 2, 3].map(|n| written.ceil_char_boundary(written.len() * n / 3));
+        let mut from = 0;
+        ends.map(|end| {
+            let mut answer = header.clone();
+            answer["output"] = json!(format!("From outside:\n\n{}\n\nEnd.", &written[from..end]));
+            answer["offset_bytes"] = json!(from);
+            answer["total_bytes"] = json!(written.len());
+            from = end;
+            if end < written.len() {
+                let mut arguments = arguments.clone();
+                arguments["page"] = json!({"cursor": json!(["place", item, end]).to_string()});
+                answer["follow_up"] = json!({"tool":"workflow_inspect","arguments":arguments});
+            } else if answer["total_items"].as_u64().is_some_and(|n| item + 1 < n) {
+                let mut arguments = arguments.clone();
+                arguments["page"] = json!({"cursor": json!(["place", item + 1, 0]).to_string()});
+                answer["follow_up"] = json!({"tool":"workflow_inspect","arguments":arguments});
+            }
+            answer
+        })
+    }
+
+    /// The same answers as a provider is sent them and as an installed
+    /// program is handed them.
+    fn sent(answers: &[&Value]) -> [Value; 2] {
+        let messages: Vec<_> = answers
+            .iter()
+            .map(|answer| json!({"role":"tool","content":answer.to_string()}))
+            .collect();
+        let results: Vec<_> = answers
+            .iter()
+            .map(|answer| json!({"output":answer}))
+            .collect();
+        [
+            json!({"messages": messages}),
+            json!({"tool_results": results}),
+        ]
+    }
+
     /// A long read is answered in parts, and has given the post once all of
     /// them are there.
     #[test]
@@ -290,42 +379,64 @@ mod tests {
         };
         let row = json!({"post_id":id,"body":body});
         let whole = json!({"run_id":"run-1","discussion_id":"talk-1","post":row});
-        let page = json!({"run_id":"run-1","discussion_id":"talk-1","total_items":3});
+        let page = json!({
+            "run_id":"run-1","discussion_id":"talk-1","first_item":1,"total_items":3
+        });
         for (written, header) in [(row.to_string(), page), (whole.to_string(), json!({}))] {
-            let at = written.ceil_char_boundary(written.len() / 3);
-            let (first, rest) = written.split_at(at);
-            let (second, last) = rest.split_at(rest.ceil_char_boundary(at));
-            let answer = |part: &str, more: bool| {
-                let mut answer = header.clone();
-                answer["output"] = json!(format!("From outside:\n\n{part}\n\nEnd."));
-                if more {
-                    answer["follow_up"] = json!({"tool":"workflow_inspect","arguments":{}});
-                }
-                answer
-            };
-            let sent = |answers: &[Value]| {
-                [
-                    json!({"messages": answers.iter().map(|answer| json!({
-                        "role":"tool","content":answer.to_string()
-                    })).collect::<Vec<_>>()}),
-                    json!({"tool_results": answers.iter().map(|answer| json!({
-                        "output":answer
-                    })).collect::<Vec<_>>()}),
-                ]
-            };
-            let (first, second, last) = (
-                answer(first, true),
-                answer(second, true),
-                answer(last, false),
-            );
+            let asked = json!({"view":"discussions","discussion_id":"talk-1"});
+            let [first, second, last] = parts(&written, &header, &asked, 1);
             // One given up after its first part changes nothing.
-            for sent in sent(&[first.clone(), first.clone(), second.clone(), last.clone()]) {
+            for sent in sent(&[&first, &first, &second, &last]) {
                 assert!(post.carried(&sent).whole, "{sent}");
             }
-            for some in [vec![first.clone(), second], vec![first, last]] {
+            for some in [[&first, &second], [&first, &last], [&second, &last]] {
                 for sent in sent(&some) {
                     assert!(!post.carried(&sent).is_any(), "{sent}");
                 }
+            }
+        }
+    }
+
+    /// Two long posts read side by side have both been read, whether each
+    /// was asked for by itself or both are on one page. Until its own last
+    /// part is there, neither has.
+    #[test]
+    fn two_long_posts_read_in_alternating_parts_are_both_carried() {
+        let ids = [1, 2].map(|n| Uuid::from_u128(n).to_string());
+        // Of one length, so that the place in the text tells them apart
+        // no better than it has to.
+        let bodies = ["Use wide margins. ", "Try indigo ink... "].map(|body| body.repeat(40));
+        let posts = [0, 1].map(|n| Post {
+            run: "run-1",
+            discussion: Some("talk-1"),
+            id: &ids[n],
+            seq: n as u64 + 1,
+            body: &bodies[n],
+        });
+        let alone = [0, 1].map(|n| {
+            let whole = json!({
+                "run_id":"run-1","discussion_id":"talk-1",
+                "post":{"post_id":ids[n],"body":bodies[n]}
+            });
+            let asked = json!({"view":"discussions","post_id":ids[n]});
+            parts(&whole.to_string(), &json!({}), &asked, 0)
+        });
+        let on_one_page = [0, 1].map(|n| {
+            let row = json!({"post_id":ids[n],"body":bodies[n]}).to_string();
+            let header = json!({
+                "run_id":"run-1","discussion_id":"talk-1","first_item":n,"total_items":2
+            });
+            let asked = json!({"view":"discussions","discussion_id":"talk-1"});
+            parts(&row, &header, &asked, n as u64)
+        });
+        for [one, other] in [alone, on_one_page] {
+            let so_far = [&one[0], &other[0], &one[1], &other[1], &one[2], &other[2]];
+            for sent in sent(&so_far) {
+                assert!(posts.iter().all(|post| post.carried(&sent).whole), "{sent}");
+            }
+            for sent in sent(&so_far[..5]) {
+                assert!(posts[0].carried(&sent).whole, "{sent}");
+                assert!(!posts[1].carried(&sent).is_any(), "{sent}");
             }
         }
     }

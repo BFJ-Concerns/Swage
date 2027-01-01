@@ -52,19 +52,22 @@ pub fn scan_delivery(text: &str) -> (String, Vec<(&str, &str)>) {
     (frame, bodies)
 }
 
-/// The headings in a delivery, including notices with no body. A quotation
+/// The posts a delivery names in its headings, each with how many characters
+/// of its text are shown: none where it gives a notice alone. A quotation
 /// inside another post is never a separate handover.
-pub fn delivery_ids(text: &str) -> Vec<Uuid> {
+pub fn deliveries(text: &str) -> Vec<(Uuid, usize)> {
     if !text.contains("post_id: ") {
         return Vec::new();
     }
-    let (frame, _) = scan_delivery(text);
+    let (frame, bodies) = scan_delivery(text);
     frame
         .lines()
         .filter_map(|line| {
             let (id, rest) = line.strip_prefix("post_id: ")?.split_once(", seq ")?;
             rest.split(',').next()?.parse::<u64>().ok()?;
-            Uuid::try_parse(id).ok()
+            let shown = bodies.iter().find(|(of, _)| *of == id);
+            let shown = shown.map_or(0, |(_, body)| body.chars().count());
+            Some((Uuid::try_parse(id).ok()?, shown))
         })
         .collect()
 }

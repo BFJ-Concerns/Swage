@@ -746,7 +746,10 @@ async fn an_opaque_adapter_reports_the_post_it_took_separately_from_the_body_it_
             _ => None,
         })
         .expect("a request went out");
-    assert_eq!(request["board_handover"], json!([post, read]));
+    assert_eq!(
+        request["board_handover"],
+        json!([{"post_id": post, "shown_chars": body.chars().count()}, {"post_id": read}])
+    );
     assert_eq!(request["body"], sent);
     assert!(!request.to_string().contains("Private note"));
 }

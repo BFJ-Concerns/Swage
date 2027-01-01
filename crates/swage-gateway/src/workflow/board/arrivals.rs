@@ -61,10 +61,14 @@ pub(crate) struct Arrivals {
     // never asked for.
     turn: OnceLock<Uuid>,
     tools: BoardTools,
-    // What this turn has been given, or had already, by post. One is never
-    // given twice, though its row waits until the request is on record and
-    // the text may since have been summarised away.
+    // What this turn is to be given, by post, or `None` for what it had read
+    // for itself. It waits until the request is on record, and until then it
+    // is given again each time: whoever makes the request knows whether the
+    // post is in it, and one picked up as a program finished a round is not.
     given: Mutex<HashMap<Uuid, Option<Given>>>,
+    // What the worker read for itself where an installed program keeps the
+    // conversation.
+    read: std::sync::Mutex<Vec<Value>>,
 }
 
 struct Given {
@@ -82,19 +86,12 @@ impl Arrivals {
             turn: OnceLock::new(),
             tools,
             given: Mutex::default(),
+            read: std::sync::Mutex::default(),
         }
     }
 
-    /// What the worker read for itself in this turn. An installed program
-    /// keeps its own conversation, so its reads are in no message here.
-    async fn reads(&self, turn_id: Uuid) -> Result<Value, AgentError> {
-        let calls = self.state.storage.list_tool_calls_by_turn(turn_id).await?;
-        Ok(calls
-            .into_iter()
-            .filter(|call| call.tool == WORKFLOW_INSPECT)
-            .filter_map(|call| call.result)
-            .map(|result| json!({"type": "tool_result", "content": result}))
-            .collect())
+    fn read(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+        self.read.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -160,12 +157,23 @@ impl RequestInputs for Arrivals {
             return Ok(Vec::new());
         };
         let mut given = self.given.lock().await;
+        let reads = self.read().clone();
+        if !reads.is_empty() {
+            let reads = Value::Array(reads.clone());
+            for post in mailbox.waiting() {
+                if given.get(&post.id).is_some_and(Option::is_some)
+                    && carried_in(run_id, post, &reads)
+                {
+                    given.insert(post.id, None);
+                }
+            }
+        }
         let fresh: Vec<_> = mailbox
             .waiting()
             .filter(|post| !given.contains_key(&post.id))
             .collect();
         if !fresh.is_empty() {
-            let sent = json!([messages, self.reads(execution.turn_id).await?]);
+            let sent = json!([messages, reads]);
             let mut joining = HashSet::new();
             for post in fresh {
                 if carried_in(run_id, post, &sent) {
@@ -183,24 +191,21 @@ impl RequestInputs for Arrivals {
                     }),
                 );
             }
-            // Those that join now are in no message yet.
-            return Ok(mailbox
-                .waiting()
-                .filter_map(|post| {
-                    let given = given.get(&post.id)?.as_ref()?;
-                    (joining.contains(&post.id) || messages.contains(given.arrival.message()))
-                        .then(|| given.arrival.clone())
-                })
-                .collect());
         }
-        // Offered again while the conversation still holds it, since only
-        // the request that was answered proves which one carried it.
+        // Offered again with every request, since only the one that was
+        // answered proves which of them carried it.
         Ok(mailbox
             .waiting()
             .filter_map(|post| given.get(&post.id)?.as_ref())
-            .filter(|given| messages.contains(given.arrival.message()))
             .map(|given| given.arrival.clone())
             .collect())
+    }
+
+    fn handed_result(&self, tool: &str, output: &Value) {
+        if tool == WORKFLOW_INSPECT {
+            self.read()
+                .push(json!({"type": "tool_result", "content": output}));
+        }
     }
 
     async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError> {

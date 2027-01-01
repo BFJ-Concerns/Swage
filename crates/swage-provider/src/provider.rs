@@ -136,9 +136,10 @@ impl ToolBlocks {
     }
 }
 
-/// Whether a chunk is something the model said or did, and not its reasoning.
+/// Whether a chunk is words of the model's reply, and not its reasoning or a
+/// call.
 pub(crate) fn is_reply(chunk: &StreamChunk) -> bool {
-    !matches!(chunk, StreamChunk::Reasoning { .. }) && contains_user_visible_content(chunk)
+    matches!(chunk, StreamChunk::Delta { .. }) && contains_user_visible_content(chunk)
 }
 
 /// Whether a stream chunk commits the current provider attempt because response

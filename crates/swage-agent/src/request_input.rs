@@ -15,7 +15,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use swage_core::{ChatMessage, ContentPart, Role};
+use swage_core::{ChatMessage, ContentPart, Role, board_post};
 pub use swage_storage::request_input::{InputOffer, InputOrigin, InputReceipt, ReceivedBy};
 
 use crate::{AgentError, context::TurnExecutionContext};
@@ -40,6 +40,24 @@ impl Arrival {
         &self.message
     }
 
+    /// Whether `message` of a request holds this item. A post names itself in
+    /// its own words, so it is known by them where a step has added to the
+    /// message or written it anew. The person's words name nothing: only the
+    /// whole message, with its id, parts and delivery mark, is theirs.
+    fn is_in(&self, message: &ChatMessage) -> bool {
+        match &self.origin {
+            InputOrigin::Person { .. } => message == &self.message,
+            InputOrigin::Board { post_id, .. } => {
+                message.role() == Role::User
+                    && message.tool_replay().is_none()
+                    && message.content().iter().any(|part| {
+                        matches!(part, ContentPart::Text { text }
+                            if board_post::deliveries(text).iter().any(|(id, _)| id == post_id))
+                    })
+            }
+        }
+    }
+
     pub fn offer(
         self,
         execution: &TurnExecutionContext,
@@ -61,13 +79,21 @@ pub trait RequestInputs: Send + Sync {
     /// addressed to this exact session, thread and turn. Use the source's
     /// sequence within each queue or board. The messages let a source see
     /// what the request already carries, including manual reads. Reuse the
-    /// admitted parts and source timestamp when offering an item again.
+    /// admitted parts and source timestamp when offering an item again. The
+    /// caller puts in none that is there already, so an item it never got to
+    /// put in can be returned until it does.
     async fn pending(
         &self,
         execution: &TurnExecutionContext,
         round: usize,
         messages: &[ChatMessage],
     ) -> Result<Vec<Arrival>, AgentError>;
+
+    /// A program that keeps its own conversation has handed its model what
+    /// `tool` gave. No message of [`Self::pending`] holds it. Results handed
+    /// to a helper the program started are not told of here: the turn's own
+    /// model has not got them.
+    fn handed_result(&self, _tool: &str, _output: &serde_json::Value) {}
 
     /// Save these candidates against their source rows before dispatch.
     /// Either call can be cancelled. Neither consumes anything. Join offers
@@ -80,14 +106,17 @@ pub trait RequestInputs: Send + Sync {
 /// A still-pending offer may already be in the context the loop kept.
 pub(crate) fn append(messages: &mut Vec<ChatMessage>, arrivals: &[Arrival]) {
     for arrival in arrivals {
-        if !messages.iter().any(|m| m.id() == arrival.message.id()) {
+        if !messages
+            .iter()
+            .any(|m| m.id() == arrival.message.id() || arrival.is_in(m))
+        {
             messages.push(arrival.message.clone());
         }
     }
 }
 
-/// A step can drop, rewrite or reorder messages. Preserve the actual order
-/// and require the whole item, including its id, parts and delivery mark.
+/// A step can drop, rewrite or reorder messages. Preserve the actual order,
+/// and offer only what is still there.
 pub(crate) fn offers(
     execution: &TurnExecutionContext,
     round: usize,
@@ -97,7 +126,7 @@ pub(crate) fn offers(
     let mut offers: Vec<_> = arrivals
         .into_iter()
         .filter_map(|arrival| {
-            let position = messages.iter().position(|m| m == arrival.message())?;
+            let position = messages.iter().position(|m| arrival.is_in(m))?;
             Some(arrival.offer(execution, round, position))
         })
         .collect();

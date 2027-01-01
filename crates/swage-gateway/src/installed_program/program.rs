@@ -228,7 +228,13 @@ pub(super) enum Heard {
     InputsAnswered {
         request_id: String,
         sequence: usize,
+        /// Whether all of it is there. One that has only begun can be cut
+        /// off with nothing said.
+        whole: bool,
     },
+    /// The turn's own model has made a call, of whichever kind, whatever
+    /// then becomes of it.
+    Called,
     /// The model that answers from here on, and who it is reached through
     /// where the program says.
     Model {

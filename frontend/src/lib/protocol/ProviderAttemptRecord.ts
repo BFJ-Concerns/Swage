@@ -20,8 +20,9 @@ provider_id?: string | null, model_id: string,
  */
 contributed_output?: boolean,
 /**
- * Some of that output was the model's reply or a call it made, and not
- * reasoning alone.
+ * Some of that output was words of the reply, and the turn keeps them.
+ * Words held back for a step that never got to them are not kept. A call
+ * the model made is in the turn's own record.
  */
 contributed_reply?: boolean,
 /**

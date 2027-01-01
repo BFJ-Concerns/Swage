@@ -5,7 +5,8 @@
 //! A post reached a worker's model when a request that was answered carried
 //! it. A request that broke off was answered where the turn kept something
 //! the model said or did in that same round: reasoning alone is no answer,
-//! and nor is what an earlier round of the turn produced.
+//! nor are words that were held back and dropped, nor is what an earlier
+//! round of the turn produced. A call is an answer whatever became of it.
 //! [`crate::board_evidence`] says what it is for a request to carry a post.
 use super::{WORKER_CALL, arrival};
 use rusqlite::{Connection, params};
@@ -14,8 +15,9 @@ use crate::board_evidence::Post;
 use crate::request_input::{AnsweredRequest, answered_requests};
 use crate::sqlite::context_snapshot::Requests;
 
-/// Whether the turn still has what a broken-off request produced. Its calls
-/// are kept by round. Its words are the turn's last, so any reply is theirs.
+/// Whether the turn still has what a broken-off request produced: a call,
+/// which is recorded by its round, or words. The attempt's record says
+/// whether the turn was to keep those, and its reply is written at its end.
 fn kept_its_output(
     conn: &Connection,
     turn: &str,
@@ -24,15 +26,18 @@ fn kept_its_output(
     if !answer.broke_off() {
         return Ok(true);
     }
-    if !answer.contributed_reply() {
-        return Ok(false);
-    }
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant')
-             OR EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1 AND provider_round=?2)",
-        params![turn, answer.round() as i64],
+        "SELECT EXISTS(SELECT 1 FROM tool_calls WHERE turn_id=?1 AND provider_round=?2)
+             OR (?3 AND EXISTS(SELECT 1 FROM messages WHERE turn_id=?1 AND role='assistant'))",
+        params![turn, answer.round() as i64, answer.contributed_reply()],
         |row| row.get(0),
     )
+}
+
+fn beginning(body: &str, chars: usize) -> &str {
+    body.char_indices()
+        .nth(chars)
+        .map_or(body, |(end, _)| &body[..end])
 }
 
 pub(in crate::sqlite) fn record_deliveries(
@@ -100,12 +105,18 @@ pub(in crate::sqlite) fn record_deliveries(
                 if let Some(shown) = carried.delivered {
                     first = Some((answer, Some(shown), None));
                 } else if !confirmed
-                    && request["board_handover"]
-                        .as_array()
-                        .is_some_and(|posts| posts.iter().any(|post| post == &id))
+                    && let Some(handed) = request["board_handover"].as_array().and_then(|posts| {
+                        posts
+                            .iter()
+                            .filter(|post| post["post_id"] == *id)
+                            .max_by_key(|post| post["shown_chars"].as_u64())
+                    })
                     && let Some(provider) = request["provider"].as_str()
                 {
-                    first = Some((answer, None, Some(provider)));
+                    let shown = handed["shown_chars"]
+                        .as_u64()
+                        .map(|chars| beginning(&body, chars as usize));
+                    first = Some((answer, shown, Some(provider)));
                 }
             }
         }

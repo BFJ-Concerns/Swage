@@ -673,6 +673,7 @@ async fn listen(
                     task.hear(Heard::InputsAnswered {
                         request_id: id.to_owned(),
                         sequence: responses.len(),
+                        whole: false,
                     });
                 }
                 said.piece(event);
@@ -737,13 +738,14 @@ impl Said<'_> {
                 self.block = event["index"].as_u64().unwrap_or_default();
                 if event["content_block"]["type"] == "tool_use" {
                     task.results.read_through(self.previous_results);
+                    task.hear(Heard::Called);
                 }
             }
             "content_block_delta" => {
                 let delta = &event["delta"];
                 match delta["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
-                        task.results.read_through(self.previous_results);
+                        task.results.spoken_after(self.previous_results);
                         task.hear(Heard::Text {
                             message: format!("{}/{}", self.message, self.block),
                             text: text(delta, "text"),

@@ -6325,6 +6325,28 @@
         }
       ]
     },
+    "HandedOverPost": {
+      "description": "One post of a workflow's board in what a translator was handed.",
+      "properties": {
+        "post_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "shown_chars": {
+          "description": "How much of the post's text Swage's own delivery showed, from its\nbeginning. Absent where the worker read the post with a tool.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "post_id"
+      ],
+      "type": "object"
+    },
     "HitlConfig": {
       "additionalProperties": false,
       "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -10467,7 +10489,7 @@
           "type": "boolean"
         },
         "contributed_reply": {
-          "description": "Some of that output was the model's reply or a call it made, and not\nreasoning alone.",
+          "description": "Some of that output was words of the reply, and the turn keeps them.\nWords held back for a step that never got to them are not kept. A call\nthe model made is in the turn's own record.",
           "type": "boolean"
         },
         "destination": {
@@ -18902,8 +18924,7 @@
         "board_handover": {
           "description": "Posts in the input handed to the translator. Only the outgoing\nbody can prove delivery to the model.",
           "items": {
-            "format": "uuid",
-            "type": "string"
+            "$ref": "#/$defs/HandedOverPost"
           },
           "type": "array"
         },
