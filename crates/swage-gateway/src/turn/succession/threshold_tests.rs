@@ -183,6 +183,7 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
         let records = only_snapshot_records(&*storage.db.lock().await);
         assert_eq!(records.len(), 1, "one summary: {records:?}");
         assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+        assert_eq!(records[0]["calls"][0]["to_conversation_model"], true);
         let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
         let turn = storage
             .list_turns_by_thread(thread.id)

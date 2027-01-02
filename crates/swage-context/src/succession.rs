@@ -178,6 +178,27 @@ pub async fn complete_summary(
     request: CompletionRequest,
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
+    summary_observed(provider, request, calls, SummaryCapture::default()).await
+}
+
+/// [`complete_summary`] for a `provider` that is the conversation's own, so
+/// that what its model answers shows how much the conversation can send it.
+pub async fn complete_conversation_summary(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+    calls: &mut Vec<SuccessionCall>,
+) -> Result<String, SuccessionError> {
+    let capture = SummaryCapture::default();
+    capture.by_conversation_route(request.model.as_deref().unwrap_or(provider.model_id()));
+    summary_observed(provider, request, calls, capture).await
+}
+
+async fn summary_observed(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+    calls: &mut Vec<SuccessionCall>,
+    capture: SummaryCapture,
+) -> Result<String, SuccessionError> {
     let form = request
         .messages
         .first()
@@ -187,7 +208,7 @@ pub async fn complete_summary(
         swage_provider::attribution::MadeFor::purpose(
             swage_provider::attribution::ModelCallPurpose::ConversationSummary,
         ),
-        complete_recorded(provider, SuccessionStage::Summary, request, calls),
+        complete_observed(provider, SuccessionStage::Summary, request, calls, capture),
     )
     .await;
     let response = response?;
@@ -218,10 +239,25 @@ pub async fn complete_recorded<'a>(
     Result<swage_core::CompletionResponse, ProviderError>,
     &'a mut SuccessionCall,
 ) {
+    // On the heap, so that no caller holds both across its await.
+    let capture = SummaryCapture::default();
+    Box::pin(complete_observed(provider, stage, request, calls, capture)).await
+}
+
+async fn complete_observed<'a>(
+    provider: &dyn LlmProvider,
+    stage: SuccessionStage,
+    request: CompletionRequest,
+    calls: &'a mut Vec<SuccessionCall>,
+    capture: SummaryCapture,
+) -> (
+    Result<swage_core::CompletionResponse, ProviderError>,
+    &'a mut SuccessionCall,
+) {
     let model = request.model.clone();
     let started = std::time::Instant::now();
     let mut waiting = Waiting {
-        capture: SummaryCapture::default(),
+        capture,
         stage,
         calls,
         answered: false,
@@ -309,11 +345,14 @@ struct SummaryExchanges {
     /// Requests that failed and were followed by another.
     resent: Vec<SuccessionCall>,
     last: SummaryExchange,
+    /// The conversation's model, where its own route answers this call.
+    conversation_model: Option<String>,
 }
 
 #[derive(Default)]
 struct SummaryExchange {
     model: Option<String>,
+    to_conversation_model: bool,
     request: Option<serde_json::Value>,
     usage: Option<swage_core::TokenUsage>,
     refused: Option<String>,
@@ -327,6 +366,7 @@ impl SummaryExchange {
         if let Some(model) = self.model {
             call.model = model;
         }
+        call.to_conversation_model = self.to_conversation_model;
         call.request = self.request;
         if let Some(usage) = self.usage {
             call.input_tokens = usage.input_tokens;
@@ -345,6 +385,7 @@ impl SummaryExchange {
         let mut call = SuccessionCall {
             stage: SuccessionStage::Summary,
             model: String::new(),
+            to_conversation_model: false,
             input_tokens: None,
             output_tokens: None,
             cost: None,
@@ -365,21 +406,32 @@ impl SummaryCapture {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// The requests go by the route the conversation's turns take, whose
+    /// model is `model`. One that goes on to another model is still told apart.
+    pub fn by_conversation_route(&self, model: &str) {
+        self.exchanges().conversation_model = Some(model.to_owned());
+    }
+
     pub fn observe(&self, observation: swage_provider::CallObservation) {
         use swage_provider::CallObservation;
 
         let mut exchanges = self.exchanges();
-        let last = &mut exchanges.last;
+        let SummaryExchanges {
+            resent,
+            last,
+            conversation_model,
+        } = &mut *exchanges;
         match observation {
             CallObservation::RequestSent { model, request } => {
                 // Keep each request together with its own response facts.
                 let before = std::mem::take(last);
                 let earlier = before.unanswered("This failed, and the request was sent again.");
+                last.to_conversation_model = conversation_model.as_ref() == Some(&model);
                 last.model = Some(model);
                 last.request = Some(request);
                 last.left = Some(std::time::Instant::now());
                 last.again = earlier.is_some();
-                exchanges.resent.extend(earlier);
+                resent.extend(earlier);
             }
             CallObservation::ResponseModel(model) => last.model = Some(model),
             CallObservation::Usage(usage) => last.usage = Some(usage),
@@ -395,7 +447,9 @@ impl SummaryCapture {
 
     /// Every request that has left, while no answer has come.
     pub fn unanswered(&self) -> Vec<SuccessionCall> {
-        let SummaryExchanges { mut resent, last } = std::mem::take(&mut *self.exchanges());
+        let SummaryExchanges {
+            mut resent, last, ..
+        } = std::mem::take(&mut *self.exchanges());
         resent.extend(last.unanswered("The turn ended before this was answered."));
         resent
     }
@@ -423,6 +477,7 @@ fn recorded_call(
         Ok(response) => SuccessionCall {
             stage,
             model: response.model.clone().unwrap_or(model),
+            to_conversation_model: false,
             input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
             output_tokens: response
                 .usage
@@ -439,6 +494,7 @@ fn recorded_call(
         Err(error) => SuccessionCall {
             stage,
             model,
+            to_conversation_model: false,
             input_tokens: None,
             output_tokens: None,
             cost: None,

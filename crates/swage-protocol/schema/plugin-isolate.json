@@ -2661,6 +2661,10 @@
         },
         "stage": {
           "$ref": "#/$defs/SuccessionStage"
+        },
+        "to_conversation_model": {
+          "description": "The request went to the conversation's own model, by the route the\nconversation's turns take.",
+          "type": "boolean"
         }
       },
       "required": [

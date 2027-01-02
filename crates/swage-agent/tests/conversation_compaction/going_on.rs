@@ -32,6 +32,8 @@ struct Model {
     writing: Writing,
     /// What the writer adds to every reply.
     padding: usize,
+    /// How much of a request for a summary it says that it read.
+    read: Option<u32>,
     stop: CancellationToken,
     conversation: StreamingProvider,
     /// The material of each request for a summary, and whether it was
@@ -58,6 +60,7 @@ impl Model {
             limit,
             writing: Writing::Answers,
             padding: 0,
+            read: None,
             stop: CancellationToken::new(),
             conversation: StreamingProvider {
                 input_limit: Some(limit),
@@ -131,7 +134,13 @@ impl LlmProvider for Model {
         }
         report(CallObservation::RequestSent {
             model: self.model_id().into(),
-            request: json!({ "material": body }),
+            request: json!({ "body": {
+                "messages": request.messages.iter().map(|message| json!({
+                    "role": message.role().to_string(),
+                    "content": message.text_content(),
+                })).collect::<Vec<_>>(),
+                "max_tokens": request.max_tokens,
+            } }),
         });
         if self.writing == Writing::StoppedAt(number) {
             self.stop.cancel();
@@ -156,7 +165,7 @@ impl LlmProvider for Model {
                 points.join(" "),
                 " and so on".repeat(self.padding)
             ),
-            usage: None,
+            usage: self.read.map(|read| swage_core::TokenUsage::new(read, 100)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -449,49 +458,131 @@ async fn a_pass_that_goes_on_from_saved_summaries_says_so() {
     assert_eq!(record.failure_reason, None);
 }
 
-/// Summaries written by a model with a larger window.
-struct Elsewhere(Model);
+/// Who writes the summaries after a refusal.
+enum Step {
+    /// A model with more room, by the name its provider gives it.
+    Elsewhere(Model, &'static str),
+    /// The conversation's own model, sent the request as it was made.
+    Forwards(Arc<Model>),
+    /// The same, sent less than was asked and for a shorter reply.
+    Shortens(Arc<Model>),
+}
 
 #[async_trait]
-impl CompactionSummariser for Elsewhere {
+impl CompactionSummariser for Step {
     async fn summarise(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
-        let answer = succession::complete_summary(&self.0, request, calls).await;
-        calls.last_mut().expect("the call").model = "larger".into();
-        answer
+        let model = match self {
+            Self::Elsewhere(model, name) => {
+                let answer = succession::complete_summary(model, request, calls).await;
+                calls.last_mut().expect("the call").model = (*name).into();
+                return answer;
+            }
+            Self::Forwards(model) => model,
+            Self::Shortens(model) => {
+                for message in &mut request.messages {
+                    let text = message.text_content();
+                    let text = text.replace(" paragraph", "").replace(" brush", "");
+                    *message = ChatMessage::new(message.role(), text);
+                }
+                request.max_tokens = Some(256);
+                model
+            }
+        };
+        succession::complete_conversation_summary(model.as_ref(), request, calls).await
     }
 }
 
-/// What another model could read is no sign that this one can. There is only
-/// one more attempt, and it has to go through.
+/// There is only one more attempt after a refusal, and it has to go through.
+/// The picture stays only on what this model is seen to take: what another
+/// could read says nothing of it, whatever it is called, and nor does a
+/// request that was made shorter before it left.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_picture_gives_way_after_a_refusal_where_only_another_model_had_the_room() {
-    let mut chat = Chat::new().await;
-    chat.showed("What is this?").await;
-    chat.said(Role::Assistant, "A red door.").await;
-    let model = Arc::new(Model::new(4096, counting_rounds(1)));
-    let mut config = resolved_config("agent-a");
-    config.context_window = None;
-    let agent = AgentBuilder::new()
-        .config(config)
-        .provider(model.clone())
-        .storage(chat.storage.clone())
-        .compaction_summariser(Arc::new(Elsewhere(Model::new(200_000, vec![]))))
-        .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+async fn a_picture_stays_after_a_refusal_only_on_what_the_same_model_took() {
+    type Writes = fn(&Arc<Model>) -> Step;
+    fn larger(name: &'static str) -> Step {
+        Step::Elsewhere(Model::new(200_000, vec![]), name)
+    }
+    let long = format!("Paint it blue.{}", " brush".repeat(2400));
+    let short = "Paint it blue.";
+    let cases: [(&str, Writes, &str, Option<u32>, usize); 7] = [
+        ("another model", |_| larger("larger"), &long, None, 0),
+        (
+            "a like name",
+            |_| larger("streaming-mock-large"),
+            &long,
+            None,
+            0,
+        ),
+        (
+            "the same name",
+            |_| larger("streaming-mock"),
+            &long,
+            None,
+            0,
+        ),
+        (
+            "made shorter",
+            |own| Step::Shortens(own.clone()),
+            &long,
+            None,
+            0,
+        ),
+        (
+            "as it was",
+            |own| Step::Forwards(own.clone()),
+            &long,
+            None,
+            0,
+        ),
+        (
+            "partly read",
+            |own| Step::Forwards(own.clone()),
+            short,
+            Some(900),
+            0,
+        ),
+        (
+            "with room",
+            |own| Step::Forwards(own.clone()),
+            short,
+            None,
+            1,
+        ),
+    ];
+    for (case, writes, question, read, kept) in cases {
+        let mut chat = Chat::new().await;
+        chat.showed("What is this?").await;
+        chat.said(Role::Assistant, "A red door.").await;
+        let mut model = Model::new(4096, counting_rounds(1));
+        model.read = read;
+        let model = Arc::new(model);
+        let mut config = resolved_config("agent-a");
+        config.context_window = None;
+        let tool = Arc::new(CountingTool {
             result: |_| json!({ "code": "code-1", "terms": " paragraph".repeat(9800) }),
             ..CountingTool::new()
-        }) as Arc<dyn Tool>]))
-        .build()
-        .expect("an agent");
-    let long = format!("Paint it blue.{}", " brush".repeat(2400));
-    let (result, _) = chat.ask(&agent, &model.stop, &long).await;
-    result.expect("the words fit");
-    let sent = model.sent();
-    let facts = ["What is this?", "A red door.", "Paint it blue.", "code-1"];
-    once_in_order(sent.last().expect("the last request"), &facts);
+        });
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(model.clone())
+            .storage(chat.storage.clone())
+            .compaction_summariser(Arc::new(writes(&model)))
+            .tool_dispatcher(ToolDispatcher::allow_all([tool.clone() as Arc<dyn Tool>]))
+            .build()
+            .expect("an agent");
+        let (result, _) = chat.ask(&agent, &model.stop, question).await;
+        result.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(tool.call_count(), 1, "{case}");
+        let requests = model.conversation.requests();
+        assert_eq!(requests.len(), 3, "{case}: one refused, and one more");
+        assert_eq!(pictures(&requests[2]), kept, "{case}");
+        let facts = ["What is this?", "A red door.", question, "code-1"];
+        once_in_order(&model.sent()[2], &facts);
+    }
 }
 
 /// The questions behind saved work are given up on the same terms.

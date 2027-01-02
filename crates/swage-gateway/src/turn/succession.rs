@@ -204,7 +204,9 @@ impl Summariser {
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         match self {
-            Self::Builtin => succession::complete_summary(provider, completion, calls).await,
+            Self::Builtin => {
+                succession::complete_conversation_summary(provider, completion, calls).await
+            }
             Self::Plugin(slot) => slot.summarise(completion, model_key, calls).await,
             Self::Workflow {
                 name,
@@ -2204,6 +2206,7 @@ mod tests {
         let call = |stage, model: &str, report: Option<&str>| SuccessionCall {
             stage,
             model: model.to_string(),
+            to_conversation_model: false,
             input_tokens: Some(11),
             output_tokens: Some(7),
             cost: Some(0.25),

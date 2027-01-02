@@ -2642,9 +2642,14 @@ or `single-summary`, the one instruction and frame used for both before.
   no summary could shorten is a `failure_reason` only where the whole request
   came out no shorter.
 - After a refusal for length the known window is in doubt. A picture, or a
-  question whose work is summarised, then stays only where the request is no
-  larger than one the same model answered while the summary was written
-  (`is_known_to_fit`).
+  question whose work is summarised, then stays only where the request and
+  its reply take no more than the conversation's own model was sent and
+  answered while the summary was written (`is_known_to_fit`). That is read
+  from the request as it left, since a step can shorten it, and only from a
+  call marked `to_conversation_model`. The mark goes by the catalogue entry
+  and the exact model id, as another provider can serve a model of the same
+  name. A custom step's calls have it where they go through
+  `complete_conversation_summary` or a plugin's model grant.
 - A saved stretch names the message or call it came after (`follows`), so
   that it keeps its place when its own rounds are not read back.
 - The thread is named to the agent only where it has the `conversation` tool

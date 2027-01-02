@@ -76,9 +76,8 @@ pub(super) struct Writer<'a> {
     /// A Stop can drop the writer's request where it stands, so each call is
     /// put here as it is made.
     calls: Vec<SuccessionCall>,
-    /// The most the conversation's own model has answered here: what it was
-    /// sent, and that with the room asked for its reply.
-    taken: (usize, usize),
+    /// The most the conversation's own model has been sent here and answered.
+    taken: u64,
 }
 
 impl<'a> Writer<'a> {
@@ -117,24 +116,32 @@ impl<'a> Writer<'a> {
             effort,
             codec: TiktokenTokeniser::new(model_id),
             calls: Vec::new(),
-            taken: (0, 0),
+            taken: 0,
         }
     }
 
-    /// Whether a request of `tokens` is no more than the conversation's model
-    /// has just answered. After a refusal that is all we know of its window.
+    /// Whether a request of `tokens` and its reply take no more than the
+    /// conversation's model has just been sent and answered. After a refusal
+    /// that is all we know of its window.
     pub fn is_known_to_fit(&self, tokens: u64, reply: Option<u32>) -> bool {
-        let (input, asked) = self.taken;
-        tokens <= input as u64 && tokens <= crate::config::input_capacity(asked as u64, reply)
+        tokens <= crate::config::input_capacity(self.taken, reply)
     }
 
-    /// Note an answered request. A step can write with another model, whose
-    /// window says nothing of ours. A provider can name ours more fully.
-    fn answered(&mut self, calls_before: usize, input: usize, asked: usize) {
-        let model = self.model.unwrap_or_else(|| self.agent.provider.model_id());
-        let call = self.calls[calls_before..].last();
-        if call.is_some_and(|call| call.model.contains(model)) {
-            self.taken = self.taken.max((input, asked));
+    /// Note what an answered call shows of the model's window. Go by the
+    /// request as it left, since a step or a plugin can shorten ours or send
+    /// it to another model.
+    fn answered(&mut self, calls_before: usize) {
+        let answered = self.calls[calls_before..]
+            .iter()
+            .filter(|call| call.to_conversation_model && call.failure_reason.is_none());
+        for call in answered {
+            let sent = call
+                .request
+                .as_ref()
+                .map_or(0, |request| sent_text(request, &self.codec));
+            // A provider can also read less than it was sent.
+            let read = call.input_tokens.map_or(sent, |read| sent.min(read.into()));
+            self.taken = self.taken.max(read);
         }
     }
 
@@ -435,7 +442,7 @@ impl<'a> Writer<'a> {
                     }
                     outcome => outcome.map_err(|e| AgentError::CompactionFailed(e.to_string()))?,
                 };
-                self.answered(calls_before, input, asked);
+                self.answered(calls_before);
                 if answer.trim().is_empty() {
                     return Err(AgentError::CompactionFailed(
                         "The summary was empty.".into(),
@@ -576,8 +583,12 @@ impl<'a> Writer<'a> {
             }
             answer
         } else {
-            succession::complete_summary(self.agent.provider.as_ref(), request, &mut self.calls)
-                .await
+            succession::complete_conversation_summary(
+                self.agent.provider.as_ref(),
+                request,
+                &mut self.calls,
+            )
+            .await
         };
         match answer {
             Err(SuccessionError::Provider(error)) if error.is_key_failure() => Err(error.into()),
@@ -594,6 +605,26 @@ fn part(text: &str, verbatim: bool) -> Piece {
         } else {
             PieceKind::PartSummary
         },
+    }
+}
+
+/// The tokens of the text in a request, whichever protocol it was written
+/// for. What can't be recognised counts for nothing.
+fn sent_text(request: &serde_json::Value, codec: &dyn Tokeniser) -> u64 {
+    use serde_json::Value;
+    match request {
+        Value::Array(parts) => parts.iter().map(|part| sent_text(part, codec)).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| match (name.as_str(), value) {
+                (
+                    "content" | "text" | "system" | "instructions" | "input" | "prompt",
+                    Value::String(text),
+                ) => codec.count_text(text) as u64,
+                _ => sent_text(value, codec),
+            })
+            .sum(),
+        _ => 0,
     }
 }
 

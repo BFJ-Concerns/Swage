@@ -311,6 +311,11 @@ pub struct SuccessionCall {
     /// The serving model reported by the provider, or the model addressed
     /// when the provider gave no model identity.
     pub model: String,
+    /// The request went to the conversation's own model, by the route the
+    /// conversation's turns take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub to_conversation_model: bool,
     pub input_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -124,6 +124,7 @@ impl PluginHost for CompletionRecorder {
                 call: SuccessionCall {
                     stage: SuccessionStage::Summary,
                     model: model.unwrap_or_default(),
+                    to_conversation_model: false,
                     input_tokens: None,
                     output_tokens: None,
                     cost: None,
@@ -251,6 +252,7 @@ fn summary_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            to_conversation_model: false,
             input_tokens: tokens("input_tokens"),
             output_tokens: tokens("output_tokens"),
             cost: reply.get("cost").and_then(Value::as_f64),
@@ -2338,6 +2340,14 @@ mod tests {
 
     /// A summariser plugin and a state whose own provider it calls.
     async fn summariser_on(provider: Arc<dyn LlmProvider>, script: &str) -> PluginSlot {
+        summariser_in(swage_config::ResolvedConfig::default(), provider, script).await
+    }
+
+    async fn summariser_in(
+        config: swage_config::ResolvedConfig,
+        provider: Arc<dyn LlmProvider>,
+        script: &str,
+    ) -> PluginSlot {
         let mut summariser = slot(
             "summariser",
             "[[provides.slots]]\nname = \"succession\"",
@@ -2350,7 +2360,7 @@ mod tests {
             storage.clone(),
             storage,
             provider.clone(),
-            swage_config::ResolvedConfig::default(),
+            config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
@@ -2369,6 +2379,57 @@ mod tests {
             stop_sequences: None,
             metadata: None,
             tool_definitions: vec![],
+        }
+    }
+
+    /// What a model answered is a measure of its window, so a call says
+    /// whether it was the conversation's own. Another provider can serve a
+    /// model of the same name with more room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_call_says_whether_it_went_to_the_conversations_model() {
+        let (base_url, _) =
+            crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+        let mut config = swage_config::ResolvedConfig::default();
+        config.models.default = "own".into();
+        for (key, model_id) in [
+            ("own", "chat"),
+            ("same-name", "chat"),
+            ("larger", "chat-large"),
+        ] {
+            config.providers.entries.insert(
+                key.into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::OpenAi,
+                    base_url: Some(base_url.clone()),
+                    ..Default::default()
+                },
+            );
+            config.models.entries.insert(
+                key.into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: key.into(),
+                    model_id: model_id.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let summariser = summariser_in(
+            config,
+            Arc::new(AnswersOnce::default()),
+            include_str!("../../../../shipped/plugins/succession-summariser/plugin.js"),
+        )
+        .await;
+        for (key, own) in [
+            (None, true),
+            (Some("own"), true),
+            (Some("same-name"), false),
+            (Some("larger"), false),
+        ] {
+            let mut calls = Vec::new();
+            let _ = summariser.summarise(short_request(), key, &mut calls).await;
+            let call = calls.last().expect("the request left");
+            assert!(call.request.is_some(), "{key:?}: {call:?}");
+            assert_eq!(call.to_conversation_model, own, "{key:?}");
         }
     }
 
@@ -2622,6 +2683,7 @@ mod tests {
             vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
+                to_conversation_model: false,
                 input_tokens: Some(3),
                 output_tokens: Some(2),
                 cost: Some(0.5),

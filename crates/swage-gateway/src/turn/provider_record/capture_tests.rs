@@ -220,6 +220,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             calls: vec![SuccessionCall {
                 stage: SuccessionStage::Reader,
                 model: "m".into(),
+                to_conversation_model: false,
                 input_tokens: Some(0),
                 output_tokens: Some(0),
                 cost: None,
