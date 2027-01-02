@@ -23,7 +23,7 @@ use swage_storage::{
 use tokio::sync::{Mutex, Notify, mpsc};
 use uuid::Uuid;
 
-use super::words::TOOL;
+use super::words::{Refusal, TOOL, refusal};
 use crate::{
     config_change::RouteCaller,
     error::{Json, Path},
@@ -111,6 +111,7 @@ impl LlmProvider for Held {
 
 struct Conversation {
     state: AppState,
+    store: Arc<SqliteStorage>,
     session: Uuid,
     thread: Uuid,
     measured: Arc<Notify>,
@@ -178,7 +179,7 @@ impl Conversation {
         let measured = Arc::new(Notify::new());
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn Storage>,
-            storage,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
             Arc::clone(&held) as Arc<dyn LlmProvider>,
             sandboxed_turn_config(),
             crate::tool::ToolDispatcher::allow_all(vec![
@@ -190,6 +191,7 @@ impl Conversation {
         .with_test_sandbox();
         Self {
             state,
+            store: storage,
             session,
             thread,
             measured,
@@ -912,6 +914,40 @@ async fn an_answer_that_crosses_a_change_says_which_wording_it_was_given_to() {
     for told in ["Matt", "Which finish?", "Which varnish?"] {
         assert!(result.contains(told), "{told} is not in {result}");
     }
+}
+
+/// The person's time limit ends a wait, and the question goes with the turn.
+/// An agent that returns to it in a later turn hears that the time ran out,
+/// not that it may ask the same thing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_a_question_whose_time_ran_out_does_not_invite_another_wait() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        says("Built in oak."),
+        calls(TOOL, json!({"change": [{"id": "q1", "wait": true}]})),
+        says("Oak it stays."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    assert!(talk.first_question().await.waiting);
+    let passed = talk.store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_questions
+             SET record = json_set(record, '$.view.deadline', '2020-01-01T00:00:00Z')",
+            [],
+        )
+    });
+    assert_eq!(passed.await.unwrap(), 1);
+    crate::service::announce_session_updated(&talk.state.broadcast, talk.session);
+    assert_eq!(talk.replies(1).await, ["Built in oak."]);
+    talk.send("Is it done?").await;
+    assert_eq!(talk.replies(2).await[1], "Oak it stays.");
+    let requests = talk.requests().await.remove(1);
+    let told = last(&requests[1]);
+    let refused = serde_json::to_string(&refusal(&Refusal::RanOut("q1"))).unwrap();
+    assert!(told.contains(refused.trim_matches('"')), "{told}");
+    let [question] = talk.questions().await.try_into().unwrap();
+    assert!(question.timed_out && question.progress == QuestionProgress::Unanswered);
 }
 
 /// A call that cannot be applied changes nothing, and the agent can put it

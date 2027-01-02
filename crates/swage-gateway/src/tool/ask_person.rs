@@ -205,3 +205,34 @@ impl Tool for AskPersonTool {
         Ok(Value::String(words::result(&touched)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Error text past a limit is cut before the model reads it, and what a
+    /// refusal says to do next comes last.
+    #[test]
+    fn an_agent_reads_every_refusal_to_its_end() {
+        let id = "q9999";
+        for why in [
+            Refusal::NothingAsked,
+            Refusal::NoQuestionText(Entry::New(1)),
+            Refusal::NoQuestionText(Entry::Change(id)),
+            Refusal::OptionIncomplete(Entry::Change(id), 1),
+            Refusal::LabelsAlike(Entry::Change(id), "Oak"),
+            Refusal::NamedTwice(id),
+            Refusal::UnknownId(id),
+            Refusal::AlreadyAnswered(id),
+            Refusal::AlreadyWithdrawn(id),
+            Refusal::Closed(id),
+            Refusal::RanOut(id),
+            Refusal::CannotWaitAgain(id),
+            Refusal::BeingStopped,
+        ] {
+            let whole = words::refusal(&why);
+            let read = swage_agent::agent::format_tool_error_for_model(&invalid(whole.clone()));
+            assert!(read.contains(&whole), "{} characters: {read}", whole.len());
+        }
+    }
+}
