@@ -119,26 +119,32 @@
 //!   `workflow_run` returns of a run that ended without returning, and a
 //!   worker's record under the `ending` view of a run that has not ended. It
 //!   has `output` null and `private_exchange` `reply_withheld`, and the rest
-//!   of the record as it would be. Where an ending is told and Swage cannot
-//!   read whom its workers wrote to, every recovered reply is withheld with
-//!   `reply_withheld_unchecked`, which asserts no exchange. It is every
-//!   reply a worker completed after
-//!   a private message it sent or was sent, read by an agent that was not, as
-//!   a worker on that board, one of the two in every private exchange the
-//!   worker had had by the time it replied. The person counts as a member
-//!   there, and an agent acting in their place is in no exchange. So a
-//!   correspondent is shown the worker's later replies only while the worker
-//!   has exchanged private messages with nobody else, and once it has with
-//!   two different members no agent but the worker itself is shown them. It
-//!   goes by each reply, so one a correspondent was shown stays shown until
-//!   the run ends. Nobody is at work on its board then, and every such reply
-//!   is kept from every agent, a recovered one included. The text promises a
-//!   reader and a sender no more than that, since neither can count on
-//!   knowing whom another member has written to in private or will, and it
-//!   does not say that nobody can learn it. It also promises that the
-//!   worker replied, that the script was given the reply whole, that what the
-//!   script did with it is read as it stands, and that the person can open
-//!   the reply on the run's page. `message_member` tells a sender the
+//!   of the record as it would be. Every result that can hold one has
+//!   `view_url`, the address of the run's page, which the text tells the
+//!   agent to give the person. It is every reply a worker completed after a
+//!   private message it sent or was sent, read by an agent that was not, as a
+//!   worker on that board, one of the two in every private exchange the
+//!   worker had had by the time it replied. A message counts from the moment
+//!   it is sent, read or not, which a sender is told as a cost that falls on
+//!   the member it writes to. The person counts as a member there, and an
+//!   agent acting in their place is in no exchange. So a correspondent is
+//!   shown the worker's later replies only while the worker has exchanged
+//!   private messages with nobody else, and once it has with two different
+//!   members no agent but the worker itself is shown them. It goes by each
+//!   reply, so one a correspondent was shown stays shown until the run ends.
+//!   Nobody is at work on its board then, and every such reply is kept from
+//!   every agent, a recovered one included. The text promises a reader and a
+//!   sender no more than that, since neither can count on knowing whom
+//!   another member has written to in private or will, and it does not say
+//!   that nobody can learn it. It also promises that the worker replied, that
+//!   the script was given the reply whole, that what the script did with it
+//!   is read as it stands, and that the person can open the reply on the
+//!   run's page. Where an ending is told and Swage cannot read whom its
+//!   workers wrote to, every recovered reply is withheld with
+//!   `reply_withheld_unchecked`, which asserts no exchange: the text says
+//!   that it is no sign of one, and that the person is not to be told there
+//!   was one. Only an agent offered the `ending` view is told of it, since
+//!   only `partial_results` holds one. `message_member` tells a sender the
 //!   same from the other side, before it sends. `workflow_run` tells the
 //!   agent that started the run, which is outside every exchange, and says it
 //!   whole, since that agent may hold no other workflow tool.
@@ -192,48 +198,57 @@
 //!   A post by the member read as has `recipients`, which no other member is
 //!   shown.
 //! - **`recipients`**: each member a post went to, with `address` and
-//!   `status`: `waiting` (nothing shows yet that that worker's model has
-//!   it, though it may), `in_inbox` (in the
-//!   person's inbox, which does not say they have read it), `sent` (whole, in
-//!   a request the worker's model answered), `sent_in_part` (the model was
-//!   shown its beginning or its size alone), `turn_failed` (in a request the
+//!   `status`: `waiting` (nothing shows yet that that worker's model has it,
+//!   though it may), `in_inbox` (in the person's inbox, which does not say
+//!   they have read it), `sent` (whole, in a request the worker's model
+//!   answered), `sent_in_part` (the model was given its beginning, its size
+//!   alone, or words changed on the way), `turn_failed` (in a request the
 //!   model answered, whose turn then failed, stopped, refused or ended
-//!   incomplete, so it is not given again), `unconfirmed` (a handover
-//!   without proof of receipt) or `missed`, with `missed_because`.
-//!   A post is given to a worker with the next request its model makes in a
-//!   turn already under way, or else at the opening of its next turn, and
-//!   again until a request that carried it is answered. So the text tells
-//!   whoever sent a `waiting` post that it needs no repeating and that the
-//!   worker can be given it twice.
-//!   One that is `waiting` or `missed` has `may_have_arrived` true where a
-//!   turn that has ended had put the post before the worker's model and
-//!   nothing shows whether the model had it, and it is otherwise left out. A
-//!   request refused with nothing said puts nothing before a model. One that
-//!   has reached the model has `joined` true where it came during a turn.
-//!   One that is `waiting` has `at_work` where its worker has a turn under
-//!   way: `takes_posts` for a turn that takes what is sent to it as it works,
-//!   and `takes_none` for one that has not been seen to, which is every turn
-//!   until its model's first request, and every one of an installed program
-//!   that takes nothing in during a turn. It is left out for a worker with no
-//!   turn under way. It is not kept and goes by the moment of the call. The
-//!   model may have the post in a
+//!   incomplete, so it is not given again), `unconfirmed` (a handover without
+//!   proof of receipt, with `via`) or `missed`, with `missed_because`. One
+//!   that has reached the model, or is `unconfirmed`, has `turn_state`, which
+//!   follows the turn, and `turn_failed` has `notice_only`. The text sorts
+//!   these by what a sender has to tell apart: arrived, may have, still to be
+//!   given, and not to be given. It says that arriving is not acting, and
+//!   that a worker whose turn has `completed` does no more about a post until
+//!   the script gives it another turn, so that a sender does not wait on a
+//!   turn that is over. A post is given to a worker with the next request its
+//!   model makes in a turn already under way, or else at the opening of its
+//!   next turn, and again until a request that carried it is answered. So the
+//!   text tells whoever sent a `waiting` post that it needs no repeating and
+//!   that the worker can be given it twice. Swage gives a post again only
+//!   while it is `waiting`, so the text leaves it to the sender, under any
+//!   other status, to judge from what came of the post whether to raise the
+//!   matter again. One that is `waiting` or `missed` has `may_have_arrived`
+//!   true where a turn that has ended had put the post before the worker's
+//!   model and nothing shows whether the model had it, and it is otherwise
+//!   left out. A request refused with nothing said puts nothing before a
+//!   model. The worker is told of it when it is given the post again, and the
+//!   sender is told that it is. One that has reached the model has `joined`
+//!   true where it came during a turn. One that is `waiting` has `at_work`
+//!   where its worker has a turn under way: `takes_posts` for a turn that
+//!   takes what is sent to it as it works, and `takes_none` for one that has
+//!   not been seen to, which is every turn until its model's first request,
+//!   and every one of an installed program that takes nothing in during a
+//!   turn. It is left out for a worker with no turn under way. It is not kept
+//!   and goes by the moment of the call. The model may have the post in a
 //!   request it has yet to answer, and a turn can end before its model makes
 //!   another request, so the text promises neither that the model has the
 //!   post nor that it has not: only that the post goes with the next request
 //!   if the model lacks it and makes one, and is given at the next turn if
-//!   the turn ends first. Of a worker that takes nothing in during a turn
-//!   it promises as little: the model may have had the post since that turn
-//!   began, and the post is otherwise given at the next.
-//!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
-//!   member answers, and `cannot_answer` where it has not answered and no
-//!   answer can come: `run_ended`, `worker_closed`, or `no_way_to_post` where
-//!   it could not post if it were given a turn as the list is made, which is
-//!   otherwise left out. Neither that field nor the listing's `cannot_post`
-//!   is kept: each goes by what the worker may do at the moment of the call,
-//!   so a later call can say otherwise. The text therefore promises no more
-//!   than that no answer can come while the field stands, and tells the
-//!   asker apart from one whose colleague is only slow: asking again does
-//!   nothing, and what is still needed goes to another member or the person.
+//!   the turn ends first. Of a worker that takes nothing in during a turn it
+//!   promises as little: the model may have had the post since that turn
+//!   began, and the post is otherwise given at the next. One the post asks
+//!   has `needs_answer` true and `answer_post_id`, null until that member
+//!   answers, and `cannot_answer` where it has not answered and no answer can
+//!   come: `run_ended`, `worker_closed`, or `no_way_to_post` where it could
+//!   not post if it were given a turn as the list is made, which is otherwise
+//!   left out. Neither that field nor the listing's `cannot_post` is kept:
+//!   each goes by what the worker may do at the moment of the call, so a
+//!   later call can say otherwise. The text therefore promises no more than
+//!   that no answer can come while the field stands, and tells the asker
+//!   apart from one whose colleague is only slow: asking again does nothing,
+//!   and what is still needed goes to another member or the person.
 //! - **One post** (`post_id`): `run_id`, `discussion_id`, `title` and the
 //!   post as a discussion gives it. A private message has neither
 //!   `discussion_id` nor `title`, and the post has `to` (an address) and
@@ -610,16 +625,19 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
     text.push_str(
         " A run that ended without returning has any replies its completed workers gave in \
          `terminal_account.partial_results.results`. An entry there with `output` null and \
-         `private_exchange` `reply_withheld` is a worker that did reply: you are not shown \
-         the reply, because the worker had sent or been sent a private message on the run's \
-         board, which its reply may repeat. `reply_withheld_unchecked` is a reply you are \
-         not shown because Swage could not tell whether there had been any such message, \
-         which is no sign that there was one. The person can open either on the run's page, \
-         at `view_url`, so where what it said is needed, tell them it is there. \
-         A later ending, a failure included, reaches this conversation like a delegated \
-         result, without starting a turn, so do not poll for it. A question the run asks \
-         after this call has returned reaches no conversation: it waits in Activity and on \
-         the run's page until it is answered",
+         `private_exchange` set is a worker that did reply, never one that returned nothing or \
+         failed: you are not shown the reply, the run's script was given it whole, and the person \
+         can open it on the run's page, at `view_url`. `reply_withheld` means that the worker had \
+         sent or been sent a private message on the run's board, which its reply may repeat, and \
+         that counts whether or not the worker had read the message. `reply_withheld_unchecked` \
+         means that Swage could not read whether there had been any such message, and withheld \
+         the reply in case: it is no sign that there was one, so do not tell the person that \
+         there was. Where what a withheld reply said is needed, tell the person that the worker \
+         replied, that you are not shown what it said, and that they can open it on the run's \
+         page, and give them that address. A later ending, a failure included, reaches this \
+         conversation like a delegated result, without starting a turn, so do not poll for it. A \
+         question the run asks after this call has returned reaches no conversation: it waits in \
+         Activity and on the run's page until it is answered",
     );
     text.push_str(if reads_runs(has) {
         ", and `workflow_inspect` shows it."
@@ -823,45 +841,65 @@ fn scripts(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
 }
 
 /// What became of a post for a member it went to, as a `status` among
-/// `recipients` says it. Both tools give the list, so it is written once.
-const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and nothing shows yet that that worker's \
-     model has it: it may not have been given to the worker, or the model may have it and not \
-     have said or done anything since), `in_inbox` (in the person's inbox, which does not say they have read it), \
-     `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
-     beginning, its size alone, or words that had been changed on the way to it, with the id to \
-     read it by), `turn_failed` (the worker's model \
-     was given it, whole or in part, and said or did something after, but that turn then \
-     failed, stopped, refused or ended incomplete, as `turn_state` says, and the post will not \
-     be sent again automatically), \
-     `unconfirmed` (the program or adapter named in `via` took the post but cannot confirm \
-     the model received it, so it will not be sent again automatically) or `missed` (it will \
-     not be sent, or not again, and `missed_because` says why). `joined` true means that the \
-     post reached the worker during a turn already under way, and it is left out where the post \
-     came as a turn began. With `turn_failed`, `notice_only` true means that the model had less \
-     than the whole post, as with `sent_in_part`";
+/// `recipients` says it, and the fields that go with each. Both tools give the
+/// list, so it is written once. It sorts the statuses by what a sender has to
+/// tell apart: a post that arrived, one that may have, one still to be given
+/// and one that will not be. It ends by saying that only a `waiting` post is
+/// given again, so that a sender neither repeats one that is kept nor waits on
+/// one that is spent.
+const RECIPIENT_STATUSES: &str = "`in_inbox` for the person (the post is in their inbox, which \
+     does not say they have read it) and one of six for a worker. What shows that a post arrived \
+     is that the worker's model was given it and then said something or called a tool. `waiting` \
+     means that nothing shows that yet: the worker may not have been given the post, or its model \
+     may have it and not have said or done anything since. Three mean that it arrived. `sent`: \
+     the model was given the post whole. `sent_in_part`: the model was given less than the post \
+     as written, which is its beginning, its size alone, or words that were changed on the way to \
+     it, and the status does not say which. A worker given a beginning or a size is told how much \
+     is missing and has the id to read the rest by, and the status becomes `sent` once the worker \
+     has read the post whole. `turn_failed`: the model was given the post, and the turn it was in \
+     then failed, was stopped or refused, or ended incomplete. `notice_only` beside it is true \
+     where the model had less than the whole post, as with `sent_in_part`, and false where it had \
+     all of it. None of the three says what the worker made of the post or did about it. Two mean \
+     that Swage has done all it will without showing that the post arrived. `unconfirmed`: the \
+     post was handed to the program or service that runs the worker's model, named in `via`, \
+     which cannot say whether the model had it, so it may have arrived. `missed`: nothing showed \
+     that the worker had the post, and it will not be given it, or not again, for the reason in \
+     `missed_because`. `sent`, `sent_in_part`, `turn_failed` and `unconfirmed` have `turn_state`, \
+     how the turn that took the post stands now. While it is `processing`, `awaiting_approval` or \
+     `delegating`, the worker is still in that turn and can yet act on the post. Once it is \
+     `completed`, whatever more the worker does about the post waits for another turn, which is \
+     the run's script's to give. `joined` true beside one of the three that arrived means that \
+     the post reached the worker during a turn already under way, and it is left out where the \
+     post came as a turn began. Swage gives a post again only while it is `waiting`. Under any \
+     other status it does not, so whether to raise the matter again is yours to judge from what \
+     has come of it: an answer, a reply, the work itself";
 
-/// What becomes of a post that is `waiting`, and what `at_work` says of a
-/// worker among `recipients` that one still waits for. Both tools give the
+/// What becomes of a post that is `waiting`, what `may_have_arrived` says of
+/// one, and what `at_work` says of the worker it waits for. Both tools give the
 /// list, so it is written once. It tells the sender that the post needs no
-/// repeating, and keeps apart the worker that can take the post in its
-/// present turn and the one that is given a post only as a turn begins.
-const RECIPIENT_AT_WORK: &str = " What shows that a post arrived is that the worker's model \
-     said something or called a tool after being given it. Until then the post stays `waiting`: \
-     it is kept, and given to the worker again wherever it may not have arrived, so it needs no \
-     second sending, and a worker can be given the same post twice, as where its turn stopped \
-     before its model had done either. `may_have_arrived` true marks a post that a turn since \
-     ended had put before the worker's model without anything showing whether the model had it. \
-     The worker is told so when it is given the post again. On a `missed` post it means the same, \
-     and the post is not given again. A worker whose `status` is `waiting` \
-     has `at_work` where it has a turn under way. `takes_posts` is a turn that can take the post \
-     as it works. That does not say whether its model has the post yet: it may be in a \
-     request the model has still to respond to, and otherwise goes with the next request the \
-     model makes in that turn. Where the turn ends first, the worker is given the post as its \
-     next turn begins. `takes_none` is a turn that has not been seen to take anything in as it \
-     works, as some programs never do and as any turn is at its start. Its model may have had \
-     the post since that turn began, and if not, the worker is given it as its next turn \
-     begins, or sooner where `at_work` becomes `takes_posts`. The field is left out for a \
-     worker with no turn under way, which is given the post as its next turn begins.";
+/// repeating and that the worker is told of a second delivery, and keeps apart
+/// the worker that can take the post in its present turn and the one that is
+/// given a post only as a turn begins.
+const RECIPIENT_AT_WORK: &str = " A `waiting` post is kept and needs no second sending. Swage \
+     gives it to the worker, and gives it again wherever nothing shows that it arrived, so a \
+     worker can be given one post twice. `may_have_arrived` true says that this has happened: a \
+     turn of the worker's that has since ended put the post before its model, and nothing shows \
+     whether the model had it. Beside `waiting`, the worker will be given the post again and is \
+     told then that it may have had it before, so that it acts on it once. Beside `missed`, the \
+     worker will not be given it again, and may or may not have had it. Left out beside either, \
+     no turn that has ended can have given its model the post. When a `waiting` post is given \
+     turns on `at_work`, which says how the worker stood as the list was made and can differ at a \
+     later reading. Left out, the worker has no turn under way and is given the post as its next \
+     turn begins, which is whenever the run's script next gives it one. `takes_posts` is a turn \
+     under way that takes posts in as it works: the post goes with the next request its model \
+     makes in that turn, and the model may have it already, in a request it has yet to respond \
+     to. Where that turn ends without another request, the worker is given the post as its next \
+     turn begins. `takes_none` is a turn under way that has not been seen to take anything in as \
+     it works. That is so of every turn until its model's first request, and of every turn of a \
+     program that takes nothing in while it works, and the field does not say which. Its model \
+     may have had the post since that turn began. If not, the worker is given it as its next turn \
+     begins, or during this one where a later reading shows `takes_posts`. None of this says when \
+     the post will be read.";
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
@@ -1021,34 +1059,55 @@ fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
         Some((last, rest)) if !rest.is_empty() => format!("{}; and {last}", rest.join("; ")),
         _ => places.concat(),
     };
-    let text = format!(
-        "A worker's reply that has `output` null and `private_exchange` `reply_withheld` is \
-         a reply you are not shown, never a worker that returned nothing or failed. The \
-         worker did reply, and the run's script was given the reply whole. You can meet one \
-         {places}. It is withheld because the worker had sent or been sent a private \
-         message on the run's board before it replied, and a reply can repeat one. Each \
-         reply that worker completes from then on is shown only to an agent that, as a \
-         worker on that board, was one of the two in every private exchange the replying \
-         worker had had by the time it replied. So a worker it wrote with in private reads \
-         its later replies only while the replying worker has sent a private message to \
-         nobody else and been sent none by anybody else, the person included. Once it has \
-         exchanged them with two different members, its later replies are shown to no \
-         agent but itself. This goes \
-         by each reply: one you could read stays readable until the run ends, when every \
-         such reply is withheld from every agent, and where a later one is withheld from \
-         you before then, the worker has since sent a private message to somebody other \
-         than you or been sent one by them, which it need not have read. Starting the \
-         run, or reading or writing on its board in the person's \
-         place, puts you in no exchange. The rest of the record is as it would be, with \
-         how the call ended, what it cost, the model that answered and the directory the \
-         worker worked in, wherever the record has them. What the script did with the \
-         reply is not withheld: what the run returned or failed with, and what it went on \
-         to ask of other workers, are shown as they stand. `reply_withheld_unchecked` in its \
-         place is a reply withheld because Swage could not tell whether there had been any \
-         private message, which is no sign that there was one. The person can open either on \
-         the run's page, at `view_url`, so where you or they need what it said, tell them it \
-         is there to open."
+    let mut text = format!(
+        "A worker's reply that has `output` null and `private_exchange` set is a reply you are \
+         not shown, never a worker that returned nothing or failed. The worker did reply, the \
+         run's script was given the reply whole, and the person can open it on the run's page, \
+         whose address is the `view_url` of the same result. You can meet one {places}.\n\n\
+         `reply_withheld` means that before it replied the worker had sent or been sent, on the \
+         run's board, a private message you had no part in, and a reply can repeat one. A message \
+         counts from the moment it is sent, whether or not the worker it was sent to has read it. \
+         Each reply that worker completes from then on is shown only to an agent that, as a \
+         worker on that board, was one of the two in every private exchange the replying worker \
+         had had by the time it replied. So a worker it wrote with in private reads its later \
+         replies only while the replying worker has sent a private message to nobody else and \
+         been sent none by anybody else, the person included. Once it has exchanged them with two \
+         different members, its later replies are shown to no agent but itself. This goes by each \
+         reply: one you could read stays readable until the run ends, when every such reply is \
+         withheld from every agent, and where a later one is withheld from you before then, the \
+         worker has since sent a private message to somebody other than you or been sent one by \
+         them, which it need not have read. Starting the run, or reading or writing on its board \
+         in the person's place, puts you in no exchange."
     );
+    // An ending's recovered replies are the only ones that go unchecked.
+    if ending {
+        text.push_str(
+            "\n\n\
+             `reply_withheld_unchecked` is met only among the `partial_results` of a run that \
+             ended without returning. It means that Swage could not read whether the worker had \
+             sent or been sent any private message, and withheld the reply in case it had. It is no sign \
+             that there was one.",
+        );
+    }
+    text.push_str(
+        "\n\n\
+         The rest of the record is as it would be, with how the call ended, what it cost, the \
+         model that answered and the directory the worker worked in, wherever the record has \
+         them. What the script did with the reply is not withheld: what the run returned or \
+         failed with, and what it went on to ask of other workers, are shown as they stand.\n\n\
+         Where you or the person need what a withheld reply said, tell them that the worker \
+         replied, that you are not shown what it said, and that they can open it on the run's \
+         page, and give them that address. Give the reason only as far as it is known: after \
+         `reply_withheld`, that the worker had sent or been sent private messages on the run's \
+         board, which its reply may repeat",
+    );
+    if ending {
+        text.push_str(
+            ", and after `reply_withheld_unchecked`, that Swage could not check for private \
+             messages, never that there were any",
+        );
+    }
+    text.push('.');
     text
 }
 
@@ -1559,26 +1618,25 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          the run's page, and any worker's conversation. An agent the person allows to read \
          conversations can find the message in the conversation it was sent from and in \
          the one it reached.\n\n\
-         A private message also has a cost. Once a worker has sent or been sent one, each \
-         reply it completes to a turn may repeat the message, so it is withheld from agents \
-         reading the run, the one that started the run included. The worker on the other \
-         side of the message is still shown such a reply only where it was one of the two \
-         in every private exchange the replying worker had had by then. So two workers \
-         read each other's later replies only while the one replying has sent a private \
-         message to nobody else and been sent none by anybody else, the person included. \
-         A message counts as soon as it is sent, whether or not the worker has read it. Once \
-         a worker has exchanged them with two different members, its later replies are \
-         shown to no agent but \
-         itself, though a reply that could be read before then stays readable until the \
-         run ends, when every such reply is withheld from every agent. A sender \
-         cannot count on reading the replies of the member it writes to: that member may \
-         have sent a private message to somebody else or been sent one, or may yet, and \
-         the board shows a \
-         sender only the private messages it is one of the two in. An agent that wrote a \
-         message in the person's place is in no exchange and is shown none of these \
-         replies. The script still gets every reply, and the person can open each on the \
-         run's page. A post in a discussion that names the member reaches them too, and \
-         withholds nothing.\n\n\
+         A private message also has a cost, and it falls on the member you write to as well as on \
+         you. A reply to a turn may repeat a private message, so once a worker has sent or been \
+         sent one, each reply it completes is withheld from agents reading the run, the one that \
+         started the run included. A message counts from the moment it is sent, whether or not \
+         the worker it was sent to has read it: your message can close that worker's later \
+         replies to agents that were reading them, before the worker has opened it. The worker on \
+         the other side of a message is still shown such a reply only where it was one of the two \
+         in every private exchange the replying worker had had by then. So two workers read each \
+         other's later replies only while the one replying has sent a private message to nobody \
+         else and been sent none by anybody else, the person included. Once a worker has \
+         exchanged them with two different members, its later replies are shown to no agent but \
+         itself, though a reply that could be read before then stays readable until the run ends, \
+         when every such reply is withheld from every agent. A sender cannot count on reading the \
+         replies of the member it writes to: that member may have sent a private message to \
+         somebody else or been sent one, or may yet, and the board shows a sender only the \
+         private messages it is one of the two in. An agent that wrote a message in the person's \
+         place is in no exchange and is shown none of these replies. The script still gets every \
+         reply, and the person can open each on the run's page. A post in a discussion that names \
+         the member reaches them too, and withholds nothing.\n\n\
          So a private message spares the team words it has no need of and keeps no secret. \
          Put nothing in one that must stay secret, and promise the member you write to no \
          more than this.\n\n\
@@ -1606,40 +1664,40 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         " Each member asked answers a question once, and a second answer is refused, so the \
          whole answer goes in the one post and anything further in an ordinary reply or \
          message. Only a member the question asks can answer it this way.\n\n\
-         When a worker is given a post depends on that worker. One with a turn under way \
-         that can take a post in as it works is given it with the next request its model \
-         makes, so that a correction, a question or an answer can still change what it is \
-         doing. Where that turn ends before its model makes another request, or before its \
-         model has said or done anything after being given the post, the worker is given it \
-         as its next turn begins. A worker with no \
-         turn under way is given it as its next turn begins, and so is one run by a program \
-         that takes nothing in during a turn. Whether a worker is given a turn for what \
-         waits is for the run's script to decide. So nothing promises when a post is read \
-         or when an answer comes, and the result of a send says how far the post has got \
-         with each member. Nor is the answer itself promised: a worker that has no way to \
-         post is still asked and cannot answer, which the result shows as `cannot_answer`. \
-         A post sent to the person goes to their inbox.",
+         When a worker is given a post depends on what it is doing, and the result of a send says \
+         which (`at_work`, below). One in a turn that takes posts in as it works is given it with \
+         the next request its model makes, so that a correction, a question or an answer can \
+         still change what it is doing. One with no turn under way, or in a turn that takes \
+         nothing in as it works, is given it as its next turn begins, and so is one whose turn \
+         ends before its model makes another request. Whether a worker is given a turn for what \
+         waits is for the run's script to decide. So nothing promises when a post is read or when \
+         an answer comes. Nor is the answer itself promised: a worker that has no way to post is \
+         still asked and cannot answer, which the result shows as `cannot_answer`. Where nothing \
+         shows that a post arrived, the worker is given it again and is told that it may have had \
+         it before, so a post need never be sent twice to make sure of it. A post sent to the \
+         person goes to their inbox.",
     );
     text.push_str(if own {
-        " What is sent to you arrives the same way: during a turn as a message of its own, \
-         after the results of whatever you were doing, where the program that runs you can \
-         pass it in, and otherwise ahead of the task as a later turn of yours begins. It is \
-         brought to you, so reading the board again to look for it gains nothing.\n\n\
-         Send another member what they need from you as soon as you know it. A correction \
-         sent early can change work they have under way, and one kept for your reply to the \
-         turn reaches no member, since that reply goes to the run's script. Having asked a \
-         question, go on with the work that does not depend on the answer, and do not wait \
-         for it. Where the rest of your work is done and the answer has not come, end the \
-         turn and say in your reply which member you are waiting on and what still depends \
-         on the answer, which waits for your next turn. Your reply to a turn goes to the \
-         run's script, which can pass on what it says, and the person can read it on the \
-         run's page, so put nothing in it that was sent in private, whether by you or to you.\n\n\
-         Replying to a discussion does not make you a follower, and neither does being \
-         named in it. `discussion_follow` makes you a follower of the discussion \
-         `discussion_id` names, so that everything posted to it from then on is sent to \
-         you, and `discussion_leave` ends that. Follower or not, you are sent a post there \
-         that names you and an answer to a question of yours. Each of the two actions \
-         changes that one discussion and tells nobody."
+        " What is sent to you arrives the same way: during a turn as a message of its own, after \
+         the results of whatever you were doing, where the program that runs you can pass it in, \
+         and otherwise ahead of the task as a later turn of yours begins. It is brought to you, \
+         so reading the board again to look for it gains nothing. A post brought to you a second \
+         time says that it may have reached you before: act on it once.\n\n\
+         Send another member what they need from you as soon as you know it. A correction sent \
+         early can change work they have under way, and one kept for your reply to the turn \
+         reaches no member, since that reply goes to the run's script. Having asked a question, \
+         go on with the work that does not depend on the answer, and do not wait for it. Where \
+         the rest of your work is done and the answer has not come, end the turn and say in your \
+         reply which member you are waiting on and what still depends on the answer, which waits \
+         for your next turn. Your reply to a turn is not private: it goes whole to the run's \
+         script, which can return it, log it or hand it to another worker, and the person can \
+         open it on the run's page. So put nothing in it that was sent in private, whether by you \
+         or to you.\n\n\
+         Replying to a discussion does not make you a follower, and neither does being named in \
+         it. `discussion_follow` makes you a follower of the discussion `discussion_id` names, so \
+         that everything posted to it from then on is sent to you, and `discussion_leave` ends \
+         that. Follower or not, you are sent a post there that names you and an answer to a \
+         question of yours. Each of the two actions changes that one discussion and tells nobody."
     } else {
         "\n\nReplying to a discussion does not make the person a follower, and neither does \
          being named in it. `discussion_follow` makes the person a follower of the \
@@ -1723,10 +1781,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
              the board as theirs, with you named beside it as the one who sent it. A private \
              message sent this way is between the person and the member it names. A question \
              asked this way is theirs, and its answer goes to their inbox and not to this \
-             conversation. Where its result shows a member with `cannot_answer`, tell them, \
-             so that they are not left waiting for an answer that cannot come. A discussion \
-             followed or left this way changes what they are \
-             notified of",
+             conversation. Where its result shows a member with `cannot_answer`, or a post as \
+             `missed`, tell them, so that they are not left waiting for what cannot come. A \
+             discussion followed or left this way changes what they are notified of",
         );
         text.push_str(if own {
             " and nothing that is sent to you."
