@@ -880,11 +880,11 @@ const RECIPIENT_STATUSES: &str = "`in_inbox` for the person (the post is in thei
 /// repeating and that the worker is told of a second delivery, and keeps apart
 /// the worker that can take the post in its present turn and the one that is
 /// given a post only as a turn begins.
-const RECIPIENT_AT_WORK: &str = " A `waiting` post is kept and needs no second sending. Swage \
-     gives it to the worker, and gives it again wherever nothing shows that it arrived, so a \
-     worker can be given one post twice. `may_have_arrived` true says that this has happened: a \
-     turn of the worker's that has since ended put the post before its model, and nothing shows \
-     whether the model had it. Beside `waiting`, the worker will be given the post again and is \
+const RECIPIENT_AT_WORK: &str = " A `waiting` post is kept and needs no second sending. While it \
+     waits, Swage gives it to the worker, and gives it again after a turn of the worker's that \
+     put it before its model and ended with nothing to show whether the model had it, so a \
+     worker can be given one post twice. `may_have_arrived` true says that there has been such a \
+     turn. Beside `waiting`, the worker will be given the post again and is \
      told then that it may have had it before, so that it acts on it once. Beside `missed`, the \
      worker will not be given it again, and may or may not have had it. Left out beside either, \
      no turn that has ended can have given its model the post. When a `waiting` post is given \
@@ -1672,9 +1672,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          ends before its model makes another request. Whether a worker is given a turn for what \
          waits is for the run's script to decide. So nothing promises when a post is read or when \
          an answer comes. Nor is the answer itself promised: a worker that has no way to post is \
-         still asked and cannot answer, which the result shows as `cannot_answer`. Where nothing \
-         shows that a post arrived, the worker is given it again and is told that it may have had \
-         it before, so a post need never be sent twice to make sure of it. A post sent to the \
+         still asked and cannot answer, which the result shows as `cannot_answer`. While a post \
+         waits, Swage keeps it and gives it to the worker without a second sending, and the \
+         result says where it will give a post no more (`status`, below). A post sent to the \
          person goes to their inbox.",
     );
     text.push_str(if own {
