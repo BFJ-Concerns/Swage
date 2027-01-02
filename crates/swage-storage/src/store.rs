@@ -1823,7 +1823,8 @@ pub trait ContextSnapshotStore: Send + Sync {
         ))
     }
 
-    /// Persist an assembly report for `turn_id`. Replaces any existing entry.
+    /// Persist an assembly report for `turn_id`, masked of every value
+    /// registered as a secret. Replaces any existing entry.
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError>;
     /// Persist a first turn's assembly report and, where its session still
     /// has no model, make `model_key` the session's model: both are written
@@ -1839,6 +1840,10 @@ pub trait ContextSnapshotStore: Send + Sync {
     /// Bring the report stored for `turn_id` up to date with what has changed
     /// of it, or begin it where the update has its base. The cost is that of
     /// the changes, however long the report has grown.
+    ///
+    /// A value registered as a secret since the report was last written is
+    /// taken out of all that is stored of it by the same write. An update of
+    /// nothing does that much alone.
     async fn update_snapshot(
         &self,
         turn_id: Uuid,
@@ -1848,6 +1853,7 @@ pub trait ContextSnapshotStore: Send + Sync {
             Some(stored) => serde_json::from_str(&stored)
                 .map_err(|error| StorageError::QueryFailed(error.to_string()))?,
             None if update.base.is_some() => serde_json::json!({}),
+            None if update.is_empty() => return Ok(()),
             None => {
                 return Err(StorageError::NotFound {
                     entity: "context snapshot".into(),
@@ -1857,6 +1863,24 @@ pub trait ContextSnapshotStore: Send + Sync {
         };
         update.apply(&mut report);
         self.store_snapshot(turn_id, &report.to_string()).await
+    }
+    /// The last [`Self::update_snapshot`] of a turn's report, once nothing
+    /// more can come of the turn. A report whose turn has ended is finished
+    /// with it. Until then the store counts it among
+    /// [`Self::unfinished_snapshots`], through a restart too.
+    async fn finish_snapshot(
+        &self,
+        turn_id: Uuid,
+        update: crate::ReportUpdate,
+    ) -> Result<(), StorageError> {
+        self.update_snapshot(turn_id, update).await
+    }
+    /// The turns whose reports have yet to be finished: those running and,
+    /// as a gateway starts, those an earlier one was stopped before finishing.
+    /// Such a report can hold a value registered as a secret after it was
+    /// written.
+    async fn unfinished_snapshots(&self) -> Result<Vec<Uuid>, StorageError> {
+        Ok(Vec::new())
     }
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
@@ -3039,6 +3063,17 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         run_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>;
+
+    /// The journal entries of these runs whose worker replied after a
+    /// private exchange that `reader` was not part of. Such a reply may
+    /// repeat what was said there. `reader` is a session, or `None` for the
+    /// person. Every later reply of that worker counts too, since the worker
+    /// still has the exchange in its conversation.
+    async fn workflow_private_replies(
+        &self,
+        run_ids: &[Uuid],
+        reader: Option<Uuid>,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError>;
 
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError>;
     async fn board_snapshot(&self, run_id: Uuid) -> Result<WorkflowBoard, StorageError>;
@@ -5949,6 +5984,14 @@ mod tests {
             _: &[Uuid],
         ) -> Result<std::collections::HashMap<Uuid, std::collections::HashSet<u64>>, StorageError>
         {
+            unimplemented!()
+        }
+
+        async fn workflow_private_replies(
+            &self,
+            _: &[Uuid],
+            _: Option<Uuid>,
+        ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
             unimplemented!()
         }
 

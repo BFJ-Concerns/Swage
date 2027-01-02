@@ -2,6 +2,7 @@ pub(super) mod entries;
 pub(super) mod redaction;
 pub(super) mod stretches;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,6 +40,65 @@ impl Drop for SkipTriggerGuard<'_> {
     }
 }
 
+/// The values the stored report of each turn was last masked of. A value
+/// registered since can be in anything already written, and finding it means
+/// reading the whole report, which an ordinary write must not cost.
+///
+/// A turn that is not here, as after a restart, has its report read once.
+#[derive(Default)]
+pub(super) struct ReportMasks(std::sync::Mutex<HashMap<Uuid, Arc<Vec<String>>>>);
+
+impl ReportMasks {
+    /// Nothing says when a report is last written, so the turns that ended
+    /// are forgotten together with those still running.
+    const MOST: usize = 1024;
+
+    /// The values `registered` now, where the report of `turn_id` was last
+    /// masked of them all.
+    fn covering(
+        &self,
+        turn_id: Uuid,
+        registered: &swage_core::RegisteredSecretValues,
+    ) -> Option<Arc<Vec<String>>> {
+        let registered = registered.current();
+        let covered = registered.is_empty()
+            || self
+                .lock()
+                .get(&turn_id)
+                .is_some_and(|masked_of| covers(masked_of, &registered));
+        covered.then_some(registered)
+    }
+
+    fn set(&self, turn_id: Uuid, values: Arc<Vec<String>>) {
+        let mut turns = self.lock();
+        if turns.len() >= Self::MOST && !turns.contains_key(&turn_id) {
+            turns.clear();
+        }
+        turns.insert(turn_id, values);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<Vec<String>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Whether a report masked of `masked_of` holds none of `registered`.
+fn covers(masked_of: &[String], registered: &[String]) -> bool {
+    std::ptr::eq(masked_of, registered) || registered.iter().all(|value| masked_of.contains(value))
+}
+
+/// What becomes of a transaction whose turn has a stored report too damaged
+/// to be masked.
+#[derive(Clone, Copy)]
+enum Unreadable {
+    /// It is given up. The report is as it was, and still unfinished.
+    Fails,
+    /// It is committed: such a report must not keep its turn from ending.
+    IsLeft,
+}
+
 struct PreparedSnapshot {
     report_json: String,
     secrets_at_mask: Arc<Vec<String>>,
@@ -62,8 +122,9 @@ fn write_snapshot(
     let id = turn_id.to_string();
     let shared = report_json.len() >= record_content::MIN_BYTES;
     tx.execute(
-        "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at, shared_bytes)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO context_snapshots
+             (turn_id, report_json, created_at, shared_bytes, unfinished)
+         VALUES (?1, ?2, ?3, ?4, 1)",
         params![
             id,
             if shared { "" } else { report_json },
@@ -199,23 +260,142 @@ impl SqliteStorage {
         })
     }
 
+    /// Returns the values the report was masked of.
     fn write_prepared_snapshot(
+        &self,
         tx: &rusqlite::Transaction<'_>,
         turn_id: Uuid,
         mut prepared: PreparedSnapshot,
-        secret_values: &swage_core::RegisteredSecretValues,
-        skip_trigger: &AtomicBool,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Arc<Vec<String>>> {
         // The trigger can see only the inline column. If registration
         // changed while this writer waited, mask the whole report again
         // before splitting it or deriving facts for the turn.
-        let current = secret_values.current();
+        let current = self.secret_values.current();
         if !Arc::ptr_eq(&prepared.secrets_at_mask, &current) {
             prepared.facts = redaction::prepare_for_store(&mut prepared.report_json, &current);
         }
-        skip_trigger.store(true, Ordering::Relaxed);
-        let _skip_guard = SkipTriggerGuard(skip_trigger);
-        write_snapshot(tx, turn_id, &prepared.report_json, prepared.facts.as_ref())
+        let _masked_already = self.skip_snapshot_trigger();
+        write_snapshot(tx, turn_id, &prepared.report_json, prepared.facts.as_ref())?;
+        Ok(current)
+    }
+
+    fn skip_snapshot_trigger(&self) -> SkipTriggerGuard<'_> {
+        self.skip_context_snapshot_trigger
+            .store(true, Ordering::Relaxed);
+        SkipTriggerGuard(&self.skip_context_snapshot_trigger)
+    }
+
+    /// Run `end`, which ends `turn_id`, in one transaction, and take out of
+    /// the turn's stored report in that same transaction every value
+    /// registered since the report was last written. Whoever finds the turn
+    /// ended finds its report masked, however much of the report the gateway
+    /// has yet to write and whatever becomes of the gateway.
+    pub(super) fn ending_turn<T>(
+        &self,
+        conn: &rusqlite::Connection,
+        turn_id: Uuid,
+        end: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let tx = conn.unchecked_transaction()?;
+        let ended = end(&tx)?;
+        let masked_of = self.report_masks.covering(turn_id, &self.secret_values);
+        self.commit_masked(tx, turn_id, masked_of, Unreadable::IsLeft)?;
+        Ok(ended)
+    }
+
+    /// Commit `tx` with the stored report of `turn_id` masked of every value
+    /// registered by then. `masked_of` is what it is known to be masked of.
+    ///
+    /// Masking a long report takes a while, and values can be registered
+    /// meanwhile, so what is registered is compared again until nothing is
+    /// missing. A registration then waits for the commit: it comes either
+    /// before the last comparison or after the report could be read.
+    fn commit_masked(
+        &self,
+        mut tx: rusqlite::Transaction<'_>,
+        turn_id: Uuid,
+        mut masked_of: Option<Arc<Vec<String>>>,
+        unreadable: Unreadable,
+    ) -> rusqlite::Result<()> {
+        loop {
+            if let Some(masked_of) = masked_of.take() {
+                let mut open = Some(tx);
+                self.secret_values.with_current(|registered| {
+                    match open.take_if(|_| covers(&masked_of, registered)) {
+                        Some(tx) => tx.commit(),
+                        None => Ok(()),
+                    }
+                })?;
+                let Some(uncommitted) = open else {
+                    self.report_masks.set(turn_id, masked_of);
+                    return Ok(());
+                };
+                tx = uncommitted;
+            }
+            let registered = self.secret_values.current();
+            let masking = tx.savepoint()?;
+            let _masked_already = self.skip_snapshot_trigger();
+            match entries::mask_stored(&masking, turn_id, &registered) {
+                Ok(()) => masking.commit()?,
+                Err(error) => {
+                    drop(masking);
+                    return match unreadable {
+                        Unreadable::Fails => Err(error),
+                        Unreadable::IsLeft => {
+                            tracing::warn!(%turn_id, %error, "an ended turn's context report could not be masked");
+                            tx.commit()
+                        }
+                    };
+                }
+            }
+            masked_of = Some(registered);
+        }
+    }
+
+    async fn write_update(
+        &self,
+        turn_id: Uuid,
+        update: ReportUpdate,
+        last: bool,
+    ) -> Result<(), StorageError> {
+        let secrets = self.secret_values.current();
+        let changed = !update.is_empty();
+        // Masking and serialising a long request is work enough to hold up
+        // whatever else this thread serves.
+        let mut prepared = if !changed {
+            entries::Prepared::default()
+        } else {
+            let secrets = Arc::clone(&secrets);
+            tokio::task::spawn_blocking(move || entries::Prepared::new(update, &secrets))
+                .await
+                .map_err(|error| {
+                    StorageError::QueryFailed(format!("snapshot masking task failed: {error}"))
+                })?
+        };
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            // What was written before is masked in this transaction too, so
+            // that no interruption leaves a value there beside an update
+            // that was masked of it.
+            let masked_of = self.report_masks.covering(turn_id, &self.secret_values);
+            if changed {
+                // As for a whole report, a value registered while this
+                // writer waited is masked before anything is written.
+                let current = masked_of
+                    .clone()
+                    .unwrap_or_else(|| self.secret_values.current());
+                if !Arc::ptr_eq(&secrets, &current) {
+                    prepared = std::mem::take(&mut prepared).masked_again(&current);
+                }
+                let _masked_already = self.skip_snapshot_trigger();
+                prepared.write(&tx, turn_id)?;
+            }
+            if last {
+                entries::finish(&tx, turn_id)?;
+            }
+            self.commit_masked(tx, turn_id, masked_of, Unreadable::Fails)
+        })
+        .await
     }
 }
 
@@ -290,14 +470,11 @@ impl ContextSnapshotStore for SqliteStorage {
 
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         let prepared = self.prepare_snapshot(report_json).await?;
-        let secret_values = self.secret_values.clone();
-        let skip_trigger = Arc::clone(&self.skip_context_snapshot_trigger);
 
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            Self::write_prepared_snapshot(&tx, turn_id, prepared, &secret_values, &skip_trigger)?;
-            tx.commit()?;
-            Ok(())
+            let masked_of = self.write_prepared_snapshot(&tx, turn_id, prepared)?;
+            self.commit_masked(tx, turn_id, Some(masked_of), Unreadable::Fails)
         })
         .await
     }
@@ -310,19 +487,17 @@ impl ContextSnapshotStore for SqliteStorage {
         model_key: String,
     ) -> Result<bool, StorageError> {
         let prepared = self.prepare_snapshot(report_json).await?;
-        let secret_values = self.secret_values.clone();
-        let skip_trigger = Arc::clone(&self.skip_context_snapshot_trigger);
 
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            Self::write_prepared_snapshot(&tx, turn_id, prepared, &secret_values, &skip_trigger)?;
+            let masked_of = self.write_prepared_snapshot(&tx, turn_id, prepared)?;
             let pinned = tx.execute(
                 "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
                  WHERE id = ?1 AND unmatched_model_choice IS NULL
                    AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
                 params![session_id.to_string(), model_key, Utc::now().to_rfc3339()],
             )? != 0;
-            tx.commit()?;
+            self.commit_masked(tx, turn_id, Some(masked_of), Unreadable::Fails)?;
             Ok(pinned)
         })
         .await
@@ -333,30 +508,24 @@ impl ContextSnapshotStore for SqliteStorage {
         turn_id: Uuid,
         update: ReportUpdate,
     ) -> Result<(), StorageError> {
-        let secrets = self.secret_values.current();
-        // Masking and serialising a long request is work enough to hold up
-        // whatever else this thread serves.
-        let mut prepared = {
-            let secrets = Arc::clone(&secrets);
-            tokio::task::spawn_blocking(move || entries::Prepared::new(update, &secrets))
-                .await
-                .map_err(|error| {
-                    StorageError::QueryFailed(format!("report masking task failed: {error}"))
-                })?
-        };
+        self.write_update(turn_id, update, false).await
+    }
+
+    async fn finish_snapshot(
+        &self,
+        turn_id: Uuid,
+        update: ReportUpdate,
+    ) -> Result<(), StorageError> {
+        self.write_update(turn_id, update, true).await
+    }
+
+    async fn unfinished_snapshots(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            // As for a whole report, a value registered while this writer
-            // waited is masked before anything is written.
-            let current = self.secret_values.current();
-            if !Arc::ptr_eq(&secrets, &current) {
-                prepared = std::mem::take(&mut prepared).masked_again(&current);
-            }
-            self.skip_context_snapshot_trigger
-                .store(true, Ordering::Relaxed);
-            let _skip_guard = SkipTriggerGuard(&self.skip_context_snapshot_trigger);
-            prepared.write(&tx, turn_id)?;
-            tx.commit()
+            conn.prepare("SELECT turn_id FROM context_snapshots WHERE unfinished")?
+                .query_map([], |row| {
+                    super::surface::parse_uuid(&row.get::<_, String>(0)?)
+                })?
+                .collect()
         })
         .await
     }
@@ -369,7 +538,7 @@ impl ContextSnapshotStore for SqliteStorage {
     async fn loaded_skills(
         &self,
         turns: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, Vec<String>>, StorageError> {
+    ) -> Result<HashMap<Uuid, Vec<String>>, StorageError> {
         let ids = serde_json::to_string(turns).expect("turn ids serialise");
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
@@ -377,7 +546,7 @@ impl ContextSnapshotStore for SqliteStorage {
                  WHERE loaded_skills IS NOT NULL AND id IN (SELECT value FROM json_each(?1))",
             )?;
             let mut rows = stmt.query([ids])?;
-            let mut loaded = std::collections::HashMap::new();
+            let mut loaded = HashMap::new();
             while let Some(row) = rows.next()? {
                 let id = Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(

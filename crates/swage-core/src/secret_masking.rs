@@ -56,6 +56,8 @@ pub struct RegisteredSecretValues {
 struct RegisteredSet {
     /// What is masked, longest first.
     current: Arc<Vec<String>>,
+    /// Told whenever `current` becomes another set.
+    changes: tokio::sync::watch::Sender<()>,
     /// The last value read for each secret, by the newest reading to have
     /// read one, among the secrets the newest finished reading named and those
     /// a reading it overtook has read since.
@@ -103,6 +105,18 @@ impl Drop for RenewingSecretFile {
 }
 
 impl RegisteredSet {
+    /// Mask `values` from now on, and no others. Returns whether the set
+    /// changed.
+    fn set_current(&mut self, values: Vec<String>) -> bool {
+        let values = masked_values(values);
+        if *self.current != values {
+            self.current = Arc::new(values);
+            self.changes.send_replace(());
+            return true;
+        }
+        false
+    }
+
     /// Whether the value kept for `secret` is from a reading begun after `began`.
     fn read_since(&self, secret: Uuid, began: u64) -> bool {
         self.last_read
@@ -195,7 +209,9 @@ impl SecretValuesRead {
                 .cloned()
                 .collect()
         };
-        set.current = Arc::new(masked_values(values));
+        if !set.set_current(values) {
+            set.changes.send_replace(());
+        }
         if set.renewing.is_empty() {
             return Arc::clone(&set.current);
         }
@@ -220,7 +236,8 @@ impl SecretValueRead {
     /// every value name the secret and read nothing for it.
     pub fn found(self, value: &str) {
         let mut set = self.values.write();
-        if !set.read_since(self.secret, self.began) {
+        let newly_read = !set.read_since(self.secret, self.began);
+        if newly_read {
             let read = ReadValue {
                 value: value.to_owned(),
                 began: self.began,
@@ -230,7 +247,9 @@ impl SecretValueRead {
         }
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
-        set.current = Arc::new(masked_values(values));
+        if !set.set_current(values) && newly_read {
+            set.changes.send_replace(());
+        }
     }
 
     /// Take note that the secret could not be read, until it is. What was last
@@ -313,7 +332,7 @@ impl RegisteredSecretValues {
         set.held.clear();
         set.given.clear();
         set.unread.clear();
-        set.current = Arc::new(masked_values(values));
+        set.set_current(values);
     }
 
     /// Open a reading of every registered value, before the first is read.
@@ -354,7 +373,7 @@ impl RegisteredSecretValues {
         }
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
-        set.current = Arc::new(masked_values(values));
+        set.set_current(values);
     }
 
     /// Whether the last reading of `secret` on its own failed.
@@ -387,7 +406,7 @@ impl RegisteredSecretValues {
         });
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
-        set.current = Arc::new(masked_values(values));
+        set.set_current(values);
         HeldSecretValue {
             values: self.clone(),
             value: value.to_owned(),
@@ -455,6 +474,12 @@ impl RegisteredSecretValues {
         masked_values(vec![value.to_owned()])
             .iter()
             .all(|value| current.contains(value))
+    }
+
+    /// Told whenever what is masked changes or a reading settles, so a waiter
+    /// can check again both what is masked and which logins have been read.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.write().changes.subscribe()
     }
 
     /// Use the current set for a synchronous operation that must finish

@@ -133,7 +133,7 @@ use turn_release::{
     record_agent_call_attempt_before_execution, record_failed_state, record_failed_turn_on_error,
     record_inbound_refusal, record_terminal_state,
 };
-pub(crate) use turn_report::TurnReport;
+pub(crate) use turn_report::{TurnReport, UnfinishedReports, finish_report};
 pub(crate) use workspace::*;
 
 pub(crate) use swage_core::DispatchContextComposition;
@@ -2502,6 +2502,10 @@ async fn coordinate_turn(
             state, run_id, tools,
         )));
     }
+
+    // Counted before the runtime can return, or a shutdown could look for
+    // what is still to be written between the two and find nothing.
+    let recording = state.record_writes.token();
     let agent_handle = heap_future::build(|| {
         launch_turn_runtime(
             state,
@@ -2555,6 +2559,7 @@ async fn coordinate_turn(
                 workflow_run_id,
                 prepared_turn_id,
                 report: TurnReport::new(report_json),
+                recording,
                 assembly_report: &assembly_report,
                 ws_tx: &ws_tx,
                 activity_tracker: &activity_tracker,

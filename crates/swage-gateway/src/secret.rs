@@ -1431,6 +1431,23 @@ impl SecretManager {
         }
     }
 
+    /// Whether the value of every login in use has been read since the
+    /// gateway started, so that each is masked. Codex may have no tokens to
+    /// read, so those it keeps are left out.
+    pub(crate) async fn has_read_every_login(&self) -> bool {
+        let read = self.storage.registered_secret_values();
+        match self.storage.list_secrets().await {
+            Ok(records) => records
+                .iter()
+                .filter(|record| record.status == "active" && record.owner_kind != HARNESS_OWNER)
+                .all(|record| read.last_read(record.id).is_some()),
+            Err(error) => {
+                tracing::warn!(%error, "could not tell whether every login has been read");
+                false
+            }
+        }
+    }
+
     /// Read `record` from the person's password store to have it masked, and
     /// say whether it could be.
     async fn read_from_its_store(&self, record: &SecretRecord) -> bool {

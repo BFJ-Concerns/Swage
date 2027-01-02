@@ -81,6 +81,7 @@ pub mod incoming_posts;
 mod journal;
 mod launcher;
 mod parking;
+mod private_replies;
 mod reached_ending;
 mod replay_order;
 pub(crate) mod resolution;
@@ -125,6 +126,7 @@ pub(crate) use hold::{answer_run_hold, hold_projection};
 pub(crate) use journal::{
     has_workflow_worker, journal_with_live_workers, resolve_agent_call_attempt,
 };
+pub(crate) use private_replies::{RunReader, keep_partial_results_from};
 pub(crate) use resumption::spawn_workflow_wake_loop;
 pub(crate) use run_event::{
     RunEventSource, awaits_event, post_external_run_event, post_for_person,
