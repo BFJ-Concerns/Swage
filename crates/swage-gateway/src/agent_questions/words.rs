@@ -401,6 +401,15 @@ impl std::fmt::Display for Entry<'_> {
 /// Why a call was refused. A call is applied whole or not at all, so every
 /// refusal says first that nothing was applied, then what was wrong, then
 /// what to send.
+///
+/// A refusal reaches the agent as the detail of a tool error, which is cut
+/// to its first line and to
+/// [`swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS`] characters
+/// before a model reads it. So each is one line, and fits whole within that
+/// for an id as long as `q9999`: what to send comes last, and is what a
+/// longer one loses. "Correct the arguments and retry." follows every
+/// refusal, outside that count, so each ends by saying what the correction
+/// is.
 pub(crate) enum Refusal<'a> {
     /// The call holds no entry in any of its three lists.
     NothingAsked,
@@ -424,14 +433,20 @@ pub(crate) enum Refusal<'a> {
     /// The question was removed after the person's time limit on it had
     /// passed with no answer. It parts from [`Self::Closed`] where that one
     /// sends the agent to ask again, because the same question asked anew
-    /// waits the limit out a second time. What it asks instead is asked only
-    /// of work that still turns on the answer: the call may be a withdrawal
-    /// of a question the person has since settled in a message.
+    /// waits the limit out a second time. It has room for what to do and
+    /// none for why: the texts that tell an agent of the limit as it passes
+    /// ([`TIME_RAN_OUT`], [`time_limit_message`]) say what the limit is for.
+    /// What it asks holds where the work no longer turns on the answer too,
+    /// as when the call withdraws a question the person has since settled in
+    /// a message: nothing is then left for them to decide.
     RanOut(&'a str),
     /// The question's time limit has run out once, and the call asks it to
     /// wait. The question is still open, which is what this text says that
     /// [`Self::RanOut`]'s does not: it can be reworded or withdrawn, and an
-    /// answer can still come.
+    /// answer can still come. So it forbids the same thing "as a new
+    /// question", where [`Self::RanOut`]'s forbids asking it again: rewording
+    /// this one is still allowed, and a new question would wait the limit
+    /// out a second time.
     CannotWaitAgain(&'a str),
     /// The turn is being stopped.
     BeingStopped,
@@ -439,8 +454,7 @@ pub(crate) enum Refusal<'a> {
 
 const NOTHING_APPLIED: &str = "Nothing in this call was applied.";
 const CORRECT_AND_RESEND: &str = "Correct that and send the whole call again.";
-const RESEND_WITHOUT: &str =
-    "Send the rest of the call again without it, if the rest is still wanted.";
+const RESEND_WITHOUT: &str = "Resend the call without it if the rest is still wanted.";
 
 /// The refusal as the agent reads it.
 pub(crate) fn refusal(why: &Refusal<'_>) -> String {
@@ -501,13 +515,13 @@ pub(crate) fn refusal(why: &Refusal<'_>) -> String {
         ),
         Refusal::RanOut(id) => (
             format!(
-                "{id} is closed and no longer in front of the person: their time limit on an agent's wait ran out with no answer to it. That is no answer, and no agreement to anything the question proposed. The limit is there so that work goes on without them, so if the work still turns on the answer, do not ask the same thing as a new question: go on by your own judgement, leave undone what only they can decide, and say in your reply what you went by and what still needs them."
+                "{id} is closed: the person's time limit passed with no answer, which is not agreement. Do not ask the same thing again: go on by your judgement, leave undone what only they can decide, and say in your reply what still needs them."
             ),
             RESEND_WITHOUT,
         ),
         Refusal::CannotWaitAgain(id) => (
             format!(
-                "{id} has already run past the person's time limit once, so it cannot be made to wait again. The limit is there so that work goes on without them, so go on without the answer and do not ask the same thing as a new question. It is still open without waiting: it can be reworded or withdrawn, and an answer the person sends reaches you as a message."
+                "{id} is open but cannot wait again: the person's time limit has passed once. Go on without the answer, and do not ask the same thing as a new question. You can still reword or withdraw it, and any answer reaches you as a message."
             ),
             RESEND_WITHOUT,
         ),
