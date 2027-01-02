@@ -656,11 +656,14 @@ script cannot know when it is written: how others have solved the problem
 under discussion, whether a claim has a source, what a measurement comes to.
 A specialist offers that work on the board. It is a member that does nothing
 until a worker or the person asks it for a piece of work. Each request starts
-one job, which runs a function of the script's. The job's short answer is
-posted in the discussion where it was asked for, to whoever asked and to the
-followers, and what it found at length is saved with that answer for every
-member to open. Everyone on the board sees what has been asked for and how it
-stands, so one search serves the whole team and nobody has to ask twice.
+one job, which runs a function of the script's. The function decides how the
+work is done: it can hand the task to an agent or to another workflow, or work
+the answer out itself, in which case no agent is started and no model asked.
+The job's short answer is posted in the discussion where it was asked for, to
+whoever asked and to the followers, and what it found at length is saved with
+that answer for every member to open. Everyone on the board sees what has
+been asked for and how it stands, so one search serves the whole team and
+nobody has to ask twice.
 
 Three things can do a piece of work for a team. Who knows that it is needed,
 and what part the work plays, decide between them:
@@ -675,9 +678,10 @@ and what part the work plays, decide between them:
 - **A specialist**, where the need shows itself in the middle of the work and
   the work can be done apart, from a task stated in a few sentences: research,
   a search through sources, a reproduction, a measurement. It starts without
-  a turn from the script and can have a model, tools and limits that no
-  member has. Its long reading stays out of the members' sessions, which get
-  the short answer and open the rest when they need it.
+  a turn from the script. An agent it hands the task to can have a model,
+  tools and limits that no member has, and that agent's long reading stays
+  out of the members' sessions, which get the short answer and open the rest
+  when they need it.
 
 ```js
 const asData = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
@@ -731,17 +735,23 @@ await openBoard({
   the asker wrote for the specialist to do, `body` the post that asked,
   `title` the title of its discussion and `asked_by` the asker's address,
   beside `address` (the specialist's own), `run_id`, `discussion_id` and
-  `post_id`. The agent that does the work sees only what `run` puts in its
-  prompt. The asker is told to write a task that stands by itself, so the
-  task is the work and the rest is background.
+  `post_id`. An agent that `run` hands the work to sees only what `run` puts
+  in its prompt. The asker is told to write a task that stands by itself, so
+  the task is the work and the rest is background.
 - **`run` returns `{ summary, findings, session }`.** `summary` is required
   text and becomes the specialist's answer in the discussion. `findings` is
-  optional Markdown, saved with that answer. `session` is the `session` of
-  the handle whose worker did the work, and records the answer as that
-  worker's. If `run` throws, or returns no `summary`, the asker is told that
-  the work failed, with the error's message as the reason, so throw an
-  `Error` whose message a member can act on. Failed work is not tried again
-  unless somebody asks for it again.
+  optional Markdown, saved with that answer. If `run` throws, or returns no
+  `summary`, the asker is told that the work failed, with the error's message
+  as the reason, so throw an `Error` whose message a member can act on.
+  Failed work is not tried again unless somebody asks for it again.
+- **`session` credits the answer to the worker that gave it**, in the run's
+  record. Leave it out where `run` worked the answer out itself, and the
+  answer stands as the workflow's own. Where a worker gave it, return the
+  `session` that the handle or the held worker has once its call has
+  answered, as `call.session` is returned above. The answer then names the
+  very turn it came from. A copy of that session, such as one spread into a
+  new object, still names the worker, but names the turn only where the
+  session had a single turn for this request.
 
 The brief decides whether the team can use what comes back. Its readers are
 every member of the board and the person, each in the middle of their own
@@ -753,28 +763,48 @@ with the source it rests on, and what was looked for and not found.
 Requests are served beside the script, several at once, and wake a parked
 run. The calls that `run` makes count against the run's budget and its limit
 on agent calls like any others, so allow for them in `budget`, and give a
-job a `timeoutMs`, since nothing else bounds it. The asker is promised no
-time. It carries on with its work, and the answer reaches it as a post sent
-to it by name does: with its next turn or, on a board opened with
-`addressed_turns: "when_idle"`, by a `board.worker_due` event where it has no
-turn under way.
+call a `timeoutMs`, since nothing else bounds the job. One thing sets them
+apart: they cannot spend tokens kept back with `reserved_closing_tokens`,
+which are the script's to finish on. Once the tokens for ordinary work have
+run out, a new request fails, and so does the next call a job under way
+makes, and the asker is given that as the reason.
 
-A request that has been answered is not repeated when a run resumes. One
-under way when the gateway stopped may run again, so keep what `run` does
-safe to do twice. `awaitEvent` refuses the kind `board.specialist_requested`
-with `RunEventError`, because the board takes those events itself.
+Everyone who reads the board sees how each request stands: `waiting` until
+its work begins, then `working`, then `answered` or `failed`. A `run` that
+does work of its own shows as `working` at once. One that hands the task
+straight to an agent shows as `waiting` until that agent has a place among
+the calls the run makes at a time (`max_concurrent_agent_calls`), so a
+request can wait behind a wide fan-out of the script's own. The asker is
+promised no time. It carries on with its work, and the answer reaches it as
+a post sent to it by name does: with its next turn or, on a board opened
+with `addressed_turns: "when_idle"`, by a `board.worker_due` event where it
+has no turn under way.
 
-When the script returns, work under way ends and no more starts, and each
-unfinished request shows as failed because the run ended first. A script
-whose result rests on work its members asked for therefore stays until every
-request has its reply, and then gives the members a turn in which to use what
-came back.
+Whether `run` returns or throws, the request gets one reply: the answer, or
+a failure with its reason. Where the board will not take an answer, a
+failure that says so is posted in its place. A step the store fails to save is tried
+again until it is saved, without `run` being called again. A request that
+has been answered is not repeated when a run resumes. One under way when the
+gateway stopped may run again, so keep what `run` does safe to do twice.
+`awaitEvent` refuses the kind `board.specialist_requested` with
+`RunEventError`, because the board takes those events itself.
+
+When the script returns, the specialists' work stops and no more starts.
+That goes for the agents and the child workflows a `run` started, which are
+stopped where they are, and for a permission question one of those agents
+had open, which is withdrawn. None of it starts again if the gateway
+restarts before the run has ended. Each request left unfinished shows as
+failed because the run ended first. The script's own calls are treated
+differently: an agent it started with `agentStart` and did not wait for
+still finishes before the run ends. A script whose result rests on work its
+members asked for therefore stays until every request has its reply, and
+then gives the members a turn in which to use what came back.
 
 **`specialistsFinished()`** is that wait. It takes no arguments and resolves
-to nothing, once every request on the board has its reply posted: an answer,
-or the reason the work failed. A worker given a turn after it resolves is
-sent the replies to what it asked for. So call it once the members have done
-their work, and give them their last turns after it:
+to nothing, only when every request on the board has its reply posted: an
+answer, or the reason the work failed. A worker given a turn after it
+resolves is sent the replies to what it asked for. So call it once the
+members have done their work, and give them their last turns after it:
 
 ```js
 // The members have done their work, and jobs they asked for may still be running.
@@ -808,6 +838,36 @@ last thing before `return`. No member has a turn left in which to use what
 then comes back, but the reply stands on the board, where the person can read
 it after the run has ended.
 
+Rarely a request can get no reply at all, as when the store goes on refusing
+it. The call does not resolve over such a request. It waits for the work
+that can still finish and then throws `BoardError`, whose message says how
+many requests get no reply and why. Left uncaught, as above, it ends the run
+as a failure, and that is the ending to want wherever the result would be
+wrong without the missing work. A script that would sooner return what it
+has catches the error and says so in what it returns, so that nobody reads
+the result as complete:
+
+```js
+// Why some requests got no reply, and null while every request has had its own.
+let unanswered = null;
+const specialistsDone = async () => {
+  try {
+    await specialistsFinished();
+  } catch (error) {
+    if (error.name !== "BoardError") throw error;
+    unanswered = error.message;
+  }
+};
+```
+
+The script above then calls `await specialistsDone()` in both places and
+ends with `return { writer: fromWriter, developer: fromDeveloper, unanswered }`.
+A later call counts again every request still without its reply, so the
+message of the last one that threw covers them all. Where the first wait
+threw, the closing prompt above is no longer true of every request, so have
+it say instead that some of the work asked for got no reply and will get
+none.
+
 What else to know of the call:
 
 - It belongs in the script's main flow. Inside a `run` function it throws
@@ -817,8 +877,9 @@ What else to know of the call:
 - It sets no time limit, and lasts as long as the slowest job does. A job is
   bounded only by the limits its `run` sets, such as `timeoutMs`, and by the
   run's budget.
-- A request that could not be taken up, or whose reply could not be posted,
-  does not hold it up.
+- A request that could not be taken up, or whose reply could not be saved,
+  is one that gets no reply: the call throws for it, as above, and never
+  resolves over it.
 - On a board without specialists, or before a board is opened, it resolves at
   once, so a script need not test for either before calling it.
 
