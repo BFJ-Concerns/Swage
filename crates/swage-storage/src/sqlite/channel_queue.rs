@@ -80,6 +80,7 @@ fn row_to_channel_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelIn
         external_message_id,
         reply_to_message_id: row.get(14)?,
         reply_to_agent_question: row.get(15)?,
+        reply_to_question_code: row.get(16)?,
     })
 }
 
@@ -113,7 +114,7 @@ fn row_to_pending_link_command(
 }
 
 const CHANNEL_MESSAGE_COLUMNS: &str = "id, integration, account, conversation, external_id, sender, content, \
-     state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id, reply_to_message_id, reply_to_agent_question";
+     state, discard_reason, turn_id, received_at, presented_at, sent_at, external_message_id, reply_to_message_id, reply_to_agent_question, reply_to_question_code";
 
 /// Consume the inbox row in the transaction that accepts its answer.
 pub(super) fn consume_answer(
@@ -178,8 +179,8 @@ impl ChannelQueueStore for SqliteStorage {
             for message in messages {
                 let affected = tx.execute(
                     "INSERT OR IGNORE INTO channel_inbound_messages
-                     (id, integration, account, conversation, external_id, sender, content, state, received_at, sent_at, external_message_id, reply_to_message_id, reply_to_agent_question)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
+                     (id, integration, account, conversation, external_id, sender, content, state, received_at, sent_at, external_message_id, reply_to_message_id, reply_to_agent_question, reply_to_question_code)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         Uuid::new_v4().to_string(),
                         message.integration,
@@ -193,6 +194,7 @@ impl ChannelQueueStore for SqliteStorage {
                         message.external_message_id,
                         message.reply_to_message_id,
                         message.reply_to_agent_question,
+                        message.reply_to_question_code,
                     ],
                 )?;
                 inserted += affected;

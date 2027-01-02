@@ -51,7 +51,7 @@ fn message(view: &AgentQuestion) -> String {
         "a number or your own words"
     };
     lines.push(format!(
-        "Reply to this message or start with the question code above followed by {what}. Write “you decide” to leave it to the agent."
+        "Reply to this message with {what}, or put the question code above before or after it. Write “you decide” to leave it to the agent."
     ));
     lines.join("\n")
 }
@@ -354,15 +354,23 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
     if text.is_empty() {
         return None;
     }
-    if text.eq_ignore_ascii_case("you decide") {
+    // The full stop that ends a sentence, or a number in a list, says nothing
+    // more.
+    let plain = text.trim_end_matches(['.', '。']).trim_end();
+    if plain
+        .trim_matches(['"', '“', '”', '\'', '‘', '’'])
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("you decide")
+    {
         return Some(PersonAnswer::UseJudgement);
     }
     if choices
-        && text
+        && plain.contains(|c: char| c.is_ascii_digit())
+        && plain
             .chars()
             .all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace())
     {
-        let indices = text
+        let indices = plain
             .split(',')
             .map(|n| n.trim().parse::<u32>().ok()?.checked_sub(1))
             .collect::<Option<Vec<_>>>()?;
@@ -371,25 +379,41 @@ fn read(text: &str, choices: bool) -> Option<PersonAnswer> {
     Some(PersonAnswer::Text { text: text.into() })
 }
 
-/// Match a complete code at the start, including one in brackets or
-/// quotes. A longer word or an ordinary hashtag is still a message.
+/// The question a reply names by its code, and the answer. The code stands
+/// before the answer or after it, and can be in brackets or quotes. A longer
+/// word or an ordinary hashtag is still a message.
 fn code_and_answer(text: &str) -> Option<(&str, &str)> {
+    code_first(text).or_else(|| code_last(text))
+}
+
+/// A whole code, with its parts as the named groups `code` and `revision`.
+macro_rules! code_pattern {
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            r"(?<code>#[qQ][[:xdigit:]]{8}-(?<revision>[0-9]+))",
+            $after
+        )
+    };
+}
+
+fn named<'t>(found: &regex::Captures<'t>) -> Option<&'t str> {
+    let revision = found.name("revision")?.as_str().parse::<u32>().ok()?;
+    (revision > 0).then(|| found.name("code").map(|code| code.as_str()))?
+}
+
+fn code_first(text: &str) -> Option<(&str, &str)> {
     static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r#"^([\p{Ps}\p{Pi}"'`*<]*)"#,
-            r"(#[qQ][[:xdigit:]]{8}-([0-9]+))\b",
-        ))
-        .expect("valid question code pattern")
+        regex::Regex::new(code_pattern!(r#"^(?<opened>[\p{Ps}\p{Pi}"'`*<]*)"#, r"\b"))
+            .expect("valid question code pattern")
     });
     static CLOSING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^[\p{Pe}\p{Pf}"'`*>]"#).expect("valid closing mark pattern")
     });
-    let (matched, [opened, code, revision]) = CODE.captures(text)?.extract();
-    if revision.parse::<u32>().ok()? == 0 {
-        return None;
-    }
-    let mut rest = &text[matched.len()..];
-    for _ in opened.chars() {
+    let found = CODE.captures(text)?;
+    let code = named(&found)?;
+    let mut rest = &text[found.get(0)?.end()..];
+    for _ in found["opened"].chars() {
         if let Some(mark) = CLOSING.find(rest) {
             rest = &rest[mark.end()..];
         }
@@ -397,33 +421,57 @@ fn code_and_answer(text: &str) -> Option<(&str, &str)> {
     Some((code, after_separator(rest)))
 }
 
+fn code_last(text: &str) -> Option<(&str, &str)> {
+    static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(code_pattern!(
+            r#"(?:\s|[\p{Ps}\p{Pi}])[\p{Ps}\p{Pi}"'`*<]*"#,
+            r#"[\p{Pe}\p{Pf}"'`*>]*[.!?…。！？]*$"#
+        ))
+        .expect("valid question code pattern")
+    });
+    let found = CODE.captures(text)?;
+    let code = named(&found)?;
+    let answer = text[..found.get(0)?.start()].trim_end();
+    // A mark that leads on to the code is no part of the answer.
+    let answer = answer
+        .strip_suffix([',', ';', ':', '-', '–', '—'])
+        .map(str::trim_end)
+        .filter(|answer| !answer.is_empty())
+        .unwrap_or(answer);
+    Some((code, answer))
+}
+
 /// The answer as the person wrote it, less the one mark that can stand
 /// between it and the code. A mark that could begin the answer, as in ".5",
-/// "../reports" or "-5", belongs to it.
+/// "../reports" or "-5", belongs to it, and so do marks that stand alone
+/// where an answer would.
 fn after_separator(rest: &str) -> &str {
-    const MARKS: &[char] = &[
-        '.', ',', ';', ':', '!', '?', '…', '。', '，', '；', '：', '！', '？',
-    ];
-    if rest.chars().all(|c| MARKS.contains(&c)) {
+    const LEADS_ON: &[char] = &[',', ';', ':', '，', '；', '：'];
+    const ENDS: &[char] = &['.', '!', '?', '…', '。', '！', '？'];
+    let ends_word = |rest: &str| rest.is_empty() || rest.starts_with(char::is_whitespace);
+    let body = rest.trim_start_matches([' ', '\t']);
+    let apart = body.len() < rest.len();
+    if let Some(answer) = body.strip_prefix(LEADS_ON) {
+        return answer.trim_start();
+    }
+    if !apart && rest.chars().all(|c| ENDS.contains(&c)) {
         return "";
     }
-    let ends_word = |rest: &str| rest.is_empty() || rest.starts_with(char::is_whitespace);
-    let separates = |mark: char, after: &str| match mark {
-        ',' | ';' | ':' | '。' | '，' | '；' | '：' | '！' | '？' => true,
-        '.' | '!' | '?' | '…' | ')' | ']' => ends_word(after),
-        _ => false,
+    let separated = match body.chars().next() {
+        Some('。' | '！' | '？') => body.strip_prefix(['。', '！', '？']),
+        Some('.' | '!' | '?' | '…' | ')' | ']') => body
+            .strip_prefix(['.', '!', '?', '…', ')', ']'])
+            .filter(|after| ends_word(after)),
+        // A dash on a line of its own begins a list, not the answer.
+        Some('-' | '–' | '—') => body
+            .strip_prefix(['-', '–', '—'])
+            .filter(|after| ends_word(after)),
+        _ => None,
     };
-    let mut after = rest.chars();
-    if let Some(mark) = after.next()
-        && separates(mark, after.as_str())
-    {
-        return after.as_str().trim_start();
-    }
-    // A dash on a line of its own begins a list, not the answer.
-    rest.trim_start_matches([' ', '\t'])
-        .strip_prefix(['-', '–', '—'])
-        .filter(|after| ends_word(after))
-        .unwrap_or(rest)
+    separated
+        .map(str::trim_start)
+        .filter(|answer| !answer.is_empty())
+        .unwrap_or(body)
         .trim_start()
 }
 
@@ -435,10 +483,27 @@ pub(crate) fn marked_question(body: &str) -> bool {
         .strip_prefix("Part ")
         .and_then(|rest| rest.split_once(" · "))
         .map_or(heading, |(_, label)| label);
-    label.starts_with("Question · ") || code_and_answer(label).is_some()
+    label.starts_with("Question · ") || code_first(label).is_some()
 }
 
-/// An agent's question as the person had it in a chat when they wrote there.
+/// The question that one of Swage's own notices asks for an answer to again
+/// ([`try_again`]). A reply that quotes the notice is meant for it.
+pub(crate) fn question_named_in(notice: &str) -> Option<&str> {
+    code_last(notice).map(|(code, _)| code)
+}
+
+fn try_again(code: &str, choices: bool) -> String {
+    let what = if choices {
+        "Choose from the numbers shown or write an answer in words."
+    } else {
+        "Write your answer in words."
+    };
+    format!("{what} Reply to this message, or begin or end your answer with {code}")
+}
+
+/// One copy of an agent's question as the person had it in a chat when they
+/// wrote there. Two copies can arrive in the other order from the one they
+/// were begun in, so each counts by where it arrived.
 pub(crate) struct Shown {
     last_message: Option<i64>,
     at: DateTime<Utc>,
@@ -548,8 +613,12 @@ pub(crate) async fn answer(
     kept: Option<&ChannelInboundMessage>,
 ) -> Result<Option<String>, GatewayError> {
     let text = text.trim();
-    let native = kept.and_then(|m| m.reply_to_message_id);
-    let reference_and_answer = code_and_answer(text);
+    let quoted = kept.and_then(|m| m.reply_to_question_code.as_deref());
+    // A quoted notice is no copy of the question, but says which one it means.
+    let native = kept
+        .filter(|_| quoted.is_none())
+        .and_then(|m| m.reply_to_message_id);
+    let reference_and_answer = code_and_answer(text).or(quoted.map(|code| (code, text)));
     let named = reference_and_answer.is_some();
     if !named && native.is_none() {
         return Ok(None);
@@ -632,10 +701,10 @@ pub(crate) async fn answer(
     let choices = row
         .wording_at(revision)
         .is_some_and(|w| !w.suggestions.is_empty());
-    let invalid = "Choose from the numbers shown or write an answer in words.";
+    let invalid = || try_again(&reference(row.view.id, revision), choices);
     let words = reference_and_answer.map_or(text, |(_, answer)| answer);
     let Some(answer) = read(words, choices) else {
-        return Ok(Some(invalid.into()));
+        return Ok(Some(invalid()));
     };
     let response = RespondToQuestion::Send { revision, answer };
     match state
@@ -656,7 +725,7 @@ pub(crate) async fn answer(
             }
             Ok(Some("Answer recorded.".into()))
         }
-        Err(swage_storage::agent_questions::Refused::Invalid) => Ok(Some(invalid.into())),
+        Err(swage_storage::agent_questions::Refused::Invalid) => Ok(Some(invalid())),
         Err(_) => Ok(Some(
             "That question is closed. You can still send a message.".into(),
         )),
@@ -665,7 +734,7 @@ pub(crate) async fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::code_and_answer;
+    use super::{PersonAnswer, code_and_answer, read};
 
     #[test]
     fn an_answer_keeps_every_mark_that_is_not_the_one_after_the_code() {
@@ -691,11 +760,58 @@ mod tests {
             ("#q12345678-1", ""),
             ("#q12345678-1:", ""),
             ("#q12345678-1...", ""),
+            ("#q12345678-1 :", ""),
+            ("#q12345678-1 : 2", "2"),
+            ("#q12345678-1 , Bath", "Bath"),
+            ("#q12345678-1: ..", ".."),
+            ("#q12345678-1:..", ".."),
+            ("#q12345678-1: .", "."),
+            ("#q12345678-1 ..", ".."),
+            ("#q12345678-1 -", "-"),
+            ("Bath #q12345678-1", "Bath"),
+            ("Bath, please! #q12345678-1", "Bath, please!"),
+            ("Bath: #q12345678-1", "Bath"),
+            ("Bath (#q12345678-1).", "Bath"),
+            ("../reports — “#q12345678-1”", "../reports"),
+            (".. #q12345678-1", ".."),
+            ("- #q12345678-1", "-"),
+            ("- Bath\n- York\n#Q12345678-1", "- Bath\n- York"),
         ] {
             let read = code_and_answer(written).map(|(_, answer)| answer);
             assert_eq!(read, Some(answer), "{written}");
         }
-        assert!(code_and_answer("#q12345678-1st draft").is_none());
-        assert!(code_and_answer("#quarter-end prepare the report").is_none());
+        for message in [
+            "#q12345678-1st draft",
+            "#quarter-end prepare the report",
+            "prepare the report #quarter-end",
+            "see page#q12345678-1",
+            "what #q12345678-1 was about, and the rest",
+            "Bath #q12345678-0",
+        ] {
+            assert!(code_and_answer(message).is_none(), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_full_stop_changes_neither_a_choice_nor_you_decide() {
+        let choices = |picked: &[u32]| PersonAnswer::Choices {
+            indices: picked.to_vec(),
+        };
+        let words = |text: &str| PersonAnswer::Text { text: text.into() };
+        for (written, answer) in [
+            ("2", choices(&[1])),
+            ("2.", choices(&[1])),
+            ("1, 3.", choices(&[0, 2])),
+            ("You decide.", PersonAnswer::UseJudgement),
+            ("“you decide”", PersonAnswer::UseJudgement),
+            ("2.5", words("2.5")),
+            ("..", words("..")),
+            (",", words(",")),
+            ("Bath.", words("Bath.")),
+        ] {
+            assert_eq!(read(written, true), Some(answer), "{written}");
+        }
+        assert_eq!(read("2.", false), Some(words("2.")));
+        assert_eq!(read("1,,2", true), None);
     }
 }

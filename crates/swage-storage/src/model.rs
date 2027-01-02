@@ -725,6 +725,10 @@ pub struct ChannelInboundMessage {
     /// Its conversation can disappear before the inbox drains.
     #[serde(default)]
     pub reply_to_agent_question: bool,
+    /// The code of the question that the quoted original, a notice of
+    /// Swage's own, asks for an answer to again.
+    #[serde(default)]
+    pub reply_to_question_code: Option<String>,
 }
 
 /// A pending channel origin that has messages ready to drain.
@@ -758,6 +762,9 @@ pub struct NewChannelInboundMessage {
     /// The channel identified the quoted original as an agent question.
     /// Its conversation can disappear before the inbox drains.
     pub reply_to_agent_question: bool,
+    /// The code of the question that the quoted original, a notice of
+    /// Swage's own, asks for an answer to again.
+    pub reply_to_question_code: Option<String>,
 }
 
 /// Whether delivery of a question to a linked chat was confirmed or left

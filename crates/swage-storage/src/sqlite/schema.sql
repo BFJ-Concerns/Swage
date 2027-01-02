@@ -335,6 +335,7 @@ CREATE TABLE channel_inbound_messages (
     external_message_id INTEGER,
     reply_to_message_id INTEGER,
     reply_to_agent_question INTEGER NOT NULL DEFAULT 0 CHECK (reply_to_agent_question IN (0, 1)),
+    reply_to_question_code TEXT,
     UNIQUE (integration, account, external_id)
 );
 

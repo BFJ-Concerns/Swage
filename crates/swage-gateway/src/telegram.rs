@@ -1038,6 +1038,7 @@ async fn ingest_updates(
         // person's reply text. It can stand in for a lost send response,
         // but only for the exact part still awaiting it in this bot's chat.
         let mut reply_to_agent_question = false;
+        let mut reply_to_question_code = None;
         if let Some(original) = &message.reply_to_message
             && original.message_id > 0
             && original
@@ -1049,21 +1050,26 @@ async fn ingest_updates(
                 .as_ref()
                 .is_some_and(|chat| chat.id == message.chat.id)
             && let Some(body) = &original.text
-            && original.entities.as_ref().is_some_and(|entities| {
+        {
+            let question = original.entities.as_ref().is_some_and(|entities| {
                 entities
                     .iter()
                     .any(|entity| entity.kind == "bold" && entity.offset == 0)
-            })
-        {
-            let chat = telegram_chat(bot_id, &message.chat.id.to_string());
-            reply_to_agent_question = crate::agent_questions::chats::marked_question(body);
-            let digest = part_digest(body);
-            state
-                .storage
-                .confirm_question_part(&chat, digest, original.message_id)
-                .await?;
-            crate::agent_questions::chats::recover(state, &chat, digest, original.message_id)
-                .await?;
+            });
+            if question {
+                let chat = telegram_chat(bot_id, &message.chat.id.to_string());
+                reply_to_agent_question = crate::agent_questions::chats::marked_question(body);
+                let digest = part_digest(body);
+                state
+                    .storage
+                    .confirm_question_part(&chat, digest, original.message_id)
+                    .await?;
+                crate::agent_questions::chats::recover(state, &chat, digest, original.message_id)
+                    .await?;
+            } else {
+                reply_to_question_code =
+                    crate::agent_questions::chats::question_named_in(body).map(str::to_owned);
+            }
         }
         messages.push(NewChannelInboundMessage {
             integration: "telegram".into(),
@@ -1081,6 +1087,7 @@ async fn ingest_updates(
             external_message_id: message.message_id,
             reply_to_message_id: message.reply_to_message.map(|reply| reply.message_id),
             reply_to_agent_question,
+            reply_to_question_code,
         });
     }
 
@@ -2852,11 +2859,25 @@ mod tests {
     }
 
     async fn ask_in_telegram(state: &AppState, turn: Uuid, text: String) {
+        ask_in_telegram_between(state, turn, text, &[]).await;
+    }
+
+    async fn ask_in_telegram_between(
+        state: &AppState,
+        turn: Uuid,
+        text: String,
+        suggestions: &[&str],
+    ) {
+        use swage_protocol::client::agent_question::{QuestionWording, SuggestedAnswer};
         use swage_storage::agent_questions::Edit;
+        let suggested = |label: &&str| SuggestedAnswer {
+            label: (*label).into(),
+            explanation: "One way to go".into(),
+        };
         let ask = Edit::Ask {
-            wording: swage_protocol::client::agent_question::QuestionWording {
+            wording: QuestionWording {
                 question: text,
-                suggestions: vec![],
+                suggestions: suggestions.iter().map(suggested).collect(),
                 multiple: false,
             },
             wait: true,
@@ -3167,6 +3188,85 @@ mod tests {
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].content, ordinary);
+        }
+    }
+
+    /// What the person writes is what the agent gets, with the code before it
+    /// or after it, and a reply to word that an answer was no use tries again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_answers_as_written_with_the_code_at_either_end_or_quoting_the_notice() {
+        use swage_protocol::client::agent_question::{PersonAnswer, QuestionProgress};
+        use swage_storage::agent_questions::Scope;
+
+        let text = |text: &str| PersonAnswer::Text { text: text.into() };
+        let second = || PersonAnswer::Choices { indices: vec![1] };
+        for (written, suggestions, expected) in [
+            (&["{code} : 2"][..], &["Bath", "York"][..], second()),
+            (&["{code}: 2."], &["Bath", "York"], second()),
+            (&["2 {code}"], &["Bath", "York"], second()),
+            (
+                &["{code} You decide."],
+                &["Bath", "York"],
+                PersonAnswer::UseJudgement,
+            ),
+            (&["{code}: .."], &[], text("..")),
+            (&["../reports {code}"], &[], text("../reports")),
+            (&["Bath, please! {code}"], &[], text("Bath, please!")),
+            // There is no seventh suggestion, and the notice says so.
+            (&["{code} 7", "2"], &["Bath", "York"], second()),
+        ] {
+            let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
+            let state = &gateway.state;
+            let question = "Where next?".into();
+            ask_in_telegram_between(state, run.turn_id, question, suggestions).await;
+            state.drain_sends().await;
+            state
+                .storage
+                .update_turn_state(run.turn_id, TurnState::Completed)
+                .await
+                .unwrap();
+            for session in [reporting, run.session_id] {
+                state.occupy_session(session, Default::default()).await;
+            }
+            let code = telegram.sent.lock().unwrap()[0]
+                .text
+                .split_whitespace()
+                .find(|word| word.starts_with("#q"))
+                .unwrap()
+                .to_owned();
+            for (again, words) in written.iter().enumerate() {
+                let sent = telegram.sent.lock().unwrap().len();
+                let id = 2 * sent + 1;
+                let mut message = json!({
+                    "message_id": id,
+                    "date": chrono::Utc::now().timestamp(),
+                    "chat": {"id": 777, "type": "private"},
+                    "text": words.replace("{code}", &code)
+                });
+                if again > 0 {
+                    let notice = telegram.sent.lock().unwrap()[sent - 1].clone();
+                    message["reply_to_message"] = json!({
+                        "message_id": 2 * sent,
+                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 12345},
+                        "text": notice.text,
+                        "entities": notice.entities,
+                    });
+                }
+                let update = json!({"update_id": id, "message": message});
+                let update = serde_json::from_value(update).unwrap();
+                Box::pin(ingest_updates(state, &client, "12345", vec![update]))
+                    .await
+                    .unwrap();
+            }
+            let asked = state.storage.agent_questions(Scope::Turn(run.turn_id));
+            let question = asked.await.unwrap().remove(0);
+            let QuestionProgress::Answered { answer, .. } = question.view.progress else {
+                panic!("{written:?} did not answer the question");
+            };
+            assert_eq!(answer, expected, "{written:?}");
+            let started = state.storage.list_queued_turn_inputs(reporting).await;
+            assert!(started.unwrap().is_empty(), "{written:?} began other work");
         }
     }
 
@@ -5854,6 +5954,7 @@ mod tests {
                     external_message_id: Some(101),
                     reply_to_message_id: None,
                     reply_to_agent_question: false,
+                    reply_to_question_code: None,
                 }],
                 vec![NewPendingChannelLinkCommand {
                     integration: "telegram".into(),

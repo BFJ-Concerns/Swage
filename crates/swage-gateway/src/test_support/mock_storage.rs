@@ -5758,6 +5758,7 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     external_message_id: message.external_message_id,
                     reply_to_message_id: message.reply_to_message_id,
                     reply_to_agent_question: message.reply_to_agent_question,
+                    reply_to_question_code: message.reply_to_question_code,
                 });
         }
         Ok(count)
