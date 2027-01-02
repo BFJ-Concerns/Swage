@@ -1046,10 +1046,9 @@ impl Conversation {
                 };
                 // A refusal says that the window is not what we took it for.
                 // Go by what the same model has answered since.
-                let reply = request.max_tokens;
                 let fits = !exceeds_window(after)
                     && (!refused
-                        || (shorter && work.writer.is_known_to_fit(after.max(shortened), reply)));
+                        || (shorter && work.writer.is_known_to_fit(after.max(shortened), request)));
                 if rebuild || held_latest || fits {
                     break (shorter, after);
                 }
@@ -1449,7 +1448,7 @@ impl Conversation {
                 || (work.refused
                     && !work
                         .writer
-                        .is_known_to_fit(estimated_size(request), request.max_tokens)))
+                        .is_known_to_fit(estimated_size(request), request)))
         {
             let model = request
                 .model

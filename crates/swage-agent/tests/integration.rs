@@ -261,7 +261,8 @@ impl LlmProvider for StreamingProvider {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let too_long = self.input_limit.is_some_and(|limit| {
             use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
-            TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages) > limit
+            let input = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+            input + request.max_tokens.unwrap_or_default() as usize > limit
         });
         self.requests
             .lock()
@@ -6854,6 +6855,7 @@ mod conversation_compaction {
             use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
             let source = swage_core::transcript_for_model_context(&request.messages);
             let size = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+            let size = size + request.max_tokens.unwrap_or_default() as usize;
             self.writing.lock().expect("invoice requests").push(request);
             if self
                 .conversation
@@ -7114,16 +7116,19 @@ mod conversation_compaction {
             let mut parts = 0;
             let mut results = String::new();
             for request in provider.writing.lock().unwrap().iter() {
-                let size = codec.count_messages(&request.messages);
+                let size =
+                    codec.count_messages(&request.messages) + request.max_tokens.unwrap() as usize;
                 if window == Some(4096) {
-                    assert!(size + request.max_tokens.unwrap() as usize <= 4096);
+                    assert!(size <= 4096);
                 }
                 let body = request.messages.last().unwrap().text_content();
                 if size <= 4096 && body.contains(" clause clause") {
                     parts += 1;
                     results.push_str(&body);
                     results.push('\n');
-                    if items <= whole {
+                    // Where the window has to be guessed, a little less of it
+                    // is used and a question this long gives up its middle.
+                    if items <= whole && window == Some(4096) {
                         assert!(body.contains(&task));
                     }
                     for fact in [FIRST, LAST].into_iter().chain(corrected.then_some(ALSO)) {
@@ -7439,11 +7444,14 @@ mod conversation_compaction {
                             && !material.contains("elaborate replacement")
                     );
                 }
+                let size = |request: &CompletionRequest| {
+                    codec.count_messages(&request.messages) + request.max_tokens.unwrap() as usize
+                };
                 let mut parts = 0;
                 for request in requests.iter() {
-                    let size = codec.count_messages(&request.messages);
+                    let size = size(request);
                     if let Some(window) = window {
-                        assert!(size + request.max_tokens.unwrap() as usize <= window as usize);
+                        assert!(size <= window as usize);
                     }
                     if size > limit {
                         continue;
@@ -7459,7 +7467,7 @@ mod conversation_compaction {
                 assert!(parts > 1, "the invoice results must span requests");
                 let refused = requests
                     .iter()
-                    .filter(|request| codec.count_messages(&request.messages) > limit)
+                    .filter(|request| size(request) > limit)
                     .count();
                 let calls = drain_events(recorded)
                     .into_iter()

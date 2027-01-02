@@ -34,6 +34,8 @@ struct Model {
     padding: usize,
     /// How much of a request for a summary it says that it read.
     read: Option<u32>,
+    /// The room its adapter asks for a reply where a request names none.
+    reply: Option<u32>,
     stop: CancellationToken,
     conversation: StreamingProvider,
     /// The material of each request for a summary, and whether it was
@@ -61,6 +63,7 @@ impl Model {
             writing: Writing::Answers,
             padding: 0,
             read: None,
+            reply: None,
             stop: CancellationToken::new(),
             conversation: StreamingProvider {
                 input_limit: Some(limit),
@@ -91,9 +94,14 @@ impl LlmProvider for Model {
 
     fn stream(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        request.max_tokens = request.max_tokens.or(self.reply);
         self.conversation.stream(request)
+    }
+
+    fn provider_request_snapshot(&self, request: &CompletionRequest, _: bool) -> serde_json::Value {
+        json!({ "body": { "max_tokens": request.max_tokens.or(self.reply) } })
     }
 
     async fn complete_with_tools(
@@ -585,30 +593,73 @@ async fn a_picture_stays_after_a_refusal_only_on_what_the_same_model_took() {
     }
 }
 
+/// A model counts all the room asked for a reply, however much of its window
+/// that is, and whether the person's settings or the adapter asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_stays_after_a_refusal_only_where_the_whole_reply_fits_too() {
+    for (reply, kept) in [(700, 1), (2048, 0), (2200, 0)] {
+        for window in [None, Some(32_768)] {
+            for note in [false, true] {
+                for by_adapter in [false, true] {
+                    let case = format!("{reply} of {window:?}, {note}, {by_adapter}");
+                    let mut chat = Chat::new().await;
+                    chat.showed("What is this?").await;
+                    chat.said(Role::Assistant, "A red door.").await;
+                    if note {
+                        chat.history
+                            .push(ChatMessage::new(Role::Assistant, "A passing note."));
+                    }
+                    let mut model = Model::new(4096, counting_rounds(1));
+                    model.reply = by_adapter.then_some(reply);
+                    let model = Arc::new(model);
+                    let agent = chat.agent(
+                        &model,
+                        window,
+                        |config| config.max_tokens = (!by_adapter).then_some(reply),
+                        |_| json!({ "code": "code-1", "terms": " paragraph".repeat(9800) }),
+                    );
+                    let (result, _) = chat.ask(&agent, &model.stop, "Read the deed.").await;
+                    result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                    let requests = model.conversation.requests();
+                    assert_eq!(requests.len(), 3, "{case}: one refused, and one more");
+                    assert_eq!(pictures(&requests[2]), kept, "{case}");
+                    let facts = ["What is this?", "A red door.", "Read the deed.", "code-1"];
+                    once_in_order(&model.sent()[2], &facts);
+                }
+            }
+        }
+    }
+}
+
 /// The questions behind saved work are given up on the same terms.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_earlier_question_stays_after_a_refusal_where_later_work_makes_room() {
-    let mut chat = Chat::new().await;
-    let mut rounds = counting_rounds(3);
-    rounds.extend(counting_rounds(1));
-    let model = Arc::new(Model::new(8192, rounds));
-    let result = |_| json!({ "code": "code-1", "terms": " paragraph".repeat(5000) });
-    let first = chat.agent(&model, Some(8192), |_| {}, result);
-    let (done, _) = chat.ask(&first, &model.stop, "Read the three deeds.").await;
-    done.expect("the first turn");
-    assert!(!chat.saved().await.is_empty());
-    let second = chat.agent(
-        &model,
-        None,
-        |_| {},
-        |_| json!({ "code": "code-2", "terms": " paragraph".repeat(9800) }),
-    );
-    let (done, records) = chat.ask(&second, &model.stop, "And the lease.").await;
-    done.expect("there is room to make");
-    assert!(records.iter().all(|record| record.failure_reason.is_none()));
-    let sent = model.sent();
-    let facts = ["Read the three deeds.", "And the lease.", "code-2"];
-    once_in_order(sent.last().expect("its text"), &facts);
+    for (reply, kept) in [(None, true), (Some(5500), true), (Some(7000), false)] {
+        let mut chat = Chat::new().await;
+        let mut rounds = counting_rounds(3);
+        rounds.extend(counting_rounds(1));
+        let model = Arc::new(Model::new(8192, rounds));
+        let result = |_| json!({ "code": "code-1", "terms": " paragraph".repeat(5000) });
+        let first = chat.agent(&model, Some(8192), |_| {}, result);
+        let first_question = format!("Read the three deeds.{}", " page".repeat(600));
+        let (done, _) = chat.ask(&first, &model.stop, &first_question).await;
+        done.expect("the first turn");
+        assert!(!chat.saved().await.is_empty());
+        let second = chat.agent(
+            &model,
+            None,
+            |config| config.max_tokens = reply,
+            |_| json!({ "code": "code-2", "terms": " paragraph".repeat(9800) }),
+        );
+        let (done, records) = chat.ask(&second, &model.stop, "And the lease.").await;
+        done.expect("there is room to make");
+        assert!(records.iter().all(|record| record.failure_reason.is_none()));
+        let sent = model.sent();
+        let facts = ["Read the three deeds.", "And the lease.", "code-2"];
+        let last = sent.last().expect("its text");
+        once_in_order(last, &facts[usize::from(!kept)..]);
+        assert_eq!(last.contains(facts[0]), kept);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

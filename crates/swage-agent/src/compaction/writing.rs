@@ -76,8 +76,9 @@ pub(super) struct Writer<'a> {
     /// A Stop can drop the writer's request where it stands, so each call is
     /// put here as it is made.
     calls: Vec<SuccessionCall>,
-    /// The most the conversation's own model has been sent here and answered.
-    taken: u64,
+    /// The most the conversation's own model has answered here: what it was
+    /// sent, and that with the room asked for its reply.
+    taken: (u64, u64),
 }
 
 impl<'a> Writer<'a> {
@@ -116,15 +117,28 @@ impl<'a> Writer<'a> {
             effort,
             codec: TiktokenTokeniser::new(model_id),
             calls: Vec::new(),
-            taken: 0,
+            taken: (0, 0),
         }
     }
 
-    /// Whether a request of `tokens` and its reply take no more than the
+    /// Whether `request`, of `tokens`, and its reply take no more than the
     /// conversation's model has just been sent and answered. After a refusal
-    /// that is all we know of its window.
-    pub fn is_known_to_fit(&self, tokens: u64, reply: Option<u32>) -> bool {
-        tokens <= crate::config::input_capacity(self.taken, reply)
+    /// that is all we know of its window. A model counts all the room asked
+    /// for the reply, so none of it is left out here, and an adapter can ask
+    /// for room that the request doesn't name.
+    pub fn is_known_to_fit(&self, tokens: u64, request: &CompletionRequest) -> bool {
+        let (input, whole) = self.taken;
+        let sent = self.agent.provider.provider_request_snapshot(request, true);
+        let reply = reply_room(&sent).max(request.max_tokens.map(u64::from));
+        if reply.is_none() && sent["body"].is_null() {
+            // The adapter can't say yet what it will ask for.
+            return false;
+        }
+        let room = reply.map_or_else(
+            || crate::config::input_capacity(whole, None),
+            |reply| whole.saturating_sub(reply),
+        );
+        tokens <= input.min(room)
     }
 
     /// Note what an answered call shows of the model's window. Go by the
@@ -135,13 +149,14 @@ impl<'a> Writer<'a> {
             .iter()
             .filter(|call| call.to_conversation_model && call.failure_reason.is_none());
         for call in answered {
-            let sent = call
-                .request
-                .as_ref()
-                .map_or(0, |request| sent_text(request, &self.codec));
+            let Some(request) = &call.request else {
+                continue;
+            };
+            let sent = sent_text(request, &self.codec);
             // A provider can also read less than it was sent.
             let read = call.input_tokens.map_or(sent, |read| sent.min(read.into()));
-            self.taken = self.taken.max(read);
+            let whole = read + reply_room(request).unwrap_or_default();
+            self.taken = (self.taken.0.max(read), self.taken.1.max(whole));
         }
     }
 
@@ -628,6 +643,25 @@ fn sent_text(request: &serde_json::Value, codec: &dyn Tokeniser) -> u64 {
     }
 }
 
+/// The room a request as its adapter wrote it asks for the reply, where it
+/// names any.
+fn reply_room(request: &serde_json::Value) -> Option<u64> {
+    let body = &request["body"];
+    [body, &body["generationConfig"]]
+        .into_iter()
+        .flat_map(|fields| {
+            [
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "maxOutputTokens",
+            ]
+            .map(|name| fields[name].as_u64())
+        })
+        .flatten()
+        .max()
+}
+
 fn no_headway() -> AgentError {
     AgentError::CompactionFailed("A message cannot fit in the summary request.".into())
 }
@@ -670,4 +704,48 @@ fn split<'a>(
         }
     }
     Ok(text.split_at(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_provider::{
+        LlmProvider, ProviderConfig, anthropic::AnthropicProvider, google::GoogleProvider,
+        openai::OpenAiProvider, responses::ResponsesProvider,
+    };
+
+    /// Each protocol has its own names for the text and the reply's room.
+    #[test]
+    fn the_text_and_the_replys_room_are_read_from_every_protocols_request() {
+        let config = || ProviderConfig::new("key", "model", "http://127.0.0.1:9");
+        let adapters: [Box<dyn LlmProvider>; 4] = [
+            Box::new(AnthropicProvider::from_config(config())),
+            Box::new(GoogleProvider::from_config(config())),
+            Box::new(OpenAiProvider::from_config(config())),
+            Box::new(ResponsesProvider::from_config(config())),
+        ];
+        let codec = TiktokenTokeniser::new("model");
+        let texts = ["Write a summary.", "The deeds are signed."];
+        let size: usize = texts.iter().map(|text| codec.count_text(text)).sum();
+        for adapter in adapters {
+            let sent = adapter.provider_request_snapshot(
+                &CompletionRequest {
+                    messages: vec![
+                        ChatMessage::new(Role::System, texts[0]),
+                        ChatMessage::new(Role::User, texts[1]),
+                    ],
+                    model: None,
+                    effort: None,
+                    max_tokens: Some(700),
+                    temperature: None,
+                    stop_sequences: None,
+                    metadata: None,
+                    tool_definitions: vec![],
+                },
+                false,
+            );
+            assert_eq!(sent_text(&sent, &codec), size as u64, "{sent}");
+            assert_eq!(reply_room(&sent), Some(700), "{sent}");
+        }
+    }
 }
