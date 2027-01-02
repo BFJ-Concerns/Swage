@@ -17,8 +17,8 @@ pub use engine::{
 pub use host::{
     AgentCallRequest, AgentCallResult, AgentSessionRef, AwaitEventRequest, DiscussionOpen,
     EffectPayload, EffectReceipt, EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest,
-    ResolvedWorkerPlacement, RunEventPost, WorkerLiveness, WorkflowCallRequest, WorkflowHost,
-    WorkflowHostError, WorktreeCompletion,
+    ResolvedWorkerPlacement, RunEventPost, SpecialistReply, SpecialistRequest, SpecialistResult,
+    WorkerLiveness, WorkflowCallRequest, WorkflowHost, WorkflowHostError, WorktreeCompletion,
 };
 pub use model::EffectKind;
 pub use model_role::{ModelRole, RoleModels};

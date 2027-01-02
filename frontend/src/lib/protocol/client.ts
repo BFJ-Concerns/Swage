@@ -12,6 +12,7 @@ import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
+import type { BoardFindings } from "./BoardFindings";
 import type { BoardFollowRequest } from "./BoardFollowRequest";
 import type { BoardPostRequest } from "./BoardPostRequest";
 import type { BoardReceipt } from "./BoardReceipt";
@@ -457,6 +458,11 @@ export async function getWorkflowBoard(id: string): Promise<WorkflowBoard> {
 /** Open or reply to a discussion. */
 export async function postWorkflowBoard(id: string, body: BoardPostRequest): Promise<BoardReceipt> {
   return request<BoardReceipt>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/board`, body);
+}
+
+/** Read what a specialist found, by the post that gives its answer. */
+export async function getWorkflowFindings(id: string, postId: string): Promise<BoardFindings> {
+  return request<BoardFindings>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/board/posts/${encodeURIComponent(postId)}/findings`);
 }
 
 /** Follow or leave one discussion. */

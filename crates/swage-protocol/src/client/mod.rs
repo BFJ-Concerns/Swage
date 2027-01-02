@@ -243,6 +243,7 @@ pub struct ClientSurface {
     workflow_decision_event_payload: workflow::WorkflowDecisionEventPayload,
     workflow_board: workflow::board::WorkflowBoard,
     workflow_board_follow: workflow::board::BoardFollowRequest,
+    workflow_board_findings: workflow::board::BoardFindings,
     workflow_board_receipt: workflow::board::BoardReceipt,
     workflow_board_setup: workflow::board::BoardSetup,
     workflow_board_directory: workflow::board::BoardDirectory,

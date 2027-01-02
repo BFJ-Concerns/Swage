@@ -289,10 +289,38 @@ const CAGE: &str = r#"
     if (ops && typeof ops.op_swage_host_call === "function") {
         const call = ops.op_swage_host_call;
         const callSync = ops.op_swage_host_call_sync;
+        const { AsyncVariable, setAsyncContext, setPromiseHooks } = core;
+        // A value that stays with one piece of work through its awaits,
+        // however it interleaves with other work.
+        const asyncVariable = () => {
+            const variable = new AsyncVariable();
+            const reactions = new WeakSet();
+            const remember = reactions.add.bind(reactions);
+            const isReaction = reactions.has.bind(reactions);
+            return Object.freeze({
+                get: () => variable.get(),
+                // V8 runs the before hook for adopting a pending promise
+                // too. Only a reaction (created with a parent promise)
+                // resumes code, including an async function after await.
+                onResume: notify => setPromiseHooks((promise, parent) => {
+                    if (parent !== undefined && variable.get() !== undefined) remember(promise);
+                }, promise => {
+                    if (!isReaction(promise)) return;
+                    const value = variable.get();
+                    if (value !== undefined) notify(value);
+                }),
+                run: (value, work) => {
+                    const previous = variable.enter(value);
+                    try { return work(); }
+                    finally { setAsyncContext(previous); }
+                },
+            });
+        };
         Object.defineProperty(globalThis, "__swageHost", {
             value: Object.freeze({
                 call: (name, payload) => call(name, payload),
                 callSync: (name, payload) => callSync(name, payload),
+                asyncVariable,
             }),
             configurable: true,
             enumerable: false,

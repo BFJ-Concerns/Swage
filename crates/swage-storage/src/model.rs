@@ -4577,6 +4577,17 @@ pub struct NewWorkflowRunEvent {
     pub source_turn_id: Option<Uuid>,
 }
 
+/// Posted to a run when somebody on its board asks a specialist for work,
+/// with the ids of the post and the specialist. The board alone posts it, and
+/// it is claimed one at a time by the loop that serves the specialists.
+pub const BOARD_SPECIALIST_REQUESTED_EVENT: &str = "board.specialist_requested";
+
+/// Recorded of a run whose script returned while calls it did not wait for
+/// were still at work. Its specialists have nothing more to do.
+pub const WORKFLOW_SCRIPT_RETURNED_EVENT: &str = "script_returned";
+
+pub const DUPLICATE_SPECIALIST: &str = "One post can ask a specialist for one piece of work.";
+
 /// A participant can distinguish a closed board from an id outside it
 /// without learning whether another run has that id.
 #[derive(Debug, PartialEq, Eq)]
@@ -4588,7 +4599,6 @@ pub enum BoardRefusal {
     UnavailableRecipient(String),
     InvalidTarget(&'static str),
     AlreadyAnswered,
-    Unsupported(&'static str),
 }
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
@@ -4631,6 +4641,16 @@ pub struct NewBoardPost {
     pub author_id: Uuid,
     pub source: swage_protocol::client::workflow::WorkflowRunEventSource,
     pub request: swage_protocol::client::workflow::board::BoardPostRequest,
+}
+
+/// What came of a request to a specialist. The post recorded with it is the
+/// specialist's reply under the request.
+#[derive(Clone, Debug)]
+pub enum SpecialistOutcome {
+    /// The post answers the request. The findings are kept whole beside it.
+    Answered { findings: Option<String> },
+    /// The post replies to the request and says why no answer will come.
+    Failed,
 }
 
 /// A decision a running script is waiting on. One row per raise, keyed to

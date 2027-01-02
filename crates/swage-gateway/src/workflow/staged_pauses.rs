@@ -238,3 +238,12 @@ pub(super) const PAUSE_BEFORE_CHILD_CREATION: &str = "child-creation";
 
 /// A child has a record and is ready to run its script.
 pub(super) const PAUSE_BEFORE_CHILD_SCRIPT: &str = "child-script";
+
+/// The loop must keep reading because an earlier answer is still due.
+pub(super) const PAUSE_REPLAY_WAIT: &str = "replay-wait";
+
+/// A decision has a journal position and is about to be opened in storage.
+pub(super) const PAUSE_BEFORE_OPEN_HOLD: &str = "open-hold";
+
+/// The script has taken the answer and released the next turn.
+pub(super) const PAUSE_AFTER_ANSWER: &str = "after-answer";

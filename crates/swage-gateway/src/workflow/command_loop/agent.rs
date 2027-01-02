@@ -23,11 +23,13 @@ use crate::workflow::agent_call::{
 };
 use crate::workflow::budget::{
     AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
-    RouteTokenBudgetState, fallback_agent_usage_before, record_agent_budget_refusal,
-    route_is_exhausted, route_was_winding_down_before, wind_down_reading,
+    RouteTokenBudgetState, WORKING_ALLOWANCE_SPENT, fallback_agent_usage_before,
+    record_agent_budget_refusal, route_is_exhausted, route_was_winding_down_before,
+    wind_down_reading,
 };
 use crate::workflow::handover::FailedAgentCallRef;
 use crate::workflow::held_worker::{HeldWorkerTurnState, check_held_worker_turn};
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::{
     is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
@@ -130,6 +132,22 @@ async fn place(
         return Outcome::Direct(Err(WorkflowHostError::Message(error)));
     }
     let placement_seq = run.next_seq();
+    if agent_call_seq > placement_seq && request.session.is_none() {
+        // The checkout is the call's own, so one that will not be made
+        // needs none. A recorded refusal is heard again below.
+        let placement = journal_entry_at(&run.replay, placement_seq);
+        if run.withdraws(placement) {
+            run.take_seq();
+            return Outcome::Ordered(placement_seq, Err(WORK_STOPPED.into()));
+        }
+        if placement.is_some_and(|entry| entry.status == "completed")
+            && run.withdraws(journal_entry_at(&run.replay, agent_call_seq))
+        {
+            run.take_seq();
+            run.take_seq();
+            return Outcome::Ordered(agent_call_seq, Err(WORK_STOPPED.into()));
+        }
+    }
     let resolved_working_directory = match resolve_agent_placement_command(
         &run.state,
         run_id,
@@ -199,6 +217,11 @@ pub(super) async fn admit(
         let result =
             replayed_agent_call(entry, held_worker_turn.as_ref(), &run.failed_agent_calls).await;
         return Outcome::Ordered(current_seq, result);
+    }
+    // A wind-down in this place is the run's, and asks no model.
+    if run.withdraws(existing_call) && existing_call.is_none_or(|entry| entry.kind != "wind_down") {
+        run.take_seq();
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
     }
     let recorded_route = existing_call
         .filter(|entry| matches!(entry.kind.as_str(), "agent_call" | "wind_down"))
@@ -335,6 +358,7 @@ pub(super) async fn admit(
     let mut redispatch_admission = None;
     if route_changed {
         let admission = RouteAdmission {
+            specialist: request.specialist_request.is_some(),
             budget: Arc::clone(&run.budget),
             accounting: Arc::clone(&run.token_budget),
         };
@@ -396,7 +420,7 @@ pub(super) async fn admit(
             && let Some(route) = budget_route.as_deref()
         {
             let result = if entry.status == "completed" {
-                Err("BudgetWindDownError: working token allowance exhausted".into())
+                Err(WORKING_ALLOWANCE_SPENT.into())
             } else if entry.status == "failed" {
                 Err(entry
                     .error_message
@@ -421,7 +445,7 @@ pub(super) async fn admit(
                             .await
                             .ledger_mut(route)
                             .closing_limit = Some(closing_limit);
-                        Err("BudgetWindDownError: working token allowance exhausted".into())
+                        Err(WORKING_ALLOWANCE_SPENT.into())
                     }
                     Err(error) => Err(error.to_string()),
                 }
@@ -442,7 +466,7 @@ pub(super) async fn admit(
             }
             *run.live_budget.lock().expect("live budget reading") =
                 accounting.live_reading(&run.budget);
-            Err("BudgetWindDownError: working token allowance exhausted".into())
+            Err(WORKING_ALLOWANCE_SPENT.into())
         } else if entry.status == "failed" {
             Err(entry
                 .error_message
@@ -470,7 +494,7 @@ pub(super) async fn admit(
                     accounting.replayed_working_credit = 0;
                     *run.live_budget.lock().expect("live budget reading") =
                         accounting.live_reading(&run.budget);
-                    Err("BudgetWindDownError: working token allowance exhausted".into())
+                    Err(WORKING_ALLOWANCE_SPENT.into())
                 }
                 Err(error) => Err(error.to_string()),
             }
@@ -545,9 +569,7 @@ pub(super) async fn admit(
                 if recorded.is_ok() {
                     ledger.closing_limit = Some(closing_limit);
                 }
-                recorded.and(Err(
-                    "BudgetWindDownError: working token allowance exhausted".into(),
-                ))
+                recorded.and(Err(WORKING_ALLOWANCE_SPENT.into()))
             } else {
                 drop(accounting);
                 let error = "BudgetExceededError: token limit reached";
@@ -569,6 +591,15 @@ pub(super) async fn admit(
                     run.winding_down
                 },
             });
+    if primary_admission.closing && request.specialist_request.is_some() && existing_call.is_none()
+    {
+        let error = WORKING_ALLOWANCE_SPENT;
+        run.take_seq();
+        let result = record_agent_budget_refusal(&run.state, run_id, current_seq, &request, error)
+            .await
+            .map_or_else(Err, |_| Err(error.into()));
+        return Outcome::Ordered(current_seq, result.map_err(WorkflowHostError::Message));
+    }
     journal_request["budget_admission"] = serde_json::json!(primary_admission);
     if let Some(limit) = run.budget.max_total_tokens
         && route_limit.is_none()
@@ -656,9 +687,7 @@ pub(super) async fn admit(
                             accounting.live_reading(&run.budget);
                     }
                     drop(accounting);
-                    let result = recorded.and(Err(
-                        "BudgetWindDownError: working token allowance exhausted".into(),
-                    ));
+                    let result = recorded.and(Err(WORKING_ALLOWANCE_SPENT.into()));
                     return Outcome::Ordered(
                         current_seq,
                         result.map_err(WorkflowHostError::Message),
@@ -716,6 +745,8 @@ pub(super) async fn admit(
     let failed_agent_calls = Arc::clone(&run.failed_agent_calls);
     let recovered_spend = Arc::clone(&run.recovered_spend);
     let held_worker_id = request.worker;
+    let specialist = request.specialist_request.is_some();
+    let stopped = cancellation.clone();
 
     Outcome::Pending(current_seq, async move {
         let mut place = match WorkerPlace::take(semaphore, &cancellation).await {
@@ -725,9 +756,11 @@ pub(super) async fn admit(
                 return Err(error);
             }
         };
+        super::board::work_started(&state, run_id, request.specialist_request).await;
         let hash = request_hash;
         let existing = journal_entry_at(&replay, current_seq);
         let route_admission = RouteAdmission {
+            specialist: request.specialist_request.is_some(),
             budget: Arc::clone(&admission_budget),
             accounting: Arc::clone(&token_budget),
         };
@@ -834,6 +867,10 @@ pub(super) async fn admit(
                     tracing::warn!(%run_id, %worker_id, %error, "failed to reconsider board wakes after worker turn");
                 }
             }
+        }
+        // It may have asked something just as its script returned.
+        if specialist && stopped.is_cancelled() {
+            crate::workflow::engine_supervision::withdraw_ended_questions(&state, run_id).await;
         }
         let mut accounting = token_budget.lock().await;
         reservations.release(&mut accounting);

@@ -166,6 +166,9 @@ pub(super) async fn run_value(
         .filter_map(|entry| entry.request.get("kinds").and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
+        // A board with specialists always listens for these. Nothing the
+        // run does next waits on one, and nobody can post one.
+        .filter(|kind| *kind != swage_storage::BOARD_SPECIALIST_REQUESTED_EVENT)
         .map(excerpt)
         .collect::<Vec<_>>();
     let holds = state

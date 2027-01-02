@@ -6,18 +6,72 @@
 //! ending. Record an `ending_reached` audit event when the ending fails
 //! to write, or before a script limit stops outstanding work. A later start
 //! can then write that ending without replaying the script.
+//!
+//! A script that returned while calls it did not wait for are still at work
+//! has an output but no ending yet. Record a `script_returned` event then. A
+//! later start runs the script again to finish those calls, starts nothing
+//! for its specialists and keeps the recorded output.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swage_core::StorageError;
 use swage_protocol::client::workflow::WorkflowRunCancellation;
-use swage_storage::{AuditEventFilter, NewAuditEvent, Storage};
+use swage_storage::{
+    AuditEvent, AuditEventFilter, NewAuditEvent, Storage, WORKFLOW_SCRIPT_RETURNED_EVENT,
+};
 use uuid::Uuid;
 
 use super::ending::WorkflowRunOutcome;
 
 const ENDING_REACHED: &str = "ending_reached";
+
+/// The record that run `run_id`'s script returned `output`, its JSON as the
+/// engine gave it, with calls still at work.
+pub(super) fn script_return_event(run_id: Uuid, output: &str) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "workflow_run".into(),
+        entity_id: run_id.to_string(),
+        event_kind: WORKFLOW_SCRIPT_RETURNED_EVENT.into(),
+        summary: "Workflow script returned with calls still at work".into(),
+        metadata: serde_json::json!({ "output": output }),
+    }
+}
+
+/// What run `run_id`'s script returned, as its JSON, and when, where the run
+/// went on from there.
+pub(super) async fn recorded_script_return(
+    storage: &dyn Storage,
+    run_id: Uuid,
+) -> Result<Option<(String, DateTime<Utc>)>, StorageError> {
+    let Some(event) = last_event(storage, run_id, WORKFLOW_SCRIPT_RETURNED_EVENT).await? else {
+        return Ok(None);
+    };
+    event.metadata["output"]
+        .as_str()
+        .map(|output| Some((output.to_owned(), event.created_at)))
+        .ok_or_else(|| StorageError::QueryFailed("a script's return has no output".into()))
+}
+
+async fn last_event(
+    storage: &dyn Storage,
+    run_id: Uuid,
+    kind: &str,
+) -> Result<Option<AuditEvent>, StorageError> {
+    Ok(storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("workflow_run".into()),
+            entity_id: Some(run_id.to_string()),
+            event_kind: Some(kind.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .next())
+}
 
 /// The outcome the engine settled, as recorded.
 #[derive(Clone, Serialize, Deserialize)]
@@ -86,18 +140,8 @@ pub(super) async fn recorded_reached_ending(
     storage: &dyn Storage,
     run_id: Uuid,
 ) -> Result<Option<(ReachedEnding, DateTime<Utc>)>, StorageError> {
-    let events = storage
-        .list_audit_events_filtered(AuditEventFilter {
-            entity_kind: Some("workflow_run".into()),
-            entity_id: Some(run_id.to_string()),
-            event_kind: Some(ENDING_REACHED.into()),
-            limit: 1,
-            ..Default::default()
-        })
-        .await?;
-    events
-        .into_iter()
-        .next()
+    last_event(storage, run_id, ENDING_REACHED)
+        .await?
         .map(|event| {
             serde_json::from_value(event.metadata)
                 .map(|reached| (reached, event.created_at))

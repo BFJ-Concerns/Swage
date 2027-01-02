@@ -1929,11 +1929,16 @@ CREATE TABLE workflow_board_posts (
     reply_to_id TEXT,
     title TEXT,
     body TEXT NOT NULL,
+    -- What a specialist found, whole. The body is its short answer. Kept
+    -- here so that it outlives the worker, its session and its directory.
+    findings TEXT,
     posted_at TEXT NOT NULL,
     PRIMARY KEY (run_id, id),
     UNIQUE (run_id, seq),
     UNIQUE (run_id, author_id, request_id),
     CHECK ((title IS NOT NULL) = (discussion_id IS id)),
+    -- Everyone on the board can use them, so no private message has any.
+    CHECK (findings IS NULL OR discussion_id IS NOT NULL),
     FOREIGN KEY (run_id, author_id) REFERENCES workflow_board_members(run_id, id),
     FOREIGN KEY (run_id, discussion_id) REFERENCES workflow_board_posts(run_id, id),
     FOREIGN KEY (run_id, reply_to_id) REFERENCES workflow_board_posts(run_id, id)
@@ -1962,7 +1967,13 @@ CREATE TABLE workflow_board_deliveries (
     post_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
     reason TEXT NOT NULL CHECK (reason IN ('following', 'mention', 'direct', 'question', 'specialist')),
+    -- A request for work stays 'waiting' until its answer is linked below,
+    -- or becomes 'missed' with the reason where the work failed. Each raises
+    -- one board.specialist_requested event, in the transaction of its post.
     task TEXT,
+    -- When an agent or another workflow first got to work on the request.
+    -- One still waiting for a place among the run's agents has not started.
+    started_at TEXT,
     -- How many board.worker_due events this post has raised while waiting.
     -- A turn that fails before its model is reached leaves the post waiting,
     -- so without a last one a script that goes on would be told for ever.
@@ -1983,6 +1994,8 @@ CREATE TABLE workflow_board_deliveries (
     UNIQUE (run_id, answer_post_id),
     CHECK (answer_post_id IS NULL OR reason IN ('question', 'specialist')),
     CHECK ((reason = 'specialist') = (task IS NOT NULL)),
+    CHECK (reason != 'specialist' OR state IN ('waiting', 'missed')),
+    CHECK (started_at IS NULL OR reason = 'specialist'),
     CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
     CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
     CHECK ((state = 'sent') = (notice_only IS NOT NULL)),

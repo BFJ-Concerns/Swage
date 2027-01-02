@@ -55,11 +55,13 @@ async fn evaluate_run_gate(
     request: &GateRequest,
     cancellation: CancellationToken,
 ) -> Result<Value, String> {
-    let pending = state
+    let mut pending = state
         .storage
         .list_pending_workflow_run_events(run_id)
         .await
         .map_err(|error| error.to_string())?;
+    // The board has its own loop for these, and no lead is woken for one.
+    pending.retain(|event| event.kind != swage_storage::BOARD_SPECIALIST_REQUESTED_EVENT);
     let read_up_to_seq = pending.last().map(|event| event.seq).unwrap_or(0);
     let events: Vec<Value> = pending
         .iter()
@@ -159,11 +161,12 @@ async fn evaluate_run_gate(
     });
     tokio::pin!(completion);
     let response = tokio::select! {
-        response = &mut completion => response
-            .map_err(|error| format!("RunEventError: gate model call failed: {error}"))?,
+        biased;
         () = cancellation.cancelled() => {
             return Err("WorkflowCancelledError: gate cancelled".into());
         }
+        response = &mut completion => response
+            .map_err(|error| format!("RunEventError: gate model call failed: {error}"))?,
     };
     let (wake, reasoning) = parse_run_gate_reply(&response.content);
     Ok(serde_json::json!({

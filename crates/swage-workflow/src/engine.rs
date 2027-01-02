@@ -665,7 +665,23 @@ const HOST_SHIM: &str = r#"
                         // holds it.
                         const __roles = globalThis.__swageRoleWork;
                         delete globalThis.__swageRoleWork;
-                        const __call = (name, ...args) => __host.call(name, JSON.stringify(args));
+                        // A function waiting only for agents or children
+                        // has no work of its own yet. It may start some
+                        // alongside them, or recover from a refusal.
+                        const localWork = () => {
+                            const served = servedRequest.get();
+                            if (!served || served.local) return;
+                            served.local = true;
+                            if (served.waiting) __callSync("working", JSON.stringify(served.request));
+                        };
+                        const __call = (name, ...args) => {
+                            const served = servedRequest.get();
+                            if (served) {
+                                if (name === "agent" || name === "workflow") served.delegated = true;
+                                else localWork();
+                            }
+                            return __host.call(name, JSON.stringify({args, request: served?.request}));
+                        };
                         const __unwrapSync = (json) => {
                             const response = JSON.parse(json);
                             if (!response.ok) {
@@ -676,6 +692,9 @@ const HOST_SHIM: &str = r#"
                             return response.value;
                         };
                         const __callSync = (name, ...args) => __unwrapSync(__host.callSync(name, JSON.stringify(args)));
+                        // The request to a specialist that the work under
+                        // way is for. The script's own work has none.
+                        const servedRequest = __host.asyncVariable();
                         const __agent = (prompt, optionsJson) => __call("agent", prompt, optionsJson);
                         const __workerPlacements = () => __call("workerPlacements");
                         const __workerOpen = (optionsJson) => __call("workerOpen", optionsJson);
@@ -689,8 +708,8 @@ const HOST_SHIM: &str = r#"
                         const __gate = (requestJson) => __call("gate", requestJson);
                         const __deliverEvents = (selectionJson) => __call("deliverEvents", selectionJson);
                         const __budgetSnapshot = () => __call("budgetSnapshot");
-                        const __log = (message) => { __callSync("log", message); };
-                        const __phase = (title) => { __callSync("phase", title); };
+                        const __log = (message) => { localWork(); __callSync("log", message); };
+                        const __phase = (title) => { localWork(); __callSync("phase", title); };
                         const __abandonTimer = (timerId) => { __callSync("abandonTimer", timerId); };
                         // The cursor advances past the release's last command
                         // once per replay. From then on all calls are current.
@@ -707,8 +726,9 @@ const HOST_SHIM: &str = r#"
                             }
                             return JSON.parse(json);
                         };
-                        const __budgetSpent = () => __callSync("budgetSpent");
+                        const __budgetSpent = () => { localWork(); return __callSync("budgetSpent"); };
                         const __budgetRemaining = () => {
+                            localWork();
                             const remaining = __callSync("budgetRemaining");
                             return remaining === null ? undefined : remaining;
                         };
@@ -745,6 +765,14 @@ const HOST_SHIM: &str = r#"
                             }
                             return value;
                         };
+                        // Which turn left a worker's session as it is, by the object
+                        // the script was given for it. Scripts see only the session.
+                        const turnBehind = new WeakMap();
+                        const copySession = session => {
+                            const copy = { ...session };
+                            turnBehind.set(copy, turnBehind.get(session));
+                            return copy;
+                        };
                         // Agent responses carry a continuation token beside the
                         // value; only agentStart handles surface it.
                         const unwrapAgentResponse = (json, request, beforeRoles) => {
@@ -771,6 +799,7 @@ const HOST_SHIM: &str = r#"
                                 }
                                 throw error;
                             }
+                            if (response.session) turnBehind.set(response.session, response.turn_id);
                             return {
                                 value: request.identity === true
                                     ? markIdentifiedAgentEnvelope(response.value, beforeRoles)
@@ -1171,7 +1200,7 @@ const HOST_SHIM: &str = r#"
                                 creation: {enumerable: true, get: () => workerView(state) === state
                                     ? JSON.parse(JSON.stringify(state.creation)) : state.release.creation},
                                 session: {enumerable: true, get: () => workerView(state) === state
-                                    ? state.session && {...state.session} : state.release.session},
+                                    ? state.session && copySession(state.session) : state.release.session},
                                 turns: {enumerable: true, get: () => workerView(state).turns},
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
@@ -1296,13 +1325,16 @@ const HOST_SHIM: &str = r#"
                                     handle.workingDirectory = response.workingDirectory;
                                     if (!beforeRoles) handle.answeredBy = response.answeredBy;
                                     for (const turn of turns) {
-                                        if (response.session) turn.session = {...response.session};
+                                        if (response.session) turn.session = copySession(response.session);
                                         turn.turns += 1;
                                         turn.answeredBy = response.answeredBy;
                                     }
                                     rememberWorker(response.session, {held: state, options: request, role});
                                     answered(response.answeredBy);
                                     return response.value;
+                                } catch (error) {
+                                    if (!stopped(error)) localWork();
+                                    throw error;
                                 } finally {
                                     // A release handle stayed unfinished if
                                     // the reply itself reported an error.
@@ -1413,8 +1445,14 @@ const HOST_SHIM: &str = r#"
                                 }
                                 return JSON.stringify(value);
                             };
-                            globalThis.workflow = async (name, args = null) =>
-                                unwrapHostResponse(await __workflow(String(name), workflowArgumentsJson(args)));
+                            globalThis.workflow = async (name, args = null) => {
+                                try {
+                                    return unwrapHostResponse(await __workflow(String(name), workflowArgumentsJson(args)));
+                                } catch (error) {
+                                    if (!stopped(error)) localWork();
+                                    throw error;
+                                }
+                            };
                         }
                         if (typeof __deliver !== "undefined") {
                             globalThis.deliver = async (payload, options = {}) => unwrapHostResponse(
@@ -1425,15 +1463,176 @@ const HOST_SHIM: &str = r#"
                                 }))
                             );
                         }
+                        const boardError = message => {
+                            const error = new TypeError(message);
+                            error.name = "BoardError";
+                            return error;
+                        };
                         const boardCall = name => async options => {
                             if (!options || typeof options !== "object" || Array.isArray(options) || !isJsonValue(options)) {
-                                const error = new TypeError(`${name}() needs an object with JSON values`);
-                                error.name = "BoardError";
-                                throw error;
+                                throw boardError(`${name}() needs an object with JSON values`);
                             }
                             return unwrapHostResponse(await __call(name, JSON.stringify(options)));
                         };
-                        globalThis.openBoard = boardCall("openBoard");
+                        const createBoard = boardCall("openBoard");
+                        const takeRequest = boardCall("takeRequest");
+                        const settleRequest = boardCall("settleRequest");
+                        const outstandingRequests = async () =>
+                            unwrapHostResponse(await __call("outstandingRequests"));
+                        // Whether the board has specialists, and once requests are
+                        // no longer taken up, why.
+                        let serving = false;
+                        let servingEnded = null;
+                        // Requests being worked on, and those no reply could be
+                        // posted for, each with why. No other attempt is made at
+                        // one of those, so nothing may wait for it.
+                        const inHand = new Set();
+                        const unanswerable = new Map();
+                        const requestKey = ({ post_id, member_id }) => `${post_id} ${member_id}`;
+                        let onProgress = [];
+                        const progressed = () => { for (const wake of onProgress.splice(0)) wake(); };
+                        const specialistRequested = "board.specialist_requested";
+                        const stopped = error => error?.name === "WorkflowCancelledError";
+                        const specialistResult = found => {
+                            const { summary, findings = null, session = null } = found ?? {};
+                            if (typeof summary !== "string" || !summary.trim()) {
+                                throw new Error("The work finished without a short answer to post.");
+                            }
+                            if (findings !== null && typeof findings !== "string") {
+                                throw new Error("The work finished with findings that are not text.");
+                            }
+                            return {
+                                outcome: "answered",
+                                summary,
+                                findings: findings?.trim() ? findings : null,
+                                session_id: typeof session?.session_id === "string" ? session.session_id : null,
+                                turn_id: turnBehind.get(session) ?? null,
+                            };
+                        };
+                        // Every ending of the script's function gives whoever
+                        // asked a reply. This rejects only where none could be
+                        // posted, or the work was stopped.
+                        const answerRequest = async (run, { member_id, refusal, ...request }) => {
+                            // The script's function is given the request
+                            // itself, and may write to it.
+                            const { post_id, discussion_id } = request;
+                            let result;
+                            try {
+                                if (refusal) throw new Error(refusal);
+                                if (!run) throw new Error("This workflow has nothing to answer it with.");
+                                const served = { request: { post_id, member_id } };
+                                // Bracket the synchronous part only. It can
+                                // compute for a long time without a host call.
+                                __callSync("starting", JSON.stringify(served.request));
+                                let answer;
+                                try {
+                                    answer = servedRequest.run(served, () => run(request));
+                                } finally {
+                                    served.waiting = !!served.delegated && !served.local;
+                                    __callSync("delegated", served.waiting);
+                                }
+                                result = specialistResult(await answer);
+                            } catch (error) {
+                                if (stopped(error)) throw error;
+                                const reason = String(error?.message ?? error).trim();
+                                result = { outcome: "failed", reason: reason || "The work stopped without giving a reason." };
+                            }
+                            const reply = { discussion_id, post_id, member_id };
+                            try {
+                                await settleRequest({ ...reply, result });
+                            } catch (error) {
+                                if (stopped(error) || result.outcome === "failed") throw error;
+                                // Whoever asked is told of an answer that the board
+                                // would not take, rather than left waiting for it.
+                                const reason = `The work finished, but its answer could not be posted: ${error?.message ?? error}`;
+                                await settleRequest({ ...reply, result: { outcome: "failed", reason } });
+                            }
+                        };
+                        // Requests are taken up as they come and worked on
+                        // side by side. The run's own limits decide how many
+                        // agents work at once. A resumed run repeats the
+                        // recorded steps, so a request answered before it
+                        // stopped is not worked on again.
+                        const serveSpecialists = async runs => {
+                            for (;;) {
+                                const event = unwrapHostResponse(
+                                    await __call("awaitRequest", JSON.stringify({ kinds: [specialistRequested] }))
+                                );
+                                let request;
+                                try {
+                                    request = await takeRequest(event.payload);
+                                } catch (error) {
+                                    if (stopped(error)) throw error;
+                                    __log(`a request to a specialist was not taken up: ${error.name}: ${error.message}`);
+                                    unanswerable.set(requestKey(event.payload), error.message);
+                                    progressed();
+                                    continue;
+                                }
+                                const key = requestKey(request);
+                                inHand.add(key);
+                                answerRequest(runs.get(request.address), request).catch(error => {
+                                    unanswerable.set(key, error?.message);
+                                    if (!stopped(error)) __log(`no reply was posted for @${request.address}: ${error?.message}`);
+                                }).finally(() => {
+                                    inHand.delete(key);
+                                    progressed();
+                                });
+                            }
+                        };
+                        globalThis.openBoard = async options => {
+                            if (!Array.isArray(options?.specialists)) return createBoard(options);
+                            const runs = new Map();
+                            const specialists = options.specialists.map(specialist => {
+                                const { run, ...listed } = specialist ?? {};
+                                if (typeof run !== "function") {
+                                    throw boardError("openBoard() needs a run function for each specialist");
+                                }
+                                // As the board writes it, without its '@'.
+                                runs.set(String(listed.address).trim().replace(/^@+/, ""), run);
+                                return listed;
+                            });
+                            const board = await createBoard({ ...options, specialists });
+                            if (runs.size > 0) {
+                                serving = true;
+                                // A function can resume its own calculation
+                                // while an agent still waits for a place.
+                                servedRequest.onResume(served => {
+                                    if (served.waiting) localWork();
+                                });
+                                serveSpecialists(runs).catch(error => {
+                                    servingEnded = String(error?.message ?? error);
+                                    if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${servingEnded}`);
+                                    progressed();
+                                });
+                            }
+                            return board;
+                        };
+                        // The board is asked, since a request can be on it
+                        // before the loop above has heard of it. A script
+                        // that counted its own jobs would miss that one.
+                        globalThis.specialistsFinished = async () => {
+                            // The job's own reply is one of those waited for.
+                            if (servedRequest.get() !== undefined) {
+                                throw boardError("specialistsFinished() can't be called from a specialist's run function, because it would wait for that function's own reply");
+                            }
+                            while (serving) {
+                                // Made before the board is read, so that a
+                                // reply posted meanwhile is not missed.
+                                const progress = new Promise(resolve => { onProgress.push(resolve); });
+                                const { requests } = await outstandingRequests();
+                                if (requests.length === 0) return;
+                                // Why each that is still open gets no reply,
+                                // for those that get none.
+                                const why = requests.map(requestKey).map(key =>
+                                    unanswerable.get(key) ?? (inHand.has(key) ? undefined : servingEnded ?? undefined));
+                                if (why.every(reason => reason !== undefined)) {
+                                    throw boardError(
+                                        `${why.length} of the requests to specialists will get no reply: ${[...new Set(why)].join("; ")}`
+                                    );
+                                }
+                                await progress;
+                            }
+                        };
                         globalThis.openDiscussion = boardCall("openDiscussion");
                         // The run's durable pending-event queue: completions,
                         // failures, and escalations accumulate as data
@@ -1445,8 +1644,15 @@ const HOST_SHIM: &str = r#"
                         // events delivered once a wake has carried them.
                         globalThis.postEvent = async (kind, payload = null) =>
                             unwrapHostResponse(await __postEvent(String(kind), JSON.stringify(payload ?? null)));
-                        globalThis.awaitEvent = async ({ kinds }) =>
-                            unwrapHostResponse(await __awaitEvent(JSON.stringify({ kinds })));
+                        globalThis.awaitEvent = async ({ kinds }) => {
+                            // Taken here, a request would never be answered.
+                            if (Array.isArray(kinds) && kinds.includes(specialistRequested)) {
+                                const error = new Error(`openBoard() handles ${specialistRequested} with each specialist's run function`);
+                                error.name = "RunEventError";
+                                throw error;
+                            }
+                            return unwrapHostResponse(await __awaitEvent(JSON.stringify({ kinds })));
+                        };
                         // hold() raises a decision the script cannot make
                         // itself and waits for an agent to answer it
                         // through the granted tool; the run parks meanwhile
@@ -2502,7 +2708,7 @@ mod tests {
             }
         }
 
-        async fn confirm_timer(&self, _: u64) -> Result<(), String> {
+        async fn confirm_timer(&self, _: u64, _: CancellationToken) -> Result<(), String> {
             Ok(())
         }
 
@@ -4736,6 +4942,457 @@ mod tests {
             host.awaited_events.lock().unwrap()[0].kinds,
             ["operator.decision", "device.reply"]
         );
+    }
+
+    /// A board with requests waiting on it. It gives them out in turn and
+    /// then has no more, as a board where nobody asks for anything else.
+    struct SpecialistBoard {
+        surface: SurfaceHost,
+        setups: Mutex<Vec<swage_protocol::client::workflow::board::BoardSetup>>,
+        waiting: Mutex<VecDeque<Value>>,
+        /// The requests still without a reply, taken up or not.
+        outstanding: Mutex<Vec<Value>>,
+        replies: Mutex<Vec<crate::SpecialistReply>>,
+        records: Mutex<Vec<String>>,
+        all_replied: tokio::sync::Notify,
+    }
+
+    impl SpecialistBoard {
+        /// Requests numbered from one, each with the address it is put to.
+        fn with(asked: &[&str]) -> Arc<Self> {
+            let waiting: VecDeque<Value> = asked
+                .iter()
+                .enumerate()
+                .map(|(index, address)| {
+                    json!({
+                        "discussion_id": uuid::Uuid::from_u128(0xD),
+                        "post_id": uuid::Uuid::from_u128(index as u128 + 1),
+                        "member_id": uuid::Uuid::from_u128(0xC),
+                        "address": address,
+                        "task": format!("task {}", index + 1),
+                        "body": "Look into this",
+                        "asked_by": "writer",
+                    })
+                })
+                .collect();
+            Arc::new(Self {
+                surface: SurfaceHost::new(),
+                setups: Mutex::default(),
+                outstanding: Mutex::new(waiting.iter().cloned().collect()),
+                waiting: Mutex::new(waiting),
+                replies: Mutex::default(),
+                records: Mutex::default(),
+                all_replied: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn no_longer_open(&self, post: uuid::Uuid) {
+            self.outstanding
+                .lock()
+                .unwrap()
+                .retain(|asked| asked["post_id"] != json!(post));
+        }
+
+        /// Runs the script. `awaitEvent` for `test.replied` returns once
+        /// every request has its reply.
+        async fn run(self: &Arc<Self>, source: &str) -> Value {
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                WorkflowEngine::new(EngineLimits::default()).execute_hosted(
+                    source,
+                    "null",
+                    CancellationToken::new(),
+                    Some(Arc::clone(self) as Arc<dyn WorkflowHost>),
+                    ScriptCapabilities::default(),
+                ),
+            )
+            .await
+            .expect("every request gets a reply")
+            .expect("script runs");
+            serde_json::from_str(&output).unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl WorkflowHost for SpecialistBoard {
+        async fn run_agent_call(
+            &self,
+            request: AgentCallRequest,
+            placement: Option<crate::host::ResolvedWorkerPlacement>,
+            cancellation: CancellationToken,
+        ) -> Result<AgentCallResult, WorkflowHostError> {
+            self.surface
+                .run_agent_call(request, placement, cancellation)
+                .await
+        }
+
+        async fn deliver(
+            &self,
+            _: EffectPayload,
+            _: CancellationToken,
+        ) -> Result<EffectReceipt, String> {
+            Err("unused".into())
+        }
+
+        fn record(&self, _: &str, message: String) {
+            self.records.lock().unwrap().push(message);
+        }
+
+        async fn open_board(
+            &self,
+            setup: swage_protocol::client::workflow::board::BoardSetup,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            self.setups.lock().unwrap().push(setup);
+            Ok(json!({"run_id": uuid::Uuid::nil()}))
+        }
+
+        async fn await_run_event(
+            &self,
+            request: AwaitEventRequest,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            if request.kinds == ["test.replied"] {
+                self.all_replied.notified().await;
+                return Ok(json!({"seq": 99, "kind": "test.replied", "payload": null}));
+            }
+            assert_eq!(request.kinds, ["board.specialist_requested"]);
+            let next = self.waiting.lock().unwrap().front().cloned();
+            if next
+                .as_ref()
+                .is_some_and(|asked| asked["address"] == "unheard")
+            {
+                return Err("the store is closed".into());
+            }
+            match next {
+                Some(asked) => Ok(json!({
+                    "seq": 1,
+                    "kind": "board.specialist_requested",
+                    "payload": {"post_id": asked["post_id"], "member_id": asked["member_id"]},
+                })),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn take_request(
+            &self,
+            request: crate::SpecialistRequest,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            let asked = self.waiting.lock().unwrap().pop_front().unwrap();
+            assert_eq!(asked["post_id"], json!(request.post_id));
+            if asked["address"] == "gone" {
+                self.no_longer_open(request.post_id);
+                return Err("BoardError: already answered".into());
+            }
+            if asked["address"] == "lost" {
+                return Err("the store is full".into());
+            }
+            Ok(asked)
+        }
+
+        async fn outstanding_requests(&self, _: CancellationToken) -> Result<Value, String> {
+            let requests: Vec<_> = self
+                .outstanding
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|asked| json!({"post_id": asked["post_id"], "member_id": asked["member_id"]}))
+                .collect();
+            Ok(json!({ "requests": requests }))
+        }
+
+        async fn settle_request(
+            &self,
+            reply: crate::SpecialistReply,
+            _: CancellationToken,
+        ) -> Result<Value, String> {
+            if let crate::SpecialistResult::Answered { summary, .. } = &reply.result
+                && summary == "refused"
+            {
+                return Err("the store is full".into());
+            }
+            self.no_longer_open(reply.post_id);
+            let mut replies = self.replies.lock().unwrap();
+            replies.push(reply);
+            // `gone` is refused when it is taken up and gets none.
+            if replies.len() == 2 {
+                self.all_replied.notify_one();
+            }
+            Ok(json!({"run_id": uuid::Uuid::nil()}))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_answers_each_request_while_the_script_goes_on() {
+        let host = SpecialistBoard::with(&["research", "gone", "research"]);
+        let output = host
+            .run(
+                r##"
+                const order = [];
+                let secondStarted;
+                const second = new Promise(resolve => { secondStarted = resolve; });
+                await openBoard({ workers: [], specialists: [{
+                    address: "@research",
+                    responsibility: "Looks things up",
+                    run: async ({ task, asked_by, ...rest }) => {
+                        order.push(task);
+                        // The first cannot finish until the second has begun.
+                        if (task === "task 1") await second;
+                        else secondStarted();
+                        const call = agentStart(`${asked_by}: ${task}`);
+                        const summary = await call.result;
+                        return { summary, findings: "# Sources", session: call.session };
+                    },
+                }] });
+                order.push("script");
+                await awaitEvent({ kinds: ["test.replied"] });
+                return order;
+                "##,
+            )
+            .await;
+        // The refused request stops neither the script nor the one after it.
+        assert_eq!(output, json!(["script", "task 1", "task 3"]));
+        let setups = host.setups.lock().unwrap();
+        assert_eq!(setups[0].specialists[0].address, "@research");
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        for reply in replies.iter() {
+            assert_eq!(
+                reply.result,
+                crate::SpecialistResult::Answered {
+                    summary: "ok".into(),
+                    findings: Some("# Sources".into()),
+                    session_id: Some(uuid::Uuid::from_u128(0xA).to_string()),
+                    turn_id: None,
+                }
+            );
+        }
+        assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    /// Two jobs and the script take turns at every await, so work is told
+    /// apart by what it was started for and not by what ran last.
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_agent_call_is_recorded_with_the_request_it_was_made_for() {
+        let host = SpecialistBoard::with(&["research", "research"]);
+        host.run(
+            r#"
+            await openBoard({ workers: [], specialists: [{
+                address: "research",
+                responsibility: "Looks things up",
+                run: async ({ task }) => {
+                    await agent(`${task}, first`);
+                    const [summary] = await parallel([() => agent(`${task}, second`)]);
+                    return { summary };
+                },
+            }] });
+            await agent("the script's own");
+            await awaitEvent({ kinds: ["test.replied"] });
+            await agent("the script's last");
+            "#,
+        )
+        .await;
+        let requests = host.surface.agent_requests.lock().unwrap();
+        let mut made: Vec<_> = requests
+            .iter()
+            .map(|call| {
+                let request = call.specialist_request.map(|request| request.post_id);
+                (call.prompt.as_str(), request.map(|post| post.as_u128()))
+            })
+            .collect();
+        made.sort_unstable();
+        assert_eq!(
+            made,
+            [
+                ("task 1, first", Some(1)),
+                ("task 1, second", Some(1)),
+                ("task 2, first", Some(2)),
+                ("task 2, second", Some(2)),
+                ("the script's last", None),
+                ("the script's own", None),
+            ]
+        );
+    }
+
+    /// A job that waited for every reply would wait for its own. It is told
+    /// so at once, whether it asks first or after other work, and the
+    /// script's own wait goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_cannot_wait_for_its_own_reply() {
+        let host = SpecialistBoard::with(&["at once", "later"]);
+        host.run(
+            r#"
+            const listed = { responsibility: "Looks things up" };
+            await openBoard({ workers: [], specialists: [
+                { ...listed, address: "at once", run: () => specialistsFinished() },
+                { ...listed, address: "later", run: async () => {
+                    await agent("look");
+                    await specialistsFinished();
+                } },
+            ] });
+            await specialistsFinished();
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        for reply in replies.iter() {
+            assert!(
+                matches!(&reply.result, crate::SpecialistResult::Failed { reason }
+                    if reason.contains("specialistsFinished()")),
+                "{reply:?}"
+            );
+        }
+    }
+
+    /// The script waits from the moment the board opens, when no request has
+    /// been taken up. One that had its answer already holds nothing up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_can_wait_for_every_request_made_so_far() {
+        let host = SpecialistBoard::with(&["research", "gone", "research"]);
+        let output = host
+            .run(
+                r#"
+                await specialistsFinished();
+                let finished = 0;
+                await openBoard({ workers: [], specialists: [{
+                    address: "research",
+                    responsibility: "Looks things up",
+                    run: async ({ task }) => {
+                        const summary = await agent(task);
+                        finished += 1;
+                        return { summary };
+                    },
+                }] });
+                await specialistsFinished();
+                return finished;
+                "#,
+            )
+            .await;
+        assert_eq!(output, json!(2));
+        assert_eq!(host.replies.lock().unwrap().len(), 2);
+    }
+
+    /// What a script that waits for two requests is told, and how much of the
+    /// work had been done by then.
+    async fn waiting_for(asked: &[&str]) -> (Arc<SpecialistBoard>, Value) {
+        let host = SpecialistBoard::with(asked);
+        let output = host
+            .run(
+                r#"
+                let finished = 0;
+                const listed = {
+                    responsibility: "Looks things up",
+                    run: async ({ task }) => {
+                        const summary = await agent(task);
+                        finished += 1;
+                        return { summary };
+                    },
+                };
+                await openBoard({ workers: [], specialists: [{ ...listed, address: "research" }] });
+                try { await specialistsFinished(); }
+                catch (error) { return { name: error.name, message: error.message, finished }; }
+                return "finished";
+                "#,
+            )
+            .await;
+        (host, output)
+    }
+
+    /// A request the store will not give up, and every request after the
+    /// script can hear of no more, leave the script with an incomplete
+    /// report. It is told so, once the work that can finish has.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_is_told_of_a_request_that_gets_no_reply() {
+        for (asked, why) in [
+            (["lost", "research"], "the store is full"),
+            (["research", "unheard"], "the store is closed"),
+        ] {
+            let (host, told) = waiting_for(&asked).await;
+            assert_eq!(told["name"], "BoardError", "{told}");
+            assert!(told["message"].as_str().unwrap().contains(why), "{told}");
+            assert_eq!(told["finished"], 1, "{told}");
+            assert_eq!(host.replies.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// Whoever asked is told that an answer could not be posted, and why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_the_board_does_not_take_leaves_a_failure_in_its_place() {
+        let host = SpecialistBoard::with(&["research"]);
+        host.run(
+            r#"
+            await openBoard({ workers: [], specialists: [{
+                address: "research", responsibility: "Looks things up",
+                run: () => ({ summary: "refused" }),
+            }] });
+            await specialistsFinished();
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].result, crate::SpecialistResult::Failed { reason }
+                if reason.contains("the store is full")),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn whoever_asked_a_specialist_is_told_why_it_failed() {
+        let host = SpecialistBoard::with(&["throws", "silent"]);
+        host.run(
+            r#"
+            const listed = { responsibility: "Looks things up" };
+            await openBoard({ workers: [], specialists: [
+                { ...listed, address: "throws", run: () => { throw new Error("The search site is down."); } },
+                { ...listed, address: "silent", run: async () => ({ findings: "Plenty" }) },
+            ] });
+            return await awaitEvent({ kinds: ["test.replied"] });
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        let reason = |post: u128| {
+            let reply = replies
+                .iter()
+                .find(|reply| reply.post_id == uuid::Uuid::from_u128(post))
+                .unwrap();
+            match &reply.result {
+                crate::SpecialistResult::Failed { reason } => reason.clone(),
+                other => panic!("expected a failure, not {other:?}"),
+            }
+        };
+        assert_eq!(reason(1), "The search site is down.");
+        assert_eq!(
+            reason(2),
+            "The work finished without a short answer to post."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_specialist_with_nothing_to_run_opens_no_board() {
+        let host = SpecialistBoard::with(&[]);
+        let output = host
+            .run(
+                r#"
+                const names = [];
+                const refused = async call => {
+                    try { await call(); names.push(null); }
+                    catch (error) { names.push(error.name); }
+                };
+                const listed = { address: "research", responsibility: "Looks things up" };
+                await refused(() => openBoard({ workers: [], specialists: [listed] }));
+                await refused(() => openBoard({ workers: [], specialists: [null] }));
+                await refused(() => awaitEvent({ kinds: ["work.done", "board.specialist_requested"] }));
+                return names;
+                "#,
+            )
+            .await;
+        assert_eq!(output, json!(["BoardError", "BoardError", "RunEventError"]));
+        assert!(host.setups.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

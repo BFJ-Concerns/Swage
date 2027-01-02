@@ -1565,38 +1565,74 @@ async fn an_unwritable_child_ending_does_not_block_other_wakes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_stops_a_parked_child_and_keeps_the_limit_as_the_reason() {
-    Box::pin(check_isolate_limit_during_child_call(None)).await;
+    Box::pin(check_parent_ending(None, false, ParentEnding::Limit)).await;
+    Box::pin(check_parent_ending(None, true, ParentEnding::Limit)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_prevents_a_pending_child_launch() {
-    Box::pin(check_isolate_limit_during_child_call(Some(
-        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_CREATION,
-    )))
+    Box::pin(check_parent_ending(
+        Some(crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_CREATION),
+        false,
+        ParentEnding::Limit,
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolate_limit_during_child_setup_prevents_the_script_from_running() {
-    Box::pin(check_isolate_limit_during_child_call(Some(
-        crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT,
-    )))
+    Box::pin(check_parent_ending(
+        Some(crate::workflow::staged_pauses::PAUSE_BEFORE_CHILD_SCRIPT),
+        false,
+        ParentEnding::Limit,
+    ))
     .await;
 }
 
-async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_script_stops_only_specialist_children_during_launch() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_CHILD_CREATION, PAUSE_BEFORE_CHILD_SCRIPT};
+    for pause in [PAUSE_BEFORE_CHILD_CREATION, PAUSE_BEFORE_CHILD_SCRIPT] {
+        Box::pin(check_parent_ending(Some(pause), true, ParentEnding::Return)).await;
+        Box::pin(check_parent_ending(Some(pause), true, ParentEnding::Limit)).await;
+    }
+    Box::pin(check_parent_ending(
+        Some(PAUSE_BEFORE_CHILD_SCRIPT),
+        false,
+        ParentEnding::Return,
+    ))
+    .await;
+    Box::pin(check_parent_ending(None, true, ParentEnding::Return)).await;
+}
+
+enum ParentEnding {
+    Limit,
+    Return,
+}
+
+async fn check_parent_ending(
+    pause_at: Option<&'static str>,
+    specialist: bool,
+    ending: ParentEnding,
+) {
     use crate::workflow::staged_pauses::{
         PAUSE_BEFORE_CHILD_CREATION, PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook,
     };
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.unwrap();
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    let returns = matches!(ending, ParentEnding::Return);
+    let continues = returns && !specialist;
     storage
         .create_workflow_script(swage_storage::NewWorkflowScript {
             topic_id: topic.id,
             name: "child".into(),
             description: String::new(),
-            source: "log('started'); return await wait({ timerMs: 120_000 });".into(),
+            source: if continues {
+                "log('started'); return 1;".into()
+            } else {
+                "log('started'); return await wait({ timerMs: 120_000 });".into()
+            },
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
@@ -1606,19 +1642,38 @@ async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
         .await
         .unwrap();
     let bytes = swage_workflow::EngineLimits::default().memory_bytes + 1;
+    let finish = if returns {
+        "return 42;".to_owned()
+    } else {
+        format!("return new Uint8Array({bytes}).length;")
+    };
+    let launch = if specialist {
+        r#"await openBoard({workers: [], specialists: [{
+            address: "research", responsibility: "Research",
+            run: () => workflow("child", {})
+        }]});"#
+    } else {
+        r#"workflow("child", {});"#
+    };
     let source = format!(
         r#"
-        workflow("child", {{}});
+        {launch}
         await awaitEvent({{kinds: ["operator.decision"]}});
-        return new Uint8Array({bytes}).length;
+        {finish}
     "#
     );
     let run = inline_run(&storage, topic.id, &source).await;
-    let draining = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
     let launching = pause_at.map(|point| workflow_pause_test_hook::install(point, run.id));
     launch_existing_run(state.clone(), run.clone(), source, None)
         .await
         .unwrap();
+    if specialist {
+        wait_for_run_state(&storage, run.id, "parked").await;
+        wait_for_active_workflow_run_release(&state, run.id).await;
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+    }
+    // The parent ends only once it receives the decision below.
+    let draining = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
     let child = if let Some(pause) = &launching {
         tokio::time::timeout(crate::test_support::HANG_BOUND, pause.entered.acquire())
             .await
@@ -1642,7 +1697,7 @@ async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
                     .find(|child| child.parent_run_id == Some(run.id) && child.state == "parked")
             })
             .await
-            .expect("child parked before the limit"),
+            .expect("child parked before the parent ended"),
         )
     };
     post_run_event(
@@ -1669,27 +1724,39 @@ async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
             .to_string();
     if pause_at != Some(PAUSE_BEFORE_CHILD_CREATION) {
         let child = child.expect("the child already had a record");
-        wait_for_run_state(&storage, child.id, "cancelled").await;
+        wait_for_run_state(
+            &storage,
+            child.id,
+            if continues { "completed" } else { "cancelled" },
+        )
+        .await;
         let journal = storage.list_workflow_journal(child.id).await.unwrap();
         assert_eq!(
             journal.iter().any(|row| row.kind == "log"),
-            pause_at.is_none()
+            continues || pause_at.is_none()
         );
-        let owed = crate::workflow::resumption::owed_ending(&state, &run)
-            .await
-            .unwrap();
-        let Some(crate::workflow::resumption::OwedEnding::Reached(reached)) = owed else {
-            panic!("a restart after cancelling the child must keep the parent's failure");
-        };
-        let outcome = reached.into_outcome(run.id, "interrupted").unwrap();
-        assert_eq!(outcome.state, "failed");
-        assert_eq!(outcome.error.as_deref(), Some(expected.as_str()));
+        if !returns {
+            let owed = crate::workflow::resumption::owed_ending(&state, &run)
+                .await
+                .unwrap();
+            let Some(crate::workflow::resumption::OwedEnding::Reached(reached)) = owed else {
+                panic!("a restart after cancelling the child must keep the parent's failure");
+            };
+            let outcome = reached.into_outcome(run.id, "interrupted").unwrap();
+            assert_eq!(outcome.state, "failed");
+            assert_eq!(outcome.error.as_deref(), Some(expected.as_str()));
+        }
     }
     draining.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
     let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
-    assert_eq!(ended.state, "failed");
-    assert_eq!(ended.error_message, Some(expected));
+    if returns {
+        assert_eq!(ended.state, "completed");
+        assert_eq!(ended.final_output, Some(serde_json::json!(42)));
+    } else {
+        assert_eq!(ended.state, "failed");
+        assert_eq!(ended.error_message, Some(expected));
+    }
     if pause_at == Some(PAUSE_BEFORE_CHILD_CREATION) {
         assert!(
             !storage
@@ -1701,4 +1768,135 @@ async fn check_isolate_limit_during_child_call(pause_at: Option<&'static str>) {
             "a halted parent started a child"
         );
     }
+}
+
+/// Keep the normal Stop and its audit write behind the active-run lock.
+/// Even with the webhook ready to answer, the child must have stopped
+/// dispatching when the parent's result arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_specialist_child_stops_delivering_before_its_stop_can_be_written() {
+    for restart in [false, true] {
+        crate::workflow::test_support::workflow_journey(running_child_delivery(restart)).await;
+    }
+}
+
+async fn running_child_delivery(restart: bool) {
+    use crate::workflow::resumption::resume_run;
+    use crate::workflow::staged_pauses::{PAUSE_AFTER_ENGINE_RESULT, workflow_pause_test_hook};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = axum::Router::new().route(
+        "/print",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let (release, held) = tokio::sync::oneshot::channel();
+            sent.send((body, release)).unwrap();
+            async move {
+                let _ = held.await;
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+    let (mut state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    storage
+        .create_workflow_script(swage_storage::NewWorkflowScript {
+            topic_id: topic.id,
+            name: "print".into(),
+            description: String::new(),
+            source: r#"
+            await deliver({content:"first"});
+            await deliver({content:"second"});
+        "#
+            .into(),
+            delivery_grant: Some(
+                serde_json::json!([{"kind":"webhook","url":format!("http://{address}/print")}]),
+            ),
+            captured_sources_grant: false,
+            authoring_session_id: None,
+            limits_handed_on: None,
+            held_by: None,
+        })
+        .await
+        .unwrap();
+    let source = r#"
+        await openBoard({workers: [], specialists: [{
+            address: "research", responsibility: "Research",
+            run: () => workflow("print")
+        }]});
+        await awaitEvent({kinds:["operator.decision"]});
+        return 42;
+    "#;
+    let run = inline_run(&storage, topic.id, source).await;
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .unwrap();
+    wait_for_run_state(&storage, run.id, "parked").await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+    crate::workflow::test_support::ask_specialist(&state, run.id).await;
+    let (first, mut release) = received.recv().await.unwrap();
+    assert_eq!(first["content"], "first");
+    let child = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.parent_run_id == Some(run.id))
+        .unwrap();
+    if restart {
+        state.workflow_shutdown.cancel();
+        wait_for_active_workflow_run_release(&state, run.id).await;
+        wait_for_active_workflow_run_release(&state, child.id).await;
+        storage
+            .record_gateway_interruption(chrono::Utc::now())
+            .await
+            .unwrap();
+        state = scripted_state(&storage, vec![]).0;
+        // A wake may take up the child before the parent replays the call.
+        resume_run(State(state.clone()), Path(child.id))
+            .await
+            .unwrap();
+        let (retried, response) = received.recv().await.unwrap();
+        assert_eq!(retried["content"], "first");
+        release = response;
+        resume_run(State(state.clone()), Path(run.id))
+            .await
+            .unwrap();
+    }
+    let parent_result = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, run.id);
+    let child_result = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, child.id);
+    let active = state.active_workflow_runs.lock().await;
+    post_run_event(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.decision".into(),
+            payload: Value::Null,
+        }),
+    )
+    .await
+    .unwrap();
+    parent_result.entered.acquire().await.unwrap().forget();
+    // The client may already have disconnected.
+    let _ = release.send(());
+    tokio::select! {
+        result = child_result.entered.acquire() => result.unwrap().forget(),
+        next = received.recv() => panic!("child sent another delivery: {next:?}"),
+    }
+    drop(active);
+    child_result.release.add_permits(1);
+    parent_result.release.add_permits(1);
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(ended.final_output, Some(serde_json::json!(42)));
+    let stopped = wait_for_run_state(&storage, child.id, "cancelled").await;
+    let account: swage_protocol::client::workflow::WorkflowRunTerminalAccount =
+        serde_json::from_value(stopped.terminal_account.unwrap()).unwrap();
+    assert_eq!(
+        account.cancellation.unwrap().source,
+        crate::workflow::child_run::PARENT_CANCELLATION_SOURCE
+    );
+    assert!(received.try_recv().is_err());
+    server.abort();
 }

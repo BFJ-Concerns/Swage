@@ -276,8 +276,9 @@ impl DeliveryCapability for WebhookDeliveryCapability {
             request = request.header(AUTHORIZATION, value.clone());
         }
         let response = tokio::select! {
-            response = request.send() => response.map_err(|error| error.to_string())?,
+            biased;
             () = cancellation.cancelled() => return Err("WorkflowCancelledError: delivery cancelled".into()),
+            response = request.send() => response.map_err(|error| error.to_string())?,
         };
         if !response.status().is_success() {
             return Err(format!("webhook returned {}", response.status()));

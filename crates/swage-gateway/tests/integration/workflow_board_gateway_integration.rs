@@ -3,19 +3,26 @@
 use std::{
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use reqwest::Method;
 use serde_json::{Value, json};
-use swage_core::{CompletionRequest, FinishReason, StreamChunk};
+use swage_core::{
+    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
 use swage_gateway::{
     server::build_router,
     state::AppState,
     tool::{Tool, ToolDispatcher, workflow_run::WorkflowRunTool, workflows},
 };
-use swage_protocol::client::workflow::board::{BoardDeliveryState, BoardReceipt, WorkflowBoard};
+use swage_protocol::client::workflow::board::{
+    BoardDelivery, BoardDeliveryState, BoardReceipt, WorkflowBoard,
+};
+use swage_provider::LlmProvider;
 use swage_storage::{SqliteStorage, TopicStore};
 use uuid::Uuid;
 
@@ -66,10 +73,20 @@ impl Gateway {
         config: swage_config::ResolvedConfig,
     ) -> Self {
         let (provider, requests) = CapturingProvider::new("board-writer", rounds);
+        Self::with_provider(root, storage, Arc::new(provider), requests, config).await
+    }
+
+    async fn with_provider(
+        root: &Path,
+        storage: Arc<SqliteStorage>,
+        provider: Arc<dyn LlmProvider>,
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        config: swage_config::ResolvedConfig,
+    ) -> Self {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            Arc::new(provider),
+            provider,
             config,
             ToolDispatcher::allow_all(vec![
                 Arc::new(WorkflowRunTool) as Arc<dyn Tool>,
@@ -1341,4 +1358,752 @@ async fn a_post_whose_turns_keep_failing_stops_waking_its_worker() {
         gateway.server.abort();
     })
     .await;
+}
+
+/// `@research` answers with its agent's reply and saves findings beside it.
+/// The second piece of work waits for its cue before it calls an agent, so a
+/// test can stop the gateway or the run with that work outstanding.
+const RESEARCH_SCRIPT: &str = r##"
+    const writer = await session({
+        agent: "editor", label: "writer", tools: ["workflow_board_read", "workflow_board_post"]
+    });
+    await openBoard({
+        workers: [
+            {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"}
+        ],
+        specialists: [{
+            address: "@research",
+            responsibility: "Looks into how others do it",
+            run: async ({task}) => {
+                if (task === "Second") await awaitEvent({kinds: ["stage.second"]});
+                const call = agentStart(`Research: ${task}`, {agent: "editor", maxAttempts: 1});
+                return {
+                    summary: await call.result,
+                    findings: `# Sources for ${task}`,
+                    session: call.session,
+                };
+            },
+        }],
+    });
+    await openDiscussion({title: "Parser", body: "Which one?", followers: ["writer"]});
+    const next = await awaitEvent({kinds: ["stage.write", "stage.return"]});
+    if (next.kind === "stage.return") return "done";
+    await send(writer, "Write the page", {maxAttempts: 1});
+    await awaitEvent({kinds: ["stage.finish"]});
+    await close(writer);
+    return "done";
+"##;
+
+impl Gateway {
+    async fn research(&self, topic: Uuid) -> (Uuid, Uuid) {
+        let started = self
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": RESEARCH_SCRIPT, "args": {}, "budget": null})),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        self.wait(run, "stage.write").await;
+        (run, self.board(run).await.posts[0].id)
+    }
+
+    async fn ask_research(&self, run: Uuid, discussion: Uuid, task: &str) -> Uuid {
+        let research = member(&self.board(run).await, "research");
+        let mut request = reply(discussion, "Could you look into this?");
+        request["addressed"] = json!([{"kind": "specialist", "member_id": research, "task": task}]);
+        self.post(run, request).await.post.id
+    }
+
+    async fn wait_working(&self, run: Uuid, request: Uuid) {
+        loop {
+            let board = self.board(run).await;
+            match &asked_of_research(&board, request).delivery {
+                BoardDeliveryState::Working { .. } => return,
+                BoardDeliveryState::Waiting => {}
+                other => panic!("the work did not begin: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The answer to a request, once there is one.
+    async fn answer(&self, run: Uuid, request: Uuid) -> Uuid {
+        loop {
+            let board = self.board(run).await;
+            let asked = asked_of_research(&board, request);
+            if let Some(answer) = asked.answer_post_id {
+                return answer;
+            }
+            assert!(
+                !matches!(asked.delivery, BoardDeliveryState::Missed { .. }),
+                "{:?}",
+                asked.delivery
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn asked_of_research(board: &WorkflowBoard, request: Uuid) -> &BoardDelivery {
+    let research = member(board, "research");
+    board
+        .deliveries
+        .iter()
+        .find(|d| d.post_id == request && d.member_id == research)
+        .unwrap()
+}
+
+/// Work asked of a specialist is done once and its findings stay for
+/// everyone, across a restart that catches a second piece of work under way
+/// and while a colleague goes on with their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_brings_findings_back_once_while_the_team_works() {
+    journey(async {
+        const FIRST: &str = "Two are worth a look.";
+        const SECOND: &str = "The second one settles it.";
+
+        let root = scratch_tempdir();
+        let db = root.path().join("board-specialist.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(root.path(), storage.clone(), vec![text_round(FIRST)]).await;
+        let (run, discussion) = gateway.research(topic).await;
+        gateway
+            .post(run, reply(discussion, "> @research look into this"))
+            .await;
+        let first = gateway.ask_research(run, discussion, "First").await;
+        let answer = gateway.answer(run, first).await;
+        let second = gateway.ask_research(run, discussion, "Second").await;
+        gateway.wait(run, "stage.second").await;
+        assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        // Nobody can start work by posting the board's own event.
+        let research = member(&gateway.board(run).await, "research");
+        let (status, _) = live_http_json(
+            gateway.address,
+            Method::POST,
+            &format!("/api/workflow-runs/{run}/events"),
+            Some(json!({
+                "kind": "board.specialist_requested",
+                "payload": {"post_id": second, "member_id": research}
+            })),
+        )
+        .await;
+        assert!(status.is_client_error());
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway = Gateway::start(
+            root.path(),
+            storage,
+            vec![
+                call(
+                    "read",
+                    "workflow_inspect",
+                    json!({"view": "discussions", "post_id": answer}),
+                ),
+                text_round("Written"),
+                text_round(SECOND),
+            ],
+        )
+        .await;
+        let working = gateway.stage(run, "stage.write", "stage.finish").await;
+        assert!(matches!(
+            asked_of_research(&working, second).delivery,
+            BoardDeliveryState::Working { .. }
+        ));
+        {
+            // The colleague was sent the short answer and read the rest.
+            let requests = gateway.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let input = serde_json::to_string(&requests[0].messages).unwrap();
+            assert!(input.contains(FIRST) && !input.contains("Sources for First"));
+            let read = serde_json::to_string(&requests[1].messages).unwrap();
+            assert!(read.contains("Sources for First"));
+        }
+        gateway
+            .request(
+                &format!("/api/workflow-runs/{run}/events"),
+                Some(json!({"kind": "stage.second", "payload": null})),
+            )
+            .await;
+        let last = gateway.answer(run, second).await;
+        let board = gateway.stage(run, "stage.finish", "completed").await;
+
+        let replies: Vec<_> = board
+            .posts
+            .iter()
+            .filter(|post| post.author_id == research)
+            .map(|post| (post.id, post.post.body.as_str(), post.post.answers))
+            .collect();
+        assert_eq!(
+            replies,
+            [(answer, FIRST, Some(first)), (last, SECOND, Some(second))]
+        );
+        assert_eq!(gateway.requests.lock().unwrap().len(), 3);
+        let detail = gateway
+            .request(&format!("/api/workflow-runs/{run}"), None)
+            .await;
+        let calls = detail["journal"].as_array().unwrap().iter();
+        assert_eq!(calls.filter(|e| e["kind"] == "agent_call").count(), 3);
+        let credited = board.posts.iter().find(|post| post.id == answer).unwrap();
+        assert_eq!(credited.source.agent_id.as_deref(), Some("editor"));
+        // The workers have gone and the run is over. The findings stay.
+        let saved = gateway
+            .request(
+                &format!("{}/posts/{answer}/findings", board_path(run)),
+                None,
+            )
+            .await;
+        assert_eq!(saved["body"], "# Sources for First");
+        let (status, _) = live_http_json(
+            gateway.address,
+            Method::GET,
+            &format!("{}/posts/{first}/findings", board_path(run)),
+            None,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Waits for the work its writer asked for before the writer's last turn.
+/// With `args.cues`, the work and then that turn each wait for a cue, so a
+/// test can stop the gateway during the wait and after it.
+const LAST_ANSWER_SCRIPT: &str = r##"
+    const cue = async kind => { if (args.cues) await awaitEvent({kinds: [kind]}); };
+    const writer = await session({
+        agent: "editor", label: "writer", tools: ["workflow_board_read", "workflow_board_post"]
+    });
+    await openBoard({
+        workers: [
+            {worker_id: writer.workerId, address: "writer", responsibility: "Prepare the copy"}
+        ],
+        specialists: [{
+            address: "research",
+            responsibility: "Looks into how others do it",
+            run: async ({task}) => {
+                await cue("stage.research");
+                return {summary: await agent(task, {agent: "editor", maxAttempts: 1})};
+            },
+        }],
+    });
+    await send(writer, "Begin the page", {maxAttempts: 1});
+    await specialistsFinished();
+    await cue("stage.finish");
+    await send(writer, "Finish the page", {maxAttempts: 1});
+    await specialistsFinished();
+    await close(writer);
+    return "done";
+"##;
+
+/// The writer's first turn, which asks for work as the last thing it does.
+fn asks_for_research() -> Vec<Vec<StreamChunk>> {
+    vec![
+        call(
+            "ask",
+            "workflow_control",
+            json!({
+                "action": "discussion_open", "title": "Parser", "send_id": "parser",
+                "body": "Which one handles comments?",
+                "request_work": [{"to": "research", "task": "Compare the parsers"}]
+            }),
+        ),
+        text_round("Asked"),
+    ]
+}
+
+impl Gateway {
+    async fn start_last_answer(&self, topic: Uuid, cues: bool) -> Uuid {
+        let started = self
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({
+                    "source": LAST_ANSWER_SCRIPT, "args": {"cues": cues}, "budget": null
+                })),
+            )
+            .await;
+        started["id"].as_str().unwrap().parse().unwrap()
+    }
+}
+
+/// A worker asks for work with the last thing it does in its turn. The script
+/// can still wait for that work, and give the worker a turn that carries what
+/// came of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_waits_for_work_asked_for_as_a_turn_ends() {
+    journey(async {
+        const FOUND: &str = "Only the second parser handles comments.";
+        let root = scratch_tempdir();
+        let db = root.path().join("board-specialist-last.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let mut rounds = asks_for_research();
+        rounds.extend([text_round(FOUND), text_round("Finished")]);
+        let gateway = Gateway::start(root.path(), storage, rounds).await;
+        let run = gateway.start_last_answer(topic, false).await;
+        gateway.wait(run, "completed").await;
+        let inputs = gateway.take_inputs(4);
+        assert!(inputs[2].contains("Compare the parsers"));
+        assert!(inputs[3].contains("Finish the page") && inputs[3].contains(FOUND));
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A script that was waiting for its specialists when the gateway stopped
+/// waits on when the run resumes. One that had finished waiting goes past the
+/// wait again, and no work is done twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_specialists_survives_a_restart() {
+    journey(async {
+        const FOUND: &str = "Only the second parser handles comments.";
+        let root = scratch_tempdir();
+        let db = root.path().join("board-specialist-resume.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(root.path(), storage.clone(), asks_for_research()).await;
+        let run = gateway.start_last_answer(topic, true).await;
+        gateway.wait(run, "stage.research").await;
+        let board = gateway.board(run).await;
+        let research = member(&board, "research");
+        let request = board.posts[0].id;
+        let detail = gateway
+            .request(&format!("/api/workflow-runs/{run}"), None)
+            .await;
+        assert!(
+            detail["journal"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["result"]["run_id"] == json!(run)
+                    && entry["result"]["requests"]
+                        == json!([{"post_id":request, "member_id":research}])),
+            "the journal identifies the request still waiting for a reply"
+        );
+        assert_eq!(gateway.requests.lock().unwrap().len(), 2);
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+
+        // Stopped during the wait, with the work still to do.
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway = Gateway::start(root.path(), storage.clone(), vec![text_round(FOUND)]).await;
+        gateway.stage(run, "stage.research", "stage.finish").await;
+        assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+
+        // Stopped after it, with the reply posted.
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway = Gateway::start(root.path(), storage, vec![text_round("Finished")]).await;
+        let board = gateway.stage(run, "stage.finish", "completed").await;
+        let inputs = gateway.take_inputs(1);
+        assert!(inputs[0].contains("Finish the page") && inputs[0].contains(FOUND));
+        let research = member(&board, "research");
+        let replies = board.posts.iter().filter(|post| post.author_id == research);
+        assert_eq!(replies.count(), 1);
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Stopping a run ends the work its specialists were asked for. Whoever asked
+/// is told, and neither a late cue nor another request starts anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_run_starts_no_more_work_for_a_specialist() {
+    journey(async {
+        let root = scratch_tempdir();
+        let db = root.path().join("board-specialist-stop.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let gateway = Gateway::start(root.path(), storage.clone(), vec![]).await;
+        let (run, discussion) = gateway.research(topic).await;
+        let request = gateway.ask_research(run, discussion, "Second").await;
+        gateway.wait(run, "stage.second").await;
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({})))
+            .await;
+        gateway.server.abort();
+        let _ = gateway.server.await;
+        drop(storage);
+
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let gateway = Gateway::start(root.path(), storage, vec![]).await;
+        let board = gateway.board(run).await;
+        assert!(board.ended);
+        assert!(matches!(
+            asked_of_research(&board, request).delivery,
+            BoardDeliveryState::Missed { .. }
+        ));
+        let mut again = reply(discussion, "And now?");
+        again["addressed"] = json!([{
+            "kind": "specialist", "member_id": member(&board, "research"), "task": "First"
+        }]);
+        for (path, body) in [
+            (board_path(run), again),
+            (
+                format!("/api/workflow-runs/{run}/events"),
+                json!({"kind": "stage.second", "payload": null}),
+            ),
+        ] {
+            let (status, _) =
+                live_http_json(gateway.address, Method::POST, &path, Some(body)).await;
+            assert_eq!(status, reqwest::StatusCode::CONFLICT, "{path}");
+        }
+        assert_eq!(gateway.board(run).await.posts.len(), board.posts.len());
+        assert!(gateway.requests.lock().unwrap().is_empty());
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A model that is asked and never answers, so its work stays under way.
+struct NeverAnswers(Arc<Mutex<Vec<CompletionRequest>>>);
+
+#[async_trait::async_trait]
+impl LlmProvider for NeverAnswers {
+    fn model_id(&self) -> &str {
+        "board-writer"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("workflow calls stream")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("workflow calls stream")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.0.lock().unwrap().push(request);
+        Box::pin(futures::stream::pending())
+    }
+}
+
+/// A run that works with one agent at a time is asked for two pieces of work.
+/// Only the one its agent is on shows as begun. Whether the run is stopped or
+/// its script returns, both then end, each with its own reason, and the one
+/// that waited never starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_shows_as_begun_only_once_an_agent_is_on_it() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let requests = Arc::default();
+        let gateway = Gateway::with_provider(
+            root.path(),
+            storage,
+            Arc::new(NeverAnswers(Arc::clone(&requests))),
+            requests,
+            Default::default(),
+        )
+        .await;
+        for stopped in [true, false] {
+            let started = gateway
+                .request(
+                    &format!("/api/topics/{topic}/workflow-runs"),
+                    Some(json!({
+                        "source": RESEARCH_SCRIPT, "args": {},
+                        "budget": {"max_concurrent_agent_calls": 1}
+                    })),
+                )
+                .await;
+            let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+            gateway.wait(run, "stage.write").await;
+            let discussion = gateway.board(run).await.posts[0].id;
+            let begun = gateway.ask_research(run, discussion, "First").await;
+            gateway.wait_working(run, begun).await;
+            while gateway.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let queued = gateway.ask_research(run, discussion, "Third").await;
+            // The script has taken both up once four board steps are done:
+            // the board, its discussion and the two requests.
+            loop {
+                let detail = gateway
+                    .request(&format!("/api/workflow-runs/{run}"), None)
+                    .await;
+                let steps = detail["journal"].as_array().unwrap().iter();
+                if steps
+                    .filter(|e| e["kind"] == "board" && e["status"] == "completed")
+                    .count()
+                    == 4
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let board = gateway.board(run).await;
+            assert!(matches!(
+                asked_of_research(&board, begun).delivery,
+                BoardDeliveryState::Working { .. }
+            ));
+            assert!(matches!(
+                asked_of_research(&board, queued).delivery,
+                BoardDeliveryState::Waiting
+            ));
+
+            let (path, body) = if stopped {
+                ("cancel", json!({}))
+            } else {
+                ("events", json!({"kind": "stage.return", "payload": null}))
+            };
+            gateway
+                .request(&format!("/api/workflow-runs/{run}/{path}"), Some(body))
+                .await;
+            let ended = loop {
+                let board = gateway.board(run).await;
+                if board.ended {
+                    break board;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            for (request, reason) in [(begun, "finished"), (queued, "started")] {
+                let delivery = &asked_of_research(&ended, request).delivery;
+                assert!(
+                    matches!(delivery, BoardDeliveryState::Missed { reason: told }
+                        if told.contains(reason)),
+                    "{delivery:?}"
+                );
+            }
+            assert_eq!(ended.posts.len(), board.posts.len());
+            assert_eq!(
+                std::mem::take(&mut *gateway.requests.lock().unwrap()).len(),
+                1
+            );
+        }
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Resuming a calculation does not need a second host call. Simply
+/// returning a pending promise still leaves the work waiting for a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_can_compute_after_yielding_while_its_agent_is_queued() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        register_agent(storage.as_ref(), "editor").await;
+        let requests = Arc::default();
+        let gateway = Gateway::with_provider(
+            root.path(),
+            storage,
+            Arc::new(NeverAnswers(Arc::clone(&requests))),
+            requests,
+            Default::default(),
+        ).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: async ({task}) => {
+                    const call = agentStart(task, {agent:"editor"});
+                    if (task === "Delegate") return call.result;
+                    if (task === "Compare") await Promise.resolve().then(() => 42);
+                    if (task === "Estimate") {
+                        await Promise.resolve();
+                        for (;;) {}
+                    }
+                    return {summary: await call.result};
+                }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway.request(
+            &format!("/api/topics/{topic}/workflow-runs"),
+            Some(json!({"source": source, "args": {}, "budget": {"max_concurrent_agent_calls": 1}})),
+        ).await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        let busy = gateway.ask_research(run, discussion, "Print").await;
+        gateway.wait_working(run, busy).await;
+        while gateway.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let queued = gateway.ask_research(run, discussion, "Delegate").await;
+        for task in ["Compare", "Estimate"] {
+            let calculating = gateway.ask_research(run, discussion, task).await;
+            gateway.wait_working(run, calculating).await;
+        }
+        assert!(matches!(
+            asked_of_research(&gateway.board(run).await, queued).delivery,
+            BoardDeliveryState::Waiting
+        ));
+        assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        gateway.request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({}))).await;
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// When the requested worker or child cannot start, the function
+/// itself can still take over the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_that_continues_after_a_refusal_is_working() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        let gateway = Gateway::start(root.path(), storage, vec![]).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: async ({task}) => {
+                    try {
+                        if (task === "Estimate") await workflow("missing");
+                        else await agent("Compare", {agent: "missing"});
+                    } catch {
+                        if (task === "Estimate") await wait({timerMs: 120000});
+                        else for (;;) {}
+                    }
+                    return {summary:"Done"};
+                }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({"source": source, "args": {}})),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        for task in ["Estimate", "Compare"] {
+            let asked = gateway.ask_research(run, discussion, task).await;
+            gateway.wait_working(run, asked).await;
+        }
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({})))
+            .await;
+        assert!(gateway.requests.lock().unwrap().is_empty());
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// Someone watching a calculation that never returns can see it has
+/// begun and stop the run before the engine has to end it at its limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_computing_locally_is_working_before_its_function_returns() {
+    journey(async {
+        let root = scratch_tempdir();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap().id;
+        let gateway = Gateway::start(root.path(), storage, vec![]).await;
+        let source = r#"
+            await openBoard({workers: [], specialists: [{
+                address: "research", responsibility: "Compute", run: () => { for (;;) {} }
+            }]});
+            await openDiscussion({title: "Costs", body: "Best print run?"});
+            await awaitEvent({kinds:["stage.finish"]});
+        "#;
+        let started = gateway
+            .request(
+                &format!("/api/topics/{topic}/workflow-runs"),
+                Some(json!({
+                    "source": source, "args": {}
+                })),
+            )
+            .await;
+        let run = started["id"].as_str().unwrap().parse().unwrap();
+        gateway.wait(run, "stage.finish").await;
+        let discussion = gateway.board(run).await.posts[0].id;
+        let asked = gateway
+            .ask_research(run, discussion, "Compare print runs")
+            .await;
+        gateway.wait_working(run, asked).await;
+        gateway
+            .request(&format!("/api/workflow-runs/{run}/cancel"), Some(json!({})))
+            .await;
+        assert!(gateway.requests.lock().unwrap().is_empty());
+        gateway.server.abort();
+    })
+    .await;
+}
+
+/// A request received during closing and one whose first call crosses
+/// into closing must both leave the report's one call available.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_specialist_cannot_spend_the_scripts_closing_reserve() {
+    for already_closing in [true, false] {
+        journey(check_closing_reserve(already_closing)).await;
+    }
+}
+
+async fn check_closing_reserve(already_closing: bool) {
+    let root = scratch_tempdir();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap().id;
+    register_agent(storage.as_ref(), "editor").await;
+    let gateway = Gateway::start(root.path(), storage, vec![text_round("Report")]).await;
+    let source = r#"
+        const closeBudget = async () => {
+            const budget = await budgetSnapshot();
+            if (!budget.winding_down) throw new Error("Expected closing budget");
+        };
+        await openBoard({ workers: [], specialists: [{
+            address: "research", responsibility: "Research",
+            run: async ({task}) => {
+                if (args.alreadyClosing) throw new Error("New work began during closing");
+                await closeBudget();
+                return {summary: await agent(task, {agent:"editor"})};
+            }
+        }] });
+        await openDiscussion({title:"Copy", body:"What did we find?"});
+        if (args.alreadyClosing) await closeBudget();
+        await awaitEvent({kinds:["stage.finish"]});
+        await specialistsFinished();
+        return await agent("Write the closing report", {agent:"editor"});
+    "#;
+    let started = gateway.request(&format!("/api/topics/{topic}/workflow-runs"), Some(json!({
+        "source": source, "args": {"alreadyClosing": already_closing},
+        "budget": {"max_total_tokens": 10, "reserved_closing_tokens": 10, "max_agent_calls": 1}
+    }))).await;
+    let run = started["id"].as_str().unwrap().parse().unwrap();
+    gateway.wait(run, "stage.finish").await;
+    let discussion = gateway.board(run).await.posts[0].id;
+    let asked = gateway
+        .ask_research(run, discussion, "Find other implementations")
+        .await;
+    let board = gateway.stage(run, "stage.finish", "completed").await;
+    let delivery = &asked_of_research(&board, asked).delivery;
+    assert!(
+        matches!(delivery, BoardDeliveryState::Missed { reason } if reason.contains("allowance")),
+        "{delivery:?}"
+    );
+    assert!(
+        board
+            .posts
+            .iter()
+            .any(|post| post.post.reply_to == Some(asked) && post.post.answers.is_none())
+    );
+    let calls = gateway.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        serde_json::to_string(&calls[0].messages)
+            .unwrap()
+            .contains("Write the closing report")
+    );
+    gateway.server.abort();
 }

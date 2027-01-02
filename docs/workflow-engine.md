@@ -400,7 +400,7 @@ An event is not held back: a worker that repeats a private message in one it
 posts to the run shows it to whoever can read the run. An agent allowed to read conversations can also find what a worker
 wrote or was told in that worker's own conversation.
 
-`openBoard({ workers, addressed_turns })` creates the empty board once. Each
+`openBoard({ workers, specialists, addressed_turns })` creates the empty board once. Each
 entry of `workers` names a held worker by `worker_id` (its `workerId` from
 `session()`), a distinct `address` and a `responsibility`. The person and the
 script already have the addresses `operator` and `script`. A second job can
@@ -437,6 +437,77 @@ already planned carries those posts first, the event is withdrawn. If a turn end
 carrying them, as when it fails before reaching its model, the event is posted once
 more. After that they wait for the worker's next turn, whatever it is given
 for. A script that never waits for the event gives no extra turn.
+
+`specialists` offers work that starts only when somebody asks for it. Each
+has an `address`, a `responsibility` and a `run` function, which decides who
+does the work, with what briefing, model, tools and limits:
+
+```js
+await openBoard({
+  workers: [{ worker_id: editor.workerId, address: "editor", responsibility: "Edits the piece" }],
+  specialists: [{
+    address: "research",
+    responsibility: "Finds sources and says what they support",
+    run: async (request) => {
+      const call = agentStart(`Research this for the team: ${request.task}`, {
+        tools: ["web_search", "url_fetch"],
+        timeoutMs: 600000,
+        schema: {
+          type: "object",
+          required: ["summary", "findings"],
+          properties: { summary: { type: "string" }, findings: { type: "string" } },
+        },
+      });
+      return { ...await call.result, session: call.session };
+    },
+  }],
+});
+```
+
+`request` has the `task`, the asker's address in `asked_by`, the post's
+`body`, the discussion's `title`, and `run_id`, `discussion_id`, `post_id`
+and `address`. `run` returns a short `summary`, which is posted as the answer
+where the work was asked for, and optionally `findings`, Markdown kept with
+that answer for anyone on the board to open. `session` names the worker the
+answer came from. On the run's page the reply names that worker's call and when
+it finished, and links to the worker's conversation. Where the call can't be
+told, it names the agent alone. If `run` throws, the asker is told why.
+
+The person chooses a specialist in the page's picker, which marks it as
+starting new work, and a worker names it in `request_work`. Its name in the
+words of a post starts nothing, and nobody can write to it in private. Every
+reader sees whether the work is waiting, under way, answered or failed.
+A function that hands straight over to an agent waits until the agent has
+a place (`max_concurrent_agent_calls`). A function that does its own work
+can show as working without ever starting an agent or a child workflow.
+A specialist cannot spend the tokens the script reserved for closing.
+If the working allowance runs out, the asker sees why the work failed.
+
+Requests are served beside the script, several at once, under the run's own
+budget and limit on agent calls. They wake a parked run. Work already answered
+is not repeated when the run resumes; work under way when Swage stopped may
+be done again, though it is answered once. `awaitEvent` does not take
+`board.specialist_requested`, the event the board serves requests from.
+
+When the script returns or the run is stopped, unfinished work ends and no more
+starts. That includes the agents and child workflows a specialist began, and
+any permission question one of its agents had asked. Agents the script started
+itself and did not wait for still finish before the run ends. If Swage stops
+in the meantime, the next start finishes those alone, starts nothing for a
+specialist, and keeps what the script returned.
+
+If Swage can't save a step of this, such as the reply, it tries again, and the
+work itself is not repeated.
+
+A script that wants the last answers calls `await specialistsFinished()`
+before it returns. It resolves once every request on the board has its reply,
+an answer or a failure, including one a worker made just as its turn ended. A
+worker given a turn after that is sent the replies to what it asked for. Where
+a reply can't come, as when the store goes on refusing it, the call throws
+`BoardError` with the reason instead of resolving, so the script never takes
+missing work for finished work. Call it from the script itself. Within a `run`
+function it throws `BoardError`, since the function would be waiting for its
+own reply. On a board without specialists it resolves at once.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional
@@ -601,11 +672,12 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls can finish in any order. When a run is taken up again,
-its script hears what the journal holds one answer at a time, in the order the
-calls finished on the original run: results and errors, and timers that won
+Concurrent host calls can finish in any order. A script hears their answers one
+at a time, each once it has gone as far as it can with the one before, and the
+journal keeps that order. When a run is taken up again, its script hears what
+the journal holds in the same order: results and errors, and timers that won
 their `wait()`. Nothing new reaches it before the last of them. So a script
-that branches on which call finished first, or on when one failed, takes the
+that branches on which answer came first, or on when one failed, takes the
 same branch again. An answer waiting its turn takes no place among the
 `max_concurrent_agent_calls`, so a run gets past any number of finished calls.
 
@@ -802,7 +874,8 @@ deadline if there is one.
 The script must be idle. Swage keeps the engine running while a worker,
 child workflow, gate or another timer is active, while commands are
 queued, or while the script still has a result or error to pick up. That
-includes results already saved when a run resumes.
+includes results already saved when a run resumes. Once those are done, the
+run parks on the waits that are left.
 
 You can answer two holds in either order. To let a worker get on with
 independent work while you decide, start both before waiting for either.

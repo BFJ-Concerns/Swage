@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { TopicResponse } from "../src/lib/protocol/TopicResponse";
@@ -311,6 +311,178 @@ test("a person asks a worker in a discussion and in private, and sees what becam
   await expect(board.getByText(/Discussions are read-only/)).toBeVisible();
   await link("Asked (2)").click();
   await expect(board.getByText(/Not delivered/)).toHaveCount(2);
+});
+
+test("a person asks a specialist for work and reads what it found, now and after the run", async ({ page, request }) => {
+  test.slow();
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const created = await request.post("/api/topics", { data: { name: `Newsroom ${randomUUID()}` } });
+  const topic: TopicResponse = await created.json();
+  const held = randomUUID();
+  // The run works with one agent at a time, and the model holds its reply to
+  // each until the journey lets it go.
+  const started = await request.post(`/api/topics/${topic.id}/workflow-runs`, {
+    data: {
+      source: `
+        await openBoard({ workers: [], specialists: [{
+          address: "research",
+          responsibility: "Looks into how others do it",
+          run: async ({ task }) => {
+            const call = agentStart("Look into: " + task + ". stream reasoning " + args.held, {
+              label: task.includes("printer") ? "ask the printer" : "ask the papers",
+            });
+            const said = await call.result;
+            const session = call.session;
+            return task.includes("printer")
+              ? { session, summary: "By the page. " + said, findings: "## Printers that were asked\\n\\n- *Quayside Press* wants tenpence." }
+              : { session, summary: "On Thursdays. " + said, findings: "## Papers that were asked\\n\\n- The *Harbour Echo* prints on Thursdays." };
+          },
+        }] });
+        await openDiscussion({ title: "Print day", body: "Which day suits the market?" });
+        await awaitEvent({ kinds: ["issue.check"] });
+        await specialistsFinished();
+        await awaitEvent({ kinds: ["issue.finish"] });
+      `,
+      args: { held }, budget: { max_concurrent_agent_calls: 1 },
+    },
+  });
+  const { id }: WorkflowRun = await started.json();
+  const agentCalls = async () => {
+    const { journal } = await (await request.get(`/api/workflow-runs/${id}`)).json();
+    return journal.filter((entry: { kind: string }) => entry.kind === "agent_call").length;
+  };
+  const board = page.getByRole("region", { name: "Team discussions" });
+  const link = (name: string | RegExp) => board.getByRole("link", { name, exact: true });
+  const button = (name: string) => board.getByRole("button", { name, exact: true });
+  const reply = board.getByRole("textbox", { name: "Reply" });
+  const post = (text: string) => board.getByRole("article").filter({ hasText: text });
+
+  await page.goto(`/workflow-runs/${id}`);
+  await link(/Print day/).click();
+
+  // Somebody else's request, quoted, starts nothing, and the page says so.
+  await reply.fill("> @research look into this\nWho wrote that?");
+  await expect(board.getByText(/Posting this won’t start work for @research/)).toBeVisible();
+  await button("Post reply").click();
+  await expect(post("Who wrote that?")).toBeVisible();
+  await expect(post("Who wrote that?")).not.toContainText("New work");
+
+  // Chosen from the names, it says what will happen before it does.
+  await reply.focus();
+  await page.keyboard.type("@res");
+  await expect(board.getByRole("option", { name: /@research/ })).toContainText("Starts new work");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("what do the others do?");
+  await board.getByRole("textbox", { name: "What should @research do?" }).fill("Ask three papers for their print day");
+  await expect(board.getByText(/asks @research to start new work/)).toBeVisible();
+  await button("Post reply").click();
+  await expect(post("what do the others do?")).toContainText(
+    /research.*New work: Ask three papers for their print day.*Working since/);
+
+  // The one place is taken, so a second request has yet to start.
+  await button("Address someone").click();
+  await board.getByRole("option", { name: /@research/ }).click();
+  await reply.fill("And what does the printer charge?");
+  await button("Post reply").click();
+  await expect(post("what does the printer charge?")).toContainText("Not started yet");
+  await link("Asked (2)").click();
+  await expect(board.getByText(/Working since/)).toHaveCount(1);
+  await expect(board.getByText(/Not started yet/)).toHaveCount(1);
+  expect(await agentCalls()).toBe(1);
+
+  // The journal records both requests as they stood when the script checked.
+  const check = await request.post(`/api/workflow-runs/${id}/events`, { data: { kind: "issue.check", payload: null } });
+  expect(check.ok()).toBe(true);
+  const journal = board.locator("details").filter({ hasText: "Specialist requests in the run journal" });
+  await journal.locator("summary").click();
+  await expect(journal.getByRole("link", { name: /@research on #/ })).toHaveCount(2);
+
+  const root = process.env.SWAGE_E2E_INVOCATION_DIR;
+  if (!root) throw new Error("The E2E invocation directory is missing");
+  for (const step of ["preparing", "thinking", "answer"]) await writeFile(join(root, `${step}-${held}`), "");
+  await expect(board.getByText(/· Answered/)).toHaveCount(2);
+  expect(await agentCalls()).toBe(2);
+  await expect(journal).toContainText("No outstanding requests");
+  // Each request leads to its own answer, and that answer to its own findings.
+  const conversations = new Set<string | null>();
+  for (const [wanted, summary, heading, detail, worker] of [
+    ["what does the printer charge?", "By the page.", "Printers that were asked", "Quayside Press", "ask the printer"],
+    ["what do the others do?", "On Thursdays.", "Papers that were asked", "Harbour Echo", "ask the papers"],
+  ]) {
+    await link("Asked (2)").click();
+    await board.getByRole("link").filter({ hasText: wanted }).click();
+    const toAnswer = post(wanted).getByRole("link", { name: /^Answer #/ });
+    const number = (await toAnswer.innerText()).replace("Answer ", "");
+    await toAnswer.click();
+    const answer = board.getByRole("article").filter({ has: page.getByRole("link", { name: new RegExp(`^${number} ·`) }) });
+    await expect(answer).toBeInViewport();
+    await expect(answer).toContainText(summary);
+    await expect(answer).not.toContainText(detail);
+    // And to the conversation of the agent that did that piece of work.
+    const work = answer.getByRole("link", { name: worker, exact: true });
+    const listed = page.getByRole("region", { name: "Workers so far" }).getByRole("link", { name: worker, exact: true });
+    expect(await work.getAttribute("href")).toBe(await listed.getAttribute("href"));
+    conversations.add(await work.getAttribute("href"));
+    await answer.getByRole("link", { name: "Read the findings" }).click();
+    await expect(answer.getByRole("heading", { name: heading })).toBeVisible();
+  }
+  expect(conversations.size).toBe(2);
+  expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+  // The agent has gone and the run is over. The same link still opens them.
+  const finished = await request.post(`/api/workflow-runs/${id}/events`, { data: { kind: "issue.finish", payload: null } });
+  expect(finished.ok()).toBe(true);
+  await expect(board.getByText(/Discussions are read-only/)).toBeVisible();
+  await page.reload();
+  await expect(board.getByRole("heading", { name: "Papers that were asked" })).toBeVisible();
+});
+
+test("a specialist request names who will start, reports failure and keeps an unsent task", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const created = await request.post("/api/topics", { data: { name: `Printing ${randomUUID()}` } });
+  const topic: TopicResponse = await created.json();
+  const started = await request.post(`/api/topics/${topic.id}/workflow-runs`, {
+    data: {
+      source: `
+        await openBoard({ workers: [], specialists: [
+          {address: "rates", responsibility: "Check costs", run: () => { throw new Error("Price list unavailable"); }},
+          {address: "dates", responsibility: "Check dates", run: () => ({summary: "Friday"})}
+        ] });
+        await openDiscussion({ title: "Printing", body: "Which printer?" });
+        await awaitEvent({ kinds: ["issue.finish"] });
+      `,
+      args: {},
+    },
+  });
+  expect(started.ok()).toBe(true);
+  const { id }: WorkflowRun = await started.json();
+  await page.goto(`/workflow-runs/${id}`);
+  const board = page.getByRole("region", { name: "Team discussions" });
+  const reply = board.getByRole("textbox", { name: "Reply" });
+  const task = board.getByRole("textbox", { name: "What should @rates do?" });
+  await board.getByRole("link", { name: /Printing/ }).click();
+  await reply.fill("We already heard from @dates. What will it cost?");
+  await board.getByRole("button", { name: "Address someone" }).click();
+  await board.getByRole("option", { name: /@rates/ }).click();
+  await task.fill("Check the cost of ten copies");
+  await expect(board.getByText(/won’t start work for @dates/)).toBeVisible();
+  await expect(board.getByText(/asks @rates to start new work/)).toBeVisible();
+  await board.getByRole("button", { name: "Post reply" }).click();
+  await board.getByRole("link", { name: /^Inbox/ }).click();
+  const failure = board.getByRole("link", { name: /Your request failed/ });
+  await expect(failure).toContainText("Price list unavailable");
+  await failure.click();
+  await reply.fill("Please check again.");
+  await board.getByRole("button", { name: "Address someone" }).click();
+  await board.getByRole("option", { name: /@rates/ }).click();
+  await task.fill("Get a written quote including delivery to the harbour");
+  const finished = await request.post(`/api/workflow-runs/${id}/events`, { data: { kind: "issue.finish", payload: null } });
+  expect(finished.ok()).toBe(true);
+  const draft = board.getByRole("status").filter({ hasText: "Your draft was not posted" });
+  await expect(draft).toContainText("Please check again.");
+  await expect(draft).toContainText("@rates");
+  await expect(draft).toContainText("Get a written quote including delivery to the harbour");
 });
 
 // Each worker is told its calls and its reply, so the script alone decides

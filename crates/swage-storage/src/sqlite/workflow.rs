@@ -1,7 +1,10 @@
 mod board;
 pub(super) use board::record_deliveries;
 
-use crate::{BoardPublication, BoardResult, NewBoardPost};
+use crate::{
+    BOARD_SPECIALIST_REQUESTED_EVENT, BoardPublication, BoardResult, NewBoardPost,
+    SpecialistOutcome, WORKFLOW_SCRIPT_RETURNED_EVENT,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -496,7 +499,8 @@ fn cannot_resume() -> String {
 /// Withdraw permission questions in the same transaction as the worker
 /// or run ending. A session can work on successive calls, so only the
 /// asking turn identifies a failed call. At startup also cover runs that
-/// ended before the gateway began withdrawing these questions.
+/// ended before the gateway began withdrawing these questions. A specialist's
+/// call ends as the script returns, while its entry waits for the run's ending.
 pub(super) fn close_finished_worker_questions(
     conn: &rusqlite::Connection,
     run: Option<&str>,
@@ -515,8 +519,13 @@ pub(super) fn close_finished_worker_questions(
                    AND (?1 IS NULL OR r.id=?1)
                    AND ({NEVER_GOES_ON} OR EXISTS (
                      SELECT 1 FROM workflow_journal j, json_each(j.dispatch_attempts_json) a
-                     WHERE j.run_id=r.id AND j.kind='agent_call' AND j.status!='started'
+                     WHERE j.run_id=r.id AND j.kind='agent_call'
                        AND json_extract(a.value,'$.turn_id')=json_extract(q.place,'$.turn_id')
+                       AND (j.status!='started' OR (
+                         json_type(j.request_json,'$.specialist_request')='object' AND EXISTS (
+                           SELECT 1 FROM audit_events e
+                           WHERE e.entity_kind='workflow_run' AND e.entity_id=r.id
+                             AND e.event_kind='{WORKFLOW_SCRIPT_RETURNED_EVENT}')))
                    ))
                )"
         ),
@@ -558,6 +567,45 @@ fn complete_entry(
         [id],
         journal_row,
     )
+}
+
+/// Put the settled entry at `seq` before the settled ones at `unheard` and
+/// any from `from` on, whose order among themselves stays as it was.
+fn order_answer(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    seq: u64,
+    unheard: &[u64],
+    from: u64,
+) -> rusqlite::Result<()> {
+    let ahead = tx
+        .prepare(
+            "SELECT id FROM workflow_journal
+             WHERE run_id=?1 AND seq<>?2
+               AND (seq>=?3 OR seq IN (SELECT value FROM json_each(?4)))
+               AND completed_order < (SELECT completed_order FROM workflow_journal
+                                      WHERE run_id=?1 AND seq=?2)
+             ORDER BY completed_order",
+        )?
+        .query_map(
+            params![
+                run_id,
+                seq as i64,
+                from as i64,
+                serde_json::json!(unheard).to_string()
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ahead {
+        tx.execute(
+            "UPDATE workflow_journal SET completed_order=
+                (SELECT MAX(completed_order)+1 FROM workflow_journal WHERE run_id=?1)
+             WHERE id=?2",
+            params![run_id, id],
+        )?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -672,6 +720,57 @@ impl WorkflowStore for SqliteStorage {
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError> {
         self.with_conn(move |conn| board::send(conn, post, followers))
+            .await
+    }
+
+    async fn take_up_board_request(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+        refusal: Option<&'static str>,
+    ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            board::take_up(conn, run_id, entry_id, post_id, member_id, refusal)
+        })
+        .await
+    }
+
+    async fn start_board_request(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| board::start(conn, run_id, post_id, member_id))
+            .await
+    }
+
+    async fn outstanding_board_requests(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        self.with_conn(move |conn| board::outstanding(conn, run_id, entry_id))
+            .await
+    }
+
+    async fn reply_as_specialist(
+        &self,
+        post: NewBoardPost,
+        outcome: SpecialistOutcome,
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
+        self.with_conn(move |conn| board::reply_as_specialist(conn, post, outcome))
+            .await
+    }
+
+    async fn board_findings(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        self.with_conn(move |conn| board::findings(conn, run_id, post_id))
             .await
     }
 
@@ -1582,12 +1681,15 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let count = conn.execute(
                 "UPDATE workflow_run_events SET delivered_wake_seq = ?3, delivered_at = ?4 \
-                 WHERE run_id = ?1 AND seq <= ?2 AND delivered_at IS NULL",
+                 WHERE run_id = ?1 AND seq <= ?2 AND delivered_at IS NULL AND kind <> ?5",
                 params![
                     run_id.to_string(),
                     up_to_seq as i64,
                     delivered_wake_seq as i64,
-                    now.to_rfc3339()
+                    now.to_rfc3339(),
+                    // Work somebody asked for is taken up one by one, never
+                    // cleared along with a batch the script has judged.
+                    BOARD_SPECIALIST_REQUESTED_EVENT
                 ],
             )?;
             Ok(count as u64)
@@ -1889,6 +1991,46 @@ impl WorkflowStore for SqliteStorage {
                 [id.to_string()],
                 journal_row,
             )
+        })
+        .await
+    }
+
+    async fn withdraw_ended_worker_questions(&self, run_id: Uuid) -> Result<u64, StorageError> {
+        self.with_conn(move |conn| {
+            close_finished_worker_questions(conn, Some(&run_id.to_string()))
+                .map(|closed| closed as u64)
+        })
+        .await
+    }
+
+    async fn complete_heard_workflow_entry(
+        &self,
+        id: Uuid,
+        result: serde_json::Value,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let entry = complete_entry(&tx, id, result)?;
+            order_answer(&tx, &entry.run_id.to_string(), entry.seq, &unheard, from)?;
+            tx.commit()?;
+            Ok(entry)
+        })
+        .await
+    }
+
+    async fn order_workflow_answer(
+        &self,
+        run_id: Uuid,
+        seq: u64,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            order_answer(&tx, &run_id.to_string(), seq, &unheard, from)?;
+            tx.commit()
         })
         .await
     }

@@ -88,6 +88,7 @@ async fn script_discussions_keep_their_links_and_a_follower_who_left_stays_out_o
                 run_id: run.id,
                 discussion_id: Some(post.id),
                 post_id: Some(post.id),
+                requests: None,
             })
         );
     }
@@ -603,7 +604,9 @@ async fn a_long_timer_with_nothing_in_flight_parks_the_run() {
 
 /// A provider that holds its gate evaluation open, so the run has a
 /// genuinely in-flight call while the test sends its next command.
+#[derive(Default)]
 struct BlockingGateProvider {
+    workers: AtomicUsize,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -642,7 +645,8 @@ impl swage_provider::LlmProvider for BlockingGateProvider {
         &self,
         _request: swage_core::CompletionRequest,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
-        unimplemented!("gate evaluations use complete")
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        Box::pin(futures::stream::pending())
     }
 }
 
@@ -740,17 +744,9 @@ async fn a_hold_queued_before_a_timer_keeps_the_engine_until_the_timer_fires() {
         .expect("timer reply")
         .expect("timer result");
     assert_eq!(fired, serde_json::json!({"fired": true}));
-    let (confirm_reply, confirm_receive) = oneshot::channel();
-    tx.send(HostCommand::ConfirmTimer {
-        timer_id: 0,
-        reply: confirm_reply,
-    })
-    .expect("confirm the winning timer");
-    confirm_receive
-        .await
-        .expect("timer confirmation reply")
-        .expect("confirm timer");
 
+    // The timer is the other call still at work until its win is confirmed.
+    // Once it is, the run may sleep on the open question.
     let hold_id = wait_for_open_hold(&storage, run.id).await;
     let waiting = storage
         .get_workflow_run(run.id)
@@ -761,6 +757,16 @@ async fn a_hold_queued_before_a_timer_keeps_the_engine_until_the_timer_fires() {
     assert!(waiting.wake_at.is_none());
 
     answer_open_hold(&state, hold_id).await;
+    let (confirm_reply, confirm_receive) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer {
+        timer_id: 0,
+        reply: confirm_reply,
+    })
+    .expect("confirm the winning timer");
+    confirm_receive
+        .await
+        .expect("timer confirmation reply")
+        .expect("confirm timer");
     let answer = hold_receive
         .await
         .expect("hold reply")
@@ -905,13 +911,14 @@ async fn a_command_arriving_during_hold_parking_is_not_dispatched() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
-    let provider = Arc::new(ScriptedGateProvider {
-        replies: std::sync::Mutex::new(std::collections::VecDeque::from([
-            r#"{"wake":true,"reasoning":"the gate ran on a live run"}"#,
-        ])),
-        calls: AtomicUsize::new(0),
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = Arc::new(BlockingGateProvider {
+        workers: AtomicUsize::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
     });
-    let (storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (storage, state, run) = event_gate_fixture(provider).await;
     let park = CancellationToken::new();
     let (tx, rx) = mpsc::unbounded_channel();
     let admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
@@ -996,11 +1003,19 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
     assert_eq!(first["verdict"], "ship");
 
     // The second hold is processed with the gate still queued behind it:
-    // it must not park, so the gate runs on a live run.
-    late_gate
+    // it must not park, so the gate runs on a live run. Once the gate has
+    // ended the run may sleep, so look while the model is still judging it.
+    tokio::time::timeout(crate::test_support::HANG_BOUND, entered.notified())
         .await
         .expect("a command a failed park handed back runs on the live run");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let second_id = storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .expect("list holds")
+        .into_iter()
+        .find(|hold| hold.state == "open")
+        .expect("the second hold is open before the gate starts")
+        .id;
     assert_eq!(
         storage
             .get_workflow_run(run.id)
@@ -1013,19 +1028,13 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
     );
     assert!(!park.is_cancelled());
 
-    let second_id = storage
-        .list_workflow_run_holds(run.id)
-        .await
-        .expect("list holds")
-        .into_iter()
-        .find(|hold| hold.state == "open")
-        .expect("the second hold is still open")
-        .id;
     answer_open_hold(&state, second_id).await;
     let second = second_hold
         .await
         .expect("the watched second hold reaches the script");
     assert_eq!(second["verdict"], "ship");
+    release.notify_one();
+    late_gate.await.expect("the gate is judged");
 
     drop(host);
     task.await.expect("host loop");
@@ -1088,6 +1097,7 @@ async fn a_hold_raised_beside_an_in_flight_call_refuses_the_park_and_keeps_its_e
     let provider = Arc::new(BlockingGateProvider {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
+        ..Default::default()
     });
     let (storage, state, run) = event_gate_fixture(provider).await;
     let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
@@ -1159,6 +1169,7 @@ async fn an_event_wait_beside_an_in_flight_call_refuses_the_park_and_takes_the_p
     let provider = Arc::new(BlockingGateProvider {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
+        ..Default::default()
     });
     let (storage, state, run) = event_gate_fixture(provider).await;
     let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
@@ -1185,6 +1196,7 @@ async fn an_event_wait_beside_an_in_flight_call_refuses_the_park_and_takes_the_p
 
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::AwaitEvent {
+        cancellation: tokio_util::sync::CancellationToken::new(),
         request: AwaitEventRequest {
             kinds: vec!["operator.decision".into()],
         },
@@ -2408,6 +2420,7 @@ async fn a_recorded_answer_of_any_kind_keeps_its_place() {
     let child = WorkflowCallRequest {
         name: "child".into(),
         args: Value::Null,
+        specialist_request: None,
     };
     let beside = |kind, request, outcome| {
         vec![
@@ -2464,6 +2477,7 @@ async fn a_recorded_answer_of_any_kind_keeps_its_place() {
         let taken = [CancellationToken::new(), CancellationToken::new()];
         let send = |position: usize, command| {
             tx.send(HostCommand::Attended {
+                cancellation: CancellationToken::new(),
                 command: Box::new(command),
                 heard: taken[position].clone(),
             })
@@ -2574,6 +2588,43 @@ async fn parking_waits_for_both_questions_in_one_turn_of_the_script() {
     .await;
     let ended = wait_for_run_state(&storage, run.id, "completed").await;
     assert_eq!(ended.final_output, Some(serde_json::json!("Second?")));
+}
+
+/// An agent at work keeps a run awake beside its question. The run sleeps once
+/// the agent is done, though the script then waits for nothing new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_sleeps_on_an_open_question_once_its_other_work_is_done() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, provider) = scripted_state(&storage, vec![scripted_text_output("done")]);
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const question = hold({ content: "Ship?", verdicts: ["ship", "hold"] });
+                const answer = await agent("work");
+                return [answer, (await question).content];
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    let holds = storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .expect("questions");
+    answer_open_hold(&state, holds[0].id).await;
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(
+        ended.final_output,
+        Some(serde_json::json!(["done", "Ship?"]))
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2895,12 +2946,12 @@ async fn interrupted_board_write(stopped: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_board_write_keeps_its_result_when_the_run_owes_an_ending() {
-    interrupted_board_write(true).await;
+    Box::pin(interrupted_board_write(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_board_write_replays_the_original_post_without_enrolling_again() {
-    interrupted_board_write(false).await;
+    Box::pin(interrupted_board_write(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3053,4 +3104,428 @@ async fn stop_before_a_queued_post_prevents_publication() {
     };
     drop(host);
     task.await.unwrap();
+}
+
+/// A shutdown while catching up must not put "late" before "middle".
+/// The script asks for "middle" only after hearing "early".
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_shutdown_during_replay_keeps_the_way_the_script_took() {
+    use crate::workflow::staged_pauses::{PAUSE_AFTER_ENGINE_RESULT, PAUSE_REPLAY_WAIT};
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (id, _) = interrupted_run(
+        &storage,
+        r#"
+        const answers = [];
+        const later = agent("late").then(value => answers.push(value));
+        answers.push(await agent("early"));
+        answers.push(await agent("middle"));
+        await later;
+        return answers;
+    "#,
+        WorkflowBudget::default(),
+        ["late", "early", "middle"]
+            .map(|name| Recorded::agent(name, Some(Ok(()))))
+            .into(),
+        &[1, 2, 0],
+    )
+    .await;
+    for _ in 0..2 {
+        let (state, _) = scripted_state(&storage, vec![]);
+        let waiting = workflow_pause_test_hook::install(PAUSE_REPLAY_WAIT, id);
+        let ended = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, id);
+        resume_run(State(state.clone()), Path(id)).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_BOUND, waiting.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        state.workflow_shutdown.cancel();
+        tokio::time::timeout(crate::test_support::HANG_BOUND, ended.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        waiting.release.add_permits(1);
+        ended.release.add_permits(1);
+        crate::workflow::test_support::wait_for_active_workflow_run_release(&state, id).await;
+        let mut journal = storage.list_workflow_journal(id).await.unwrap();
+        journal.sort_by_key(|row| row.completed_order);
+        assert_eq!(
+            journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2, 0]
+        );
+        storage
+            .record_gateway_interruption(chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+    let (state, _) = scripted_state(&storage, vec![]);
+    resume_run(State(state), Path(id)).await.unwrap();
+    let run = wait_for_run_state(&storage, id, "completed").await;
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!(["early", "middle", "late"]))
+    );
+}
+
+/// The script no longer asks for the worker it heard first. Polling a
+/// decision cannot stall the others or change which one wins the race.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_an_open_decision_lets_replay_progress_when_the_script_takes_another_way() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (state, _) = scripted_state(&storage, vec![]);
+    let (id, _) = interrupted_run(
+        &storage,
+        r#"
+        const decision = hold({ content: "Ready?", verdicts: ["ship", "hold"] });
+        const later = agent("later");
+        const ready = agent("ready");
+        const winner = await Promise.race([later, ready, decision]);
+        await Promise.all([later, ready]);
+        return winner;
+    "#,
+        WorkflowBudget::default(),
+        vec![
+            Recorded::hold(&decision_hold("Ready?")),
+            Recorded::agent("later", Some(Ok(()))),
+            Recorded::agent("ready", Some(Ok(()))),
+            Recorded::agent("skipped", Some(Ok(()))),
+        ],
+        &[3, 2, 1],
+    )
+    .await;
+    resume_run(State(state.clone()), Path(id)).await.unwrap();
+    wait_for_open_hold(&storage, id).await;
+    wait_for_terminal(&state, id).await;
+    let run = storage.get_workflow_run(id).await.unwrap().unwrap();
+    assert_eq!(run.final_output, Some(serde_json::json!("ready")));
+    let mut journal = storage.list_workflow_journal(id).await.unwrap();
+    journal.retain(|row| row.kind == "agent_call");
+    journal.sort_by_key(|row| row.completed_order);
+    assert_eq!(
+        journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
+}
+
+/// A script can queue more calls on hearing an answer and go idle before
+/// the loop has finished opening the first of them. An omitted call must
+/// not let another answer jump the queue, even on a second restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_waits_for_a_follow_up_queued_behind_an_open_decision() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_AFTER_ANSWER, PAUSE_AFTER_ENGINE_RESULT, PAUSE_BEFORE_OPEN_HOLD,
+    };
+    use crate::workflow::test_support::{wait_for_active_workflow_run_release, workflow_journey};
+
+    workflow_journey(async {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (id, entries) = interrupted_run(
+            &storage,
+            r#"
+            const heard = [];
+            const ask = name => agent(name).then(answer => {
+                heard.push(answer);
+                return answer;
+            });
+            hold({content: "Ready?", verdicts: ["ship", "hold"]});
+            const last = ask("last");
+            await ask("first");
+            hold({content: "Checked?", verdicts: ["ship", "hold"]});
+            const follow = ask("follow");
+            const winner = await Promise.race([last, follow]);
+            await Promise.all([last, follow]);
+            return {winner, heard};
+            "#,
+            WorkflowBudget::default(),
+            vec![
+                Recorded::hold(&decision_hold("Ready?")),
+                Recorded::agent("last", Some(Ok(()))),
+                Recorded::agent("first", Some(Ok(()))),
+                Recorded::hold(&decision_hold("Checked?")),
+                Recorded::agent("follow", Some(Ok(()))),
+                Recorded::agent("omitted", Some(Ok(()))),
+            ],
+            &[5, 2, 4, 1],
+        )
+        .await;
+        for restart in [true, false] {
+            let (state, _) = scripted_state(&storage, vec![]);
+            let opening = workflow_pause_test_hook::install(PAUSE_BEFORE_OPEN_HOLD, entries[3]);
+            let heard = workflow_pause_test_hook::install(PAUSE_AFTER_ANSWER, id);
+            resume_run(State(state.clone()), Path(id)).await.unwrap();
+            opening.entered.acquire().await.unwrap().forget();
+            // The script has heard 2, queued 3 and 4 and gone idle. The
+            // loop still has 3 in hand when 1 can try for its turn again.
+            heard.entered.acquire().await.unwrap().forget();
+            heard.release.add_permits(1);
+            if restart {
+                let ended = workflow_pause_test_hook::install(PAUSE_AFTER_ENGINE_RESULT, id);
+                state.workflow_shutdown.cancel();
+                ended.entered.acquire().await.unwrap().forget();
+                opening.release.add_permits(1);
+                ended.release.add_permits(1);
+                wait_for_active_workflow_run_release(&state, id).await;
+                storage.record_gateway_interruption(chrono::Utc::now()).await.unwrap();
+            } else {
+                opening.release.add_permits(1);
+                wait_for_terminal(&state, id).await;
+                let run = storage.get_workflow_run(id).await.unwrap().unwrap();
+                assert_eq!(
+                    run.final_output,
+                    Some(serde_json::json!({"winner": "follow", "heard": ["first", "follow", "last"]}))
+                );
+            }
+            let mut journal = storage.list_workflow_journal(id).await.unwrap();
+            journal.retain(|row| row.kind == "agent_call");
+            journal.sort_by_key(|row| row.completed_order);
+            assert_eq!(
+                journal.iter().map(|row| row.seq).collect::<Vec<_>>(),
+                [5, 2, 4, 1]
+            );
+        }
+    }).await;
+}
+
+/// A timer's win and its place before the answers it beat are one record. A
+/// gateway that stops as they are written leaves neither, and not a win that
+/// the next start would hear after those answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timers_win_is_not_kept_without_its_place() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, host) = spawn_event_loop(state, run.id, topic.id, vec![]);
+    let (reply, fired) = oneshot::channel();
+    tx.send(HostCommand::Timer {
+        ms: 1,
+        timer_id: 7,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .unwrap();
+    fired.await.unwrap().unwrap();
+    let (reply, budget) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot { reply }).unwrap();
+    let status_of = async |kind: &str| {
+        let journal = storage.list_workflow_journal(run.id).await.unwrap();
+        let entry = journal.into_iter().find(|entry| entry.kind == kind);
+        entry.map(|entry| entry.status)
+    };
+    crate::test_support::observe_until(async || {
+        (status_of("budget").await.as_deref() == Some("completed")).then_some(())
+    })
+    .await
+    .expect("the answer the timer beat is written");
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER stopped BEFORE UPDATE OF completed_order ON workflow_journal
+                 WHEN OLD.kind='budget' BEGIN SELECT RAISE(FAIL, 'stopped here'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let (reply, confirmation) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer { timer_id: 7, reply })
+        .unwrap();
+    assert!(confirmation.await.unwrap().is_err());
+    assert_eq!(status_of("timer").await.as_deref(), Some("started"));
+    budget.await.unwrap().unwrap();
+    drop(tx);
+    host.await.unwrap();
+}
+
+/// A firing keeps its turn through confirmation. The other answer may
+/// finish in the meantime, but must still come second on restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_keeps_its_place_through_confirmation_beside_another_answer() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, host) = spawn_event_loop(state, run.id, topic.id, vec![]);
+    let (reply, fired) = oneshot::channel();
+    tx.send(HostCommand::Timer {
+        ms: 1,
+        timer_id: 7,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .unwrap();
+    fired.await.unwrap().unwrap();
+    let (reply, mut budget) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot { reply }).unwrap();
+    crate::test_support::observe_until(async || {
+        storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "budget" && e.status == "completed")
+            .then_some(())
+    })
+    .await
+    .expect("the other result was written first");
+    assert!(matches!(
+        budget.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let (reply, confirmation) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer { timer_id: 7, reply })
+        .unwrap();
+    confirmation.await.unwrap().unwrap();
+    budget.await.unwrap().unwrap();
+    drop(tx);
+    host.await.unwrap();
+    let mut journal = storage.list_workflow_journal(run.id).await.unwrap();
+    journal.sort_by_key(|e| e.completed_order);
+    assert_eq!(
+        journal.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        ["timer", "budget"]
+    );
+}
+
+/// The script hears its own gate while the loop is blocked on a specialist's
+/// webhook. Nothing else is released except by the end of the script.
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_stops_a_specialists_gate_delivery_and_workers_before_the_queue_drains() {
+    crate::workflow::test_support::workflow_journey(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let receiver = axum::Router::new().route(
+            "/post",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                sent.send(body).unwrap();
+                std::future::pending::<()>()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+        let provider = Arc::new(BlockingGateProvider::default());
+        let (storage, state, other) = event_gate_fixture(provider.clone()).await;
+        crate::test_support::register_test_agent(storage.as_ref(), "worker").await;
+        let (script, _) = storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: other.topic_id,
+                name: "print day".into(),
+                description: String::new(),
+                source: r#"
+                const writer = await session({agent:"worker", label:"writer"});
+                let first = true;
+                await openBoard({workers: [], specialists: [{
+                    address: "research", responsibility: "Research",
+                    run: async () => {
+                        if (first) {
+                            first = false;
+                            return {summary: await agent("first", {agent:"worker"})};
+                        }
+                        await Promise.all([
+                            agent("queued", {agent:"worker"}),
+                            gate({criteria:"Check publication"}),
+                            deliver({content:"first"}),
+                            deliver({content:"queued"}),
+                            awaitEvent({kinds:["issue.print"]}),
+                            deliverEvents(999),
+                            postEvent("issue.late", {}),
+                            staleness(writer),
+                            close(writer),
+                            session({agent:"worker", label:"late"}),
+                            budgetSnapshot(),
+                            workerPlacements()
+                        ]);
+                        return {summary:"sent"};
+                    }
+                }]});
+                await postEvent("issue.print", {});
+                await postEvent("issue.second", {});
+                await gate({criteria:"Finish this issue"});
+                return "finished";
+            "#
+                .into(),
+                delivery_grant: Some(
+                    serde_json::json!([{"kind":"webhook","url":format!("http://{address}/post")}]),
+                ),
+                captured_sources_grant: false,
+                authoring_session_id: None,
+                limits_handed_on: None,
+                held_by: None,
+            })
+            .await
+            .unwrap();
+        let Json(run) = start_saved_run(
+            State(state.clone()),
+            Path(script.id),
+            Json(StartWorkflowRunRequest {
+                args: Value::Null,
+                budget: Some(WorkflowBudget {
+                    max_concurrent_agent_calls: Some(1),
+                    ..Default::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        provider.entered.notified().await;
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+        crate::test_support::observe_until(async || {
+            (provider.workers.load(Ordering::SeqCst) == 1).then_some(())
+        })
+        .await
+        .expect("one worker started");
+        crate::workflow::test_support::ask_specialist(&state, run.id).await;
+        provider.entered.notified().await;
+        assert_eq!(received.recv().await.unwrap()["content"], "first");
+        // The second specialist's agent has no place, but its gate is
+        // already asking a model. Both requests are under way.
+        use swage_protocol::client::workflow::board::BoardDeliveryState;
+        let board = storage.board_snapshot(run.id).await.unwrap();
+        assert_eq!(
+            board
+                .deliveries
+                .iter()
+                .filter(|d| matches!(d.delivery, BoardDeliveryState::Working { .. }))
+                .count(),
+            2
+        );
+        // The ordinary gate arrived first. The second gate, the agent
+        // and the webhook have no way to finish of their own accord.
+        provider.release.notify_one();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_run_state(&storage, run.id, "completed"),
+        )
+        .await
+        .expect("ended before the webhook's 15-second timeout");
+        assert_eq!(ended.final_output, Some(serde_json::json!("finished")));
+        assert_eq!(provider.workers.load(Ordering::SeqCst), 1);
+        assert!(received.try_recv().is_err());
+        let events = storage.list_workflow_run_events(run.id).await.unwrap();
+        let issues = events
+            .iter()
+            .filter(|e| e.kind.starts_with("issue."))
+            .collect::<Vec<_>>();
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|e| e.delivered_at.is_none()));
+        let journal = storage.list_workflow_journal(run.id).await.unwrap();
+        let workers = journal
+            .iter()
+            .filter(|e| e.kind == "worker")
+            .collect::<Vec<_>>();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].request["action"], "open");
+        assert_eq!(workers[1].request["closed_by"], "run_end");
+        assert!(
+            !journal
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "budget" | "worker_placement"))
+        );
+        server.abort();
+    })
+    .await;
 }

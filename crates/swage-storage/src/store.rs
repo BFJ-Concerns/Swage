@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{BoardPublication, BoardResult, NewBoardPost};
+use crate::{BoardPublication, BoardResult, NewBoardPost, SpecialistOutcome};
 use swage_core::StorageError;
 use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::client::workflow::{
@@ -3100,6 +3100,70 @@ pub trait WorkflowStore: Send + Sync {
         followers: Vec<String>,
     ) -> Result<BoardResult<BoardPublication>, StorageError>;
 
+    /// Record that the run's script has taken up one request to a
+    /// specialist, and settle the journal entry with what was asked.
+    async fn take_up_board_request(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+        refusal: Option<&'static str>,
+    ) -> Result<BoardResult<WorkflowJournalRecord>, StorageError> {
+        let _ = (run_id, entry_id, post_id, member_id, refusal);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
+    /// Record that work on a request to a specialist has begun. Says whether
+    /// that was news.
+    async fn start_board_request(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let _ = (run_id, post_id, member_id);
+        Ok(false)
+    }
+
+    /// Settle the journal entry with the requests to specialists that are
+    /// still open, as `{requests: [{post_id, member_id}]}`.
+    async fn outstanding_board_requests(
+        &self,
+        run_id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        let _ = (run_id, entry_id);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
+    /// Post a specialist's reply under a request together with what came of
+    /// the work. A repeat of the same request id returns the first reply.
+    async fn reply_as_specialist(
+        &self,
+        post: NewBoardPost,
+        outcome: SpecialistOutcome,
+    ) -> Result<BoardResult<BoardPublication>, StorageError> {
+        let _ = (post, outcome);
+        Err(StorageError::QueryFailed(
+            "this store keeps no requests to specialists".into(),
+        ))
+    }
+
+    /// The findings kept beside one post, where it has any.
+    async fn board_findings(
+        &self,
+        run_id: Uuid,
+        post_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        let _ = (run_id, post_id);
+        Ok(None)
+    }
+
     /// What the workers on a run's board that are still open were opened with.
     async fn board_worker_settings(
         &self,
@@ -3423,6 +3487,29 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         result: serde_json::Value,
     ) -> Result<WorkflowJournalRecord, StorageError>;
+    /// Withdraw the permission questions of run `run_id` whose work has ended,
+    /// and say how many there were.
+    async fn withdraw_ended_worker_questions(&self, run_id: Uuid) -> Result<u64, StorageError>;
+    /// Complete an entry and order it as [`Self::order_workflow_answer`] does,
+    /// both or neither.
+    async fn complete_heard_workflow_entry(
+        &self,
+        id: Uuid,
+        result: serde_json::Value,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<WorkflowJournalRecord, StorageError>;
+    /// Order the settled entry at `seq` before those whose answers the script
+    /// has yet to hear: the entries at `unheard` and any from `from` on. The
+    /// script is about to hear this one, and a run taken up again repeats the
+    /// order. Those that stood before it go behind every other.
+    async fn order_workflow_answer(
+        &self,
+        run_id: Uuid,
+        seq: u64,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<(), StorageError>;
     /// Persists outcome-independent metadata before an entry's terminal
     /// status is committed.
     async fn set_workflow_journal_terminal_metadata(
@@ -6263,6 +6350,27 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
         ) -> Result<WorkflowJournalRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn withdraw_ended_worker_questions(&self, _: Uuid) -> Result<u64, StorageError> {
+            unimplemented!()
+        }
+        async fn complete_heard_workflow_entry(
+            &self,
+            _: Uuid,
+            _: serde_json::Value,
+            _: Vec<u64>,
+            _: u64,
+        ) -> Result<WorkflowJournalRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn order_workflow_answer(
+            &self,
+            _: Uuid,
+            _: u64,
+            _: Vec<u64>,
+            _: u64,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn set_workflow_journal_terminal_metadata(

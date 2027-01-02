@@ -656,6 +656,7 @@ async fn await_event_consumes_match_that_arrives_during_park_cas() {
 
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::AwaitEvent {
+        cancellation: tokio_util::sync::CancellationToken::new(),
         request: AwaitEventRequest {
             kinds: vec!["operator.decision".into()],
         },

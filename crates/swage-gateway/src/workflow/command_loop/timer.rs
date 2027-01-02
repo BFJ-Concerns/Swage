@@ -7,10 +7,11 @@ use swage_storage::NewWorkflowJournalIntent;
 use swage_workflow::journal_args_hash;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{Outcome, Run};
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
-use crate::workflow::parking::RunParking;
 use crate::workflow::replay_order::ReplayOrder;
 
 pub(super) async fn arm(
@@ -30,17 +31,17 @@ pub(super) async fn arm(
     // parked run's wake replays through exactly this arm). The
     // intent is written here, in the loop, so timer_entries is
     // populated before any ConfirmTimer can arrive.
-    let (entry_id, effective_ms) = match journal_entry_at(&run.replay, current_seq) {
+    let existing = journal_entry_at(&run.replay, current_seq);
+    if run.withdraws(existing) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
+    let (entry_id, effective_ms) = match existing {
         Some(entry) if entry.args_hash != hash => {
             return Outcome::Direct(Err("NondeterministicReplayError".into()));
         }
         Some(entry) if entry.status == "completed" => {
-            run.timer_entries.insert(timer_id, None);
-            let result = entry
-                .result
-                .clone()
-                .ok_or_else(|| "completed timer entry has no result".to_string());
-            return Outcome::Ordered(current_seq, result);
+            run.timer_entries.insert(timer_id, (current_seq, None));
+            return Outcome::Pending(current_seq, 0);
         }
         Some(entry) => {
             let elapsed = (chrono::Utc::now() - entry.started_at)
@@ -70,7 +71,8 @@ pub(super) async fn arm(
             }
         }
     };
-    run.timer_entries.insert(timer_id, Some(entry_id));
+    run.timer_entries
+        .insert(timer_id, (current_seq, Some(entry_id)));
     Outcome::Pending(current_seq, effective_ms)
 }
 
@@ -85,10 +87,15 @@ pub(super) async fn fire(
     tokio::select! {
         // One that ran out while the run was down, or as it
         // was taken up, comes after all the script had heard.
-        () = async {
-            tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
-            order.turn_of(current_seq).await;
+        fired = async {
+            if effective_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
+            }
+            order.fire(current_seq, &abandon).await
         } => {
+            if !fired {
+                return;
+            }
             // Reporting only — the entry is completed by
             // ConfirmTimer once the race declares this
             // firing the winner. A firing the race ignores
@@ -105,26 +112,20 @@ pub(super) async fn fire(
 
 pub(super) async fn confirm(
     run: &Run,
-    parking: &mut RunParking,
-    timer_id: u64,
-) -> Outcome<Result<(), String>> {
-    parking.disarm_timer(timer_id);
-    let result = match run.timer_entries.get(&timer_id) {
-        // Replayed-completed: nothing to write.
-        Some(None) => Ok(()),
-        Some(Some(entry_id)) => run
-            .state
-            .complete_workflow_journal_entry(*entry_id, serde_json::json!({"fired": true}))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        None => Err("WaitTimerError: unknown timer id".into()),
+    order: &ReplayOrder,
+    seq: u64,
+    entry: Option<Uuid>,
+) -> Result<(), String> {
+    let Some(entry_id) = entry else {
+        // A replayed win already has its place.
+        return Ok(());
     };
-    Outcome::Direct(result)
-}
-
-pub(super) fn abandon(parking: &mut RunParking, timer_id: u64) {
-    if let Some(token) = parking.disarm_timer(timer_id) {
-        token.cancel();
-    }
+    // The win and its place go in together. A run that stopped between the
+    // two would hear the answers this timer beat before it.
+    let (unheard, from) = order.still_unheard(seq);
+    run.state
+        .complete_heard_workflow_entry(entry_id, serde_json::json!({"fired": true}), unheard, from)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }

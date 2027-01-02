@@ -314,7 +314,9 @@ impl Tool for WorkflowTool {
                 Some("answer") => &["question_id", "verdict", "fields", "note"],
                 Some("post_event") => &["kind", "payload"],
                 Some("stop" | "resume") => &[],
-                Some("discussion_open") => &["title", "body", "send_id", "mention", "ask"],
+                Some("discussion_open") => {
+                    &["title", "body", "send_id", "mention", "ask", "request_work"]
+                }
                 Some("discussion_reply") => &[
                     "discussion_id",
                     "body",
@@ -322,6 +324,7 @@ impl Tool for WorkflowTool {
                     "reply_to",
                     "mention",
                     "ask",
+                    "request_work",
                 ],
                 Some("message_member") => &["to", "body", "send_id", "needs_answer", "reply_to"],
                 Some("answer_member") => &["reply_to", "body", "send_id"],
@@ -392,7 +395,7 @@ impl Tool for WorkflowTool {
                 .ok()?;
         if let Some(usage) = board::usage(operation::permission_name(self.name, p).ok()?) {
             return if usage == BoardUse::TakePartForPerson {
-                board::approval_note(state, p).await
+                board::approval_note(state, ctx, p).await
             } else {
                 None
             };

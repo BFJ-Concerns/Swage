@@ -194,7 +194,11 @@ async fn check_chat_resumption(immediate: bool) {
     assert!(goes_to(&state, session_id, &next).await.is_empty());
 }
 
-async fn turn_in(state: &AppState, session_id: Uuid, parent_turn_id: Option<Uuid>) -> Turn {
+pub(crate) async fn turn_in(
+    state: &AppState,
+    session_id: Uuid,
+    parent_turn_id: Option<Uuid>,
+) -> Turn {
     let thread =
         crate::thread_selection::resolve_thread_for_session(&*state.storage, session_id, None)
             .await
@@ -212,7 +216,7 @@ async fn turn_in(state: &AppState, session_id: Uuid, parent_turn_id: Option<Uuid
         .unwrap()
 }
 
-async fn opened_as(state: &AppState, beside: Uuid, origin: SessionOrigin) -> Uuid {
+pub(crate) async fn opened_as(state: &AppState, beside: Uuid, origin: SessionOrigin) -> Uuid {
     let topic_id = state
         .storage
         .get_session(beside)
@@ -344,7 +348,7 @@ async fn a_helpers_work_is_taken_up_by_the_conversation_that_handed_it_on() {
     assert_eq!(turn.map(|turn| turn.id), Some(handed_on_in.id));
 }
 
-async fn hold(state: &AppState, conversation: Uuid) {
+pub(crate) async fn hold(state: &AppState, conversation: Uuid) {
     state
         .occupy_session(conversation, CancellationToken::new())
         .await;
@@ -358,7 +362,7 @@ async fn waiting(state: &AppState, conversation: Uuid) -> Vec<swage_storage::Que
         .unwrap()
 }
 
-async fn ask_in(state: &AppState, session_id: Uuid, turn_id: Uuid) -> Uuid {
+pub(crate) async fn ask_in(state: &AppState, session_id: Uuid, turn_id: Uuid) -> Uuid {
     crate::login::request::ask(
         state,
         swage_storage::NewLoginRequest {
@@ -974,7 +978,7 @@ async fn stopped_by_the_person(state: &AppState, turn: Uuid) {
 }
 
 /// Take what waits for `conversation` as its next turn, and admit it.
-async fn taken(state: &AppState, conversation: Uuid) -> swage_storage::DrainedTurnQueue {
+pub(crate) async fn taken(state: &AppState, conversation: Uuid) -> swage_storage::DrainedTurnQueue {
     let batch = state
         .storage
         .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)

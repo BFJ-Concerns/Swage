@@ -9,7 +9,7 @@ use swage_protocol::client::{
     error::ErrorCode,
     workflow::board::{
         BoardDestination, BoardDirectory, BoardMember, BoardPost, BoardPostRequest, BoardRole,
-        BoardTarget,
+        BoardTarget, WorkflowBoard,
     },
 };
 use swage_tool::operation;
@@ -73,13 +73,21 @@ enum Request<'a> {
         destination: Destination,
         body: &'a str,
         reply_to: Option<Uuid>,
-        mention: Vec<&'a str>,
-        ask: Vec<&'a str>,
+        named: Named<'a>,
     },
     Follow {
         discussion: Uuid,
         following: bool,
     },
+}
+
+/// The members a send names, each by an address.
+#[derive(Default)]
+struct Named<'a> {
+    mention: Vec<&'a str>,
+    ask: Vec<&'a str>,
+    /// Specialists, each with the work this post asks it to start.
+    work: Vec<(&'a str, &'a str)>,
 }
 
 enum Destination {
@@ -105,12 +113,25 @@ fn takes_mail(member: &BoardMember) -> bool {
     matches!(member.role, BoardRole::Operator | BoardRole::Worker { .. })
 }
 
+fn is_specialist(member: &BoardMember) -> bool {
+    matches!(member.role, BoardRole::Specialist)
+}
+
 fn request_id(session: Uuid, send_id: &str) -> Uuid {
     let digest = Sha512::new()
         .chain_update(session.as_bytes())
         .chain_update(send_id.as_bytes())
         .finalize();
     Uuid::from_bytes(digest[..16].try_into().expect("SHA-512 supplies 16 bytes"))
+}
+
+/// Whether `member` has sent a post by this send id from this conversation.
+fn already_sent(board: &WorkflowBoard, member: Uuid, session: Uuid, send_id: &str) -> bool {
+    let key = request_id(session, send_id);
+    board
+        .posts
+        .iter()
+        .any(|post| post.author_id == member && post.post.request_id == key)
 }
 
 impl<'a> Call<'a> {
@@ -151,6 +172,30 @@ impl<'a> Call<'a> {
                 .collect()
         };
         let addresses = |field: &str| addresses(field).ok_or_else(|| operation::invalid(name));
+        let work = || -> Option<Vec<(&'a str, &'a str)>> {
+            let Some(given) = p.get("request_work") else {
+                return Some(vec![]);
+            };
+            given
+                .as_array()?
+                .iter()
+                .map(|request| {
+                    let field = |key: &str| request[key].as_str().filter(|s| !s.trim().is_empty());
+                    let known = request
+                        .as_object()?
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "to" | "task"));
+                    known.then_some((field("to")?, field("task")?))
+                })
+                .collect()
+        };
+        let named = || {
+            Ok::<_, ToolError>(Named {
+                mention: addresses("mention")?,
+                ask: addresses("ask")?,
+                work: work().ok_or_else(|| operation::invalid(name))?,
+            })
+        };
         let after = || {
             p.get("after_post_seq")
                 .map(|v| v.as_u64().ok_or_else(|| operation::invalid(name)))
@@ -182,11 +227,19 @@ impl<'a> Call<'a> {
                     let send_id =
                         string("send_id").ok_or_else(|| invalid(name, text::SEND_ID_IS_MISSING))?;
                     let body = string("body").ok_or_else(|| operation::invalid(name))?;
-                    let (mut mention, mut ask) = (vec![], vec![]);
+                    let mut names = Named::default();
                     let destination = match action {
                         "discussion_open" => {
-                            only(&["action", "title", "body", "send_id", "mention", "ask"])?;
-                            (mention, ask) = (addresses("mention")?, addresses("ask")?);
+                            only(&[
+                                "action",
+                                "title",
+                                "body",
+                                "send_id",
+                                "mention",
+                                "ask",
+                                "request_work",
+                            ])?;
+                            names = named()?;
                             Destination::Board(BoardDestination::Open {
                                 title: string("title")
                                     .ok_or_else(|| operation::invalid(name))?
@@ -202,8 +255,9 @@ impl<'a> Call<'a> {
                                 "send_id",
                                 "mention",
                                 "ask",
+                                "request_work",
                             ])?;
-                            (mention, ask) = (addresses("mention")?, addresses("ask")?);
+                            names = named()?;
                             Destination::Board(BoardDestination::Discussion {
                                 discussion_id: value_id("discussion_id")?,
                             })
@@ -219,8 +273,8 @@ impl<'a> Call<'a> {
                             ])?;
                             let to = string("to").ok_or_else(|| operation::invalid(name))?;
                             match p.get("needs_answer").map(Value::as_bool) {
-                                None | Some(Some(false)) => mention.push(to),
-                                Some(Some(true)) => ask.push(to),
+                                None | Some(Some(false)) => names.mention.push(to),
+                                Some(Some(true)) => names.ask.push(to),
                                 Some(None) => return Err(operation::invalid(name)),
                             }
                             Destination::Board(BoardDestination::Direct)
@@ -236,8 +290,7 @@ impl<'a> Call<'a> {
                         destination,
                         body,
                         reply_to: optional_id("reply_to")?,
-                        mention,
-                        ask,
+                        named: names,
                     }
                 }
                 Some("discussion_follow" | "discussion_leave") => {
@@ -346,16 +399,9 @@ impl<'a> Call<'a> {
                 destination,
                 body,
                 reply_to,
-                mention,
-                ask,
+                named,
             } => {
-                let mut addressed = targets(
-                    state,
-                    access.directory(),
-                    access.member_id(),
-                    &mention,
-                    &ask,
-                )?;
+                let mut addressed = targets(state, access.directory(), access.member_id(), &named)?;
                 let (destination, answers) = match destination {
                     Destination::Board(destination) => (destination, None),
                     Destination::Answer => {
@@ -418,7 +464,12 @@ impl<'a> Call<'a> {
             }
             Request::Post { id, discussion } => {
                 let board = access.snapshot(state).await.map_err(error)?;
-                reading::post(&board, access.member_id(), id, discussion).ok_or_else(missing)
+                let mut read = reading::post(&board, access.member_id(), id, discussion)
+                    .ok_or_else(missing)?;
+                if let Some(findings) = access.findings(state, id).await.map_err(error)? {
+                    read["post"]["findings"] = json!(findings);
+                }
+                Ok(read)
             }
         }
     }
@@ -432,37 +483,67 @@ fn targets(
     state: &AppState,
     directory: &BoardDirectory,
     sender: Uuid,
-    mention: &[&str],
-    ask: &[&str],
+    named: &Named<'_>,
 ) -> Result<Vec<BoardTarget>, ToolError> {
+    let specialist = |address: &str| {
+        let address = member_address(address);
+        directory
+            .members
+            .iter()
+            .find(|m| is_specialist(m) && m.address.eq_ignore_ascii_case(address))
+            .map(|m| m.id)
+    };
+    let known = |fits: &dyn Fn(&BoardMember) -> bool| {
+        directory
+            .members
+            .iter()
+            .filter(|m| m.available && fits(m) && m.id != sender)
+            .map(|m| format!("{} ({})", m.address, m.responsibility))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let refused = |mut refusal: String| {
+        mask_record_text(
+            &mut refusal,
+            &state.storage.registered_secret_values().current(),
+        );
+        invalid(WORKFLOW_CONTROL, refusal)
+    };
     let member = |address: &str| {
         addressee(directory, address).ok_or_else(|| {
-            let known: Vec<_> = directory
-                .members
-                .iter()
-                .filter(|m| m.available && takes_mail(m) && m.id != sender)
-                .map(|m| format!("{} ({})", m.address, m.responsibility))
-                .collect();
-            let mut refusal = format!(
-                "Nothing was posted. `{}` is not the address of a member of this board who \
-                 can be sent a post. Those who can be: {}.",
-                member_address(address),
-                known.join(", ")
-            );
-            mask_record_text(
-                &mut refusal,
-                &state.storage.registered_secret_values().current(),
-            );
-            invalid(WORKFLOW_CONTROL, refusal)
+            let given = member_address(address);
+            refused(if specialist(address).is_some() {
+                text::specialist_takes_only_work(given)
+            } else {
+                format!(
+                    "Nothing was posted. `{given}` is not the address of a member of this board \
+                     who can be sent a post. Those who can be: {}.",
+                    known(&takes_mail)
+                )
+            })
         })
     };
-    let mentions = mention
+    let mentions = named
+        .mention
         .iter()
         .map(|a| member(a).map(|member_id| BoardTarget::Mention { member_id }));
-    let questions = ask
+    let questions = named
+        .ask
         .iter()
         .map(|a| member(a).map(|member_id| BoardTarget::Question { member_id }));
-    mentions.chain(questions).collect()
+    let work = named.work.iter().map(|(address, task)| {
+        let member_id = specialist(address).ok_or_else(|| {
+            refused(text::not_a_specialist(
+                member_address(address),
+                &known(&is_specialist),
+            ))
+        })?;
+        Ok::<_, ToolError>(BoardTarget::Specialist {
+            member_id,
+            task: (*task).to_owned(),
+        })
+    });
+    mentions.chain(questions).chain(work).collect()
 }
 
 /// An answer goes where the question was asked. The store adds the asker to
@@ -492,20 +573,28 @@ pub(super) async fn preflight(
     if tool(usage) == WORKFLOW_INSPECT {
         return Ok(());
     }
+    // Check before even a retry can ask the person to approve a
+    // post the store cannot accept. Match the directory's address rules.
+    if let Request::Send { named, .. } = &call.request {
+        let mut unique = std::collections::HashSet::new();
+        for (address, _) in &named.work {
+            if !unique.insert(member_address(address).to_ascii_lowercase()) {
+                return Err(invalid(
+                    WORKFLOW_CONTROL,
+                    swage_storage::model::DUPLICATE_SPECIALIST,
+                ));
+            }
+        }
+    }
     let board = access
         .snapshot(state)
         .await
         .map_err(|e| configuration_call_error(WORKFLOW_CONTROL, e))?;
     // The store alone compares contents, including text masked in a snapshot.
-    if let Request::Send { send_id, .. } = &call.request {
-        let key = request_id(session, send_id);
-        if board
-            .posts
-            .iter()
-            .any(|post| post.author_id == access.member_id() && post.post.request_id == key)
-        {
-            return Ok(());
-        }
+    if let Request::Send { send_id, .. } = &call.request
+        && already_sent(&board, access.member_id(), session, send_id)
+    {
+        return Ok(());
     }
     if board.ended {
         return Err(invalid(WORKFLOW_CONTROL, text::BOARD_HAS_CLOSED));
@@ -523,17 +612,10 @@ pub(super) async fn preflight(
         Request::Send {
             destination,
             reply_to,
-            mention,
-            ask,
+            named,
             ..
         } => {
-            for target in targets(
-                state,
-                access.directory(),
-                access.member_id(),
-                &mention,
-                &ask,
-            )? {
+            for target in targets(state, access.directory(), access.member_id(), &named)? {
                 let (BoardTarget::Mention { member_id }
                 | BoardTarget::Question { member_id }
                 | BoardTarget::Specialist { member_id, .. }) = target;
@@ -575,7 +657,11 @@ pub(super) async fn preflight(
     Ok(())
 }
 
-pub(super) async fn approval_note(state: &AppState, p: &Value) -> Option<String> {
+pub(super) async fn approval_note(
+    state: &AppState,
+    ctx: &dyn ToolContext,
+    p: &Value,
+) -> Option<String> {
     let run = state
         .storage
         .get_workflow_run(id(&p["run_id"], WORKFLOW_CONTROL, "run_id").ok()?)
@@ -591,5 +677,46 @@ pub(super) async fn approval_note(state: &AppState, p: &Value) -> Option<String>
         "discussion_leave" => "Stop sending you updates from this discussion",
         _ => return None,
     };
-    Some(format!("{act} on the board of “{name}” ({}).", run.id))
+    if sent_before(state, ctx, p).await {
+        return Some(format!(
+            "This was already sent to the board of “{name}” ({}). Approving it again posts nothing \
+             more and starts no new work.",
+            run.id
+        ));
+    }
+    // A yes to this starts work, so the person is told whose.
+    let starts: Vec<_> = p["request_work"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|request| request["to"].as_str())
+        .map(|to| format!("@{}", member_address(to)))
+        .collect();
+    let starts = if starts.is_empty() {
+        String::new()
+    } else {
+        format!(" This starts new work by {}.", starts.join(", "))
+    };
+    Some(format!(
+        "{act} on the board of “{name}” ({}).{starts}",
+        run.id
+    ))
+}
+
+/// Whether a call for the person repeats a send the board already has. One
+/// that cannot be read is described as the send it would be.
+async fn sent_before(state: &AppState, ctx: &dyn ToolContext, p: &Value) -> bool {
+    let Ok(call) = Call::parse(BoardUse::TakePartForPerson, p) else {
+        return false;
+    };
+    let Request::Send { send_id, .. } = &call.request else {
+        return false;
+    };
+    let Ok((access, session)) = call.access(state, ctx).await else {
+        return false;
+    };
+    access
+        .snapshot(state)
+        .await
+        .is_ok_and(|board| already_sent(&board, access.member_id(), session, send_id))
 }

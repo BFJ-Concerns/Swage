@@ -332,6 +332,7 @@ fn typescript_bindings_are_regenerated() {
     client::workflow::board::WorkflowBoard::export_all(&cfg).expect("export WorkflowBoard");
     client::workflow::board::BoardFollowRequest::export_all(&cfg)
         .expect("export BoardFollowRequest");
+    client::workflow::board::BoardFindings::export_all(&cfg).expect("export BoardFindings");
     client::workflow::board::BoardReceipt::export_all(&cfg).expect("export BoardReceipt");
     client::workflow::board::BoardSetup::export_all(&cfg).expect("export BoardSetup");
     client::workflow::board::BoardDirectory::export_all(&cfg).expect("export BoardDirectory");

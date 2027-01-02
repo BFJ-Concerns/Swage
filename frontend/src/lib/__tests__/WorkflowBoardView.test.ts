@@ -61,7 +61,8 @@ const team: WorkflowBoard = {
   ],
 };
 
-const detail = () => ({ run: { id: "run", state: "running" } } as WorkflowRunDetailResponse);
+const detail = (journal: WorkflowRunDetailResponse["journal"] = []) =>
+  ({ journal, run: { id: "run", state: "running" } } as WorkflowRunDetailResponse);
 let page: ReturnType<typeof show> | undefined;
 function show() {
   return createClassComponent({ component: WorkflowBoardView, target: document.body, props: { detail: detail() } });
@@ -390,4 +391,184 @@ it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes 
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].addressed).toEqual([]);
+});
+
+const research = { id: "research", address: "research", responsibility: "Looks things up", available: true, role: { kind: "specialist" as const } };
+const withResearch: WorkflowBoard = {
+  ...team, directory: { ...team.directory, members: [...team.directory.members, research] },
+};
+
+it("starts new work only for the specialist a person chooses", async () => {
+  const requests = await visit("proof", withResearch);
+  // A quotation asks for nothing, and one press puts that right.
+  write("She wrote “ask @research about parsers”.");
+  expect(button("Address @research")).toBeUndefined();
+  expect(button("Ask @research to start work")).toBeTruthy();
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([]);
+
+  await vi.waitFor(() => expect(reply().value).toBe(""));
+  type("Other parsers? @rese");
+  expect(all('[role="option"]')[0].textContent).toContain("Starts new work");
+  press("ArrowDown");
+  press("Enter");
+  await vi.waitFor(() => expect(reply().value).toBe("Other parsers? @research "));
+  expect(document.querySelector("form")!.textContent).toContain("start new work");
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(2));
+  // The post is the request, unless the person writes one of its own.
+  expect(requests[1].addressed).toEqual([
+    { kind: "specialist", member_id: "research", task: "Other parsers? @research " },
+  ]);
+
+  await vi.waitFor(() => expect(reply().value).toBe(""));
+  write("This held us up last time.");
+  flushSync(() => button("Address someone").click());
+  flushSync(() => all('[role="option"]').find(item => item.textContent?.includes("@research"))!.click());
+  const task = all("label").find(item => item.textContent?.includes("What should @research do?"))!.querySelector("input")!;
+  task.value = "Compare three parsers";
+  flushSync(() => task.dispatchEvent(new Event("input", { bubbles: true })));
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].addressed).toEqual([
+    { kind: "specialist", member_id: "research", task: "Compare three parsers" },
+  ]);
+});
+
+it("says whose work each task field is for", async () => {
+  const printing = { ...research, id: "printing", address: "printing" };
+  const requests = await visit("proof", {
+    ...withResearch, directory: { ...withResearch.directory, members: [...withResearch.directory.members, printing] },
+  });
+  write("Two things to settle.");
+  for (const address of ["@research", "@printing"]) {
+    flushSync(() => button("Address someone").click());
+    flushSync(() => all('[role="option"]').find(item => item.textContent?.includes(address))!.click());
+  }
+  for (const [address, task] of [["@printing", "Get a price"], ["@research", "Find a date"]]) {
+    const field = all("label").find(item => item.textContent?.includes(address))!.querySelector("input")!;
+    field.value = task;
+    flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([
+    { kind: "specialist", member_id: "research", task: "Find a date" },
+    { kind: "specialist", member_id: "printing", task: "Get a price" },
+  ]);
+});
+
+it("offers no specialist to write to in private", async () => {
+  await visit("private", withResearch);
+  const members = all("#discussion-reader a").map(item => item.textContent ?? "");
+  expect(members.some(text => text.includes("printer"))).toBe(true);
+  expect(members.some(text => text.includes("research"))).toBe(false);
+});
+
+/** The person asked for three pieces of work, each at a different point. */
+const asked: WorkflowBoard = {
+  ...withResearch,
+  ended: true,
+  posts: [
+    board.posts[0],
+    ...["done", "going", "failed"].map((id, index) => ({
+      ...board.posts[0], id, seq: index + 2,
+      post: {
+        request_id: id, destination: { kind: "discussion" as const, discussion_id: "proof" }, body: "Could you look?",
+        addressed: [{ kind: "specialist" as const, member_id: "research", task: `Task ${id}` }],
+      },
+    })),
+    {
+      ...board.posts[0], id: "found", author_id: "research", seq: 5, source: { surface: "script" }, findings_chars: 30,
+      post: { request_id: "found", destination: { kind: "discussion", discussion_id: "proof" }, body: "Two are worth a look.", addressed: [], reply_to: "done", answers: "done" },
+    },
+  ],
+  deliveries: [
+    { run_id: "run", post_id: "done", member_id: "research", reason: "specialist", delivery: { kind: "working", since: "2026-12-30T00:01:00Z" }, answer_post_id: "found" },
+    { run_id: "run", post_id: "going", member_id: "research", reason: "specialist", delivery: { kind: "working", since: "2026-12-30T00:02:00Z" } },
+    { run_id: "run", post_id: "failed", member_id: "research", reason: "specialist", delivery: { kind: "missed", reason: "The search site is down." } },
+    { run_id: "run", post_id: "found", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:03:00Z" } },
+  ],
+};
+
+it("links each journal check to what was outstanding then, even after an answer", async () => {
+  await visit("asked", asked);
+  const updated = detail([["done", "going"], ["going"], []].map((ids, index) => ({
+    kind: "board", id: String(index), seq: BigInt(index), status: "completed", request: {},
+    started_at: "2026-12-30T00:01:00Z",
+    result: { kind: "board", run_id: "run", requests: ids.map(post_id => ({ post_id, member_id: "research" })) },
+  })));
+  flushSync(() => page!.$set({ detail: updated }));
+  document.querySelector<HTMLElement>("details summary")!.click();
+  await vi.waitFor(() => expect(all("details a").map(link => link.getAttribute("href"))).toEqual([
+    "/workflow-runs/run#board/proof/done",
+    "/workflow-runs/run#board/proof/going",
+    "/workflow-runs/run#board/proof/going",
+  ]));
+  expect(document.querySelector("details")?.textContent).toContain("No outstanding requests");
+});
+
+it("shows how each piece of work stands and links to the answer", async () => {
+  await visit("asked", asked);
+  const outcomes = all("p").map(item => item.textContent ?? "").filter(text => text.includes("research"));
+  expect(outcomes).toHaveLength(3);
+  expect(outcomes.some(text => text.includes("Answered"))).toBe(true);
+  expect(outcomes.some(text => text.includes("Working since"))).toBe(true);
+  expect(outcomes.some(text => text.includes("The search site is down."))).toBe(true);
+  expect(all("a").filter(item => item.getAttribute("href")?.endsWith("/found"))).toHaveLength(1);
+});
+
+it("leads from an answer to the work that gave it, and claims no more than is known", async () => {
+  const call = (seq: number, label: string) => ({
+    id: `call-${seq}`, seq: BigInt(seq), kind: "agent_call", status: "completed", label, request: {},
+    result: { kind: "agent_call", output: "", usage: {}, session_id: "reader", turn_id: `turn-${seq}` },
+    started_at: "2026-12-30T00:01:00Z", completed_at: `2026-12-30T00:0${seq}:00Z`,
+  });
+  const work = async (source: WorkflowBoard["posts"][number]["source"]) => {
+    await visit("proof/found", { ...asked, posts: asked.posts.map(post => post.id === "found" ? { ...post, source } : post) });
+    flushSync(() => page!.$set({ detail: detail([call(2, "first look"), call(3, "price check")] as never) }));
+    const links = [...document.querySelectorAll("article.linked a")]
+      .filter(item => item.getAttribute("href")?.startsWith("/conversations/"));
+    const told = links.map(item => [item.textContent, item.getAttribute("href")]);
+    page!.$destroy();
+    page = undefined;
+    return told;
+  };
+  const agent = { surface: "agent", agent_id: "librarian", session_id: "reader" };
+  expect(await work({ ...agent, turn_id: "turn-3" })).toEqual([["price check", "/conversations/reader"]]);
+  expect(await work(agent)).toEqual([["agent librarian", "/conversations/reader"]]);
+  expect(await work({ surface: "script" })).toEqual([]);
+});
+
+it("opens the findings under the answer once the run is over, after a failed try", async () => {
+  await visit("proof/found", asked);
+  const link = all("a").find(item => item.textContent === "Read the findings")!;
+  expect(link.getAttribute("href")).toBe("/workflow-runs/run#board/proof/found/findings");
+  const reads: string[] = [];
+  let boards = 0;
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (!url.endsWith("/findings")) {
+      boards++;
+      return Response.json({ ...asked, posts: [...asked.posts, { ...board.posts[0], id: "later", seq: 9, post: {
+        request_id: "later", destination: { kind: "discussion", discussion_id: "proof" }, body: "Thank you.", addressed: [],
+      } }] });
+    }
+    reads.push(url);
+    if (reads.length === 1) throw new Error("Offline");
+    return Response.json({ run_id: "run", post_id: "found", body: "# Sources\n\n<img src=x onerror=alert(1)>All three." });
+  });
+  history.replaceState(null, "", link.getAttribute("href"));
+  flushSync(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
+  await vi.waitFor(() => expect(document.querySelector("article.linked")?.textContent).toContain("Offline"));
+  flushSync(() => button("Retry").click());
+  await vi.waitFor(() => expect(document.querySelector("article.linked h1")?.textContent).toBe("Sources"));
+  expect(reads[1]).toContain("/api/workflow-runs/run/board/posts/found/findings");
+  expect(document.querySelector("article [onerror]")).toBeNull();
+  // Reading the board again does not close it or fetch it a third time.
+  signal();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Thank you."));
+  expect(boards).toBe(1);
+  expect(document.querySelector("article.linked")?.textContent).toContain("All three.");
+  expect(reads).toHaveLength(2);
 });

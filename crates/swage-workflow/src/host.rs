@@ -94,6 +94,37 @@ pub struct DiscussionOpen {
     pub followers: Vec<String>,
 }
 
+pub use swage_protocol::client::workflow::board::SpecialistRequest;
+
+/// What a specialist's function came to, to be posted under the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialistReply {
+    pub discussion_id: Uuid,
+    pub post_id: Uuid,
+    pub member_id: Uuid,
+    pub result: SpecialistResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SpecialistResult {
+    Answered {
+        summary: String,
+        /// Kept whole on the board, beside the summary that is posted.
+        findings: Option<String>,
+        /// The session the script says did the work. The host names its
+        /// agent as the author only where the session is one of this run's.
+        session_id: Option<String>,
+        /// The turn of that session whose answer this is, where the script
+        /// gave the session as the host's reply left it.
+        turn_id: Option<Uuid>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
 /// A journal-stable workflow child dispatch request. This is host-journal
 /// state, not a client wire type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +179,11 @@ pub struct AgentCallRequest {
     /// so the journal names which turns belong to which worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Uuid>,
+    /// The request on the run's board that a specialist's function made this
+    /// call for. Kept in the journal, so the work can be traced to whoever
+    /// asked, and used to show when that work begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_request: Option<SpecialistRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +258,9 @@ pub struct WorktreeCompletion {
 pub struct WorkflowCallRequest {
     pub name: String,
     pub args: Value,
+    /// As on [`AgentCallRequest::specialist_request`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_request: Option<SpecialistRequest>,
 }
 
 /// An event a script posts to the run's durable pending queue — a detached
@@ -312,6 +351,27 @@ pub struct EffectReceipt {
 #[async_trait]
 pub trait WorkflowHost: Send + Sync {
     fn record(&self, _kind: &str, _message: String) {}
+
+    /// On entry the function can still defer its start to an agent or
+    /// child. Later local work starts unconditionally.
+    fn starting(
+        &self,
+        _request: SpecialistRequest,
+        _delegated: Option<tokio::sync::oneshot::Receiver<bool>>,
+    ) {
+    }
+
+    /// What ends a call, where `child` says it runs a child workflow and
+    /// `specialist` that it is part of a specialist's work. A child can record
+    /// its own Stop, so its parent must first make any engine limit durable.
+    fn stop_for(
+        &self,
+        _child: bool,
+        _specialist: bool,
+        halt: CancellationToken,
+    ) -> CancellationToken {
+        halt
+    }
 
     /// Whether this call is still in the part of the journal written
     /// when the script header applied to every worker turn.
@@ -427,7 +487,11 @@ pub trait WorkflowHost: Send + Sync {
     /// entry (a no-op on replay, where it is already completed). `wait()`
     /// awaits this before returning a timer wake, so a completed timer
     /// entry means exactly "the timer won a wait".
-    async fn confirm_timer(&self, _timer_id: u64) -> Result<(), String> {
+    async fn confirm_timer(
+        &self,
+        _timer_id: u64,
+        _cancellation: CancellationToken,
+    ) -> Result<(), String> {
         Err("WaitTimerError: this host does not support timers".into())
     }
 
@@ -449,6 +513,34 @@ pub trait WorkflowHost: Send + Sync {
     async fn open_discussion(
         &self,
         _discussion: DiscussionOpen,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Record that the script has begun a request to a specialist, and give
+    /// it what was asked. Journalled, so a resumed run takes each up once.
+    async fn take_request(
+        &self,
+        _request: SpecialistRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// The requests to specialists that have neither an answer nor a failure
+    /// yet, taken up or not, as `{requests: [{post_id, member_id}]}`.
+    async fn outstanding_requests(
+        &self,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        Err("BoardError: this host does not support workflow discussions".into())
+    }
+
+    /// Post a specialist's reply under the request it was asked for.
+    async fn settle_request(
+        &self,
+        _reply: SpecialistReply,
         _cancellation: CancellationToken,
     ) -> Result<Value, String> {
         Err("BoardError: this host does not support workflow discussions".into())
@@ -681,6 +773,7 @@ mod tests {
     fn absent_composition_options_are_omitted_from_journal_shape() {
         let request = AgentCallRequest {
             agent: Some("worker".into()),
+            specialist_request: None,
             elements: None,
             variables: None,
             assembly: None,

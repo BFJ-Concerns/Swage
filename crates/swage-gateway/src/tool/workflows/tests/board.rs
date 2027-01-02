@@ -12,6 +12,16 @@ async fn team(state: &AppState, topic: Uuid) -> (Uuid, Uuid) {
 /// A run the person started, with the person and a worker at each address on
 /// its board. Gives each worker's session, in the order named.
 async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Vec<Uuid>) {
+    team_with(state, topic, addresses, &[]).await
+}
+
+/// The same with a specialist at each of the further addresses.
+async fn team_with(
+    state: &AppState,
+    topic: Uuid,
+    addresses: &[&str],
+    specialists: &[&str],
+) -> (Uuid, Vec<Uuid>) {
     let run = state
         .storage
         .create_workflow_run(fixtures::new_workflow_run(topic))
@@ -44,6 +54,11 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
         cannot_post: false,
     };
     let mut members = vec![member("operator", BoardRole::Operator)];
+    members.extend(
+        specialists
+            .iter()
+            .map(|at| member(at, BoardRole::Specialist)),
+    );
     let mut sessions = Vec::new();
     for (index, address) in addresses.iter().enumerate() {
         let worker_id = journal(index * 2 + 1, "worker", json!({"action":"open"})).await;
@@ -394,7 +409,8 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .unwrap()
         .unwrap()
         .topic_id;
-    let (run, writer) = team(&state, topic).await;
+    let (run, writers) = team_with(&state, topic, &["writer"], &["research"]).await;
+    let writer = writers[0];
     let target = |mut p: Value| {
         p["run_id"] = json!(run);
         p["for_person"] = json!(true);
@@ -430,6 +446,17 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .unwrap()
         .with_execution_strategy(Arc::new(strategy));
     let asker = context(&state, session, &d).with_call_admission(Default::default());
+    let mut duplicate = send.clone();
+    duplicate["request_work"] = json!([
+        {"to":"@research","task":"Look at print prices"},
+        {"to":"RESEARCH","task":"Look at postage"}
+    ]);
+    assert!(matches!(
+        reviewed
+            .dispatch(WORKFLOW_CONTROL, duplicate, &asker, "gateway")
+            .await,
+        Err(ToolError::InvalidParameters { .. })
+    ));
     assert!(matches!(
         reviewed
             .dispatch(WORKFLOW_CONTROL, send.clone(), &asker, "gateway")
@@ -568,6 +595,38 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
         .await
         .unwrap_err();
     assert!(matches!(refusal, ToolError::InvalidParameters { .. }));
+}
+
+/// The first yes sets the specialist to work. A yes to the same send again
+/// would not, so the person is not told that it would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_send_is_not_put_to_the_person_as_new_work() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state.storage.get_session(session).await.unwrap();
+    let topic = topic.unwrap().topic_id;
+    let (run, _) = team_with(&state, topic, &["writer"], &["research"]).await;
+    let d = dispatcher(&[BoardUse::TakePartForPerson.name()]);
+    let ctx = context(&state, session, &d);
+    let mut asked = open();
+    asked["run_id"] = json!(run);
+    asked["for_person"] = json!(true);
+    asked["request_work"] = json!([{"to":"@research","task":"Look at print prices"}]);
+    let note = async || {
+        let note = d.approval_note(WORKFLOW_CONTROL, &asked, &ctx).await;
+        note.unwrap()
+    };
+    let send = async || {
+        d.dispatch_approved(WORKFLOW_CONTROL, asked.clone(), &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    assert!(note().await.contains("@research"));
+    assert_eq!(send().await["already_sent"], false);
+    let again = note().await;
+    assert!(!again.contains("@research"), "{again}");
+    assert!(again.contains(&run.to_string()), "{again}");
+    assert_eq!(send().await["already_sent"], true);
 }
 
 #[test]
@@ -1571,6 +1630,156 @@ async fn a_named_member_is_sent_a_post_without_following() {
         .find(|r| r["address"] == "checker")
         .unwrap();
     assert_eq!(checked["answer_post_id"], answered["post_id"]);
+}
+
+/// A worker asks a specialist for work on purpose or not at all. Everyone on
+/// the board can see how the work stands and read what came of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_asks_a_specialist_for_work_and_a_colleague_reads_the_findings() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_with(&state, topic, &["writer", "checker"], &["research"]).await;
+    let d = member_tools();
+    let (writer, checker) = (
+        context(&state, sessions[0], &d),
+        context(&state, sessions[1], &d),
+    );
+    let call = async |tool: &str, args: Value, from: &GatewayToolContext| {
+        d.dispatch(tool, args, from, "gateway")
+            .await
+            .map(|done| done.result)
+    };
+    let open = |send_id: &str, more: Value| {
+        let mut args = json!({
+            "action":"discussion_open", "title":"Parser", "send_id":send_id,
+            "body":"@research which others are there?"
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    for (more, says) in [
+        (json!({"mention":["research"]}), "request_work"),
+        (json!({"ask":["@research"]}), "request_work"),
+        (
+            json!({"request_work":[{"to":"checker", "task":"Look"}]}),
+            "research",
+        ),
+    ] {
+        let refused = call(WORKFLOW_CONTROL, open("refused", more), &writer)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(says), "{refused}");
+    }
+    for request_work in [
+        json!("research"),
+        json!([{"to":"research"}]),
+        json!([{"to":"research", "task":" "}]),
+    ] {
+        assert!(
+            call(
+                WORKFLOW_CONTROL,
+                open("malformed", json!({"request_work":request_work})),
+                &writer
+            )
+            .await
+            .is_err()
+        );
+    }
+    // Its name in the words of a post starts nothing.
+    call(WORKFLOW_CONTROL, open("named", json!({})), &writer)
+        .await
+        .unwrap();
+    let events = async || store.list_pending_workflow_run_events(run).await.unwrap();
+    assert!(events().await.is_empty());
+
+    let asked = call(
+        WORKFLOW_CONTROL,
+        open(
+            "asked",
+            json!({"request_work":[{"to":"@Research", "task":"Compare three"}]}),
+        ),
+        &writer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events().await.len(), 1);
+    assert_eq!(asked["recipients"][0]["address"], "research");
+    assert_eq!(asked["recipients"][0]["status"], "waiting");
+
+    let board = store.board_snapshot(run).await.unwrap();
+    let research = board
+        .directory
+        .members
+        .iter()
+        .find(|m| m.address == "research")
+        .unwrap()
+        .id;
+    let request: Uuid = serde_json::from_value(asked["post_id"].clone()).unwrap();
+    store
+        .reply_as_specialist(
+            swage_storage::NewBoardPost {
+                run_id: run,
+                journal_entry_id: None,
+                author_id: research,
+                source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                    surface: "script".into(),
+                    session_id: None,
+                    turn_id: None,
+                    agent_id: None,
+                    agent_display_name: None,
+                },
+                request: swage_protocol::client::workflow::board::BoardPostRequest {
+                    request_id: Uuid::new_v4(),
+                    destination:
+                        swage_protocol::client::workflow::board::BoardDestination::Discussion {
+                            discussion_id: request,
+                        },
+                    body: "Two are worth a look.".into(),
+                    addressed: vec![],
+                    reply_to: Some(request),
+                    answers: Some(request),
+                },
+            },
+            swage_storage::SpecialistOutcome::Answered {
+                findings: Some("# Sources".into()),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The colleague asked for nothing, and finds the work already done.
+    let read = call(
+        WORKFLOW_INSPECT,
+        json!({"view":"discussions", "discussion_id":request}),
+        &checker,
+    )
+    .await
+    .unwrap();
+    let requested = &read["posts"][0]["requests_work"][0];
+    assert_eq!(requested["address"], "research");
+    assert_eq!(requested["task"], "Compare three");
+    assert_eq!(requested["status"], "answered");
+    let answer = &read["posts"][1];
+    assert_eq!(requested["answer_post_id"], answer["post_id"]);
+    assert_eq!(answer["findings_chars"], 9);
+    assert!(answer["findings"].is_null());
+    let whole = call(
+        WORKFLOW_INSPECT,
+        json!({"view":"discussions", "post_id":answer["post_id"]}),
+        &checker,
+    )
+    .await
+    .unwrap();
+    assert_eq!(whole["post"]["findings"], "# Sources");
+    let messages = call(WORKFLOW_INSPECT, json!({"view":"messages"}), &writer)
+        .await
+        .unwrap();
+    assert_eq!(messages["asked"][0]["recipients"][0]["status"], "answered");
 }
 
 /// A discussion a worker follows can be longer than a turn has room for. A

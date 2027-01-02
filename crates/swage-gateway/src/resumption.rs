@@ -692,4 +692,4 @@ async fn asked_from(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

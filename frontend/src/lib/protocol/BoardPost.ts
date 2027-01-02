@@ -10,4 +10,9 @@ export type BoardPost = { run_id: string, id: string, seq: number, author_id: st
 /**
  * Who acted, including an agent acting for the person.
  */
-source: WorkflowRunEventSource, posted_at: string, post: BoardPostRequest, };
+source: WorkflowRunEventSource, posted_at: string, post: BoardPostRequest,
+/**
+ * The length of the findings kept beside a specialist's short answer.
+ * Read them by this post's id.
+ */
+findings_chars?: number | null, };

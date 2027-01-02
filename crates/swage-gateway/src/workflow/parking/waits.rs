@@ -11,8 +11,9 @@ use uuid::Uuid;
 use super::{HostCommand, RunParking};
 use crate::state::AppState;
 use crate::workflow::hold::settle_answered_hold;
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::replay_order::Answering;
-use crate::workflow::run_event::complete_await_event;
+use crate::workflow::run_event::answer_await_event;
 
 pub(in crate::workflow) enum Question {
     Hold {
@@ -21,6 +22,7 @@ pub(in crate::workflow) enum Question {
     },
     Event {
         kinds: Vec<String>,
+        cancellation: CancellationToken,
     },
 }
 
@@ -35,8 +37,15 @@ pub(in crate::workflow) struct Waiting {
 impl Waiting {
     async fn check(&self, state: &AppState, run_id: Uuid) -> Result<Option<Value>, String> {
         match &self.question {
-            Question::Event { kinds } => {
-                complete_await_event(state, run_id, self.entry_id, self.seq, kinds).await
+            Question::Event {
+                kinds,
+                cancellation,
+            } => {
+                if cancellation.is_cancelled() {
+                    return Err(WORK_STOPPED.into());
+                }
+                answer_await_event(state, run_id, self.entry_id, self.seq, kinds, cancellation)
+                    .await
             }
             Question::Hold { id, cancellation } => {
                 if cancellation.is_cancelled() {
@@ -53,16 +62,21 @@ impl RunParking {
         self.parked.is_none() && !self.waits.is_empty()
     }
 
+    /// Answer the open waits that can be answered. The run then tries to
+    /// sleep on the rest: what kept it awake may have finished since, and
+    /// the script need not make another wait that would try.
     pub(in crate::workflow) async fn check_waits(
         &mut self,
         state: &AppState,
         run_id: Uuid,
+        commands: &mut mpsc::UnboundedReceiver<HostCommand>,
         tasks: &mut JoinSet<()>,
     ) {
         for wait in std::mem::take(&mut self.waits) {
             if wait.reply.is_closed() {
                 continue;
             }
+            self.replay_order.ask(wait.seq);
             let answer = match wait.check(state, run_id).await {
                 Ok(None) => {
                     self.waits.push(wait);
@@ -72,8 +86,18 @@ impl RunParking {
                 Err(error) => Err(error),
             };
             self.track_reply(&wait.heard);
-            Answering::new(run_id, self.replay_order.clone(), wait.seq, wait.heard)
-                .answer(wait.reply, answer, self, tasks);
+            Answering::new(
+                state.storage.clone(),
+                run_id,
+                self.replay_order.clone(),
+                wait.seq,
+                wait.heard,
+            )
+            .answer(wait.reply, answer, self, tasks)
+            .await;
+        }
+        if let Some(wait) = self.waits.pop() {
+            self.wait_for_answer(state, run_id, commands, wait).await;
         }
     }
 }
@@ -177,7 +201,7 @@ impl RunParking {
         for question in self.waits.iter().map(|wait| &wait.question).chain(question) {
             match question {
                 Question::Hold { id, .. } => holds.push(*id),
-                Question::Event { kinds: awaited } => kinds.extend_from_slice(awaited),
+                Question::Event { kinds: awaited, .. } => kinds.extend_from_slice(awaited),
             }
         }
         #[cfg(test)]

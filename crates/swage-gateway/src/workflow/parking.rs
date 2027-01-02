@@ -181,6 +181,18 @@ impl RunParking {
         self.armed_timers.remove(&timer_id)
     }
 
+    /// Between commands only. Check both queues under the same lock as
+    /// submission so a new arrival cannot be mistaken for a missing call.
+    pub(super) fn reached(&self, next: u64, commands: &mpsc::UnboundedReceiver<HostCommand>) {
+        {
+            let admission = self.admission.lock().expect("host command admission");
+            if commands.is_empty() && self.deferred.is_empty() {
+                admission.commands_pending.store(false, Ordering::SeqCst);
+            }
+        }
+        self.replay_order.reached(next);
+    }
+
     /// The next command a refused park handed back, ahead of the channel.
     pub(super) fn next_deferred(&mut self) -> Option<HostCommand> {
         self.deferred.pop_front()
@@ -358,7 +370,7 @@ mod tests {
             RunParking::new(
                 Arc::clone(&admission),
                 halt.clone(),
-                Arc::new(ReplayOrder::new(&[])),
+                Arc::new(ReplayOrder::new(&[], &admission)),
             ),
             admission,
             halt,

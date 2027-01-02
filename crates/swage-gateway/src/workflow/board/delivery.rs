@@ -145,6 +145,7 @@ pub(super) fn worker_posts(
                 seq: post.seq,
                 author: &author.address,
                 responsibility: &author.responsibility,
+                by_specialist: matches!(author.role, BoardRole::Specialist),
                 sent_by: if matches!(author.role, BoardRole::Operator) {
                     post.source.agent_display_name.as_deref()
                 } else {
@@ -154,6 +155,7 @@ pub(super) fn worker_posts(
                 reason,
                 reply_to: post.post.reply_to,
                 answers: post.post.answers,
+                findings_chars: post.findings_chars,
                 body,
             });
     }

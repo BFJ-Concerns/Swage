@@ -430,7 +430,6 @@ pub(super) async fn send_post_event(
 ) -> Result<Value, String> {
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::PostEvent {
-        cancellation: CancellationToken::new(),
         event: RunEventPost {
             kind: kind.into(),
             payload,
@@ -1470,4 +1469,48 @@ impl SharedKeyCatalogues {
             bodies.lock().expect("captured bodies").clear();
         }
     }
+}
+
+/// Ask the specialist on a running board as the person using the page.
+pub(super) async fn ask_specialist(state: &AppState, run: Uuid) {
+    ask_specialist_for(state, run, "Compare print days").await;
+}
+
+/// The same for a task of the test's own. Gives back the request's post.
+pub(super) async fn ask_specialist_for(state: &AppState, run: Uuid, task: &str) -> Uuid {
+    use super::board::{BoardAccess, BoardCaller};
+    use swage_protocol::client::workflow::board::{
+        BoardDestination, BoardPostRequest, BoardRole, BoardTarget,
+    };
+    let access = BoardAccess::resolve(state.storage.as_ref(), run, BoardCaller::Operator)
+        .await
+        .unwrap();
+    let specialist = access
+        .directory()
+        .members
+        .iter()
+        .find(|member| matches!(member.role, BoardRole::Specialist))
+        .unwrap();
+    access
+        .send(
+            state,
+            BoardPostRequest {
+                request_id: Uuid::new_v4(),
+                destination: BoardDestination::Open {
+                    title: "Print days".into(),
+                },
+                body: "Which day?".into(),
+                addressed: vec![BoardTarget::Specialist {
+                    member_id: specialist.id,
+                    task: task.into(),
+                }],
+                answers: None,
+                reply_to: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap()
+        .post
+        .id
 }

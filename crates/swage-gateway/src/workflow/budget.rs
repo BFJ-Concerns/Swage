@@ -188,8 +188,13 @@ impl CallReservations {
     }
 }
 
+pub(super) const WORKING_ALLOWANCE_SPENT: &str =
+    "BudgetWindDownError: working token allowance exhausted";
+
 #[derive(Clone)]
 pub(super) struct RouteAdmission {
+    /// Only the script can spend what it kept back for closing.
+    pub(super) specialist: bool,
     pub(super) budget: Arc<WorkflowBudget>,
     pub(super) accounting: Arc<Mutex<RouteTokenBudgetState>>,
 }
@@ -207,6 +212,9 @@ impl RouteAdmission {
         let budget = route_budget(&self.budget, route);
         let ledger = accounting.ledger_for(route);
         let closing = ledger.closing_limit.is_some();
+        if closing && self.specialist {
+            return Err(WORKING_ALLOWANCE_SPENT.into());
+        }
         let mut committed = ledger.clone();
         pending.record_after(
             already_charged,

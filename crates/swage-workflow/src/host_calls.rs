@@ -2,7 +2,8 @@
 //!
 //! Every host function the script shim offers (`agent`, `workflow`, the
 //! timers, holds and events, the budget reads) arrives here as one named call
-//! with its arguments as a JSON array, and leaves as the JSON envelope the
+//! with its arguments and, on asynchronous calls, the specialist request
+//! it serves if any. It leaves as the JSON envelope the
 //! shim unwraps: `{"ok": true, "value": …}` or `{"ok": false, "error":
 //! {"name", "message", …}}`. Capability is decided twice — the shim defines
 //! only the globals the run was granted, and a call for anything else is
@@ -19,13 +20,17 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::{ScriptCapabilities, is_pre_spawn_author_error, named_host_error};
 use crate::{
     AgentCallRequest, AwaitEventRequest, EffectPayload, EventDelivery, GateRequest, HeldWorkerOpen,
-    HoldRequest, RunEventPost, WorkflowCallRequest, WorkflowHost, WorkflowHostError,
+    HoldRequest, RunEventPost, SpecialistRequest, WorkflowCallRequest, WorkflowHost,
+    WorkflowHostError,
 };
 
 pub(crate) struct WorkflowHostCalls {
     host: Arc<dyn WorkflowHost>,
     cancellation: CancellationToken,
     capabilities: ScriptCapabilities,
+    // Only one function can be in its synchronous opening at a time on
+    // this isolate. It tells us whether it handed the job straight on.
+    opening: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl WorkflowHostCalls {
@@ -38,6 +43,7 @@ impl WorkflowHostCalls {
             host,
             cancellation,
             capabilities,
+            opening: Default::default(),
         }
     }
 }
@@ -67,7 +73,13 @@ fn ungranted(name: &str) -> String {
     )
 }
 
-fn arguments(name: &str, payload: &str) -> Result<Vec<Value>, String> {
+#[derive(serde::Deserialize)]
+struct AsyncCall {
+    args: Vec<Value>,
+    request: Option<SpecialistRequest>,
+}
+
+fn arguments<T: serde::de::DeserializeOwned>(name: &str, payload: &str) -> Result<T, String> {
     serde_json::from_str(payload).map_err(|error| {
         pre_spawn_failure(
             "HostArgumentsError",
@@ -109,16 +121,25 @@ fn worker_id(arguments: &[Value]) -> Result<uuid::Uuid, String> {
 #[async_trait]
 impl HostCalls for WorkflowHostCalls {
     async fn call(&self, name: &str, payload: String) -> String {
-        let arguments = match arguments(name, &payload) {
-            Ok(arguments) => arguments,
+        let AsyncCall {
+            args: arguments,
+            request: served,
+        } = match arguments(name, &payload) {
+            Ok(call) => call,
             Err(refusal) => return refusal,
         };
-        let cancellation = self.cancellation.clone();
+        // Picking up a request and publishing its reply bookend the
+        // specialist function, outside its async context.
+        let specialist =
+            served.is_some() || matches!(name, "awaitRequest" | "takeRequest" | "settleRequest");
+        let cancellation =
+            self.host
+                .stop_for(name == "workflow", specialist, self.cancellation.clone());
         match name {
             "agent" => {
                 let prompt = string_argument(&arguments, 0);
                 let options = string_argument(&arguments, 1);
-                self.agent(prompt, &options, cancellation).await
+                self.agent(prompt, &options, served, cancellation).await
             }
             "workerPlacements" => match self.host.list_worker_placements(cancellation).await {
                 Ok(value) => ok(value),
@@ -140,7 +161,14 @@ impl HostCalls for WorkflowHostCalls {
                 };
                 match self
                     .host
-                    .run_workflow_call(WorkflowCallRequest { name, args }, cancellation)
+                    .run_workflow_call(
+                        WorkflowCallRequest {
+                            name,
+                            args,
+                            specialist_request: served,
+                        },
+                        cancellation,
+                    )
                     .await
                 {
                     Ok(output) => ok(output),
@@ -209,7 +237,7 @@ impl HostCalls for WorkflowHostCalls {
             }
             "confirmTimer" => {
                 let timer_id = number_argument(&arguments, 0);
-                match self.host.confirm_timer(timer_id as u64).await {
+                match self.host.confirm_timer(timer_id as u64, cancellation).await {
                     Ok(()) => ok(Value::Null),
                     Err(error) => host_failure(&error, "WaitTimerError"),
                 }
@@ -234,6 +262,30 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "BoardError"),
                 }
             }
+            "takeRequest" => {
+                let request = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(request) => request,
+                    Err(refusal) => return refusal,
+                };
+                match self.host.take_request(request, cancellation).await {
+                    Ok(value) => ok(value),
+                    Err(error) => host_failure(&error, "BoardError"),
+                }
+            }
+            "outstandingRequests" => match self.host.outstanding_requests(cancellation).await {
+                Ok(value) => ok(value),
+                Err(error) => host_failure(&error, "BoardError"),
+            },
+            "settleRequest" => {
+                let reply = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(reply) => reply,
+                    Err(refusal) => return refusal,
+                };
+                match self.host.settle_request(reply, cancellation).await {
+                    Ok(value) => ok(value),
+                    Err(error) => host_failure(&error, "BoardError"),
+                }
+            }
             "postEvent" => {
                 let kind = string_argument(&arguments, 0);
                 let payload: Value = match parse_argument(&arguments, 1, "RunEventError") {
@@ -249,7 +301,7 @@ impl HostCalls for WorkflowHostCalls {
                     Err(error) => host_failure(&error, "RunEventError"),
                 }
             }
-            "awaitEvent" => {
+            "awaitEvent" | "awaitRequest" => {
                 let request: AwaitEventRequest =
                     match parse_argument(&arguments, 0, "RunEventError") {
                         Ok(request) => request,
@@ -315,13 +367,32 @@ impl HostCalls for WorkflowHostCalls {
     }
 
     fn call_sync(&self, name: &str, payload: String) -> String {
-        let arguments = match arguments(name, &payload) {
+        let arguments: Vec<Value> = match arguments(name, &payload) {
             Ok(arguments) => arguments,
             Err(refusal) => return refusal,
         };
         match name {
             "log" | "phase" => {
                 self.host.record(name, string_argument(&arguments, 0));
+                ok(Value::Null)
+            }
+            "starting" | "working" => {
+                let request = match parse_argument(&arguments, 0, "BoardError") {
+                    Ok(request) => request,
+                    Err(refusal) => return refusal,
+                };
+                let delegated = (name == "starting").then(|| {
+                    let (opening, delegated) = tokio::sync::oneshot::channel();
+                    *self.opening.lock().expect("specialist opening") = Some(opening);
+                    delegated
+                });
+                self.host.starting(request, delegated);
+                ok(Value::Null)
+            }
+            "delegated" => {
+                if let Some(opening) = self.opening.lock().expect("specialist opening").take() {
+                    let _ = opening.send(arguments.first() == Some(&Value::Bool(true)));
+                }
                 ok(Value::Null)
             }
             "abandonTimer" => {
@@ -350,6 +421,7 @@ impl WorkflowHostCalls {
         &self,
         prompt: String,
         options: &str,
+        specialist_request: Option<SpecialistRequest>,
         cancellation: CancellationToken,
     ) -> String {
         let mut request: AgentCallRequest = match serde_json::from_str(options) {
@@ -357,6 +429,7 @@ impl WorkflowHostCalls {
             Err(error) => return pre_spawn_failure("InvalidAgentOptionError", error.to_string()),
         };
         request.prompt = prompt;
+        request.specialist_request = specialist_request;
         match self
             .host
             .dispatch_agent_call(request.clone(), cancellation)
@@ -410,6 +483,7 @@ impl WorkflowHostCalls {
                     "ok": true,
                     "value": value,
                     "session": session,
+                    "turn_id": result.turn_id,
                     "working_directory": result.working_directory,
                     "answered_by": answered_by,
                 })

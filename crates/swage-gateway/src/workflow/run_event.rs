@@ -10,13 +10,17 @@ use swage_protocol::client::workflow::{
     PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRunEvent,
     WorkflowRunEventSource,
 };
-use swage_storage::{NewWorkflowRunEvent, WorkflowRunEventRecord};
+use swage_storage::{
+    BOARD_SPECIALIST_REQUESTED_EVENT, NewWorkflowRunEvent, WorkflowRunEventRecord,
+};
 use swage_workflow::{EventDelivery, RunEventPost};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::internal;
 use super::resumption::resume_owed_workflow_runs;
 use super::run_projection::dispatching_session;
+use super::store_retry::StepRetry;
 
 use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
@@ -116,10 +120,13 @@ pub(crate) async fn post_external_run_event(
     question_seq: Option<u64>,
 ) -> Result<PostWorkflowRunEventResponse, ApiError> {
     let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
-    if kind == "board.worker_due" {
-        return Err(ApiError::validation(
-            "board.worker_due is reserved for the workflow board.".into(),
-        ));
+    if matches!(
+        kind.as_str(),
+        "board.worker_due" | BOARD_SPECIALIST_REQUESTED_EVENT
+    ) {
+        return Err(ApiError::validation(format!(
+            "{kind} is reserved for the workflow board."
+        )));
     }
     let run = state
         .storage
@@ -267,7 +274,38 @@ pub(super) fn normalise_run_event_kind(kind: &str) -> Result<String, String> {
     Ok(kind.to_string())
 }
 
-pub(super) async fn complete_await_event(
+/// Answer an event wait if the event has come. The wait that serves a
+/// board's specialists lasts as long as the run, so a store that fails is
+/// tried again: ending the wait would leave every later request unheard.
+pub(super) async fn answer_await_event(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    delivery_seq: u64,
+    kinds: &[String],
+    stop: &CancellationToken,
+) -> Result<Option<Value>, String> {
+    let mut retry = StepRetry::default();
+    loop {
+        match complete_await_event(state, run_id, entry_id, delivery_seq, kinds).await {
+            Err(error) if serves_specialists(kinds) => {
+                retry
+                    .failed(state, run_id, "hear of a request", error, stop)
+                    .await?;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// Whether an event wait is the one that takes up requests to specialists.
+pub(super) fn serves_specialists(kinds: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| kind == BOARD_SPECIALIST_REQUESTED_EVENT)
+}
+
+async fn complete_await_event(
     state: &AppState,
     run_id: Uuid,
     entry_id: Uuid,

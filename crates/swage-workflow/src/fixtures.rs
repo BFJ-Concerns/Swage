@@ -25,6 +25,7 @@ pub fn agent_call_request(prompt: String) -> AgentCallRequest {
         identity: None,
         session: None,
         worker: None,
+        specialist_request: None,
         elements: None,
         variables: None,
         assembly: None,

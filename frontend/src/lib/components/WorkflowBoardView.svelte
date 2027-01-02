@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { ApiError } from "../api/error";
-  import { followWorkflowDiscussion, getWorkflowBoard, postWorkflowBoard } from "../protocol/client";
+  import { followWorkflowDiscussion, getWorkflowBoard, getWorkflowFindings, postWorkflowBoard } from "../protocol/client";
   import type { BoardMember } from "../protocol/BoardMember";
   import type { BoardPost } from "../protocol/BoardPost";
   import type { BoardReceipt } from "../protocol/BoardReceipt";
@@ -9,13 +9,15 @@
   import type { WorkflowBoard } from "../protocol/WorkflowBoard";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import { randomUuid } from "../random-uuid";
+  import { conversationPath } from "../router";
   import { formatRunTime } from "../run-times";
   import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
   import {
     deliveryStatus, didNotArrive, discussionId, findMembers, mentionAt, namedMembers, readBoard, reasonLabel,
-    type Discussion,
+    wantsAnswer, type Discussion,
   } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
+  import RenderedMarkdown from "./RenderedMarkdown.svelte";
 
   // Keyed by run. AppLayout replaces detail on every run update and reconnect.
   let { detail }: { detail: WorkflowRunDetailResponse } = $props();
@@ -25,6 +27,22 @@
   let absent = $state(false);
   let readError = $state("");
   const view = $derived(board && readBoard(board));
+  const checks = $derived(detail.journal.flatMap(({ id, result, started_at, completed_at }) =>
+    result?.kind === "board" && result.requests
+      ? [{ id, at: completed_at ?? started_at, requests: result.requests }] : []));
+  // The worker and call behind a specialist's answer, under the name the run's
+  // list of workers gives it. Only the agent is known where the call is not.
+  function workBehind({ author_id, source }: BoardPost) {
+    if (!source.session_id || !view?.isSpecialist(author_id)) return undefined;
+    const call = source.turn_id ? detail.journal.find(({ result }) =>
+      result?.kind === "agent_call" && result.turn_id === source.turn_id) : undefined;
+    return {
+      href: conversationPath(source.session_id),
+      name: call ? call.label ?? `worker ${call.seq}` : describeAnswerer(source),
+      finished: call?.completed_at,
+    };
+  }
+  let journalOpen = $state(false);
   const ended = $derived(board?.ended || !runTakesAnswers(detail.run));
   let disposed = false;
   let revision = 0;
@@ -66,6 +84,25 @@
     const id = discussionId(post);
     return id ? `board/${id}/${post.id}` : `board/private/${view?.partner(post)}/${post.id}`;
   }
+  // What a specialist found opens under its answer, at a link of its own.
+  // It is read when opened, since it can be long and never changes.
+  const openFindings = $derived(linked?.findings_chars && privatePost === "findings" ? linked.id : null);
+  let findings = $state<{ post: string; body?: string; error?: string } | null>(null);
+  async function readFindings(post: string) {
+    findings = { post };
+    let read: typeof findings;
+    try {
+      read = { post, body: (await getWorkflowFindings(runId, post)).body };
+    } catch (error) {
+      read = { post, error: message(error) };
+    }
+    if (!disposed && openFindings === post) findings = read;
+  }
+  $effect(() => {
+    const post = openFindings;
+    if (post) untrack(() => void readFindings(post));
+  });
+
   const postLink = (post: BoardPost) => path.replace(/board$/, postAnchor(post));
 
   // The browser may have followed the fragment before the posts arrived.
@@ -94,7 +131,7 @@
   let highlighted = $state<string | null>(null);
   const typing = $derived(partner ? null : mentionAt(writing.body, caret));
   const mention = $derived(typing?.start === started ? typing : null);
-  const offered = $derived(findMembers(view?.recipients ?? [], mention?.query ?? ""));
+  const offered = $derived(findMembers(view?.addressable ?? [], mention?.query ?? ""));
   const chosen = $derived(mention ? offered.find(member => member.id === highlighted) : undefined);
   const picking = $derived(!partner && (choosing || (!!mention && offered.length > 0)));
   $effect(() => {
@@ -105,11 +142,11 @@
   });
 
   // Named in the text and not addressed. The person may have meant either.
-  const onlyNamed = $derived(partner || picking ? [] : namedMembers(view?.recipients ?? [], writing.body).filter(({ id }) =>
+  const onlyNamed = $derived(partner || picking ? [] : namedMembers(view?.addressable ?? [], writing.body).filter(({ id }) =>
     !addressed.some(item => item.member_id === id) && view?.posts.get(writing.answers ?? "")?.author_id !== id));
 
   // A member can finish after a draft has addressed them.
-  const reachable = (id: string) => !!view?.recipients.some(member => member.id === id);
+  const reachable = (id: string) => !!view?.addressable.some(member => member.id === id);
 
   let posting = $state<string | null>(null);
   let changing = $state<string | null>(null);
@@ -212,7 +249,10 @@
 
   function address(member: BoardMember, change: Partial<BoardDraft> = {}) {
     const chosen = addressed.some(item => item.member_id === member.id);
-    edit({ ...change, addressed: chosen ? addressed : [...addressed, { kind: "mention", member_id: member.id }] });
+    const target: BoardTarget = view?.isSpecialist(member.id)
+      ? { kind: "specialist", member_id: member.id, task: "" }
+      : { kind: "mention", member_id: member.id };
+    edit({ ...change, addressed: chosen ? addressed : [...addressed, target] });
   }
 
   function choose(member: BoardMember) {
@@ -266,6 +306,13 @@
     });
   }
 
+  function setTask(member: string, task: string) {
+    edit({
+      addressed: addressed.map((item): BoardTarget =>
+        item.kind === "specialist" && item.member_id === member ? { ...item, task } : item),
+    });
+  }
+
   function answer(post: BoardPost) {
     edit({ answers: post.id });
     replyField?.focus();
@@ -276,6 +323,8 @@
     ? "The workflow is told once they’re free, and decides whether to give them a turn for it."
     : "They get it when the workflow next gives them a turn.");
 
+  const starting = $derived(addressed.flatMap(item => item.kind === "specialist" ? [`@${view?.name(item.member_id)}`] : []));
+
   // They can still be asked: the question arrives, and only the answer can't.
   const unanswerable = $derived(
     (partner ? (writing.needsAnswer ? [partner.id] : [])
@@ -285,8 +334,11 @@
 
   function outcome(receipt: BoardReceipt) {
     const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}.` : "";
-    const waits = receipt.deliveries.some(item => item.reason !== "following" && item.delivery.kind === "waiting");
-    return (receipt.already_sent ? "Already posted." : "Posted.") + recipients + (waits ? ` ${arrival}` : "");
+    const waits = receipt.deliveries.some(item =>
+      item.reason !== "following" && item.reason !== "specialist" && item.delivery.kind === "waiting");
+    const work = receipt.deliveries.some(item => item.reason === "specialist")
+      ? " The answer to your request will come back in this discussion." : "";
+    return (receipt.already_sent ? "Already posted." : "Posted.") + recipients + (waits ? ` ${arrival}` : "") + work;
   }
 
   async function send() {
@@ -299,7 +351,10 @@
     sent = null;
     const to = partner;
     const { title, body, answers, needsAnswer } = draft;
-    const targets: BoardTarget[] = to ? [{ kind: needsAnswer ? "question" : "mention", member_id: to.id }] : addressed;
+    // The post itself says what to do unless the person wrote it apart.
+    const targets: BoardTarget[] = to
+      ? [{ kind: needsAnswer ? "question" : "mention", member_id: to.id }]
+      : addressed.map(item => item.kind === "specialist" ? { ...item, task: item.task.trim() || body } : item);
     if (!draft.requestId) writeBoardDraft(runId, key, { ...draft, requestId });
     try {
       const receipt = await postWorkflowBoard(runId, {
@@ -389,7 +444,7 @@
                 {@render outcomes(post, true)}
               </div>
             {:else}
-              <p class="meta">You haven’t asked anyone a question.</p>
+              <p class="meta">You haven’t asked a question or for any new work.</p>
             {/each}
           {:else}
             {#each list as item (item.id)}
@@ -466,6 +521,27 @@
           </div>
         {/if}
       </div>
+      {#if checks.length}
+        <details bind:open={journalOpen}>
+          <summary>Specialist requests in the run journal</summary>
+          {#if journalOpen}
+            {#each checks as check (check.id)}
+              <p class="meta">
+                {formatRunTime(check.at)} · {check.requests.length ? "Waiting for" : "No outstanding requests"}
+                {#each check.requests as request, index}
+                  {@const post = view.posts.get(request.post_id)}
+                  {#if index > 0}, {/if}
+                  {#if post}
+                    <a href={postLink(post)}>@{view.name(request.member_id)} on #{post.seq}</a>
+                  {:else}
+                    @{view.name(request.member_id)}
+                  {/if}
+                {/each}
+              </p>
+            {/each}
+          {/if}
+        </details>
+      {/if}
     {:else if !readError}
       <p role="status">Loading discussions…</p>
     {/if}
@@ -507,7 +583,7 @@
 {#snippet outcomes(post: BoardPost, asked: boolean)}
   {#each view?.deliveries.get(post.id) ?? [] as record (record.member_id)}
     {@const reply = record.answer_post_id ? view?.posts.get(record.answer_post_id) : undefined}
-    {#if !asked || record.reason === "question"}
+    {#if !asked || wantsAnswer(record)}
       <p class="meta" class:missed={didNotArrive(record)}>
         {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {deliveryStatus(record, view?.cannotPost(record.member_id))}
         {#if reply}<a href={postLink(reply)}>Answer #{reply.seq}</a>{/if}
@@ -519,6 +595,7 @@
 {#snippet card(post: BoardPost)}
   {@const question = post.post.answers ? view?.posts.get(post.post.answers) : undefined}
   {@const earlier = post.post.reply_to ? view?.posts.get(post.post.reply_to) : undefined}
+  {@const work = workBehind(post)}
   <article tabindex="-1" id={postAnchor(post)} class:linked={linked?.id === post.id}>
     {#if discussion && linked?.id === post.id}
       <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
@@ -533,13 +610,33 @@
       <a class="stamp" href={postLink(post)}>#{post.seq} · {formatRunTime(post.posted_at)}</a>
     </div>
     {#if question}
-      <a href={postLink(question)}>Answers question #{question.seq}</a>
+      <a href={postLink(question)}>Answers {view?.isSpecialist(post.author_id) ? "request" : "question"} #{question.seq}</a>
     {:else if earlier}
       <a href={postLink(earlier)}>
         {discussionId(earlier) === discussionId(post) ? "In reply to an earlier post" : `About a post in ${view?.discussions.get(discussionId(earlier) ?? "")?.title}`}
       </a>
     {/if}
     <p class="body">{post.post.body}</p>
+    {#if work}
+      <p class="meta">Work by <a href={work.href}>{work.name}</a>{#if work.finished}, finished {formatRunTime(work.finished)}{/if}</p>
+    {/if}
+    {#if post.findings_chars}
+      {#if openFindings === post.id}
+        <a href={postLink(post)}>Hide the findings</a>
+        <div class="findings">
+          {#if findings?.post === post.id && findings.body !== undefined}
+            <RenderedMarkdown text={findings.body} />
+          {:else if findings?.post === post.id && findings.error}
+            <p role="alert">Could not open the findings. {findings.error}</p>
+            <button type="button" class="btn" onclick={() => readFindings(post.id)}>Retry</button>
+          {:else}
+            <p role="status">Opening the findings…</p>
+          {/if}
+        </div>
+      {:else}
+        <a href="{postLink(post)}/findings">Read the findings</a>
+      {/if}
+    {/if}
     {@render outcomes(post, false)}
     {#if !closed && view?.waitingForPerson.some(item => item.post.id === post.id)}
       <button type="button" class="btn" onclick={() => answer(post)}>Answer</button>
@@ -555,7 +652,7 @@
 
 {#snippet composer()}
   {#if closed}
-    {#if draft?.title || draft?.body}
+    {#if draft && (draft.title || draft.body || starting.length)}
       <div class="notice warning" role="status">
         <div>
           {#if draft.requestId && !board?.ended && partner?.available !== false}
@@ -565,6 +662,11 @@
           {/if}
           {#if draft.title}<strong>{draft.title}</strong>{/if}
           <p class="body">{draft.body}</p>
+          {#each addressed as item (item.member_id)}
+            {#if item.kind === "specialist"}
+              <p class="body"><strong>For @{view?.name(item.member_id)}</strong>{item.task ? ` · ${item.task}` : " · As written in the post"}</p>
+            {/if}
+          {/each}
         </div>
       </div>
     {/if}
@@ -596,14 +698,20 @@
         </label>
         {@render audience(partner.address)}
         <p class="meta">{arrival}</p>
-      {:else if view && (view.recipients.length || addressed.length)}
+      {:else if view && (view.addressable.length || addressed.length)}
         <div class="shortcuts">
-          {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
+          {#if view.addressable.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
             onclick={() => { choosing = !picking; started = -1; }}>Address someone</button>{/if}
           {#each addressed as item (item.member_id)}
             <span class="chosen">
               <strong>@{view.name(item.member_id)}</strong>
-              {#if reachable(item.member_id)}
+              {#if item.kind === "specialist"}
+                <label class="choice">
+                  What should @{view.name(item.member_id)} do?
+                  <input class="input" value={item.task} placeholder="What the post says"
+                    oninput={event => setTask(item.member_id, event.currentTarget.value)} />
+                </label>
+              {:else if reachable(item.member_id)}
                 <label class="choice">
                   <input type="checkbox" checked={item.kind === "question"}
                     onchange={event => setTarget(item.member_id, event.currentTarget.checked ? "question" : "mention")} />
@@ -619,8 +727,13 @@
         </div>
         {#each onlyNamed as member (member.id)}
           <div class="shortcuts">
-            <span class="meta">The text names @{member.address}, but this isn’t addressed to them.</span>
-            <button type="button" class="btn" onclick={() => address(member)}>Address @{member.address}</button>
+            {#if view.isSpecialist(member.id)}
+              <span class="meta">Posting this won’t start work for @{member.address}.</span>
+              <button type="button" class="btn" onclick={() => address(member)}>Ask @{member.address} to start work</button>
+            {:else}
+              <span class="meta">The text names @{member.address}, but this isn’t addressed to them.</span>
+              <button type="button" class="btn" onclick={() => address(member)}>Address @{member.address}</button>
+            {/if}
           </div>
         {/each}
         {#if picking}
@@ -630,14 +743,17 @@
               <button type="button" role="option" id="board-member-{member.id}" class="entry"
                 aria-selected={member === chosen} onclick={() => choose(member)}>
                 <strong>@{member.address}</strong>
-                <span class="meta">{member.responsibility}</span>
+                <span class="meta">{view.isSpecialist(member.id) ? "Starts new work · " : ""}{member.responsibility}</span>
               </button>
             {/each}
           </div>
         {/if}
       {/if}
-      {#if !partner && addressed.some(item => reachable(item.member_id))}
+      {#if !partner && addressed.some(item => item.kind !== "specialist" && reachable(item.member_id))}
         <p class="meta">{arrival}</p>
+      {/if}
+      {#if !partner && starting.length}
+        <p class="meta">Posting this asks {starting.join(" and ")} to start new work. The answer comes back here for everyone.</p>
       {/if}
       {#if unanswerable.length}
         <p class="meta" role="status">
@@ -795,6 +911,12 @@
     font-size: var(--font-reading);
     white-space: pre-wrap;
     padding-bottom: var(--space-3);
+  }
+
+  .findings {
+    margin-block: var(--space-2) var(--space-3);
+    padding-left: var(--space-3);
+    border-left: var(--border);
   }
 
   form { gap: var(--space-2); }

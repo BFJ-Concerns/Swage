@@ -8,11 +8,15 @@ use super::{Outcome, Run};
 use crate::workflow::budget::{
     closing_partition_remaining, fallback_agent_usage_before, terminal_budget_reading,
 };
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 
 pub(super) async fn snapshot(run: &mut Run) -> Outcome<Result<Value, String>> {
     let run_id = run.run_id;
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let request_json = serde_json::json!({ "budget": "snapshot" });
     let hash = journal_args_hash(&request_json);
     let result = match journal_entry_at(&run.replay, current_seq) {

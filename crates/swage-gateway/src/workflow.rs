@@ -92,10 +92,13 @@ mod run_projection;
 mod scripts;
 mod staffing;
 mod start;
+mod store_retry;
 mod wake_gate;
 mod worker_answers;
 mod worker_placement;
 
+#[cfg(test)]
+mod specialist_tests;
 #[cfg(test)]
 mod staged_pauses;
 #[cfg(test)]
@@ -103,8 +106,8 @@ mod test_support;
 
 pub use board::{BoardAccess, BoardCaller};
 pub(crate) use board::{
-    QUESTION_ANSWERED, board_posts, board_worker, follow_discussion, get_board, member_address,
-    no_longer_available, post_board,
+    QUESTION_ANSWERED, board_posts, board_worker, follow_discussion, get_board, get_findings,
+    member_address, no_longer_available, post_board,
 };
 pub use cancellation::cancel_run;
 pub(crate) use cancellation::cancel_workflow_run;

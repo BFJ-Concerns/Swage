@@ -17,6 +17,9 @@ pub struct BoardSetup {
     pub workers: Vec<BoardWorker>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
+    pub specialists: Vec<BoardSpecialist>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
     pub addressed_turns: AddressedTurns,
 }
 
@@ -24,6 +27,23 @@ pub struct BoardSetup {
 #[serde(deny_unknown_fields)]
 pub struct BoardWorker {
     pub worker_id: Uuid,
+    pub address: String,
+    pub responsibility: String,
+}
+
+/// One request on the board to one specialist, by the ids its event gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialistRequest {
+    pub post_id: Uuid,
+    pub member_id: Uuid,
+}
+
+/// Work the script starts when somebody on the board asks for it. What it
+/// is briefed with, its model, tools and limits stay in the script.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoardSpecialist {
     pub address: String,
     pub responsibility: String,
 }
@@ -119,6 +139,19 @@ pub struct BoardPost {
     pub source: WorkflowRunEventSource,
     pub posted_at: DateTime<Utc>,
     pub post: BoardPostRequest,
+    /// The length of the findings kept beside a specialist's short answer.
+    /// Read them by this post's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub findings_chars: Option<u64>,
+}
+
+/// What a specialist found, whole. It outlives the work and the run.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct BoardFindings {
+    pub run_id: Uuid,
+    pub post_id: Uuid,
+    pub body: String,
 }
 
 /// One per (run, post, member). Answering and delivery are separate facts.
@@ -148,6 +181,13 @@ pub enum BoardDeliveryReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoardDeliveryState {
     Waiting,
+    /// The work a specialist was asked for has begun. A specialist may do it
+    /// itself, and its work begins with it. Where it hands the work straight
+    /// to an agent, the request is still waiting until that agent has a place
+    /// among those the run works with at once.
+    Working {
+        since: DateTime<Utc>,
+    },
     Inbox {
         at: DateTime<Utc>,
     },

@@ -345,8 +345,11 @@
   // has ended its account sorts them by how each stood.
   const workersSoFar = $derived((detail?.journal ?? []).filter((entry) => entry.kind === "agent_call" &&
     (entry.agent_call || entry.result?.kind === "agent_call")));
+  // A board with specialists listens for requests as long as the run goes
+  // on, so that is no reason why it has stopped.
   const waits = $derived((detail?.journal ?? []).filter((entry) =>
-    entry.status === "started" && entry.kind === "await_event",
+    entry.status === "started" && entry.kind === "await_event" &&
+    awaitedKinds(entry.request) !== "board.specialist_requested",
   ));
   const timerWake = $derived(parked ? detail?.timer_wake_at ?? null : null);
   const shownWaits = $derived(parked ? waits : []);

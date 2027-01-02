@@ -113,6 +113,7 @@ pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
 pub const WORKFLOW_RUN_STANDING_PATH: &str = "/api/workflow-runs/{id}/standing";
 pub const WORKFLOW_BOARD_PATH: &str = "/api/workflow-runs/{id}/board";
+pub const WORKFLOW_FINDINGS_PATH: &str = "/api/workflow-runs/{id}/board/posts/{post_id}/findings";
 pub const WORKFLOW_FOLLOWING_PATH: &str = "/api/workflow-runs/{id}/board/following";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
@@ -1159,6 +1160,29 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<super::workflow::board::BoardReceipt>(),
+            },
+        },
+        Route {
+            operation_id: "get_workflow_findings",
+            method: Method::Get,
+            path: WORKFLOW_FINDINGS_PATH,
+            path_parameters: vec![
+                Parameter {
+                    name: "id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "post_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Read what a specialist found, by the post that gives its answer.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<super::workflow::board::BoardFindings>(),
             },
         },
         Route {

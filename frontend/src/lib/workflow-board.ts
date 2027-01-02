@@ -2,6 +2,7 @@ import type { BoardDelivery } from "./protocol/BoardDelivery";
 import type { BoardMember } from "./protocol/BoardMember";
 import type { BoardPost } from "./protocol/BoardPost";
 import type { WorkflowBoard } from "./protocol/WorkflowBoard";
+import { formatRunTime } from "./run-times";
 
 export interface Discussion {
   id: string;
@@ -65,6 +66,11 @@ export function readBoard(board: WorkflowBoard) {
   );
   const cannotPost = new Set(members.flatMap((member) => (member.cannot_post ? [member.id] : [])));
   const workers = members.filter((member) => member.role.kind === "worker");
+  const recipients = workers.filter((member) => member.available);
+  // Naming one of these in a post asks for new work, so nobody writes to
+  // them as they would to a member.
+  const specialists = members.filter((member) => member.role.kind === "specialist");
+  const isSpecialist = (id: string) => specialists.some((member) => member.id === id);
   const discussions = new Map<string, Discussion>();
   const posts = new Map<string, BoardPost>();
   const deliveries = new Map<string, BoardDelivery[]>();
@@ -98,7 +104,9 @@ export function readBoard(board: WorkflowBoard) {
     if (discussion) {
       discussion.posts.push(post);
       discussion.latest = post;
-      discussion.missed += records.filter((item) => item.delivery.kind === "missed").length;
+      discussion.missed += records.filter(
+        (item) => item.reason !== "specialist" && item.delivery.kind === "missed",
+      ).length;
     } else if (id) {
       continue;
     } else {
@@ -111,7 +119,7 @@ export function readBoard(board: WorkflowBoard) {
     posts.set(post.id, post);
     const delivery = records.find((item) => item.member_id === person && item.delivery.kind === "inbox");
     if (delivery) inbox.push({ post, delivery, discussion });
-    if (post.author_id === person && records.some((item) => item.reason === "question")) asked.push(post);
+    if (post.author_id === person && records.some(wantsAnswer)) asked.push(post);
   }
   for (const { discussion_id, member_id } of board.followers) {
     const discussion = discussions.get(discussion_id);
@@ -127,7 +135,10 @@ export function readBoard(board: WorkflowBoard) {
     addressedTurns: addressed_turns,
     workers,
     /** Everyone the person can write to. */
-    recipients: workers.filter((member) => member.available),
+    recipients,
+    /** Everyone a public post can name: to be sent it, or to start new work. */
+    addressable: [...recipients, ...specialists],
+    isSpecialist,
     posts,
     discussions,
     deliveries,
@@ -148,15 +159,31 @@ export function readBoard(board: WorkflowBoard) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
       if (own.reason === "question") return own.answer_post_id ? "You answered" : "Asks you";
+      if (isSpecialist(post.author_id)) return post.post.answers ? "Answers your request" : "Your request failed";
       return post.post.answers ? "Answers your question" : "Mentions you";
     },
     latest: [...discussions.values()].sort((a, b) => b.latest.seq - a.latest.seq),
   };
 }
 
+/** Whether the post asks this member for something and stays open until it comes. */
+export function wantsAnswer({ reason }: BoardDelivery) {
+  return reason === "question" || reason === "specialist";
+}
+
+/** What a post asks a specialist to do, where its own words don't say it. */
+function workAsked(post: BoardPost, member: string) {
+  const target = post.post.addressed.find((item) => item.member_id === member);
+  return target?.kind === "specialist" && target.task.trim() !== post.post.body.trim() ? target.task : "";
+}
+
 /** Why a member was sent a post, where following does not explain it. */
-export function reasonLabel(post: BoardPost, { reason }: BoardDelivery) {
+export function reasonLabel(post: BoardPost, { reason, member_id }: BoardDelivery) {
   if (reason === "question") return " · Asked";
+  if (reason === "specialist") {
+    const work = workAsked(post, member_id);
+    return work ? ` · New work: ${work}` : " · New work";
+  }
   // An answer goes back to whoever asked, without naming them.
   return reason === "mention" && !post.post.answers ? " · Mentioned" : "";
 }
@@ -168,6 +195,7 @@ export function didNotArrive({ delivery }: BoardDelivery) {
 function arrivalStatus({ delivery }: BoardDelivery) {
   switch (delivery.kind) {
     case "waiting": return "Waiting for the next turn";
+    case "working": return `Working since ${formatRunTime(delivery.since)}`;
     case "inbox": return "In your inbox";
     case "sent":
       if (delivery.turn_failed) return "Sent in a turn that didn’t finish";
@@ -176,7 +204,15 @@ function arrivalStatus({ delivery }: BoardDelivery) {
   }
 }
 
+/** How new work stands. Its reply says the rest, and why where it failed. */
+function workStatus(record: BoardDelivery) {
+  if (record.answer_post_id) return "Answered";
+  if (record.delivery.kind === "missed") return record.delivery.reason;
+  return record.delivery.kind === "waiting" ? "Not started yet" : arrivalStatus(record);
+}
+
 export function deliveryStatus(record: BoardDelivery, cannotPost = false) {
+  if (record.reason === "specialist") return workStatus(record);
   if (record.reason !== "question") return arrivalStatus(record);
   if (record.answer_post_id) return "Answered";
   return `${arrivalStatus(record)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
