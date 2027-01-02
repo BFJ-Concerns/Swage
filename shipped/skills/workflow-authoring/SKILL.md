@@ -782,12 +782,14 @@ has no turn under way.
 
 Whether `run` returns or throws, the request gets one reply: the answer, or
 a failure with its reason. Where the board will not take an answer, a
-failure that says so is posted in its place. A step the store fails to save is tried
-again until it is saved, without `run` being called again. A request that
-has been answered is not repeated when a run resumes. One under way when the
-gateway stopped may run again, so keep what `run` does safe to do twice.
-`awaitEvent` refuses the kind `board.specialist_requested` with
-`RunEventError`, because the board takes those events itself.
+failure that says so is posted in its place. A step the store fails to save
+is tried again, without `run` being called again, and only a store that goes
+on refusing it leaves a request with no reply, which `specialistsFinished()`
+reports as described below. A request that has been answered is not repeated
+when a run resumes. One under way when the gateway stopped may run again, so
+keep what `run` does safe to do twice. `awaitEvent` refuses the kind
+`board.specialist_requested` with `RunEventError`, because the board takes
+those events itself.
 
 When the script returns, the specialists' work stops and no more starts.
 That goes for the agents and the child workflows a `run` started, which are
@@ -839,13 +841,13 @@ then comes back, but the reply stands on the board, where the person can read
 it after the run has ended.
 
 Rarely a request can get no reply at all, as when the store goes on refusing
-it. The call does not resolve over such a request. It waits for the work
-that can still finish and then throws `BoardError`, whose message says how
-many requests get no reply and why. Left uncaught, as above, it ends the run
-as a failure, and that is the ending to want wherever the result would be
-wrong without the missing work. A script that would sooner return what it
-has catches the error and says so in what it returns, so that nobody reads
-the result as complete:
+to take it up or to save its reply. The call does not resolve over such a
+request. It waits for the work that can still finish and then throws
+`BoardError`, whose message says how many requests get no reply and why.
+Left uncaught, as above, it ends the run as a failure, and that is the
+ending to want wherever the result would be wrong without the missing work.
+A script that would sooner return what it has catches the error and says so
+in what it returns, so that nobody reads the result as complete:
 
 ```js
 // Why some requests got no reply, and null while every request has had its own.
@@ -877,9 +879,6 @@ What else to know of the call:
 - It sets no time limit, and lasts as long as the slowest job does. A job is
   bounded only by the limits its `run` sets, such as `timeoutMs`, and by the
   run's budget.
-- A request that could not be taken up, or whose reply could not be saved,
-  is one that gets no reply: the call throws for it, as above, and never
-  resolves over it.
 - On a board without specialists, or before a board is opened, it resolves at
   once, so a script need not test for either before calling it.
 
