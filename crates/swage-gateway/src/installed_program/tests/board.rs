@@ -401,9 +401,18 @@ async fn antigravity_text(stage: &mut Stage, text: &str) {
         .await;
 }
 
+/// Antigravity can run one call of a response to its end before it asks for the
+/// next. It counts each response as that ends, before the calls in it, so only
+/// a call after another count shows that its model went on from a result.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
-    for goes_on in [false, true] {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Next {
+        Nothing,
+        Sibling,
+        LaterCall,
+    }
+    for next in [Next::Nothing, Next::Sibling, Next::LaterCall] {
         let (team, mut session) = Team::with(Program::Antigravity).await;
         session.inputs = None;
         let post = team.post("Use wide gutters.").await;
@@ -420,6 +429,15 @@ async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
                             "rawInput":{"ServerName":"session","ToolName":"note","Arguments":args}
                         })
                     };
+                    let counted = |tokens: u32| {
+                        json!({"method":"session/update","params":{"update":{
+                            "sessionUpdate":"usage_update",
+                            "_meta":{"antigravity":{"turnUsage":{
+                                "inputTokens":tokens,"outputTokens":tokens
+                            }}}
+                        }}})
+                    };
+                    stage.say(counted(10)).await;
                     assert!(leave_for(&mut stage, note("read", &read)).await);
                     let server = &opening["mcpServers"][0];
                     let called = over_the_link(
@@ -430,7 +448,10 @@ async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
                     )
                     .await;
                     assert_eq!(called["isError"], false);
-                    if goes_on {
+                    if next == Next::LaterCall {
+                        stage.say(counted(20)).await;
+                    }
+                    if next != Next::Nothing {
                         assert!(
                             leave_for(
                                 &mut stage,
@@ -444,12 +465,12 @@ async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
             .await;
         assert!(ran.result.is_err());
         let delivery = team.delivery(&ran).await;
-        if goes_on {
+        if next == Next::LaterCall {
             assert!(whole_in(&ran, &delivery, false), "{delivery:?}");
         } else {
             assert!(
                 matches!(delivery, BoardDeliveryState::Waiting { .. }),
-                "{delivery:?}"
+                "{next:?}: {delivery:?}"
             );
         }
     }

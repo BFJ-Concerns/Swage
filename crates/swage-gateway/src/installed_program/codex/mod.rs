@@ -1103,6 +1103,9 @@ struct Said {
     streamed: HashSet<String>,
     requested: HashSet<String>,
     results: super::requests::Results,
+    /// How many results the response now arriving had before it. `None`
+    /// between two responses.
+    preceding: Option<usize>,
 }
 
 impl Said {
@@ -1111,11 +1114,21 @@ impl Said {
         Self {
             model: task.model.to_owned(),
             results: task.results.clone(),
+            preceding: None,
             requested: HashSet::new(),
             provider: opened["modelProvider"].as_str().map(str::to_owned),
             rerouted_to: None,
             streamed: HashSet::new(),
         }
+    }
+
+    /// Codex runs a call as soon as it has arrived, while the response that
+    /// made it can still be making others. What one of those gave is in the
+    /// input of the next response, which waits for every call of this one.
+    fn preceding(&mut self) -> usize {
+        *self
+            .preceding
+            .get_or_insert_with(|| self.results.handed_over())
     }
 
     // The raw call and the request to run it can both arrive. Count only
@@ -1124,7 +1137,8 @@ impl Said {
         if let Some(id) = id.filter(|id| !id.is_empty())
             && self.requested.insert(id.to_owned())
         {
-            self.results.read();
+            let preceding = self.preceding();
+            self.results.read_through(preceding);
             tell(Heard::Called);
         }
     }
@@ -1168,7 +1182,8 @@ impl Said {
                     self.served(tell);
                     let message = params["itemId"].as_str().unwrap_or_default().to_owned();
                     self.streamed.insert(message.clone());
-                    self.results.spoken();
+                    let preceding = self.preceding();
+                    self.results.spoken_after(preceding);
                     tell(Heard::Text {
                         message,
                         text: delta.to_owned(),
@@ -1178,6 +1193,7 @@ impl Said {
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 if let Some(delta) = delta() {
                     self.served(tell);
+                    self.preceding();
                     tell(Heard::Reasoning(delta.to_owned()));
                 }
             }
@@ -1189,7 +1205,8 @@ impl Said {
                     && let Some(text) = item["text"].as_str()
                 {
                     self.served(tell);
-                    self.results.spoken();
+                    let preceding = self.preceding();
+                    self.results.spoken_after(preceding);
                     tell(Heard::Text {
                         message: id.to_owned(),
                         text: text.to_owned(),
@@ -1212,12 +1229,12 @@ impl Said {
                 }
                 return Some(Ok(()));
             }
+            "rawResponse/completed" => self.preceding = None,
             // Taken in with the rest of Codex's work, and its model calls.
             "thread/tokenUsage/updated"
             | "item/started"
             | "item/updated"
             | "item/fileChange/patchUpdated"
-            | "rawResponse/completed"
             | "rawResponseItem/completed" => {}
             _ => tracing::debug!(%method, "ignoring a Codex notification"),
         }
