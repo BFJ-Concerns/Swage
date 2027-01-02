@@ -597,6 +597,38 @@ async fn acting_for_the_person_needs_the_named_grant_and_a_fresh_yes_even_on_ret
     assert!(matches!(refusal, ToolError::InvalidParameters { .. }));
 }
 
+/// The first yes sets the specialist to work. A yes to the same send again
+/// would not, so the person is not told that it would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_send_is_not_put_to_the_person_as_new_work() {
+    let (state, session) = sqlite_state_with_session().await;
+    let topic = state.storage.get_session(session).await.unwrap();
+    let topic = topic.unwrap().topic_id;
+    let (run, _) = team_with(&state, topic, &["writer"], &["research"]).await;
+    let d = dispatcher(&[BoardUse::TakePartForPerson.name()]);
+    let ctx = context(&state, session, &d);
+    let mut asked = open();
+    asked["run_id"] = json!(run);
+    asked["for_person"] = json!(true);
+    asked["request_work"] = json!([{"to":"@research","task":"Look at print prices"}]);
+    let note = async || {
+        let note = d.approval_note(WORKFLOW_CONTROL, &asked, &ctx).await;
+        note.unwrap()
+    };
+    let send = async || {
+        d.dispatch_approved(WORKFLOW_CONTROL, asked.clone(), &ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    assert!(note().await.contains("@research"));
+    assert_eq!(send().await["already_sent"], false);
+    let again = note().await;
+    assert!(!again.contains("@research"), "{again}");
+    assert!(again.contains(&run.to_string()), "{again}");
+    assert_eq!(send().await["already_sent"], true);
+}
+
 #[test]
 fn a_worker_notice_only_names_the_board_tools_that_survive_the_rules() {
     let read = BoardUse::Read.name();

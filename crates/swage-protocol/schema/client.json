@@ -852,7 +852,7 @@
           "type": "object"
         },
         {
-          "description": "The work a specialist was asked for has begun. Until an agent has a\nplace among those the run works with at once, it is still waiting.",
+          "description": "The work a specialist was asked for has begun. A specialist may do it\nitself, and its work begins with it. Where it hands the work straight\nto an agent, the request is still waiting until that agent has a place\namong those the run works with at once.",
           "properties": {
             "kind": {
               "const": "working",

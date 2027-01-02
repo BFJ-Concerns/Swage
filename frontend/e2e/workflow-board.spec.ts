@@ -326,10 +326,12 @@ test("a person asks a specialist for work and reads what it found, now and after
         await openBoard({ workers: [], specialists: [{
           address: "research",
           responsibility: "Looks into how others do it",
-          run: async ({ task }) => ({
-            summary: await agent("Look into: " + task + ". stream reasoning " + args.held),
-            findings: "## Papers that were asked\\n\\n- The *Harbour Echo* prints on Thursdays.",
-          }),
+          run: async ({ task }) => {
+            const said = await agent("Look into: " + task + ". stream reasoning " + args.held);
+            return task.includes("printer")
+              ? { summary: "By the page. " + said, findings: "## Printers that were asked\\n\\n- *Quayside Press* wants tenpence." }
+              : { summary: "On Thursdays. " + said, findings: "## Papers that were asked\\n\\n- The *Harbour Echo* prints on Thursdays." };
+          },
         }] });
         await openDiscussion({ title: "Print day", body: "Which day suits the market?" });
         await awaitEvent({ kinds: ["issue.check"] });
@@ -367,7 +369,7 @@ test("a person asks a specialist for work and reads what it found, now and after
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await page.keyboard.type("what do the others do?");
-  await board.getByRole("textbox", { name: "What should it do?" }).fill("Ask three papers for their print day");
+  await board.getByRole("textbox", { name: "What should @research do?" }).fill("Ask three papers for their print day");
   await expect(board.getByText(/asks @research to start new work/)).toBeVisible();
   await button("Post reply").click();
   await expect(post("what do the others do?")).toContainText(
@@ -397,15 +399,23 @@ test("a person asks a specialist for work and reads what it found, now and after
   await expect(board.getByText(/· Answered/)).toHaveCount(2);
   expect(await agentCalls()).toBe(2);
   await expect(journal).toContainText("No outstanding requests");
-  const toAnswer = board.getByRole("link", { name: /^Answer #/ }).first();
-  const number = (await toAnswer.innerText()).replace("Answer ", "");
-  await toAnswer.click();
-  const answer = board.getByRole("article").filter({ has: page.getByRole("link", { name: new RegExp(`^${number} ·`) }) });
-  await expect(answer).toBeInViewport();
-  await expect(answer).toContainText("One result matches.");
-  await expect(answer).not.toContainText("Harbour Echo");
-  await answer.getByRole("link", { name: "Read the findings" }).click();
-  await expect(answer.getByRole("heading", { name: "Papers that were asked" })).toBeVisible();
+  // Each request leads to its own answer, and that answer to its own findings.
+  for (const [wanted, summary, heading, detail] of [
+    ["what does the printer charge?", "By the page.", "Printers that were asked", "Quayside Press"],
+    ["what do the others do?", "On Thursdays.", "Papers that were asked", "Harbour Echo"],
+  ]) {
+    await link("Asked (2)").click();
+    await board.getByRole("link").filter({ hasText: wanted }).click();
+    const toAnswer = post(wanted).getByRole("link", { name: /^Answer #/ });
+    const number = (await toAnswer.innerText()).replace("Answer ", "");
+    await toAnswer.click();
+    const answer = board.getByRole("article").filter({ has: page.getByRole("link", { name: new RegExp(`^${number} ·`) }) });
+    await expect(answer).toBeInViewport();
+    await expect(answer).toContainText(summary);
+    await expect(answer).not.toContainText(detail);
+    await answer.getByRole("link", { name: "Read the findings" }).click();
+    await expect(answer.getByRole("heading", { name: heading })).toBeVisible();
+  }
   expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 
   // The agent has gone and the run is over. The same link still opens them.
@@ -438,7 +448,7 @@ test("a specialist request names who will start, reports failure and keeps an un
   await page.goto(`/workflow-runs/${id}`);
   const board = page.getByRole("region", { name: "Team discussions" });
   const reply = board.getByRole("textbox", { name: "Reply" });
-  const task = board.getByRole("textbox", { name: "What should it do?" });
+  const task = board.getByRole("textbox", { name: "What should @rates do?" });
   await board.getByRole("link", { name: /Printing/ }).click();
   await reply.fill("We already heard from @dates. What will it cost?");
   await board.getByRole("button", { name: "Address someone" }).click();

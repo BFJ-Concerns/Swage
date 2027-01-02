@@ -426,13 +426,36 @@ it("starts new work only for the specialist a person chooses", async () => {
   write("This held us up last time.");
   flushSync(() => button("Address someone").click());
   flushSync(() => all('[role="option"]').find(item => item.textContent?.includes("@research"))!.click());
-  const task = all("label").find(item => item.textContent?.includes("What should it do?"))!.querySelector("input")!;
+  const task = all("label").find(item => item.textContent?.includes("What should @research do?"))!.querySelector("input")!;
   task.value = "Compare three parsers";
   flushSync(() => task.dispatchEvent(new Event("input", { bubbles: true })));
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(3));
   expect(requests[2].addressed).toEqual([
     { kind: "specialist", member_id: "research", task: "Compare three parsers" },
+  ]);
+});
+
+it("says whose work each task field is for", async () => {
+  const printing = { ...research, id: "printing", address: "printing" };
+  const requests = await visit("proof", {
+    ...withResearch, directory: { ...withResearch.directory, members: [...withResearch.directory.members, printing] },
+  });
+  write("Two things to settle.");
+  for (const address of ["@research", "@printing"]) {
+    flushSync(() => button("Address someone").click());
+    flushSync(() => all('[role="option"]').find(item => item.textContent?.includes(address))!.click());
+  }
+  for (const [address, task] of [["@printing", "Get a price"], ["@research", "Find a date"]]) {
+    const field = all("label").find(item => item.textContent?.includes(address))!.querySelector("input")!;
+    field.value = task;
+    flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+  send();
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].addressed).toEqual([
+    { kind: "specialist", member_id: "research", task: "Find a date" },
+    { kind: "specialist", member_id: "printing", task: "Get a price" },
   ]);
 });
 

@@ -9,7 +9,7 @@ use swage_protocol::client::{
     error::ErrorCode,
     workflow::board::{
         BoardDestination, BoardDirectory, BoardMember, BoardPost, BoardPostRequest, BoardRole,
-        BoardTarget,
+        BoardTarget, WorkflowBoard,
     },
 };
 use swage_tool::operation;
@@ -123,6 +123,15 @@ fn request_id(session: Uuid, send_id: &str) -> Uuid {
         .chain_update(send_id.as_bytes())
         .finalize();
     Uuid::from_bytes(digest[..16].try_into().expect("SHA-512 supplies 16 bytes"))
+}
+
+/// Whether `member` has sent a post by this send id from this conversation.
+fn already_sent(board: &WorkflowBoard, member: Uuid, session: Uuid, send_id: &str) -> bool {
+    let key = request_id(session, send_id);
+    board
+        .posts
+        .iter()
+        .any(|post| post.author_id == member && post.post.request_id == key)
 }
 
 impl<'a> Call<'a> {
@@ -582,15 +591,10 @@ pub(super) async fn preflight(
         .await
         .map_err(|e| configuration_call_error(WORKFLOW_CONTROL, e))?;
     // The store alone compares contents, including text masked in a snapshot.
-    if let Request::Send { send_id, .. } = &call.request {
-        let key = request_id(session, send_id);
-        if board
-            .posts
-            .iter()
-            .any(|post| post.author_id == access.member_id() && post.post.request_id == key)
-        {
-            return Ok(());
-        }
+    if let Request::Send { send_id, .. } = &call.request
+        && already_sent(&board, access.member_id(), session, send_id)
+    {
+        return Ok(());
     }
     if board.ended {
         return Err(invalid(WORKFLOW_CONTROL, text::BOARD_HAS_CLOSED));
@@ -653,7 +657,11 @@ pub(super) async fn preflight(
     Ok(())
 }
 
-pub(super) async fn approval_note(state: &AppState, p: &Value) -> Option<String> {
+pub(super) async fn approval_note(
+    state: &AppState,
+    ctx: &dyn ToolContext,
+    p: &Value,
+) -> Option<String> {
     let run = state
         .storage
         .get_workflow_run(id(&p["run_id"], WORKFLOW_CONTROL, "run_id").ok()?)
@@ -669,7 +677,14 @@ pub(super) async fn approval_note(state: &AppState, p: &Value) -> Option<String>
         "discussion_leave" => "Stop sending you updates from this discussion",
         _ => return None,
     };
-    // A yes to this starts agents at work, so the person is told which.
+    if sent_before(state, ctx, p).await {
+        return Some(format!(
+            "This was already sent to the board of “{name}” ({}). Approving it again posts nothing \
+             more and starts no new work.",
+            run.id
+        ));
+    }
+    // A yes to this starts work, so the person is told whose.
     let starts: Vec<_> = p["request_work"]
         .as_array()
         .into_iter()
@@ -686,4 +701,22 @@ pub(super) async fn approval_note(state: &AppState, p: &Value) -> Option<String>
         "{act} on the board of “{name}” ({}).{starts}",
         run.id
     ))
+}
+
+/// Whether a call for the person repeats a send the board already has. One
+/// that cannot be read is described as the send it would be.
+async fn sent_before(state: &AppState, ctx: &dyn ToolContext, p: &Value) -> bool {
+    let Ok(call) = Call::parse(BoardUse::TakePartForPerson, p) else {
+        return false;
+    };
+    let Request::Send { send_id, .. } = &call.request else {
+        return false;
+    };
+    let Ok((access, session)) = call.access(state, ctx).await else {
+        return false;
+    };
+    access
+        .snapshot(state)
+        .await
+        .is_ok_and(|board| already_sent(&board, access.member_id(), session, send_id))
 }

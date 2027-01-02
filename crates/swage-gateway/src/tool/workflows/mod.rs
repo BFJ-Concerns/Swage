@@ -395,7 +395,7 @@ impl Tool for WorkflowTool {
                 .ok()?;
         if let Some(usage) = board::usage(operation::permission_name(self.name, p).ok()?) {
             return if usage == BoardUse::TakePartForPerson {
-                board::approval_note(state, p).await
+                board::approval_note(state, ctx, p).await
             } else {
                 None
             };

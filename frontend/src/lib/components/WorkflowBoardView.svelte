@@ -690,7 +690,7 @@
               <strong>@{view.name(item.member_id)}</strong>
               {#if item.kind === "specialist"}
                 <label class="choice">
-                  What should it do?
+                  What should @{view.name(item.member_id)} do?
                   <input class="input" value={item.task} placeholder="What the post says"
                     oninput={event => setTask(item.member_id, event.currentTarget.value)} />
                 </label>
