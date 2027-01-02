@@ -2470,6 +2470,13 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
     order
 }
 
+/// Why a turn the gateway's own stopping cut short was interrupted. Its work
+/// was not ended, and can go on once the gateway runs again.
+pub const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
+
+/// As [`TURN_SHUTDOWN_REASON`], where the gateway stopped without recording it.
+pub const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
+
 /// How a turn that stops short of its reply ends: a person's Stop cancels
 /// it; something that stops it on its own — a question nobody answered in
 /// time — interrupts it, saying why; the gateway stopping interrupts it,
@@ -4045,6 +4052,14 @@ pub struct QueuedTurnOptions {
     /// The links of the question this answer or expiry continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_links: Option<Vec<crate::agent_questions::QuestionLink>>,
+    /// A person's message that a call staying for their answer goes on for.
+    /// No call of its thread stays for an answer while it is unread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lets_go: bool,
+    /// The chats whose answers take this work up. Each waits to hear how it
+    /// ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_from: Vec<PendingChannelOrigin>,
 }
 
 impl QueuedTurnOptions {
@@ -4088,6 +4103,19 @@ impl QueuedTurnOptions {
             if !self.resume_schedule_routing.contains(entry) {
                 self.resume_schedule_routing.push(entry.clone());
             }
+        }
+        for chat in &other.answered_from {
+            if !self.answered_from.contains(chat) {
+                self.answered_from.push(chat.clone());
+            }
+        }
+    }
+
+    /// What a message carries that the person sent in place of an answer.
+    pub fn message_instead() -> Self {
+        Self {
+            lets_go: true,
+            ..Self::default()
         }
     }
 

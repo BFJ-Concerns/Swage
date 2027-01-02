@@ -4,7 +4,7 @@
 use crate::{
     channel_gateway::{
         ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, channel_origin,
-        deliver_question_to_chat, origin_of_link,
+        deliver_question_to_chat, includes_address, origin_of_link,
     },
     question::chats::Written,
     resumption::schedule_routing_of_turn,
@@ -104,7 +104,15 @@ pub(super) async fn route(
             if link.session_id != Some(session) {
                 continue;
             }
-        } else if !reports_to(state, &schedules, &chat).await? {
+        } else if !reports_to(state, &schedules, &chat)
+            .await
+            .unwrap_or_else(|error| {
+                // Sending asks again, so a chat is only left out for good
+                // where the schedule is known not to name it.
+                tracing::warn!(%error, "could not tell whether a chat gets a schedule's reports");
+                true
+            })
+        {
             continue;
         }
         links.push(QuestionLink {
@@ -126,10 +134,13 @@ async fn reports_to(
     let target = chat.home_target();
     for run in schedules {
         if let Some(routing) = &run.delivery_routing
-            && schedule::routing_targets(routing)?.contains(&target)
-            && schedule::output_targets(state, run.schedule_id)
-                .await?
-                .contains(&target)
+            && includes_address(state, &schedule::routing_targets(routing)?, &target).await?
+            && includes_address(
+                state,
+                &schedule::output_targets(state, run.schedule_id).await?,
+                &target,
+            )
+            .await?
         {
             return Ok(true);
         }
@@ -721,7 +732,7 @@ pub(crate) async fn answer(
     {
         Ok(rows) => {
             for row in rows {
-                super::publish(state, &row).await?;
+                super::publish(state, &row).await;
             }
             Ok(Some("Answer recorded.".into()))
         }

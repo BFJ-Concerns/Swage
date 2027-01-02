@@ -151,6 +151,15 @@ async fn finish_handoff(
         ),
     )
     .await;
+    if let Some(turn) = &recorded {
+        await_ending(
+            session_id,
+            turn.id,
+            "delivering answers it had not taken",
+            crate::agent_questions::deliver_owed(state, turn.id),
+        )
+        .await;
+    }
     let final_state = recorded.as_ref().map(|turn| turn.state.clone());
     let ending = match &final_state {
         Some(ending) => ending.clone(),
@@ -159,6 +168,18 @@ async fn finish_handoff(
     let permission = release_recorded(state, owner, ending, error).await;
     if let Some(settlement) = settlement {
         let _ = settlement.send(recorded);
+    } else if let Some(turn) = recorded {
+        // Whoever waits for a settlement tells the chats behind the turn.
+        let telling = state.clone();
+        state.sends.spawn(async move {
+            if let Err(error) = crate::channel_gateway::pending::tell_answering_chats(
+                &telling, session_id, &turn,
+            )
+            .await
+            {
+                tracing::warn!(turn_id = %turn.id, %error, "could not tell a chat what came of its answer");
+            }
+        });
     }
     if let Some(end) = end {
         if let Some(permission) = permission {

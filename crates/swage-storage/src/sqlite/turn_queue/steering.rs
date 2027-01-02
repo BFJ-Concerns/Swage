@@ -241,6 +241,7 @@ pub(super) fn settle(tx: &Transaction<'_>, receipt: &InputReceipt) -> rusqlite::
             request
         ],
     )?;
+    crate::sqlite::agent_questions::heard(tx, offer.turn_id, &queued)?;
     tx.execute("DELETE FROM turn_queue WHERE id = ?1", [queued])?;
     Ok(())
 }

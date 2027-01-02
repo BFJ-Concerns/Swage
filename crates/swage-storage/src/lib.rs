@@ -86,6 +86,7 @@ pub use model::{
     NewQueuedTurnInput, PromptCacheObservation, QueuedApiRequest, QueuedTurnInput,
     QueuedTurnOptions,
 };
+pub use model::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON};
 // The model calls the audit record holds, as a list reads them.
 pub use model::{
     INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,

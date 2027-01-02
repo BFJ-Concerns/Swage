@@ -343,6 +343,11 @@ impl TelegramClient {
             .map(|(_, id)| id.clone())
     }
 
+    /// The bot that a message naming none Swage has met goes out through.
+    pub(crate) async fn own_id(&self) -> Result<String, TelegramError> {
+        self.current_bot(Wanted::Message).await.map(|(id, _)| id)
+    }
+
     async fn current_bot(&self, wanted: Wanted) -> Result<(String, BotToken), TelegramError> {
         let token = self.token.token(wanted).await?;
         let fingerprint: [u8; 48] = Sha384::digest(token.value.as_bytes()).into();
@@ -3270,6 +3275,174 @@ mod tests {
         }
     }
 
+    /// A chat that gets a schedule's reports is asked what the schedule's
+    /// work asks, however its bot is spelt there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedules_chat_is_asked_by_any_name_of_its_own_bot_alone() {
+        for (bot, chat, asked) in [
+            ("mybot", "777", true),
+            ("@my_bot", "777", true),
+            ("54321", "777", false),
+            ("mybot", "888", false),
+        ] {
+            let (mut gateway, _client, telegram) = linked_questions().await;
+            let policy = swage_storage::SessionPolicy::Fresh {
+                topic_id: Some(gateway.state.topic_store.general_scope().await.unwrap().id),
+                agent_id: gateway.agent_id.clone(),
+            };
+            let target = DeliveryTarget::Channel {
+                integration: ExternalChannelIntegration::Telegram,
+                account: bot.into(),
+                conversation: chat.into(),
+            };
+            if bot == "54321" {
+                // Another bot whose messages Swage has read.
+                gateway
+                    .state
+                    .storage
+                    .ingest_channel_inbound_with_link_commands(
+                        Vec::new(),
+                        Vec::new(),
+                        "telegram",
+                        bot,
+                        "1",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (schedule, run) =
+                crate::agent_questions::tests::scheduled_run(&mut gateway, policy, &[target]).await;
+            let state = &gateway.state;
+            ask_in_telegram(state, run.turn_id, "Where next?".into()).await;
+            state.drain_sends().await;
+            let got = {
+                let sent = telegram.sent.lock().unwrap();
+                sent.iter()
+                    .filter(|m| m.text.contains("Where next?"))
+                    .count()
+            };
+            assert_eq!(got, usize::from(asked), "{bot} in {chat}");
+            let mut permission = gateway
+                .ask_for_administrator(run.session_id, "Restart the server?".into())
+                .await;
+            permission.place.as_mut().unwrap().schedule_id = Some(schedule);
+            let chats = crate::question::chats::chats_for(state, &permission).await;
+            assert_eq!(
+                chats.unwrap().len(),
+                usize::from(asked),
+                "permission, {bot} in {chat}"
+            );
+        }
+    }
+
+    /// The chat answered, so it hears how the work its answer took up ended,
+    /// for as long as it is linked and gets the schedule's reports.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reporting_chat_that_answered_hears_when_no_report_will_come() {
+        use crate::agent_questions::tests::{change_destinations, end_answer};
+        use swage_storage::model::TurnEnding;
+
+        for ending in ["deleted", "closing", "failed"] {
+            for (change, told) in [
+                ("none", 1),
+                ("own conversation deleted", 1),
+                ("unlinked", 0),
+                ("unscheduled", 0),
+            ] {
+                let (gateway, client, telegram, reporting, run) = fresh_reporting_run().await;
+                let state = &gateway.state;
+                ask_in_telegram(state, run.turn_id, "Where next?".into()).await;
+                state.drain_sends().await;
+                state
+                    .storage
+                    .update_turn_state(run.turn_id, TurnState::Completed)
+                    .await
+                    .unwrap();
+                state
+                    .occupy_session(run.session_id, Default::default())
+                    .await;
+                let code = telegram.sent.lock().unwrap()[0]
+                    .text
+                    .split_whitespace()
+                    .find(|word| word.starts_with("#q"))
+                    .unwrap()
+                    .to_owned();
+                say_in_chat(&telegram, &format!("{code} Bath"));
+                Box::pin(poll_once(state, &client)).await.unwrap();
+                match change {
+                    "own conversation deleted" => {
+                        assert!(state.storage.delete_session(reporting).await.unwrap());
+                    }
+                    "unlinked" => {
+                        let links = &state.storage;
+                        let gone = links.delete_channel_link("telegram", "12345", "777").await;
+                        assert!(gone.unwrap());
+                    }
+                    "unscheduled" => {
+                        let runs = state.storage.schedule_runs_of_turn(run.turn_id).await;
+                        let schedule = runs.unwrap().remove(0).schedule_id;
+                        change_destinations(&gateway, schedule, &[]).await;
+                    }
+                    _ => {}
+                }
+                let before = telegram.sent.lock().unwrap().len();
+                match ending {
+                    "deleted" => {
+                        let deleted = state.storage.delete_session(run.session_id).await;
+                        assert!(deleted.unwrap());
+                        for _ in 0..2 {
+                            crate::channel_gateway::drain_channel_queue_checked(state)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    "closing" => {
+                        state.turn_shutdown_started.store(true, Ordering::Release);
+                        crate::agent_questions::tests::shut_down_answer(&gateway).await;
+                    }
+                    _ => end_answer(&gateway, TurnEnding::Failed("It broke".into())).await,
+                }
+                let sent = telegram.sent.lock().unwrap();
+                let heard: Vec<_> = sent[before..].iter().map(|m| m.chat_id.as_str()).collect();
+                assert_eq!(heard, vec!["777"; told], "{ending}, {change}");
+            }
+        }
+    }
+
+    /// A store that cannot say for a moment whether the chat is still linked
+    /// has not said that it is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_waits_for_a_link_that_cannot_be_looked_up_yet() {
+        use crate::agent_questions::tests::{answer_in_browser, finish_answer};
+        let (gateway, _client, telegram, _, run) = fresh_reporting_run().await;
+        answer_in_browser(&gateway, &run).await;
+        let state = &gateway.state;
+        // Closing keeps the finished report for the next start.
+        state.turn_shutdown_started.store(true, Ordering::Release);
+        finish_answer(&gateway, "The itinerary").await;
+        state.turn_shutdown_started.store(false, Ordering::Release);
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            let renamed = gateway
+                .storage
+                .with_conn(move |conn| conn.execute(&sql, []));
+            renamed.await.unwrap();
+        };
+        let left = crate::channel_gateway::OutstandingReplies::read(state)
+            .await
+            .unwrap();
+        rename("channel_links", "out_of_reach").await;
+        let starting = state.clone();
+        let sending = tokio::spawn(async move { left.deliver(&starting).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!sending.is_finished());
+        rename("out_of_reach", "channel_links").await;
+        sending.await.unwrap();
+        let sent = telegram.sent.lock().unwrap();
+        let reports = sent.iter().filter(|m| m.text == "The itinerary").count();
+        assert_eq!(reports, 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_reporting_conversation_keeps_the_schedule_question_and_reply() {
         for between_parts in [false, true] {
@@ -3526,11 +3699,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_scheduled_report_needs_no_question_link_after_a_browser_answer() {
+    async fn a_scheduled_report_goes_to_destinations_that_were_never_asked() {
         use crate::agent_questions::tests::{answer_in_browser, finish_answer, scheduled_run};
         let (mut gateway, _, telegram) = linked_questions().await;
-        // The link for 777 uses the bot's numeric id. 888 has no link,
-        // and 999 first links after the question.
+        // The link for 777 uses the bot's numeric id, so it is asked. 888 has
+        // no link, and 999 first links after the question.
         let targets =
             [("mybot", "777"), ("mybot", "888"), ("12345", "999")].map(|(account, chat)| {
                 DeliveryTarget::Channel {
@@ -3544,7 +3717,11 @@ mod tests {
         };
         let (_, run) = scheduled_run(&mut gateway, policy, &targets).await;
         answer_in_browser(&gateway, &run).await;
-        assert!(telegram.sent.lock().unwrap().is_empty());
+        let asked: Vec<_> = {
+            let sent = telegram.sent.lock().unwrap();
+            sent.iter().map(|m| m.chat_id.clone()).collect()
+        };
+        assert_eq!(asked, ["777"]);
         let state = &gateway.state;
         state
             .storage
@@ -3562,10 +3739,11 @@ mod tests {
         let report = "Here is the itinerary";
         finish_answer(&gateway, report).await;
         let sent = telegram.sent.lock().unwrap();
-        let mut chats = sent.iter().map(|m| m.chat_id.as_str()).collect::<Vec<_>>();
+        let reports = &sent[asked.len()..];
+        let mut chats: Vec<_> = reports.iter().map(|m| m.chat_id.as_str()).collect();
         chats.sort_unstable();
         assert_eq!(chats, ["777", "888", "999"]);
-        assert!(sent.iter().all(|m| m.text == report));
+        assert!(reports.iter().all(|m| m.text == report));
     }
 
     /// Everything the person writes in the chat is numbered after what the

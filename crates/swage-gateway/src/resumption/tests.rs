@@ -27,6 +27,7 @@ fn login_there(id: Uuid, asked_in: Uuid) -> Answered<'static> {
         schedules: &[],
         schedule_routing: None,
         asked_at: Vec::new(),
+        answered_from: None,
         word: "The login is there.",
         shown: None,
     }
@@ -1535,6 +1536,7 @@ async fn resumed_schedule_work_after_login_or_approval_never_sends_to_destinatio
             schedules: &[schedule.id],
             schedule_routing: saved_routing.as_deref(),
             asked_at: Vec::new(),
+            answered_from: None,
             word: "Allowed.",
             shown: None,
         },

@@ -50,15 +50,24 @@ pub async fn respond(
     if known.is_empty() {
         return Err(ApiError::not_found("question", id));
     }
-    let row = state
-        .storage
-        .change_agent_questions(Change::Respond {
+    // The page that answers can go away at once, and the question is closed
+    // by then, so the agent's half does not hang on the page.
+    let answering = state.clone();
+    let answered = tokio::spawn(async move {
+        let response = Change::Respond {
             id,
             response,
             source: None,
-        })
+        };
+        let changed = answering.storage.change_agent_questions(response).await?;
+        for row in changed.iter().flatten() {
+            crate::agent_questions::publish(&answering, row).await;
+        }
+        Ok::<_, GatewayError>(changed)
+    });
+    let row = answered
         .await
-        .map_err(GatewayError::from)?
+        .map_err(|error| GatewayError::RuntimeError(format!("saving the answer failed: {error}")))??
         .map_err(|why| match why {
             Refused::Closed => {
                 ApiError::conflict("This question has closed. You can still send a message.".into())
@@ -72,6 +81,5 @@ pub async fn respond(
         })?
         .pop()
         .ok_or_else(|| ApiError::not_found("question", id))?;
-    crate::agent_questions::publish(&state, &row).await?;
     Ok(Json(row.view))
 }

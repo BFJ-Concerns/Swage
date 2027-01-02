@@ -248,6 +248,13 @@ pub(crate) async fn queue_arrival(
     }
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
+    if queued
+        .iter()
+        .any(|input| input.turn_options.as_ref().is_some_and(|o| o.lets_go))
+    {
+        // A call that stayed for an answer learns that it need not.
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+    }
     if let Some(claim) = state
         .turn_ownership
         .session(session_id)
@@ -624,10 +631,19 @@ async fn drain_claimed(
             &crate::channel_gateway::reply::Reply::conversation_deleted().text,
         )
         .await?;
+        // The deletion kept the chats whose answers the turn had.
+        Box::pin(crate::channel_gateway::pending::tell_discarded(state)).await?;
         return Ok(None);
     };
     let accounts = settled_inputs(state, turn.id).await?;
-    let delivered = settle_inputs(state, session_id, &settled, accounts, Some(destinations)).await;
+    let delivered = Box::pin(settle_inputs(
+        state,
+        session_id,
+        &settled,
+        accounts,
+        Some(destinations),
+    ))
+    .await;
     // A Stop of the conversation leaves its queue standing. This turn ended
     // with work stopped elsewhere, so what waits behind it goes on.
     if settled.state == TurnState::Cancelled
@@ -704,21 +720,7 @@ pub(crate) async fn settle_inputs(
             Some(index) => &mut to_tell[index].1,
             None => &mut to_tell.push_mut((ended_on.clone(), Default::default())).1,
         };
-        told.unresolved |= targets.unresolved;
-        told.required_links.extend(targets.required_links);
-        for target in targets.replied {
-            crate::channel_gateway::push_unique_target(&mut told.replied, target);
-        }
-        for (schedule_id, target) in targets.output {
-            if !told.output.iter().any(|(_, existing)| existing == &target) {
-                told.output.push((schedule_id, target));
-            }
-        }
-        for reason in targets.withheld_output {
-            if !told.withheld_output.contains(&reason) {
-                told.withheld_output.push(reason);
-            }
-        }
+        told.merge(targets);
         if destinations.is_none() {
             // Schedule startup recovery owns those runs.
             continue;
@@ -743,6 +745,11 @@ pub(crate) async fn settle_inputs(
         if let Err(error) = crate::schedule::settle_queued_run(state, run_id, &ended_on).await {
             delivery_error.get_or_insert(error);
         }
+    }
+    let answering = crate::channel_gateway::answering_chats(state, session_id, settled).await?;
+    match to_tell.iter_mut().find(|(turn, _)| turn.id == settled.id) {
+        Some((_, targets)) => targets.merge(answering),
+        None => to_tell.push((settled.clone(), answering)),
     }
     crate::channel_gateway::answer_batch(state, session_id, settled.id, to_tell).await?;
     delivery_error.map_or(Ok(()), Err)

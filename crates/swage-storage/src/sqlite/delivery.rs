@@ -248,13 +248,13 @@ impl DeliveryStore for SqliteStorage {
     async fn discarded_chat_inputs(&self) -> Result<Vec<DiscardedChatInput>, StorageError> {
         self.with_conn(|conn| {
             conn.prepare(
-                "SELECT id, session_id, targets, message_ids, question_links FROM discarded_chat_inputs ORDER BY rowid"
+                "SELECT id, session_id, targets, message_ids, turn_options FROM discarded_chat_inputs ORDER BY rowid"
             )?.query_map([], |row| Ok(DiscardedChatInput {
                 id: parse_uuid(&row.get::<_, String>(0)?)?,
                 session_id: parse_uuid(&row.get::<_, String>(1)?)?,
                 targets: read_json(row, 2)?,
                 message_ids: read_json(row, 3)?,
-                question_links: row
+                turn_options: row
                     .get::<_, Option<String>>(4)?
                     .map(|_| read_json(row, 4))
                     .transpose()?,

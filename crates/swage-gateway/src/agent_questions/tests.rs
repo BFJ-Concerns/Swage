@@ -891,6 +891,262 @@ async fn a_promotion_at_the_end_waits_outside_the_call_and_resumes_once() {
 /// Swage stops after a waiting call has taken its answer. The agent has read
 /// it only where the call's result is on record; otherwise the answer reaches
 /// it when Swage starts again, and either way it does so once.
+/// The record of a call of `turn` that asks, before it has a result.
+async fn recorded_call(gateway: &Fixture, turn: Uuid) -> Uuid {
+    let call = gateway.storage.create_tool_call(NewToolCall {
+        execution: None,
+        turn_id: turn,
+        agent_id: gateway.agent_id.clone(),
+        call_id: "call-1".into(),
+        tool: words::TOOL.into(),
+        arguments: "{}".into(),
+        result: None,
+        model_result: None,
+        status: None,
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 1,
+        display_summary: None,
+        position: 0,
+        parent_call_id: None,
+    });
+    call.await.unwrap().id
+}
+
+/// What the person's answers have waiting for the agent at work on `run`.
+async fn steers(gateway: &Fixture, run: &TurnExecutionContext) -> Vec<String> {
+    let storage = &gateway.state.storage;
+    let steers = storage.pending_steers(run.session_id, run.thread_id, run.turn_id);
+    let steers = steers.await.unwrap();
+    steers.into_iter().map(|steer| steer.content).collect()
+}
+
+async fn reply_to(gateway: &Fixture, question: Uuid, text: &str) {
+    let send = RespondToQuestion::Send {
+        revision: 1,
+        answer: PersonAnswer::Text { text: text.into() },
+    };
+    let _answered = respond(
+        State(gateway.state.clone()),
+        RouteCaller::PERSON,
+        Path(question),
+        Json(send),
+    )
+    .await
+    .unwrap();
+}
+
+/// The time the person set for the open question has passed.
+async fn time_passes(gateway: &Fixture) {
+    gateway
+        .storage
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE agent_questions
+                 SET record = json_set(record, '$.view.deadline', '2020-01-01T00:00:00Z')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+}
+
+/// The call that stays for two answers is taken back, or fails, once it has
+/// the first. The agent never saw that call's result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_goes_away_with_one_of_two_answers_leaves_both_to_reach_the_agent() {
+    for status in ["cancelled", "error"] {
+        let gateway = started().await;
+        let run = running(&gateway, true).await;
+        let ownership = gateway.state.turn_ownership.session(gateway.session_id);
+        let claim = ownership.claim().await.unwrap();
+        let owner = claim.start(run.turn_id, Default::default());
+        let call = recorded_call(&gateway, run.turn_id).await;
+        let state = gateway.state.clone();
+        let turn = run.turn_id;
+        let asking = tokio::spawn(async move {
+            let both = vec![question(true), question(true)];
+            let _ = super::ask(&state, turn, Some(call), both).await;
+        });
+        let asked = || async { gateway.storage.agent_questions(Scope::Turn(turn)).await };
+        assert!(
+            gateway
+                .comes_to(|| async { asked().await.unwrap().len() == 2 })
+                .await
+        );
+        let rows = asked().await.unwrap();
+        reply_to(&gateway, rows[0].view.id, "the nearest station").await;
+        assert!(
+            gateway
+                .comes_to(|| async {
+                    let rows = asked().await.unwrap();
+                    rows[0].arrivals.iter().any(|it| it.taken_by.is_some())
+                })
+                .await
+        );
+        assert!(steers(&gateway, &run).await.is_empty());
+        asking.abort();
+        gateway
+            .storage
+            .update_tool_call_result(call, "", "", status, 1, false, None, None, None)
+            .await
+            .unwrap();
+        let first = || async { steers(&gateway, &run).await.len() == 1 };
+        assert!(gateway.comes_to(first).await);
+        assert!(steers(&gateway, &run).await[0].contains("the nearest station"));
+        // Nothing stays for the second any more, so its answer is a message.
+        assert!(
+            gateway
+                .comes_to(|| async { !asked().await.unwrap()[1].view.waiting })
+                .await
+        );
+        reply_to(&gateway, rows[1].view.id, "by train").await;
+        let both = || async { steers(&gateway, &run).await.len() == 2 };
+        assert!(gateway.comes_to(both).await);
+        assert!(steers(&gateway, &run).await[1].contains("by train"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(steers(&gateway, &run).await.len(), 2);
+        owner.release(TurnState::Completed).await;
+    }
+}
+
+/// The question is closed once the answer is saved, so the person cannot send
+/// it again. It reaches the agent without a restart all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_answer_reaches_the_agent_after_a_store_failure_or_the_page_closing() {
+    for page_closes in [false, true] {
+        let gateway = started().await;
+        let run = running(&gateway, false).await;
+        let asked = ask(&gateway, &run, vec![question(true)]).await;
+        gateway
+            .storage
+            .update_turn_state(run.turn_id, TurnState::Completed)
+            .await
+            .unwrap();
+        gateway
+            .state
+            .occupy_session(run.session_id, Default::default())
+            .await;
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            let renamed = gateway
+                .storage
+                .with_conn(move |conn| conn.execute(&sql, []));
+            renamed.await.unwrap();
+        };
+        let id = asked[0].view.id;
+        if page_closes {
+            let mut request = Box::pin(respond(
+                State(gateway.state.clone()),
+                RouteCaller::PERSON,
+                Path(id),
+                Json(answer()),
+            ));
+            // The request is dropped at the first moment the answer is saved.
+            loop {
+                let _ = futures::poll!(&mut request);
+                let rows = gateway.storage.agent_questions(Scope::One(id)).await;
+                if !rows.unwrap()[0].open() {
+                    break;
+                }
+            }
+            drop(request);
+        } else {
+            rename("turn_queue", "out_of_reach").await;
+            reply_to(&gateway, id, "yes").await;
+            rename("out_of_reach", "turn_queue").await;
+        }
+        let queued = || async {
+            let queued = gateway
+                .state
+                .storage
+                .list_queued_turn_inputs(run.session_id);
+            queued.await.unwrap()
+        };
+        assert!(
+            gateway
+                .comes_to(|| async { queued().await.len() == 1 })
+                .await
+        );
+        assert!(queued().await[0].content.contains("yes"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(queued().await.len(), 1);
+    }
+}
+
+/// The person's time limit passes while the agent is at work on something
+/// else. It hears of that as it comes to its end, unless an answer came after
+/// all, and no other turn starts to say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_at_work_accounts_for_a_time_limit_before_it_finishes() {
+    for late_answer in [false, true] {
+        let gateway = started().await;
+        gateway
+            .state
+            .runtime_config
+            .write()
+            .unwrap()
+            .runtime
+            .hitl
+            .question_minutes = Some(5);
+        let run = running(&gateway, false).await;
+        let ownership = gateway.state.turn_ownership.session(gateway.session_id);
+        let claim = ownership.claim().await.unwrap();
+        let owner = claim.start(run.turn_id, Default::default());
+        let asked = ask(&gateway, &run, vec![question(true)]).await;
+        time_passes(&gateway).await;
+        crate::service::announce_session_updated(&gateway.state.broadcast, run.session_id);
+        let id = asked[0].view.id;
+        let passed = || async {
+            let rows = gateway.storage.agent_questions(Scope::One(id)).await;
+            rows.unwrap()[0].view.timed_out
+        };
+        assert!(gateway.comes_to(passed).await);
+        if late_answer {
+            reply_to(&gateway, id, "the nearest station").await;
+            // Nobody attends this run, so an answer comes after it.
+            let queued = gateway
+                .state
+                .storage
+                .list_queued_turn_inputs(run.session_id);
+            let [answer] = queued.await.unwrap().try_into().unwrap();
+            assert!(answer.content.contains("the nearest station"));
+        }
+        let review = Review {
+            state: gateway.state.clone(),
+            experimentation: Default::default(),
+        };
+        let reply = || CompletedReply {
+            execution: &run,
+            round: 2,
+            text: "",
+            accumulated: "",
+            closing_account_due: false,
+            closing_account_requested: true,
+        };
+        let told = review.after_reply(reply()).await.unwrap();
+        assert_eq!(told.is_some(), !late_answer);
+        if let Some(told) = told {
+            assert!(told.prompt.contains("Is Bath close enough?"));
+            assert!(told.text == ReplyText::Stream);
+        }
+        assert!(review.after_reply(reply()).await.unwrap().is_none());
+        gateway
+            .storage
+            .update_turn_state(run.turn_id, TurnState::Completed)
+            .await
+            .unwrap();
+        super::deliver_owed(&gateway.state, run.turn_id).await;
+        let queued = gateway
+            .state
+            .storage
+            .list_queued_turn_inputs(run.session_id);
+        assert_eq!(queued.await.unwrap().len(), usize::from(late_answer));
+        owner.release(TurnState::Completed).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
     for on_record in [false, true] {
@@ -904,29 +1160,7 @@ async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
             .await
             .unwrap()
             .start(run.turn_id, Default::default());
-        let call = gateway
-            .storage
-            .create_tool_call(NewToolCall {
-                execution: None,
-                turn_id: run.turn_id,
-                agent_id: gateway.agent_id.clone(),
-                call_id: "call-1".into(),
-                tool: words::TOOL.into(),
-                arguments: "{}".into(),
-                result: None,
-                model_result: None,
-                status: None,
-                duration_ms: None,
-                truncated: false,
-                total_bytes: None,
-                provider_round: 1,
-                display_summary: None,
-                position: 0,
-                parent_call_id: None,
-            })
-            .await
-            .unwrap()
-            .id;
+        let call = recorded_call(&gateway, run.turn_id).await;
         let state = gateway.state.clone();
         let turn = run.turn_id;
         let asking = tokio::spawn(async move {
@@ -1060,11 +1294,16 @@ pub(crate) async fn finish_answer(gateway: &Fixture, report: &str) {
 /// Shutdown ends the turn that took the answer up.
 pub(crate) async fn shut_down_answer(gateway: &Fixture) {
     use swage_storage::model::TurnEnding;
+    let ending = TurnEnding::ShutDown(crate::shutdown::TURN_SHUTDOWN_REASON.into());
+    end_answer(gateway, ending).await;
+}
+
+/// The turn that took the answer up ends as `ending`, without a reply.
+pub(crate) async fn end_answer(gateway: &Fixture, ending: swage_storage::model::TurnEnding) {
     let state = &gateway.state;
     let store = state.storage.as_ref();
     let id = admit_answer(gateway).await;
     let turn = store.get_turn(id).await.unwrap().unwrap();
-    let ending = TurnEnding::ShutDown(crate::shutdown::TURN_SHUTDOWN_REASON.into());
     store
         .end_turn(turn.thread_id, id, None, Vec::new(), ending)
         .await
@@ -1194,6 +1433,7 @@ async fn a_second_pause_keeps_the_original_reporting_links_after_history_is_clea
                         schedules: &schedules,
                         schedule_routing: Some(&routing),
                         asked_at: Vec::new(),
+                        answered_from: None,
                         word: "Done.",
                         shown: None,
                     },

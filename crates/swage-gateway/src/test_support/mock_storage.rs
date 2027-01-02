@@ -6313,6 +6313,9 @@ fn enqueue_mock_turn_input(
         created_at: chrono::Utc::now(),
         limits_handed_on: input.limits_handed_on,
     };
+    if queued.turn_options.as_ref().is_some_and(|o| o.lets_go) {
+        db.let_go(queued.thread_id);
+    }
     db.turn_queue.push(queued.clone());
     queued
 }

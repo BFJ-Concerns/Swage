@@ -18,7 +18,7 @@ use super::deadline;
 use super::in_words::{self, Answer, Answered, Said};
 use crate::channel_gateway::{
     ChannelOrigin, DeliveryAttribution, QuestionChatDelivery, deliver_question_to_chat,
-    deliver_to_targets, origin_of_link,
+    deliver_to_targets, includes_address, origin_of_link,
 };
 use crate::state::AppState;
 
@@ -41,29 +41,22 @@ pub(crate) async fn chats_for(
         && let Ok(routing) =
             serde_json::from_value::<DeliveryRoutingRequest>(schedule.delivery_routing.clone())
     {
-        let explicit_channels: Vec<ChannelOrigin> = routing
+        let explicit_channels: Vec<DeliveryTarget> = routing
             .home_target
             .into_iter()
             .chain(routing.explicit_targets)
-            .filter_map(|target| match target {
-                DeliveryTarget::Channel {
-                    integration,
-                    account,
-                    conversation,
-                } => Some(ChannelOrigin {
-                    integration,
-                    account,
-                    conversation,
-                }),
-                _ => None,
-            })
+            .filter(|target| matches!(target, DeliveryTarget::Channel { .. }))
             .collect();
         if !explicit_channels.is_empty() {
-            return Ok(links
-                .into_iter()
-                .filter_map(|link| origin_of_link(&link).ok())
-                .filter(|origin| explicit_channels.contains(origin))
-                .collect());
+            let mut chats = Vec::new();
+            for link in links {
+                if let Ok(origin) = origin_of_link(&link)
+                    && includes_address(state, &explicit_channels, &origin.home_target()).await?
+                {
+                    chats.push(origin);
+                }
+            }
+            return Ok(chats);
         }
     }
     let conversation = match (question.owner, question.session_id) {

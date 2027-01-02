@@ -222,6 +222,60 @@ async fn closing_keeps_waits_and_drafts_until_discard_but_stop_takes_everything_
     }
 }
 
+/// Only Swage stopping leaves interrupted work to go on. A Stop that comes as
+/// the turn completes, and a wait for permission that ran out, end it, so an
+/// answer could start nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_outlives_an_interruption_only_where_the_work_does() {
+    use crate::model::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON, TurnEnding};
+
+    let interrupted = |reason: &str| TurnEnding::Interrupted(reason.into());
+    for (ending, stopped, lives) in [
+        (
+            TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.into()),
+            false,
+            true,
+        ),
+        (interrupted(TURN_RECOVERY_REASON), false, true),
+        (interrupted("Nobody answered in time"), false, false),
+        (TurnEnding::Completed, false, true),
+        (TurnEnding::Completed, true, false),
+    ] {
+        let db = SqliteStorage::in_memory().unwrap();
+        let turn = run(&db).await;
+        let waiting = ask(&db, turn, true).await.view;
+        let draft = ask(&db, turn, false).await.view.id;
+        db.change_agent_questions(response(draft, RespondToQuestion::Begin { revision: 1 }))
+            .await
+            .unwrap()
+            .unwrap();
+        if stopped {
+            let stop = crate::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(waiting.session_id),
+                entity_kind: "turn".into(),
+                entity_id: turn.to_string(),
+                event_kind: TURN_STOP_REQUESTED.into(),
+                summary: "Stopped".into(),
+                metadata: Default::default(),
+            };
+            crate::AuditStore::create_audit_event(&db, stop)
+                .await
+                .unwrap();
+        }
+        let case = format!("{ending:?}, stopped: {stopped}");
+        db.end_turn(waiting.thread_id, turn, None, Vec::new(), ending)
+            .await
+            .unwrap();
+        for id in [waiting.id, draft] {
+            let taken = db.change_agent_questions(send(id)).await.unwrap();
+            assert_eq!(taken.is_ok(), lives, "{case}");
+        }
+        let owed = db.agent_questions(Scope::PendingDelivery).await.unwrap();
+        assert_eq!(owed.len(), if lives { 2 } else { 0 }, "{case}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn expiry_releases_the_wait_once_and_only_a_living_turn_takes_the_late_answer() {
     let db = SqliteStorage::in_memory().unwrap();
@@ -248,9 +302,9 @@ async fn expiry_releases_the_wait_once_and_only_a_living_turn_takes_the_late_ans
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sent[0].arrivals.len(), 2);
-    assert!(sent[0].arrivals[1].answer.is_some());
-    assert_ne!(sent[0].arrivals[1].id, sent[0].arrivals[0].id);
+    // The answer takes the place of the word that none came.
+    assert_eq!(sent[0].arrivals.len(), 1);
+    assert!(sent[0].arrivals[0].answer.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -318,7 +372,10 @@ async fn invalid_edits_and_replies_cannot_change_other_questions_or_other_turns(
     }
     assert_eq!(db.agent_questions(Scope::Open).await.unwrap(), [q]);
     let released = db
-        .change_agent_questions(Change::Release { turn })
+        .change_agent_questions(Change::Abandon {
+            turn,
+            questions: vec![id],
+        })
         .await
         .unwrap()
         .unwrap();

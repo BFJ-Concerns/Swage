@@ -203,9 +203,23 @@ impl Conversation {
     }
 
     async fn send_to(&self, thread: Uuid, text: &str) {
+        self.send_with(json!({"content": text, "thread_id": thread}))
+            .await;
+    }
+
+    /// Write to the agent at work, for it to read next.
+    async fn send_steer(&self, text: &str) {
+        let turns = self.state.storage.list_turns_by_thread(self.thread);
+        let turn = turns.await.unwrap().pop().unwrap().id;
+        self.send_with(json!({"content": text, "steer_turn_id": turn}))
+            .await;
+    }
+
+    async fn send_with(&self, mut message: Value) {
+        message["type"] = json!("send_message");
         let (tx, mut refused) = mpsc::unbounded_channel();
         crate::websocket::dispatch_client_message(
-            &json!({"type": "send_message", "content": text, "thread_id": thread}).to_string(),
+            &message.to_string(),
             &self.state,
             self.session,
             tx,
@@ -213,6 +227,56 @@ impl Conversation {
         )
         .await;
         assert!(refused.try_recv().is_err(), "the message was refused");
+    }
+
+    /// A chat linked to the conversation.
+    async fn link_a_chat(&self) {
+        let general = self.state.topic_store.general_scope().await.unwrap();
+        self.state
+            .storage
+            .upsert_channel_link(swage_storage::NewChannelLink {
+                integration: "dev_dm".into(),
+                account: "local".into(),
+                conversation: "home".into(),
+                topic_id: general.id,
+                agent_id: "gateway".into(),
+                session_id: Some(self.session),
+                home_target: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn write_in_the_chat(&self, text: &str) {
+        crate::channel_gateway::handle_dev_dm_inbound(
+            &self.state,
+            crate::channel_gateway::DevDmInboundRequest {
+                account: "local".into(),
+                user_id: "home".into(),
+                text: text.into(),
+                routing: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// What the chat has been sent.
+    async fn chat_reads(&self) -> Vec<String> {
+        let sent = self.state.storage.list_delivery_records().await.unwrap();
+        sent.into_iter().map(|sent| sent.content).collect()
+    }
+
+    /// The agent is at a piece of work that [`Self::measured`] ends.
+    async fn at_work(&self) {
+        self.comes_to("the next piece of work", async || {
+            let turns = self.state.storage.list_turns_by_thread(self.thread);
+            let turn = turns.await.unwrap().pop()?;
+            let made = self.state.storage.list_tool_calls_by_turn(turn.id);
+            let made = made.await.unwrap();
+            made.into_iter().find(|call| call.tool == "measure")
+        })
+        .await;
     }
 
     async fn comes_to<T>(&self, what: &str, look: impl AsyncFn() -> Option<T>) -> T {
@@ -359,16 +423,7 @@ async fn work_goes_on_beside_an_optional_question_and_its_answer_joins_it() {
     let question = talk.first_question().await;
     assert!(!question.waiting);
     // The agent is at its next piece of work while the question stands.
-    talk.comes_to("the next piece of work", async || {
-        let turns = talk.state.storage.list_turns_by_thread(talk.thread);
-        let turn = turns.await.unwrap().pop()?;
-        let made = talk.state.storage.list_tool_calls_by_turn(turn.id);
-        made.await
-            .unwrap()
-            .into_iter()
-            .find(|call| call.tool == "measure")
-    })
-    .await;
+    talk.at_work().await;
     talk.answer(
         &question,
         PersonAnswer::Text {
@@ -679,36 +734,140 @@ async fn a_linked_chats_message_does_not_wait_behind_a_question() {
         says("Painted."),
     ])
     .await;
-    let general = talk.state.topic_store.general_scope().await.unwrap();
-    talk.state
-        .storage
-        .upsert_channel_link(swage_storage::NewChannelLink {
-            integration: "dev_dm".into(),
-            account: "local".into(),
-            conversation: "home".into(),
-            topic_id: general.id,
-            agent_id: "gateway".into(),
-            session_id: Some(talk.session),
-            home_target: None,
-        })
-        .await
-        .unwrap();
+    talk.link_a_chat().await;
     talk.send("Build the shelf").await;
     talk.first_question().await;
-    crate::channel_gateway::handle_dev_dm_inbound(
-        &talk.state,
-        crate::channel_gateway::DevDmInboundRequest {
-            account: "local".into(),
-            user_id: "home".into(),
-            text: "Paint the old one".into(),
-            routing: Default::default(),
-        },
-    )
-    .await
-    .unwrap();
+    talk.write_in_the_chat("Paint the old one").await;
     assert_eq!(talk.replies(2).await, ["The shelf can wait.", "Painted."]);
     let requests = talk.requests().await.remove(1);
     assert!(last(&requests[0]).contains("Paint the old one"));
+}
+
+/// A chat answers a question of a turn that was started in the browser. What
+/// the turn goes on to say is the chat's to hear as well, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_answers_a_turn_at_work_gets_its_reply() {
+    for waits in [true, false] {
+        let mut rounds = vec![asks("Which wood?", waits)];
+        if !waits {
+            rounds.push(calls("measure", json!({})));
+        }
+        rounds.push(says("Ash it is."));
+        let talk = Conversation::with(rounds).await;
+        talk.link_a_chat().await;
+        talk.send("Build the shelf").await;
+        talk.first_question().await;
+        let code = talk
+            .comes_to("the question in the chat", async || {
+                let asked = talk.chat_reads().await.into_iter().next()?;
+                let mut words = asked.split_whitespace();
+                words.find(|word| word.starts_with("#q")).map(str::to_owned)
+            })
+            .await;
+        if !waits {
+            talk.at_work().await;
+        }
+        talk.write_in_the_chat(&format!("{code} Ash")).await;
+        talk.measured.notify_one();
+        assert_eq!(talk.replies(1).await, ["Ash it is."]);
+        let heard = async || {
+            let read = talk.chat_reads().await;
+            read.iter().filter(|read| *read == "Ash it is.").count()
+        };
+        talk.comes_to("the reply in the chat", async || {
+            (heard().await > 0).then_some(())
+        })
+        .await;
+        talk.state.drain_sends().await;
+        assert_eq!(heard().await, 1);
+    }
+}
+
+/// A message the agent has read changes nothing about what it asks next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_after_a_message_is_read_waits_for_its_answer() {
+    let talk = Conversation::with(vec![
+        calls("measure", json!({})),
+        asks("Which colour?", true),
+        says("Painted."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    talk.at_work().await;
+    talk.send_steer("Paint the old one").await;
+    talk.measured.notify_one();
+    let colour = talk.first_question().await;
+    assert!(colour.waiting);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(talk.first_question().await.waiting);
+    talk.answer(&colour, PersonAnswer::Choices { indices: vec![1] })
+        .await;
+    assert_eq!(talk.replies(1).await, ["Painted."]);
+    let requests = talk.requests().await.remove(0);
+    assert!(last(&requests[1]).contains("Paint the old one"));
+}
+
+/// The message came before the question, and the agent has yet to read it. So
+/// it comes first, and the question does not keep it waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_before_a_message_is_read_does_not_hold_it_up() {
+    let talk = Conversation::held_at(
+        Some(0),
+        vec![
+            asks("Which wood?", true),
+            says("Painted instead."),
+            says(""),
+        ],
+    )
+    .await;
+    talk.send("Build the shelf").await;
+    talk.held.reached.notified().await;
+    talk.send_steer("Paint the old one").await;
+    talk.held.let_go.notify_one();
+    assert_eq!(talk.replies(1).await, ["Painted instead."]);
+    let requests = talk.requests().await.remove(0);
+    let read = serde_json::to_string(&requests[1]).unwrap();
+    assert!(read.contains("Paint the old one"));
+}
+
+/// A chat's message comes next, after the work the agent is at. What the
+/// agent then asks does not keep it waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chats_message_is_not_kept_behind_a_question_asked_after_it() {
+    let talk = Conversation::with(vec![
+        calls("measure", json!({})),
+        asks("Which wood?", true),
+        says("The shelf can wait."),
+        says(""),
+        says("Painted."),
+    ])
+    .await;
+    talk.link_a_chat().await;
+    talk.send("Build the shelf").await;
+    talk.at_work().await;
+    talk.write_in_the_chat("Paint the old one").await;
+    talk.measured.notify_one();
+    assert_eq!(talk.replies(2).await, ["The shelf can wait.", "Painted."]);
+}
+
+/// The person chose to have this message wait its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_put_in_the_queue_leaves_the_question_waiting() {
+    let talk = Conversation::with(vec![
+        asks("Which wood?", true),
+        says("Ash it is."),
+        says("Swept."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    let wood = talk.first_question().await;
+    talk.send_with(json!({"content": "Sweep up", "queue_only": true}))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(talk.first_question().await.waiting);
+    talk.answer(&wood, PersonAnswer::Choices { indices: vec![1] })
+        .await;
+    assert_eq!(talk.replies(2).await, ["Ash it is.", "Swept."]);
 }
 
 /// The person answers the wording in front of them while the agent changes it.

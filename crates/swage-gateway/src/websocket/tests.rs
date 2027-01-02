@@ -1845,6 +1845,94 @@ async fn queued_websocket_sends_keep_their_own_model_choices() {
     );
 }
 
+/// The model goes with the message it was sent with. Where the message could
+/// not be kept, the conversation has the model it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_could_not_be_queued_leaves_the_conversations_model() {
+    use swage_storage::{SessionStore, TopicStore};
+    let mut config = crate::test_support::sandboxed_turn_config();
+    config.models.entries.insert(
+        "second-model".into(),
+        swage_config::ModelEndpointConfig {
+            model_id: "second-wire".into(),
+            ..Default::default()
+        },
+    );
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage.create_session(swage_storage::fixtures::new_session(general.id));
+    let session_id = session.await.unwrap().id;
+    swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id,
+            agent_id: "gateway".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = crate::state::AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "busy")
+        .await
+        .unwrap();
+    state.occupy_session(session_id, Default::default()).await;
+    let model = async || {
+        let session = storage.get_session(session_id).await;
+        session.unwrap().unwrap().selected_model_id
+    };
+    let before = model().await;
+    for kept in [false, true] {
+        let allowed = if kept {
+            "DROP TRIGGER refuses"
+        } else {
+            "CREATE TRIGGER refuses BEFORE INSERT ON turn_queue
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+        };
+        let changed = storage.with_conn(move |conn| conn.execute_batch(allowed));
+        changed.await.unwrap();
+        let (tx, mut refused) = tokio::sync::mpsc::unbounded_channel();
+        let message = serde_json::json!({
+            "type": "send_message",
+            "content": "one",
+            "selected_model_id": "second-model",
+        });
+        dispatch_client_message(
+            &message.to_string(),
+            &state,
+            session_id,
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        let why: Vec<_> = std::iter::from_fn(|| refused.try_recv().ok())
+            .filter_map(|event| match event {
+                ServerEvent::MessageRefused { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        if kept {
+            assert!(why.is_empty(), "{why:?}");
+        } else {
+            assert!(why[0].contains("the disk is full"), "{why:?}");
+        }
+        let expected = if kept {
+            Some("second-model".to_owned())
+        } else {
+            before.clone()
+        };
+        assert_eq!(model().await, expected);
+    }
+}
+
 #[tokio::test]
 async fn send_message_during_shutdown_is_refused_with_client_id_and_creates_no_turn() {
     let (state, session_id) = crate::test_support::make_state_with_config(

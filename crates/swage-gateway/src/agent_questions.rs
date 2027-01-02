@@ -5,6 +5,8 @@
 pub(crate) mod chats;
 pub(crate) mod words;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use swage_agent::{
     AgentError,
@@ -16,7 +18,7 @@ use swage_core::{GatewayError, StorageError};
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, QuestionWording};
 use swage_storage::{
     MessageOrigin, Storage, ThreadStore,
-    agent_questions::{Change, Edit, Notice, Record, Refused, Scope},
+    agent_questions::{Change, Changed, Edit, Notice, Record, Refused, Scope},
 };
 use uuid::Uuid;
 
@@ -110,9 +112,23 @@ pub(crate) async fn ask(
     } else {
         Default::default()
     };
+    let hold = attended && !finishing(storage, turn_id).await?;
+    let to_hold: Vec<bool> = edits
+        .iter()
+        .map(|edit| {
+            hold && matches!(
+                edit,
+                Edit::Ask { wait: true, .. }
+                    | Edit::Revise {
+                        wait: Some(true),
+                        ..
+                    }
+            )
+        })
+        .collect();
     let change = Change::Edit {
         turn: turn_id,
-        hold: attended && !finishing(storage, turn_id).await?,
+        hold,
         edits,
         route,
         minutes: state.active_config().runtime.hitl.question_minutes,
@@ -122,23 +138,33 @@ pub(crate) async fn ask(
         Ok(rows) => rows,
         Err(reason) => return Ok(Err(reason)),
     };
+    let mut stay = Stay {
+        state,
+        turn: turn_id,
+        questions: rows
+            .iter()
+            .filter(|row| row.holds_call())
+            .map(|row| row.view.id)
+            .collect(),
+    };
     let mut settled = Vec::new();
-    let mut held = Vec::new();
-    for row in rows {
-        publish(state, &row).await?;
+    for (row, to_hold) in rows.into_iter().zip(to_hold) {
+        publish(state, &row).await;
         if row.open() {
             chats::tell_of(state, &row);
         }
-        if row.holds_call() {
-            held.push(settled.len());
-        }
         settled.push(Settled {
             id: id_of(&row),
+            // A message the person had already sent is what it goes on with.
+            left: if to_hold && !row.holds_call() {
+                Left::Released
+            } else {
+                Left::Recorded { attended }
+            },
             row,
-            left: Left::Recorded { attended },
         });
     }
-    while !held.is_empty() {
+    while !stay.questions.is_empty() {
         match signals.recv().await {
             Ok(ServerEvent::SessionUpdated { session_id }) if session_id == thread.session_id => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -147,21 +173,26 @@ pub(crate) async fn ask(
             }
             Ok(_) => continue,
         }
-        let now = storage.agent_questions(Scope::Turn(turn_id)).await?;
-        let mut still_held = Vec::new();
-        for index in held {
-            let question = &mut settled[index];
-            let Some(row) = now.iter().find(|q| q.view.id == question.row.view.id) else {
+        let Some(now) = read(state, Scope::Turn(turn_id)).await else {
+            return Ok(Err(Refused::Closed));
+        };
+        for question in &mut settled {
+            let id = question.row.view.id;
+            if !stay.questions.contains(&id) {
+                continue;
+            }
+            let Some(row) = now.iter().find(|row| row.view.id == id) else {
                 return Ok(Err(Refused::Closed));
             };
             question.row = row.clone();
             if row.holds_call() {
-                still_held.push(index);
                 continue;
             }
             question.left = match row.arrivals.iter().find(|notice| notice.waiting) {
                 Some(notice) => {
-                    take(storage, row, notice, call).await?;
+                    if !take(state, row, notice, call).await {
+                        return Ok(Err(Refused::Closed));
+                    }
                     match &notice.answer {
                         Some(answer) => Left::Answered {
                             answer: answer.clone(),
@@ -170,14 +201,85 @@ pub(crate) async fn ask(
                         None => Left::TimeRanOut,
                     }
                 }
-                None if row.open() => Left::Released,
+                None if row.withdrawn() => Left::Recorded { attended },
+                // Still to be answered, or answered once this call no longer
+                // stayed for it, so that the answer comes as a message.
+                None if row.open() || row.answered() => Left::Released,
                 // Stopped, which takes every question back.
                 None => return Ok(Err(Refused::Closed)),
             };
+            stay.questions.retain(|held| *held != id);
         }
-        held = still_held;
     }
     Ok(Ok(settled))
+}
+
+/// The questions a call stays for. A call that goes away before they are
+/// settled, as when its program takes it back, leaves them to the turn: none
+/// of them waits on a call that is no longer there, and what has come for it
+/// reaches the agent as a message.
+struct Stay<'a> {
+    state: &'a AppState,
+    turn: Uuid,
+    questions: Vec<Uuid>,
+}
+
+impl Drop for Stay<'_> {
+    fn drop(&mut self) {
+        // A turn that Swage's closing interrupts leaves what waits with the
+        // conversation.
+        if self.questions.is_empty()
+            || self
+                .state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let (state, turn) = (self.state.clone(), self.turn);
+        let questions = std::mem::take(&mut self.questions);
+        tokio::spawn(async move {
+            let left = change(&state, Change::Abandon { turn, questions }).await;
+            for row in left.into_iter().flatten().flatten() {
+                publish(&state, &row).await;
+            }
+        });
+    }
+}
+
+/// Ask the store until it answers. None once Swage is closing.
+async fn until_stored<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+    state: &AppState,
+    work: impl Fn(AppState) -> F,
+) -> Option<T> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match work(state.clone()).await {
+            Ok(done) => return Some(done),
+            Err(error) => tracing::warn!(%error, "trying again to settle a question"),
+        }
+        tokio::select! {
+            () = state.shutdown_signal.cancelled() => return None,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn read(state: &AppState, scope: Scope) -> Option<Vec<Record>> {
+    until_stored(state, move |state| {
+        let scope = scope.clone();
+        async move { state.storage.agent_questions(scope).await }
+    })
+    .await
+}
+
+async fn change(state: &AppState, change: Change) -> Option<Changed> {
+    until_stored(state, move |state| {
+        let change = change.clone();
+        async move { state.storage.change_agent_questions(change).await }
+    })
+    .await
 }
 
 /// Whether the turn has given its reply and is settling what becomes of the
@@ -211,20 +313,51 @@ fn seen_wording<'a>(row: &'a Record, notice: &Notice) -> Result<&'a QuestionWord
         .ok_or_else(|| GatewayError::RuntimeError("Missing question wording".into()))
 }
 
-/// Keep the notice until the result of `call` that brings it is on record.
-async fn take(
-    storage: &dyn Storage,
-    row: &Record,
-    notice: &Notice,
-    call: Option<Uuid>,
-) -> Result<(), StorageError> {
+/// Keep the notice until the result of `call` that brings it is on record,
+/// and see that it is. Returns whether the call has it.
+async fn take(state: &AppState, row: &Record, notice: &Notice, call: Option<Uuid>) -> bool {
     let (id, notice) = (row.view.id, notice.id);
-    let change = match call {
+    let taking = match call {
         Some(call) => Change::Taken { id, notice, call },
         None => Change::Queued { id, notice },
     };
-    let _recorded = storage.change_agent_questions(change).await?;
-    Ok(())
+    let taken = change(state, taking).await;
+    if call.is_some() && taken.is_some() {
+        tokio::spawn(follow(state.clone(), id, notice));
+    }
+    taken.is_some()
+}
+
+/// Wait until the call that took `notice` has ended, and deliver the notice
+/// some other way where its result never reached the agent.
+async fn follow(state: AppState, id: Uuid, notice: Uuid) {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        tokio::select! {
+            () = state.shutdown_signal.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+        let rows = match state.storage.agent_questions(Scope::One(id)).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%id, %error, "could not check that an answer reached the agent");
+                continue;
+            }
+        };
+        let owed = rows
+            .iter()
+            .flat_map(|row| &row.arrivals)
+            .find(|item| item.id == notice);
+        match owed {
+            Some(notice) if notice.taken_by.is_some() => {}
+            Some(_) => {
+                deliver_soon(&state, id).await;
+                return;
+            }
+            None => return,
+        }
+    }
 }
 
 /// Whether a question the agent of `thread` asked holds a call of `turn`.
@@ -237,28 +370,6 @@ pub(crate) async fn holds(
     Ok(asked
         .iter()
         .any(|row| row.holds_call() && row.view.thread_id == thread))
-}
-
-/// Let the calls of `turn` go on without their answers, for a message the
-/// person sent to `thread`. One sent to another thread is not for this agent,
-/// whose question waits on.
-pub(crate) async fn release(
-    state: &AppState,
-    turn: Uuid,
-    thread: Uuid,
-) -> Result<(), GatewayError> {
-    if !holds(state, turn, thread).await? {
-        return Ok(());
-    }
-    if let Ok(rows) = state
-        .storage
-        .change_agent_questions(Change::Release { turn })
-        .await?
-        && let Some(row) = rows.first()
-    {
-        announce_session_updated(&state.broadcast, row.view.session_id);
-    }
-    Ok(())
 }
 
 /// What the conversation shows of an answer that arrives as a message.
@@ -282,44 +393,48 @@ fn as_the_person_reads_it(seen: &QuestionWording, answer: Option<&PersonAnswer>)
     format!("Answering “{question}”\n\n{answer}")
 }
 
-async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
+/// Bring the agent what has come of the question, other than what a call that
+/// stays for it takes itself.
+async fn deliver(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
+    let storage = state.storage.as_ref();
+    let Some(row) = storage.agent_questions(Scope::One(id)).await?.pop() else {
+        return Ok(());
+    };
+    let at_work = state
+        .turn_ownership
+        .session(row.view.session_id)
+        .holder()
+        .await
+        == Some(row.view.turn_id)
+        && state
+            .storage
+            .get_turn(row.view.turn_id)
+            .await?
+            .is_some_and(|turn| !turn.state.is_terminal());
+    // A call may have taken the answer, and its turn ended, since.
+    let Some(row) = storage.agent_questions(Scope::One(id)).await?.pop() else {
+        return Ok(());
+    };
     let view = &row.view;
     for notice in &row.arrivals {
         if notice.taken_by.is_some() {
             continue;
         }
-        if notice.waiting
-            && state.turn_ownership.session(view.session_id).holder().await == Some(view.turn_id)
-            && state
-                .storage
-                .get_turn(view.turn_id)
-                .await?
-                .is_some_and(|turn| !turn.state.is_terminal())
-        {
-            continue;
-        }
-        // Publishing wakes the call before delivery runs. It may have
-        // taken this very answer and released its turn in the meantime.
-        if notice.waiting
-            && !state
-                .storage
-                .agent_questions(Scope::One(view.id))
-                .await?
-                .iter()
-                .flat_map(|current| &current.arrivals)
-                .any(|current| current.id == notice.id && current.taken_by.is_none())
-        {
+        // Word that the time ran out waits for the turn to come to its end
+        // ([`Review`]): an answer can still come first, and then there is
+        // nothing to say.
+        if at_work && (notice.waiting || notice.answer.is_none()) {
             continue;
         }
         // Keep the submitted data paired with the copy it belongs to.
         // In particular a later revision must not relabel a choice.
-        let seen = seen_wording(row, notice)?;
+        let seen = seen_wording(&row, notice)?;
         let word = match &notice.answer {
             Some(answer) => {
-                let now = changed_wording(row, notice)?.map(|_| &view.wording);
-                words::answer_message(&id_of(row), seen, now, answer)
+                let now = changed_wording(&row, notice)?.map(|_| &view.wording);
+                words::answer_message(&id_of(&row), seen, now, answer)
             }
-            None => words::time_limit_message(&id_of(row), seen),
+            None => words::time_limit_message(&id_of(&row), seen),
         };
         let mut asked_at: Vec<_> = notice.answered_from.iter().cloned().collect();
         for copy in &row.chats {
@@ -343,6 +458,7 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
             schedules: &schedules,
             schedule_routing: Some(&row.route.schedules),
             asked_at,
+            answered_from: notice.answered_from.clone(),
             word: &word,
             shown: Some(as_the_person_reads_it(seen, notice.answer.as_ref())),
         };
@@ -368,10 +484,62 @@ async fn deliver(state: &AppState, row: &Record) -> Result<(), GatewayError> {
     Ok(())
 }
 
-pub(crate) async fn publish(state: &AppState, row: &Record) -> Result<(), GatewayError> {
+/// Make a change to a question known. The store has the change, so what fails
+/// here is tried again rather than reported to whoever made it.
+pub(crate) async fn publish(state: &AppState, row: &Record) {
     announce_session_updated(&state.broadcast, row.view.session_id);
     arm(state, &row.view);
-    deliver(state, row).await
+    if !row.arrivals.is_empty() {
+        deliver_soon(state, row.view.id).await;
+    }
+}
+
+/// Deliver what has come of a question, trying again until it is delivered or
+/// Swage closes, which leaves it for the next start. Returns once it has been
+/// tried, whether or not that worked.
+///
+/// Boxed because a delivery can start a turn, and a turn can deliver.
+fn deliver_soon(state: &AppState, id: Uuid) -> futures::future::BoxFuture<'static, ()> {
+    let (tried, first) = tokio::sync::oneshot::channel();
+    let tried = std::sync::Arc::new(std::sync::Mutex::new(Some(tried)));
+    let state = state.clone();
+    tokio::spawn(async move {
+        until_stored(&state, |state| {
+            let tried = tried.clone();
+            async move {
+                let delivered = deliver(&state, id).await;
+                if let Some(tried) = tried.lock().ok().and_then(|mut tried| tried.take()) {
+                    let _ = tried.send(());
+                }
+                delivered
+            }
+        })
+        .await;
+    });
+    Box::pin(async move {
+        let _ = first.await;
+    })
+}
+
+/// Deliver what is still owed of the questions of a turn that has ended.
+pub(crate) async fn deliver_owed(state: &AppState, turn: Uuid) {
+    let rows = match state.storage.agent_questions(Scope::Turn(turn)).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%turn, %error, "could not read the questions of a turn that ended");
+            let state = state.clone();
+            tokio::spawn(async move {
+                let rows = read(&state, Scope::Turn(turn)).await;
+                for row in rows.into_iter().flatten() {
+                    deliver_soon(&state, row.view.id).await;
+                }
+            });
+            return;
+        }
+    };
+    for row in rows.iter().filter(|row| !row.arrivals.is_empty()) {
+        deliver_soon(state, row.view.id).await;
+    }
 }
 
 fn arm(state: &AppState, view: &AgentQuestion) {
@@ -394,22 +562,16 @@ fn arm(state: &AppState, view: &AgentQuestion) {
                     Ok(_) => continue,
                 }
             }
-            match state.storage.agent_questions(Scope::One(id)).await {
-                Ok(mut records) => {
-                    let Some(row) = records.pop() else {
-                        return;
-                    };
-                    if row.view.deadline == Some(deadline) {
-                        continue;
-                    }
-                    if row.view.timed_out {
-                        announce_session_updated(&state.broadcast, session);
-                        if let Err(error) = deliver(&state, &row).await {
-                            tracing::warn!(%id,%error,"could not deliver question timeout");
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(%id,%error,"could not check question timeout"),
+            let known = read(&state, Scope::One(id)).await;
+            let Some(row) = known.and_then(|mut rows| rows.pop()) else {
+                return;
+            };
+            if row.view.deadline == Some(deadline) {
+                continue;
+            }
+            if row.view.timed_out {
+                announce_session_updated(&state.broadcast, session);
+                deliver_soon(&state, id).await;
             }
             return;
         }
@@ -430,9 +592,7 @@ pub(crate) async fn restore(state: &AppState) -> Result<(), StorageError> {
     let state = state.clone();
     tokio::spawn(async move {
         for row in due {
-            if let Err(error) = deliver(&state, &row).await {
-                tracing::warn!(id = %row.view.id,%error,"could not resume after a question");
-            }
+            deliver_soon(&state, row.view.id).await;
         }
     });
     Ok(())
@@ -444,6 +604,31 @@ pub(crate) async fn restore(state: &AppState) -> Result<(), StorageError> {
 pub(crate) struct Review {
     pub(crate) state: AppState,
     pub(crate) experimentation: ExperimentationConfig,
+}
+
+impl Review {
+    /// Tell an agent that has come to its end of each wait whose time ran out
+    /// while it worked, so that what it says last takes that in.
+    async fn time_ran_out(&self, rows: &[Record]) -> Result<Option<Continuation>, AgentError> {
+        let mut told = Vec::new();
+        for row in rows {
+            for notice in row
+                .arrivals
+                .iter()
+                .filter(|notice| notice.answer.is_none() && !notice.waiting)
+            {
+                let seen = row.wording_at(notice.revision).unwrap_or(&row.view.wording);
+                told.push(words::time_limit_message(&id_of(row), seen));
+                let (id, notice) = (row.view.id, notice.id);
+                let change = Change::Queued { id, notice };
+                let _recorded = self.state.storage.change_agent_questions(change).await?;
+            }
+        }
+        Ok((!told.is_empty()).then(|| Continuation {
+            prompt: told.join("\n\n"),
+            text: ReplyText::Stream,
+        }))
+    }
 }
 
 /// How the request to settle open questions is worded, by variant name.
@@ -459,23 +644,35 @@ impl ContinueTurn for Review {
         if reply.closing_account_due {
             return Ok(None);
         }
-        let review = Change::Review {
-            turn: reply.execution.turn_id,
-        };
-        let rows = match self.state.storage.change_agent_questions(review).await? {
-            Ok(rows) if !rows.is_empty() => rows,
-            _ => return Ok(None),
-        };
+        let turn = reply.execution.turn_id;
+        let questions = self
+            .state
+            .storage
+            .agent_questions(Scope::Turn(turn))
+            .await?;
+        if let Some(expired) = self.time_ran_out(&questions).await? {
+            return Ok(Some(expired));
+        }
+        if !questions.iter().any(Record::to_review) {
+            return Ok(None);
+        }
+        // Chosen first, so that the record says a question was shown only
+        // once there is a request to show it in.
         let request = select_session_value(
             &self.state,
             &self.experimentation,
             LOCATION_OPEN_QUESTIONS_REQUEST,
             &REQUESTS,
             reply.execution.session_id,
-            Some(reply.execution.turn_id),
+            Some(turn),
         )
         .await
         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let review = Change::Review { turn };
+        let rows = match self.state.storage.change_agent_questions(review).await? {
+            Ok(rows) if !rows.is_empty() => rows,
+            _ => return Ok(None),
+        };
         let ids: Vec<_> = rows.iter().map(id_of).collect();
         let listed: Vec<_> = rows
             .iter()

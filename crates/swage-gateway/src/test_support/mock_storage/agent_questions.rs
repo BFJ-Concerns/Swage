@@ -1,17 +1,59 @@
 use super::*;
 use swage_storage::agent_questions::{
-    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, RemovedCopy, Scope,
+    AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, RemovedCopy,
+    Scope, TakingCall, ending,
 };
 
 impl InMemoryDb {
     fn refresh_questions(&mut self, now: chrono::DateTime<chrono::Utc>) {
-        self.agent_questions.retain_mut(|row| {
+        let mut questions = std::mem::take(&mut self.agent_questions);
+        questions.retain_mut(|row| {
             let Some(turn) = self.turns.get(&row.view.turn_id) else {
                 return false;
             };
-            row.refresh(&turn.state, now);
+            let state = self.ending_of(turn);
+            let became = |call: Uuid| {
+                let status = self
+                    .tool_calls
+                    .iter()
+                    .find(|record| record.id == call)
+                    .and_then(|record| record.status.as_deref());
+                Ok::<_, std::convert::Infallible>(match status {
+                    None => TakingCall::Running,
+                    Some("success") => TakingCall::Returned,
+                    Some(_) => TakingCall::Lost,
+                })
+            };
+            let Ok(_) = row.account_for_taken(state.is_terminal(), became);
+            row.refresh(&state, now);
             true
         });
+        self.agent_questions = questions;
+    }
+
+    fn ending_of(&self, turn: &swage_storage::Turn) -> TurnState {
+        let stopped = self.audit_events.iter().any(|event| {
+            event.entity_kind == "turn"
+                && event.entity_id == turn.id.to_string()
+                && event.event_kind == swage_storage::TURN_STOP_REQUESTED
+                && event.created_at >= turn.created_at
+        });
+        ending(turn.state.clone(), turn.failure_message.as_deref(), stopped)
+    }
+
+    /// As the store does in the write that saves a message sent in place of
+    /// an answer.
+    pub(super) fn let_go(&mut self, thread: Uuid) {
+        self.refresh_questions(chrono::Utc::now());
+        for row in &mut self.agent_questions {
+            let live = self
+                .turns
+                .get(&row.view.turn_id)
+                .is_some_and(|turn| !turn.state.is_terminal());
+            if live && row.view.thread_id == thread && row.open() && row.holds_call() {
+                row.let_go();
+            }
+        }
     }
 }
 
@@ -65,7 +107,7 @@ impl AgentQuestionStore for MockStorage {
             thread_id: t.thread_id,
             turn_id: t.id,
             agent_id: t.agent_id.clone(),
-            state: t.state.clone(),
+            state: db.ending_of(t),
         };
         let rows: Vec<_> = db
             .agent_questions
@@ -76,9 +118,19 @@ impl AgentQuestionStore for MockStorage {
         change.mask(|s| {
             self.secret_values.mask(s);
         });
-        let result = owner.apply(&rows, change, now);
-        if let Ok(changed) = &result {
-            for row in changed {
+        let holds = matches!(change, Change::Edit { hold: true, .. });
+        let mut result = owner.apply(&rows, change, now);
+        if let Ok(changed) = &mut result {
+            let unread = db.turn_queue.iter().any(|input| {
+                input.thread_id == owner.thread_id
+                    && input.turn_options.as_ref().is_some_and(|o| o.lets_go)
+            });
+            for row in changed.iter_mut().filter(|row| row.holds_call()) {
+                if holds && unread {
+                    row.let_go();
+                }
+            }
+            for row in &*changed {
                 if let Some(old) = db
                     .agent_questions
                     .iter_mut()

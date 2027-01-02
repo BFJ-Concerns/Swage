@@ -186,25 +186,34 @@ pub(crate) async fn put_back(
     Ok(WentBack::Now(Answering::of(&session, &config)))
 }
 
+/// The key of the offered model that a message to be kept waiting chose.
+pub(crate) async fn offered(
+    state: &AppState,
+    session_id: Uuid,
+    choice: &str,
+) -> Result<String, GatewayError> {
+    let (_, config) = next_admission(state, session_id).await?;
+    turn::resolve_offered_model_key(&config, choice)
+}
+
 /// Make the model a waiting message was sent for, an offered key, the
 /// conversation's own, as the message would were it to run at once.
 pub(crate) async fn take_from_message(
     state: &AppState,
     session_id: Uuid,
-    choice: &str,
-) -> Result<String, GatewayError> {
+    key: &str,
+) -> Result<(), GatewayError> {
     let _settings = state.config_updates.lock().await;
     let (session, config) = next_admission(state, session_id).await?;
-    let key = turn::resolve_offered_model_key(&config, choice)?;
     make_own(
         state,
         session,
         &config,
-        &key,
+        key,
         ConfigChangeCaller::MODEL_CHOICE,
     )
     .await?;
-    Ok(key)
+    Ok(())
 }
 
 /// The conversation, and the configuration its next turn is admitted under.

@@ -5,6 +5,7 @@
 
 use swage_core::GatewayError;
 use swage_storage::Turn;
+use swage_storage::agent_questions::Scope;
 use swage_storage::store::{ChatDelivery, PendingChatTurn, ReplySource};
 use uuid::Uuid;
 
@@ -120,6 +121,56 @@ pub(super) async fn prepare_and_send(
     Ok(send(state, &deliveries).await)
 }
 
+/// A copy of `reply` for each of `targets` that is to have it, and whether it
+/// goes out though Swage is closing.
+pub(super) async fn rows_for(
+    state: &AppState,
+    session_id: Uuid,
+    turn: &Turn,
+    reply: &Reply,
+    targets: ReplyTargets,
+) -> Vec<(ChatDelivery, bool)> {
+    let mut sent_to: Vec<(Option<Uuid>, DeliveryTarget)> = targets
+        .replied
+        .into_iter()
+        .map(|target| (None, target))
+        .collect();
+    for (schedule_id, target) in targets.output {
+        // A schedule's destinations have its reports alone. The chat whose
+        // answer took the work up is waiting to hear of it.
+        if !reply.answered && !targets.answered_from.contains(&target) {
+            continue;
+        }
+        let addresses: Vec<_> = sent_to.iter().map(|(_, known)| known.clone()).collect();
+        if super::includes_address(state, &addresses, &target)
+            .await
+            .unwrap_or_else(|_| addresses.contains(&target))
+        {
+            continue;
+        }
+        sent_to.push((Some(schedule_id), target));
+    }
+    sent_to
+        .into_iter()
+        .map(|(schedule_id, target)| {
+            let awaited = schedule_id.is_none() || targets.answered_from.contains(&target);
+            (
+                ChatDelivery {
+                    id: Uuid::new_v4(),
+                    session_id: Some(session_id),
+                    turn_id: Some(turn.id),
+                    schedule_id,
+                    required_links: super::links_to(&targets.required_links, &target),
+                    target: Some(target),
+                    content: reply.text.clone(),
+                    sending: false,
+                },
+                reply.shutdown_notice && awaited,
+            )
+        })
+        .collect()
+}
+
 /// Every admitted and refused input in this batch is accounted for together.
 pub(crate) async fn answer_batch(
     state: &AppState,
@@ -146,33 +197,7 @@ pub(crate) async fn answer_batch(
         let Some(reply) = Reply::of(state, &turn).await else {
             continue;
         };
-        let mut sent_to: Vec<(Option<Uuid>, DeliveryTarget)> = targets
-            .replied
-            .into_iter()
-            .map(|target| (None, target))
-            .collect();
-        if reply.answered {
-            for (schedule_id, target) in targets.output {
-                if !sent_to.iter().any(|(_, existing)| existing == &target) {
-                    sent_to.push((Some(schedule_id), target));
-                }
-            }
-        }
-        planned.extend(sent_to.into_iter().map(|(schedule_id, target)| {
-            (
-                ChatDelivery {
-                    id: Uuid::new_v4(),
-                    session_id: Some(session_id),
-                    turn_id: Some(turn.id),
-                    schedule_id,
-                    required_links: super::links_to(&targets.required_links, &target),
-                    target: Some(target),
-                    content: reply.text.clone(),
-                    sending: false,
-                },
-                reply.shutdown_notice && schedule_id.is_none(),
-            )
-        }));
+        planned.extend(rows_for(state, session_id, &turn, &reply, targets).await);
     }
     prepare_and_send(state, ReplySource::Turn(batch), planned)
         .await?
@@ -181,43 +206,62 @@ pub(crate) async fn answer_batch(
         .map_or(Ok(()), Err)
 }
 
+/// The conversation is gone and its chats may have opened another. Theirs is
+/// still the link the question went through.
+fn forget_conversation(options: &mut swage_storage::QueuedTurnOptions) {
+    for link in options.question_links.iter_mut().flatten() {
+        link.asking_session = None;
+    }
+}
+
+/// Word for each chat that waits to hear what came of work whose conversation
+/// was deleted.
+fn to_tell_of_deletion(targets: &ReplyTargets) -> Vec<ChatDelivery> {
+    let text = Reply::conversation_deleted().text;
+    let replied = targets.replied.iter().map(|target| (None, target));
+    let answered = targets
+        .output
+        .iter()
+        .filter(|(_, target)| targets.answered_from.contains(target))
+        .map(|(schedule, target)| (Some(*schedule), target));
+    let mut told: Vec<ChatDelivery> = Vec::new();
+    for (schedule_id, target) in replied.chain(answered) {
+        if told.iter().any(|row| row.target.as_ref() == Some(target)) {
+            continue;
+        }
+        let Some(row) = for_targets(None, std::slice::from_ref(target), &text).pop() else {
+            continue;
+        };
+        told.push(ChatDelivery {
+            schedule_id,
+            required_links: super::links_to(&targets.required_links, target),
+            ..row
+        });
+    }
+    told
+}
+
 /// The queue deletion and the decision not to present those messages again
 /// were one write. Only the addresses remain, for this notice.
-pub(super) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError> {
+pub(crate) async fn tell_discarded(state: &AppState) -> Result<(), GatewayError> {
     for input in state.storage.discarded_chat_inputs().await? {
-        // The conversation is gone and its chats may have opened another.
-        // Theirs is still the link the question went through.
-        let links = input.question_links.map(|mut links| {
-            for link in &mut links {
-                link.asking_session = None;
-            }
-            links
-        });
-        let targets = super::resolve_chats(
+        let mut options = input.turn_options.unwrap_or_default();
+        forget_conversation(&mut options);
+        let targets = super::targets_of(
             state,
             input.session_id,
             input.targets,
             &input.message_ids,
             false,
-            links.as_deref(),
+            options,
         )
         .await?;
         if targets.unresolved {
             tracing::warn!(queued_id = %input.id, "could not read a deleted message's reply destination");
         }
-        let planned = for_targets(None, &targets.replied, &Reply::conversation_deleted().text)
+        let planned = to_tell_of_deletion(&targets)
             .into_iter()
-            .zip(&targets.replied)
-            .map(|(row, target)| {
-                let required_links = super::links_to(&targets.required_links, target);
-                (
-                    ChatDelivery {
-                        required_links,
-                        ..row
-                    },
-                    false,
-                )
-            })
+            .map(|row| (row, false))
             .collect();
         if let Some(error) = prepare_and_send(state, ReplySource::Discarded(input.id), planned)
             .await?
@@ -284,7 +328,7 @@ async fn resume(state: &AppState, pending: PendingChatTurn) -> Result<(), Gatewa
         });
     }
     if !refused_only && accounts.is_empty() {
-        let targets = super::resolve_chats(
+        let mut targets = super::resolve_chats(
             state,
             session,
             turn.attribution.delivery_targets.clone(),
@@ -293,8 +337,29 @@ async fn resume(state: &AppState, pending: PendingChatTurn) -> Result<(), Gatewa
             None,
         )
         .await?;
+        targets.merge(super::answering_chats(state, session, &turn).await?);
         answer_batch(state, session, id, vec![(turn, targets)]).await
     } else {
         crate::turn_queue::settle_inputs(state, session, &turn, accounts, None).await
     }
+}
+
+/// Tell the chats whose answers `turn` took up how it ended, for a turn that
+/// no chat's message started and so nothing else tells of.
+pub(crate) async fn tell_answering_chats(
+    state: &AppState,
+    session: Uuid,
+    turn: &Turn,
+) -> Result<(), GatewayError> {
+    let owed = state
+        .storage
+        .agent_questions(Scope::Turn(turn.id))
+        .await?
+        .iter()
+        .any(|question| question.answered_from.is_some());
+    if !owed {
+        return Ok(());
+    }
+    let targets = super::answering_chats(state, session, turn).await?;
+    answer_batch(state, session, turn.id, vec![(turn.clone(), targets)]).await
 }

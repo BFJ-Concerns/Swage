@@ -205,11 +205,11 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error.into()),
         }
     }
-    // A message that waits takes its choice of model now, as the
-    // conversation's, and waits holding the key it was sent for, so a later
-    // message's choice does not move it.
+    // A message that waits holds the key it was sent for, so a later
+    // message's choice does not move it. The conversation takes that choice
+    // once it has the message.
     if let Some(choice) = input.model_choice.take() {
-        match crate::conversation_model::take_from_message(state, session_id, &choice).await {
+        match crate::conversation_model::offered(state, session_id, &choice).await {
             Ok(key) => input.model_choice = Some(key),
             Err(error) => return send_failed(error),
         }
@@ -233,11 +233,12 @@ async fn submit_person_turn(
         }),
         _ => steered_to.map(|target| swage_storage::QueuedTurnOptions {
             steer_turn_id: Some(target),
-            ..Default::default()
+            ..swage_storage::QueuedTurnOptions::message_instead()
         }),
     };
+    let chosen = input.model_choice.clone();
     let queued = if options.is_some() {
-        let model = input.model_choice.clone();
+        let model = chosen.clone();
         crate::turn_queue::queue_input_with_options(
             state,
             session_id,
@@ -254,6 +255,12 @@ async fn submit_person_turn(
     };
     if let Err(error) = queued {
         return send_failed(error);
+    }
+    if let Some(key) = chosen
+        && let Err(error) =
+            crate::conversation_model::take_from_message(state, session_id, &key).await
+    {
+        tracing::warn!(%session_id, %error, "the conversation did not take the model its message was sent for");
     }
     // A queued assignment can wait for a decision. A correction lets the
     // intended turn go on without a yes, never a successor on another thread.
@@ -274,9 +281,7 @@ async fn submit_person_turn(
             }
         }
     }
-    if let Err(error) =
-        crate::question::waiting::person_wrote(state, session_id, thread.id, holding).await
-    {
+    if let Err(error) = crate::question::waiting::let_go(state, session_id, holding).await {
         tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }

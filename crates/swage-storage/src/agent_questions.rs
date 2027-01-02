@@ -34,6 +34,10 @@ pub struct Record {
     pub closed_at: Option<DateTime<Utc>>,
     /// The chat whose reply closed it.
     pub answered_from: Option<crate::PendingChannelOrigin>,
+    /// What the answer is delivered as, and the turn that took it while
+    /// still at work. That turn's own reply is what came of the answer.
+    pub answered_as: Option<Uuid>,
+    pub heard_in: Option<Uuid>,
     /// Unsent notifications. Their ids are also the idempotency keys when
     /// queueing work. A timeout and a later answer are separate arrivals.
     pub arrivals: Vec<Notice>,
@@ -172,7 +176,7 @@ pub enum Change {
         id: Uuid,
         copy: usize,
     },
-    /// Reserve the optional questions to be returned at the end of work.
+    /// Keep that the agent is shown its optional questions as it finishes.
     Review {
         turn: Uuid,
     },
@@ -180,10 +184,11 @@ pub enum Change {
     WorkGoesOn {
         turn: Uuid,
     },
-    /// The person has sent a message of their own, for a call that stays
-    /// for an answer to go on with.
-    Release {
+    /// The call that stayed for these has gone. What it waited for reaches
+    /// the agent some other way.
+    Abandon {
         turn: Uuid,
+        questions: Vec<Uuid>,
     },
     /// The queue has the notice.
     Queued {
@@ -229,6 +234,36 @@ pub enum Refused {
     },
 }
 
+/// How a turn ended, for the questions it asked. A turn can read as completed
+/// or interrupted though its work was ended: a Stop was accepted as it came
+/// to its end, or a wait for the person's permission ran out. Only the gateway
+/// stopping leaves the work to go on.
+pub fn ending(state: TurnState, reason: Option<&str>, stopped: bool) -> TurnState {
+    let ended = state == TurnState::Interrupted
+        && reason.is_some_and(|reason| {
+            ![
+                crate::model::TURN_SHUTDOWN_REASON,
+                crate::model::TURN_RECOVERY_REASON,
+            ]
+            .contains(&reason)
+        });
+    if stopped || ended {
+        TurnState::Cancelled
+    } else {
+        state
+    }
+}
+
+/// What became of the call that took a notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakingCall {
+    Running,
+    /// Its result is on record, so the agent has what it took.
+    Returned,
+    /// It ended without one.
+    Lost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditFault {
     NoText,
@@ -240,6 +275,8 @@ pub enum EditFault {
     Answered,
     Withdrawn,
     Closed,
+    /// Closed, after the person's time limit on it had passed.
+    RanOut,
     CannotWaitAgain,
 }
 
@@ -290,6 +327,20 @@ fn check(wording: &QuestionWording) -> Result<(), EditFault> {
 impl Record {
     pub fn open(&self) -> bool {
         self.view.progress == QuestionProgress::Open
+    }
+
+    pub fn answered(&self) -> bool {
+        matches!(self.view.progress, QuestionProgress::Answered { .. })
+    }
+
+    /// Whether the agent took it back.
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn
+    }
+
+    /// Whether the agent is still to be shown it as it finishes.
+    pub fn to_review(&self) -> bool {
+        self.open() && self.reviewed_at.is_none() && !self.view.waiting && !self.view.timed_out
     }
 
     pub fn holds_call(&self) -> bool {
@@ -354,8 +405,18 @@ impl Record {
         }
     }
 
+    /// Go on without the answer a call stays for. The message can change what
+    /// the agent decided when it was shown this, so it is shown again.
+    pub fn let_go(&mut self) {
+        self.leave_wait();
+        self.reviewed_at = None;
+        self.worked_on = false;
+    }
+
     /// A shutdown interrupts the turn but leaves a waiting question with
     /// its conversation. A Stop, failure or limit takes all questions back.
+    /// `state` is the turn's [`ending`]. Settle the calls that took notices
+    /// first ([`Self::account_for_taken`]).
     pub fn refresh(&mut self, state: &TurnState, now: DateTime<Utc>) -> bool {
         let finished = matches!(state, TurnState::Completed | TurnState::Interrupted);
         if state.is_terminal() && !finished {
@@ -363,17 +424,14 @@ impl Record {
             if self.open() {
                 self.close(QuestionProgress::Unanswered, now);
             }
+            if self.arrivals.iter().any(|notice| notice.answer.is_some()) {
+                self.heard_in = Some(self.view.turn_id);
+            }
             self.arrivals.clear();
             return changed;
         }
-        // A completed turn has every result it was given on record.
-        let known = self.arrivals.len();
-        if *state == TurnState::Completed {
-            self.arrivals.retain(|notice| notice.taken_by.is_none());
-        }
-        let settled = self.arrivals.len() != known;
         if !self.open() {
-            return settled;
+            return false;
         }
         let expired = self.view.deadline.is_some_and(|at| now >= at);
         if expired {
@@ -393,7 +451,7 @@ impl Record {
             self.close(QuestionProgress::Unanswered, now);
             return true;
         }
-        expired || settled
+        expired
     }
 
     fn respond(
@@ -447,8 +505,14 @@ impl Record {
                 };
                 self.close(progress, now);
                 self.answered_from.clone_from(&answered_from);
+                // Word that the time ran out is no longer true, unless a call
+                // has it already.
+                self.arrivals
+                    .retain(|notice| notice.answer.is_some() || notice.taken_by.is_some());
+                let id = Uuid::new_v4();
+                self.answered_as = Some(id);
                 self.arrivals.push(Notice {
-                    id: Uuid::new_v4(),
+                    id,
                     revision,
                     answer: Some(answer),
                     answered_from,
@@ -460,24 +524,38 @@ impl Record {
         Ok(())
     }
 
-    /// Settle what a turn cut short left of the notices its calls had taken:
-    /// one whose call has its result on record reached the agent, and any
-    /// other is owed again.
+    /// Settle the notices that calls of the turn had taken. One whose call
+    /// returned reached the agent, and one whose call was lost is owed again,
+    /// whether the turn goes on or is `over`.
     pub fn account_for_taken<E>(
         &mut self,
-        mut recorded: impl FnMut(Uuid) -> Result<bool, E>,
+        over: bool,
+        mut became: impl FnMut(Uuid) -> Result<TakingCall, E>,
     ) -> Result<bool, E> {
-        let before = self.arrivals.clone();
+        let mut settled = false;
         let mut kept = Vec::new();
         for mut notice in std::mem::take(&mut self.arrivals) {
-            match notice.taken_by {
-                Some(call) if recorded(call)? => continue,
-                _ => notice.taken_by = None,
+            if let Some(call) = notice.taken_by {
+                match became(call)? {
+                    TakingCall::Running if !over => {}
+                    TakingCall::Returned => {
+                        settled = true;
+                        if notice.answer.is_some() {
+                            self.heard_in = Some(self.view.turn_id);
+                        }
+                        continue;
+                    }
+                    TakingCall::Running | TakingCall::Lost => {
+                        settled = true;
+                        notice.taken_by = None;
+                        notice.waiting = false;
+                    }
+                }
             }
             kept.push(notice);
         }
         self.arrivals = kept;
-        Ok(self.arrivals != before)
+        Ok(settled)
     }
 }
 
@@ -538,28 +616,28 @@ impl AskingTurn {
                     row
                 }));
             }
-            Change::Review { .. } | Change::Release { .. } => {
+            Change::Review { .. } => {
                 if self.state.is_terminal() {
                     return Err(Refused::Closed);
                 }
                 let own = rows
                     .iter()
-                    .filter(|q| q.open() && q.view.turn_id == self.turn_id);
-                for mut row in own.cloned() {
-                    if matches!(change, Change::Review { .. }) {
-                        if row.reviewed_at.is_some() || row.view.waiting || row.view.timed_out {
-                            continue;
-                        }
-                        row.reviewed_at = Some(now);
-                    } else {
-                        if !row.holds_call() {
-                            continue;
-                        }
-                        row.leave_wait();
-                        // The message can change what the agent decided when
-                        // it was shown this, so it is shown again.
-                        row.reviewed_at = None;
-                        row.worked_on = false;
+                    .filter(|q| q.view.turn_id == self.turn_id && q.to_review());
+                changed.extend(own.cloned().map(|mut row| {
+                    row.reviewed_at = Some(now);
+                    row
+                }));
+            }
+            Change::Abandon { questions, .. } => {
+                for row in rows.iter().filter(|q| questions.contains(&q.view.id)) {
+                    let mut row = row.clone();
+                    // What an ended turn left waiting waits on for the
+                    // conversation.
+                    if row.holds_call() && !self.state.is_terminal() {
+                        row.let_go();
+                    }
+                    for notice in &mut row.arrivals {
+                        notice.waiting &= notice.taken_by.is_some();
                     }
                     changed.push(row);
                 }
@@ -653,6 +731,7 @@ impl AskingTurn {
                 QuestionProgress::Open => Ok(row.clone()),
                 QuestionProgress::Answered { .. } => Err(EditFault::Answered),
                 QuestionProgress::Unanswered if row.withdrawn => Err(EditFault::Withdrawn),
+                QuestionProgress::Unanswered if row.view.timed_out => Err(EditFault::RanOut),
                 QuestionProgress::Unanswered => Err(EditFault::Closed),
             }
         };
@@ -686,6 +765,8 @@ impl AskingTurn {
                     withdrawn: false,
                     closed_at: None,
                     answered_from: None,
+                    answered_as: None,
+                    heard_in: None,
                     arrivals: Vec::new(),
                 };
                 row.wait(wait, hold, minutes, now);
@@ -741,7 +822,7 @@ impl Change {
             Self::Edit { turn, .. }
             | Self::Review { turn }
             | Self::WorkGoesOn { turn }
-            | Self::Release { turn } => ChangedIn::Turn(*turn),
+            | Self::Abandon { turn, .. } => ChangedIn::Turn(*turn),
             Self::Respond { id, .. }
             | Self::Chat { id, .. }
             | Self::Sending { id, .. }

@@ -67,6 +67,7 @@ pub(crate) async fn carried_by(
                 resume_schedules: options.resume_schedules.clone(),
                 resume_schedule_routing: options.resume_schedule_routing.clone(),
                 question_links: options.question_links.clone(),
+                answered_from: options.answered_from.clone(),
                 ..Default::default()
             });
         } else {
@@ -230,6 +231,9 @@ pub(crate) struct Answered<'a> {
     /// The chats the question was put in. They hear the reply too, unless the
     /// work was a schedule's, whose own destinations have it.
     pub(crate) asked_at: Vec<PendingChannelOrigin>,
+    /// The chat that gave the answer. It hears how the work ended even where
+    /// the work is a schedule's, whose destinations have only its reports.
+    pub(crate) answered_from: Option<PendingChannelOrigin>,
     /// What the agent is told.
     pub(crate) word: &'a str,
     /// What the conversation shows the person in place of `word`, where that
@@ -262,6 +266,7 @@ pub(crate) async fn queue_answer(
         schedules,
         schedule_routing,
         asked_at,
+        answered_from,
         word,
         shown,
     } = answered;
@@ -274,6 +279,7 @@ pub(crate) async fn queue_answer(
         return Ok(());
     };
     options.person_text = shown;
+    options.answered_from = answered_from.into_iter().collect();
     // An edit can give a question to another turn. That turn's work and
     // limits apply, but it cannot add its own schedules to this exchange.
     if let Some(links) = question_links {
