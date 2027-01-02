@@ -347,6 +347,20 @@ describe("WorkflowRunView", () => {
     });
   });
 
+  it("folds a reply it couldn't check, without saying that there were private messages", () => {
+    const account: WorkflowRunTerminalAccount = {
+      ...emptyAccount({ ending: "cancelled" }),
+      partial_results: { reason: "cancelled", results: [
+        { journal_entry_id: "writer", seq: 1, label: "writer", output: "Plates ready", private_exchange: "reply_unchecked" },
+      ] },
+    };
+    component = mount(WorkflowRunView, { target: document.body, props: {
+      detail: detail(run(account)), loadState: "loaded", errorMessage: "",
+    } });
+    expect(readableText()).toContain("couldn’t check");
+    expect(readableText()).not.toContain("Plates ready");
+  });
+
   it("shows each interruption the run lived through and marks workers redispatched after one", async () => {
     const account: WorkflowRunTerminalAccount = {
       ...emptyAccount({ ending: "returned" }),

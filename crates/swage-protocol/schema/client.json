@@ -22211,7 +22211,7 @@
       "type": "object"
     },
     "WorkflowPrivateExchange": {
-      "description": "What became, for this reader, of a worker's reply written after private\nmessages on the run's board that the reader had no part in. The reply may\nrepeat them.",
+      "description": "What became, for this reader, of a worker's reply written after private\nmessages on the run's board that the reader had no part in. The reply may\nrepeat them. Where Swage could not tell whether there were any, the reply\nis treated as though there were, and is said to be unchecked.",
       "oneOf": [
         {
           "const": "reply_may_repeat",
@@ -22260,6 +22260,16 @@
         "started_at",
         "outcome"
       ],
+        },
+        {
+          "const": "reply_unchecked",
+          "description": "The person's view where Swage could not read whether there was such an\nexchange. The reply is here.",
+          "type": "string"
+        },
+        {
+          "const": "reply_withheld_unchecked",
+          "description": "An agent's view of the same. `output` is null.",
+          "type": "string"
       "type": "object"
     },
     "WorkflowProviderRoundOutcome": {

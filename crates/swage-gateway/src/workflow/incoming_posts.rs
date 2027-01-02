@@ -68,8 +68,10 @@
 //!   ordinary post. The worker judges that from the post.
 //! - A private message is between its author and this worker. Nobody else on
 //!   the board sees it, the person and the script included. The worker's
-//!   reply to the turn goes to the script and stays in the run's journal,
-//!   so the worker is told to repeat no private message there. One may name
+//!   reply to the turn goes to the script, which can hand on what it says,
+//!   and the person can open it on the run's page, while other agents are
+//!   kept from it. So the worker is told to repeat no private message there.
+//!   One may name
 //!   a post in a discussion by its [`IncomingPost::reply_to`].
 //! - The ids are the ones `workflow_inspect` and `workflow_control` take:
 //!   the worker copies a `post_id` to read a post whole or to answer the
@@ -222,8 +224,9 @@ impl ArrivingPost<'_> {
             }
             Thread::Private => text.push_str(
                 "\n\nA private message to you, seen by you and its author and by nobody else \
-                 on the board. Your reply to this turn is kept in the run's journal, where \
-                 people who cannot see this message read it, so do not repeat the message there.",
+                 on the board. Your reply to this turn goes to the run's script, which can pass \
+                 on what it says, and the person can read it on the run's page, so do not repeat \
+                 the message there.",
             ),
         }
         // A turn shown again is told nothing of what its worker can call.
@@ -399,8 +402,8 @@ impl IncomingPosts<'_> {
              answers a question of yours. Any unmarked post in a discussion reached you \
              because you followed that discussion when it was made. Private messages are seen \
              by you and their author and by nobody else on the board. Your reply to this turn \
-             is kept in the run's journal, where people who cannot see them read it, so do \
-             not repeat one there.]",
+             goes to the run's script, which can pass on what it says, and the person can read \
+             it on the run's page, so do not repeat one there.]",
         );
         let _ = write!(
             text,

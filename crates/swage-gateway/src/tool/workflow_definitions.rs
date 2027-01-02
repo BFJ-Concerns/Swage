@@ -116,7 +116,10 @@
 //!   `workflow_run` returns of a run that ended without returning, and a
 //!   worker's record under the `ending` view of a run that has not ended. It
 //!   has `output` null and `private_exchange` `reply_withheld`, and the rest
-//!   of the record as it would be. It is every reply a worker completed after
+//!   of the record as it would be. Where an ending is told and Swage cannot
+//!   read whom its workers wrote to, every recovered reply is withheld with
+//!   `reply_withheld_unchecked`, which asserts no exchange. It is every
+//!   reply a worker completed after
 //!   a private message it sent or was sent, read by an agent that was not, as
 //!   a worker on that board, one of the two in every private exchange the
 //!   worker had had by the time it replied. The person counts as a member
@@ -598,8 +601,10 @@ fn run(has: &dyn Fn(Grant) -> bool) -> (String, Value) {
          `terminal_account.partial_results.results`. An entry there with `output` null and \
          `private_exchange` `reply_withheld` is a worker that did reply: you are not shown \
          the reply, because the worker had sent or been sent a private message on the run's \
-         board, which its reply may repeat. The person can open it on the run's page, at \
-         `view_url`, so where what it said is needed, tell them it is there. \
+         board, which its reply may repeat. `reply_withheld_unchecked` is a reply you are \
+         not shown because Swage could not tell whether there had been any such message, \
+         which is no sign that there was one. The person can open either on the run's page, \
+         at `view_url`, so where what it said is needed, tell them it is there. \
          A later ending, a failure included, reaches this conversation like a delegated \
          result, without starting a turn, so do not poll for it. A question the run asks \
          after this call has returned reaches no conversation: it waits in Activity and on \
@@ -997,7 +1002,7 @@ fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
         Some((last, rest)) if !rest.is_empty() => format!("{}; and {last}", rest.join("; ")),
         _ => places.concat(),
     };
-    let mut text = format!(
+    let text = format!(
         "A worker's reply that has `output` null and `private_exchange` `reply_withheld` is \
          a reply you are not shown, never a worker that returned nothing or failed. The \
          worker did reply, and the run's script was given the reply whole. You can meet one \
@@ -1006,26 +1011,25 @@ fn reply_withheld(reads: bool, ending: bool, journal: bool) -> String {
          reply that worker completes from then on is shown only to an agent that, as a \
          worker on that board, was one of the two in every private exchange the replying \
          worker had had by the time it replied. So a worker it wrote with in private reads \
-         its later replies only while the replying worker has written in private with \
-         nobody else, the person included. Once it has written in private with two \
-         different members, its later replies are shown to no agent but itself. This goes \
+         its later replies only while the replying worker has sent a private message to \
+         nobody else and been sent none by anybody else, the person included. Once it has \
+         exchanged them with two different members, its later replies are shown to no \
+         agent but itself. This goes \
          by each reply: one you could read stays readable until the run ends, when every \
          such reply is withheld from every agent, and where a later one is withheld from \
-         you before then, the worker has since written in private with somebody other \
-         than you. Starting the run, or reading or writing on its board in the person's \
+         you before then, the worker has since sent a private message to somebody other \
+         than you or been sent one by them, which it need not have read. Starting the \
+         run, or reading or writing on its board in the person's \
          place, puts you in no exchange. The rest of the record is as it would be, with \
          how the call ended, what it cost, the model that answered and the directory the \
          worker worked in, wherever the record has them. What the script did with the \
          reply is not withheld: what the run returned or failed with, and what it went on \
-         to ask of other workers, are shown as they stand. The person can open the reply \
-         on the run's page"
+         to ask of other workers, are shown as they stand. `reply_withheld_unchecked` in its \
+         place is a reply withheld because Swage could not tell whether there had been any \
+         private message, which is no sign that there was one. The person can open either on \
+         the run's page, at `view_url`, so where you or they need what it said, tell them it \
+         is there to open."
     );
-    text.push_str(if reads {
-        ", at `view_url`, so where you or they need what it said, tell them it is there to \
-         open."
-    } else {
-        ", so where you or they need what it said, tell them it is there to open."
-    });
     text
 }
 
@@ -1541,13 +1545,16 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          reading the run, the one that started the run included. The worker on the other \
          side of the message is still shown such a reply only where it was one of the two \
          in every private exchange the replying worker had had by then. So two workers \
-         read each other's later replies only while the one replying has written in \
-         private with nobody else, the person included. Once a worker has written in \
-         private with two different members, its later replies are shown to no agent but \
+         read each other's later replies only while the one replying has sent a private \
+         message to nobody else and been sent none by anybody else, the person included. \
+         A message counts as soon as it is sent, whether or not the worker has read it. Once \
+         a worker has exchanged them with two different members, its later replies are \
+         shown to no agent but \
          itself, though a reply that could be read before then stays readable until the \
          run ends, when every such reply is withheld from every agent. A sender \
          cannot count on reading the replies of the member it writes to: that member may \
-         have written in private with somebody else, or may yet, and the board shows a \
+         have sent a private message to somebody else or been sent one, or may yet, and \
+         the board shows a \
          sender only the private messages it is one of the two in. An agent that wrote a \
          message in the person's place is in no exchange and is shown none of these \
          replies. The script still gets every reply, and the person can open each on the \
@@ -1605,9 +1612,9 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          question, go on with the work that does not depend on the answer, and do not wait \
          for it. Where the rest of your work is done and the answer has not come, end the \
          turn and say in your reply which member you are waiting on and what still depends \
-         on the answer, which waits for your next turn. Your reply to a turn is kept in the \
-         run's journal, where people who cannot see a private message read it, so put \
-         nothing in it that was sent in private, whether by you or to you.\n\n\
+         on the answer, which waits for your next turn. Your reply to a turn goes to the \
+         run's script, which can pass on what it says, and the person can read it on the \
+         run's page, so put nothing in it that was sent in private, whether by you or to you.\n\n\
          Replying to a discussion does not make you a follower, and neither does being \
          named in it. `discussion_follow` makes you a follower of the discussion \
          `discussion_id` names, so that everything posted to it from then on is sent to \

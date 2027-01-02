@@ -782,7 +782,9 @@
 
 {#snippet workerReply(output: unknown, privateExchange: WorkflowPrivateExchange | null | undefined)}
   {#if privateExchange}
-    <p class="detail">This worker exchanged private messages you weren’t part of, and its reply may repeat them.</p>
+    <p class="detail">{privateExchange === "reply_unchecked"
+      ? "Swage couldn’t check whether this worker exchanged private messages you weren’t part of. If it did, its reply may repeat them."
+      : "This worker sent or was sent private messages you weren’t part of, and its reply may repeat them."}</p>
     <details><summary>Show the reply</summary>{@render workerOutput(output)}</details>
   {:else}
     {@render workerOutput(output)}

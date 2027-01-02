@@ -60,6 +60,7 @@ pub(crate) struct MockStorage {
     fail_secret_reads: AtomicBool,
     pub(crate) fail_audit_writes: AtomicBool,
     pub(crate) fail_audit_reads: AtomicBool,
+    pub(crate) fail_private_reply_reads: AtomicBool,
     fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
     fail_snapshot_writes: AtomicBool,
     snapshot_write_count: AtomicUsize,
@@ -272,6 +273,9 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: &[Uuid],
         _: Option<Uuid>,
     ) -> Result<HashSet<Uuid>, StorageError> {
+        if self.fail_private_reply_reads.load(Ordering::Relaxed) {
+            return Err(StorageError::QueryFailed("unreadable".to_owned()));
+        }
         Ok(HashSet::new())
     }
 
@@ -1200,6 +1204,7 @@ impl MockStorage {
             fail_secret_reads: AtomicBool::new(false),
             fail_audit_writes: AtomicBool::new(false),
             fail_audit_reads: AtomicBool::new(false),
+            fail_private_reply_reads: AtomicBool::new(false),
             fail_audit_writes_of_kind: std::sync::Mutex::new(None),
             fail_snapshot_writes: AtomicBool::new(false),
             snapshot_write_count: AtomicUsize::new(0),

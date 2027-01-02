@@ -387,13 +387,19 @@ replies are treated as though they might:
   journal, a worker's own entry and the partial results of a run that never
   returned, which `workflow_run` can itself return.
 - **A worker on the other side** still gets the reply while the run goes on,
-  as long as the worker that gave it had exchanged private messages with
-  nobody else by then. Once a worker has written in private with two other
+  as long as the worker that gave it had sent private messages to nobody
+  else, and been sent none by anybody else, by then. A message counts as soon
+  as it is sent, read or not. Once a worker has exchanged them with two other
   members, no agent but the worker itself reads its later replies. When the
   run ends, all these replies are withheld from every agent.
 - **The person** sees on the run's page that a reply may repeat messages they
   were not part of, and can open it. In the run's JSON, `private_exchange` is
   `reply_may_repeat`.
+
+If Swage can't read whom the workers of an ended run wrote to, it holds back
+all the replies it recovered in the same way, and says that it couldn't check
+instead of saying that there were private messages. `private_exchange` is then
+`reply_unchecked` for the person and `reply_withheld_unchecked` for an agent.
 
 Replies the worker gave before its first private message stay as they were.
 An event is not held back: a worker that repeats a private message in one it

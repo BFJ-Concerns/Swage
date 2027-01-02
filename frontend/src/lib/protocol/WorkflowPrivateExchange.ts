@@ -3,6 +3,7 @@
 /**
  * What became, for this reader, of a worker's reply written after private
  * messages on the run's board that the reader had no part in. The reply may
- * repeat them.
+ * repeat them. Where Swage could not tell whether there were any, the reply
+ * is treated as though there were, and is said to be unchecked.
  */
-export type WorkflowPrivateExchange = "reply_may_repeat" | "reply_withheld";
+export type WorkflowPrivateExchange = "reply_may_repeat" | "reply_withheld" | "reply_unchecked" | "reply_withheld_unchecked";
