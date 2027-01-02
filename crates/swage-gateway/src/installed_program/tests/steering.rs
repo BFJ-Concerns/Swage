@@ -263,6 +263,7 @@ async fn a_message_after_a_finished_reply_tells_its_follow_up_that_the_work_goes
         let answers = part(move |mut stage: Stage| async move {
             if program == Program::ClaudeCode {
                 let asked = stage.hear().await.unwrap();
+                assert!(!asked.to_string().contains("YWJj"), "it has the picture");
                 assert!(!follow_up.goes_on.load(Ordering::SeqCst));
                 let mut init = claude_opens("one");
                 init["claude_code_version"] = json!("2.1.358");
@@ -278,6 +279,7 @@ async fn a_message_after_a_finished_reply_tells_its_follow_up_that_the_work_goes
                 stage.say(claude_done()).await;
             } else {
                 let (asked, _) = antigravity_opens(&mut stage).await;
+                assert!(!asked.to_string().contains("YWJj"), "it has the picture");
                 assert!(!follow_up.goes_on.load(Ordering::SeqCst));
                 inbox.send(&["One more thing"]).await;
                 let sent = prompt(&mut stage, "One more thing").await;

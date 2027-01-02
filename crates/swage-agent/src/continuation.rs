@@ -31,10 +31,16 @@ pub enum ReplyText {
 impl ReplyText {
     /// What holds after a round that called `tools`.
     pub fn after<'a>(self, mut tools: impl Iterator<Item = &'a str>) -> Self {
-        match self {
-            Self::OnlyWithWork { besides } if tools.all(|tool| tool == besides) => self,
-            _ => Self::Stream,
+        if tools.all(|tool| self.stands_after(tool)) {
+            self
+        } else {
+            Self::Stream
         }
+    }
+
+    /// Whether the turn's ending stands though `tool` was called.
+    pub fn stands_after(self, tool: &str) -> bool {
+        matches!(self, Self::OnlyWithWork { besides } if tool == besides)
     }
 }
 

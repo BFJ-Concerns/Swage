@@ -296,6 +296,11 @@ impl HostedTurn {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    /// The tool that `call` names, by itself or through a call route.
+    pub fn tool_of(&self, call: &ToolCall) -> String {
+        self.agent.tool_of(call)
+    }
+
     /// Run a call the program's model made of one of the session's tools.
     ///
     /// Once `withdrawn` resolves nobody waits for the result any more: the

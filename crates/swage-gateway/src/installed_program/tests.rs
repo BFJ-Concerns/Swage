@@ -257,6 +257,8 @@ struct Session<S = MockStorage> {
     limits: crate::turn::Limits,
     /// Stop the turn once this piece of its reply is shown.
     stops_once_shown: Option<&'static str>,
+    /// Stops the turn under way, and any after it.
+    stop: CancellationToken,
     /// Whether the turns' model reads images.
     reads_images: bool,
 }
@@ -408,6 +410,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
             stops_once_shown: None,
+            stop: CancellationToken::new(),
             reads_images: true,
         }
     }
@@ -541,7 +544,7 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
         }
         let agent = agent.build().unwrap();
         let (event_tx, mut events) = mpsc::unbounded_channel();
-        let cancellation = CancellationToken::new();
+        let cancellation = self.stop.child_token();
         let request = ProgramTurn {
             turn: HostedTurn::new(
                 agent,
@@ -2161,8 +2164,35 @@ async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
         (None, false, "Finished."),
         (None, true, "Finished."),
         (Some("note"), false, "Finished."),
+        (Some("note"), true, "Finished."),
+        (Some("through"), false, "Finished."),
         (Some("look"), false, "Finished.\n\nAgain."),
     ] {
+        let base = Arc::new(ToolDispatcher::allow_all([
+            Arc::new(NamedTool::echoing("note")) as Arc<dyn Tool>,
+            Arc::new(NamedTool::echoing("look")),
+        ]));
+        let mut tools = base.registry().withholding(&[]);
+        crate::turn::discovery::register(&mut tools, base).unwrap();
+        let tools = ToolDispatcher::new(
+            Arc::new(tools),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                ..Default::default()
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        );
+        let (called, arguments) = match called {
+            // As a program calls a tool it found by searching.
+            Some("through") => (
+                Some(swage_context::tool_discovery::CALL_TOOL),
+                json!({ "tool": "note", "arguments": { "text": "milk" } }),
+            ),
+            called => (called, json!({ "text": "milk" })),
+        };
         let mut session = Session::new(Program::ClaudeCode).await;
         session.continuation = Some(Arc::new(FollowUp));
         let ran = session
@@ -2184,7 +2214,7 @@ async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
                                 server["url"].as_str().unwrap(),
                                 server["headers"]["Authorization"].as_str().unwrap(),
                                 "tools/call",
-                                json!({ "name": name, "arguments": { "text": "milk" } }),
+                                json!({ "name": name, "arguments": arguments }),
                             )
                             .await;
                         }
@@ -2201,17 +2231,84 @@ async fn a_reserved_continuation_resumes_the_program_without_a_second_ending() {
                         stage.say(claude_done()).await;
                     }),
                 ],
+                tools,
+            )
+            .await;
+        assert_eq!(ran.shown(), expected, "{called:?} {fails}");
+        assert_eq!(ran.reply(), expected);
+        // The record says how the last request went, whatever it changed.
+        let last = ran.events.iter().rev().find_map(|event| match event {
+            AgentEvent::ProviderRoundSettled { outcome, .. } => Some(outcome),
+            _ => None,
+        });
+        assert_eq!(
+            matches!(last, Some(ProviderRoundOutcome::Failed { .. })),
+            fails
+        );
+        let turn = session.turn(ran.turn_id).await;
+        assert_eq!(turn.state, TurnState::Completed);
+        assert_eq!(turn.assistant_response.as_deref(), Some(expected));
+    }
+}
+
+/// Work a finished program goes back to is the reply's, and a Stop in the
+/// middle of it keeps what the program had said of it.
+#[tokio::test]
+async fn a_stop_keeps_what_was_said_of_work_taken_up_after_the_reply() {
+    use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn};
+
+    struct FollowUp;
+
+    #[async_trait::async_trait]
+    impl ContinueTurn for FollowUp {
+        async fn after_reply(
+            &self,
+            _: CompletedReply<'_>,
+        ) -> Result<Option<Continuation>, AgentError> {
+            Ok(Some(Continuation {
+                prompt: "follow-up".into(),
+                text: ReplyText::OnlyWithWork { besides: "note" },
+            }))
+        }
+    }
+
+    for (called, kept) in [("look", "Finished.\n\nLooking."), ("note", "Finished.")] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.continuation = Some(Arc::new(FollowUp));
+        let stop = session.stop.clone();
+        let ran = session
+            .run_with_dispatcher(
+                vec![user("Begin")],
+                "Begin",
+                [
+                    claude_replies("kept", "Finished.", |_, _| {}),
+                    part(move |mut stage: Stage| async move {
+                        stage.claude_prompt().await;
+                        stage.say(claude_opens("kept")).await;
+                        claude_says(&mut stage, "m1", "Looking.").await;
+                        let config: Value =
+                            serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                        let server = &config["mcpServers"]["session"];
+                        over_the_link(
+                            server["url"].as_str().unwrap(),
+                            server["headers"]["Authorization"].as_str().unwrap(),
+                            "tools/call",
+                            json!({ "name": called, "arguments": { "text": "milk" } }),
+                        )
+                        .await;
+                        stop.cancel();
+                        assert!(stage.hear().await.is_none());
+                    }),
+                ],
                 ToolDispatcher::allow_all([
                     Arc::new(NamedTool::echoing("note")) as Arc<dyn Tool>,
                     Arc::new(NamedTool::echoing("look")),
                 ]),
             )
             .await;
-        assert_eq!(ran.shown(), expected);
-        assert_eq!(ran.reply(), expected);
+        assert!(matches!(ran.result, Err(AgentError::Cancelled)));
         let turn = session.turn(ran.turn_id).await;
-        assert_eq!(turn.state, TurnState::Completed);
-        assert_eq!(turn.assistant_response.as_deref(), Some(expected));
+        assert_eq!(turn.assistant_response.as_deref(), Some(kept));
     }
 }
 

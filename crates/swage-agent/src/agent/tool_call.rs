@@ -110,6 +110,12 @@ impl Agent {
         }
     }
 
+    /// The tool `call` names, by itself or through a call route.
+    pub(super) fn tool_of(&self, call: &ToolCall) -> String {
+        self.resolve_call(call)
+            .map_or_else(|| call.name.clone(), |call| call.name)
+    }
+
     /// Read a call before the steps after the model call see it. The provider
     /// owns the id, even when the arguments supply the tool to call.
     pub(super) fn resolve_call(&self, call: &ToolCall) -> Option<ToolCall> {

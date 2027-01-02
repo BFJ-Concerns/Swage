@@ -359,6 +359,17 @@ impl ReplySoFar<'_> {
         }
     }
 
+    /// The turn's earlier ending no longer stands, so this round's text is the
+    /// reply's, whatever ends the turn from here on.
+    fn take_up(&mut self) {
+        if self.policy != ReplyText::Stream {
+            self.policy = ReplyText::Stream;
+            if !self.awaits_steps {
+                self.turn.show(&self.current[self.round_start..]);
+            }
+        }
+    }
+
     /// Publish just this round, once both the steps and what it did are
     /// known. Says whether the turn's earlier ending still stands.
     fn settle(&mut self, after: ReplyText) -> bool {
@@ -694,6 +705,8 @@ async fn run_model<'a>(
             };
             if let Some(next) = next {
                 handed.prompt = next.prompt;
+                // The program's conversation has the pictures already.
+                handed.images.clear();
                 reply.policy = next.text;
                 reply.message.clear();
                 continue;
@@ -1061,6 +1074,7 @@ impl Work<'_> {
             turn,
             request.reach.as_deref(),
             round,
+            reply.policy,
             &taken_up,
             &closing,
             &mut asked,
@@ -1111,7 +1125,7 @@ impl Work<'_> {
             // round completed, and stopped where the turn is ending, which it is
             // once a program has failed with anything of it taken up, unless
             // the turn had finished and nothing but words came after.
-            let took_up = taken_up.any.load(Ordering::Relaxed);
+            let took_up = taken_up.work.load(Ordering::Relaxed);
             let ending_stands = reply.policy != ReplyText::Stream && now.only_spoke();
             if match &outcome {
                 Ok(()) => false,
@@ -1124,7 +1138,7 @@ impl Work<'_> {
             outcome
         };
         let (rest, outcome) = tokio::join!(serving, program_loop);
-        let took_up = taken_up.any.load(Ordering::Relaxed);
+        let took_up = taken_up.work.load(Ordering::Relaxed);
         // What the program still tells of a round that is over, the last of
         // its reply and what its model took included, is the round's.
         if outcome.is_err() {
@@ -1148,11 +1162,19 @@ impl Work<'_> {
                 .lock()
                 .expect("the list of calls is not poisoned"),
         );
-        let after = if now.only_spoke() {
-            reply.policy.after(called.iter().map(String::as_str))
-        } else {
+        let after = if !now.only_spoke() {
             ReplyText::Stream
+        } else if outcome.is_ok() {
+            reply.policy.after(called.iter().map(String::as_str))
+        } else if took_up {
+            // A call cut short took the work up all the same.
+            ReplyText::Stream
+        } else {
+            reply.policy
         };
+        if after == ReplyText::Stream {
+            reply.take_up();
+        }
         let calls = u32::try_from(called.len()).unwrap_or(u32::MAX);
         // The program tells of no call of the session's tools.
         if calls > 0 && !now.contributed {
@@ -1228,7 +1250,7 @@ impl Work<'_> {
         }
         match outcome {
             // The turn had finished, and what failed had done nothing more.
-            Err(Ended::Program { .. }) if after != ReplyText::Stream && !took_up => Ok(after),
+            Err(Ended::Program { .. }) if after != ReplyText::Stream => Ok(after),
             outcome => outcome.map(|()| after),
         }
     }

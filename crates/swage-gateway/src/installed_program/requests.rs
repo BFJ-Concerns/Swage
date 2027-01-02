@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
+use swage_agent::continuation::ReplyText;
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
 use swage_core::{ToolCall, ToolError};
 use swage_protocol::client::question::LocationAccess;
@@ -175,9 +176,9 @@ pub(super) enum OwnSandbox {
 /// What the turn has taken up of a program's requests.
 #[derive(Default)]
 pub(super) struct TakenUp {
-    /// Whether it took up any: a call, or an action the program may have
-    /// gone ahead with.
-    pub(super) any: AtomicBool,
+    /// Whether it took up any work: a call other than one that settles an
+    /// ending, or an action the program may have gone ahead with.
+    pub(super) work: AtomicBool,
     /// The session's tools it called, once for each call.
     pub(super) called: Mutex<Vec<String>>,
     /// Tool results that were delivered back to the running program during
@@ -220,6 +221,7 @@ pub(super) async fn serve(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
     round: usize,
+    ending: ReplyText,
     taken_up: &TakenUp,
     closing: &CancellationToken,
     asked: &mut mpsc::UnboundedReceiver<Asked>,
@@ -227,6 +229,8 @@ pub(super) async fn serve(
     struct FinishedCall {
         call_id: String,
         tool: String,
+        /// The tool that ran, where `tool` is a way to name another.
+        ran: String,
         answer: oneshot::Sender<HostedToolResult>,
         result: Result<HostedToolResult, AgentError>,
     }
@@ -245,11 +249,11 @@ pub(super) async fn serve(
         } else {
             tokio::select! {
                 biased;
-                Some(FinishedCall { call_id, tool, answer, result }) = running.next(), if !running.is_empty() => {
+                Some(FinishedCall { call_id, tool, ran, answer, result }) = running.next(), if !running.is_empty() => {
                     match result {
                         Ok(result) => {
                             if result.executed {
-                                taken_up.called.lock().expect("the list of calls is not poisoned").push(tool.clone());
+                                taken_up.called.lock().expect("the list of calls is not poisoned").push(ran);
                             }
                             if !turn.is_stopped() {
                                 taken_up.deliver(call_id, tool, answer, result);
@@ -275,7 +279,11 @@ pub(super) async fn serve(
             waiting = None;
             continue;
         };
-        taken_up.any.store(true, Ordering::Relaxed);
+        let settles =
+            matches!(&next, Asked::Call { call, .. } if ending.stands_after(&turn.tool_of(call)));
+        if !settles {
+            taken_up.work.store(true, Ordering::Relaxed);
+        }
         match next {
             Asked::Call { call, mut answer } => {
                 running.push_back(Box::pin(async move {
@@ -284,6 +292,7 @@ pub(super) async fn serve(
                         turn.stop();
                     }
                     FinishedCall {
+                        ran: turn.tool_of(&call),
                         call_id: call.call_id,
                         tool: call.name,
                         answer,
