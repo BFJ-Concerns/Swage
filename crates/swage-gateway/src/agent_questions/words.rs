@@ -221,14 +221,16 @@ Where the person answered a question as it read before your change, judge \
 whether their answer still settles it as you last put it, and ask again if \
 it does not.";
 
-/// What a call is told when it stayed for an answer until the person's time
-/// limit ran out. The turn is still running, so the question is still in
-/// front of the person, and an answer they send before the turn ends joins
-/// it. At the turn's end the question is removed, unless they have begun an
-/// answer by then: that one stays until they send or drop it, and sending it
-/// starts the agent again. The reply is therefore the one place sure to show
-/// the person what still needs them, which is why the text asks for that.
-/// It says what the limit is for, because the orientation tells an agent to
+/// What an agent is told when a question's wait ran past the person's time
+/// limit while its turn was running: in the result of the call that stayed
+/// for the answer, and in [`time_limit_after_reply`] where no call stayed.
+/// The turn is still running, so the question is still in front of the
+/// person, and an answer they send before the turn ends joins it. At the
+/// turn's end the question is removed, unless they have begun an answer by
+/// then: that one stays until they send or drop it, and sending it starts
+/// the agent again. The reply is therefore the one place sure to show the
+/// person what still needs them, which is why the text asks for that. It
+/// says what the limit is for, because the orientation tells an agent to
 /// wait where going on would waste the work, and one told only that this
 /// question cannot wait again asks the same thing as a new one and waits the
 /// limit out a second time.
@@ -268,15 +270,19 @@ message settles.";
 /// that asked is still at work as well as after it. The text is not told
 /// whether a limit is set, and holds with one and without: it promises no
 /// wait of any length, and says only what ends the wait and how the agent
-/// hears of each. Of the limit it promises word that it ran out and no more:
-/// where the turn is still at work then, the person can answer before that
-/// word is read.
+/// hears of each. Of the limit it promises word that it ran out only where
+/// no answer has come: where the turn is still at work, that word is kept
+/// until the turn comes to its end, and an answer the person sends before
+/// then takes its place. It says both ways the word comes, because an agent
+/// told only that it is started again does not expect the word inside its
+/// turn, after a reply it took to be its last.
 const WAITS_WITH_CONVERSATION: &str = "\
 A question that waits with the conversation waits whether or not your turn \
 is running, until the person answers it or a time limit they may have set on \
 an agent's wait runs out. Their answer reaches you as a message, which \
 starts you again where it cannot join a running turn. If the time limit runs \
-out first, you are started again and told that it has.";
+out and no answer has come, you are told that instead: before your turn ends \
+where it is still running, and otherwise by being started again.";
 
 const UNATTENDED: &str = "\
 Nobody is attending this work, so no call is held for an answer.";
@@ -415,8 +421,17 @@ pub(crate) enum Refusal<'a> {
     AlreadyWithdrawn(&'a str),
     /// The question was removed: its turn ended, or its work was stopped.
     Closed(&'a str),
+    /// The question was removed after the person's time limit on it had
+    /// passed with no answer. It parts from [`Self::Closed`] where that one
+    /// sends the agent to ask again, because the same question asked anew
+    /// waits the limit out a second time. What it asks instead is asked only
+    /// of work that still turns on the answer: the call may be a withdrawal
+    /// of a question the person has since settled in a message.
+    RanOut(&'a str),
     /// The question's time limit has run out once, and the call asks it to
-    /// wait.
+    /// wait. The question is still open, which is what this text says that
+    /// [`Self::RanOut`]'s does not: it can be reworded or withdrawn, and an
+    /// answer can still come.
     CannotWaitAgain(&'a str),
     /// The turn is being stopped.
     BeingStopped,
@@ -481,6 +496,12 @@ pub(crate) fn refusal(why: &Refusal<'_>) -> String {
         Refusal::Closed(id) => (
             format!(
                 "{id} is closed and no longer in front of the person. If the work still needs its answer, ask it as a new question."
+            ),
+            RESEND_WITHOUT,
+        ),
+        Refusal::RanOut(id) => (
+            format!(
+                "{id} is closed and no longer in front of the person: their time limit on an agent's wait ran out with no answer to it. That is no answer, and no agreement to anything the question proposed. The limit is there so that work goes on without them, so if the work still turns on the answer, do not ask the same thing as a new question: go on by your own judgement, leave undone what only they can decide, and say in your reply what you went by and what still needs them."
             ),
             RESEND_WITHOUT,
         ),
@@ -574,20 +595,22 @@ pub(crate) fn answer_message(
 }
 
 /// The message that starts the agent again when a question it left waiting
-/// with the conversation ran past the person's time limit. It is from the
+/// with the conversation ran past the person's time limit and the turn that
+/// asked is over. A turn still at work is told as it comes to its end, by
+/// [`time_limit_after_reply`]. This is for a turn that had ended before the
+/// limit ran out, or that ended before it could be told. It is from the
 /// platform and arrives on the person's side of the conversation, so it says
-/// first who it is from. It is written as the limit runs out and read at the
-/// start of a later turn. Where the turn that asked had ended, the question
-/// went with the limit. Where that turn was still at work, the question
-/// stayed in front of the person until it ended, and stays on if they began
-/// an answer in that time. An answer they gave then joined that turn where
-/// they attend it, and so was read before this message, and otherwise was
-/// queued after it. The writer cannot know which of these the reader
-/// will find, so the text says nothing of where the question now stands. It
-/// says that no answer is to be counted on and that one which came late all
-/// the same is the thing to go by, on whichever side of this message it
-/// lies. It says why the limit is there, because an agent that is not told
-/// asks the same thing again and waits the limit out a second time.
+/// first who it is from. It is written once that turn is over and read at
+/// the start of a later one. Where the turn had ended before the limit ran
+/// out, the question went with the limit. Where it ended after, the question
+/// went with the turn, unless the person had begun an answer by then. An
+/// answer they send before this message is delivered takes its place, so one
+/// that comes late all the same is queued after it. The writer cannot know
+/// which of these the reader will find, so the text says nothing of where
+/// the question now stands. It says that no answer is to be counted on and
+/// that one which came late all the same is the thing to go by. It says why
+/// the limit is there, because an agent that is not told asks the same thing
+/// again and waits the limit out a second time.
 pub(crate) fn time_limit_message(id: &str, wording: &QuestionWording) -> String {
     format!(
         "This is from Swage, not the person. A question you left waiting for them has had no \
@@ -595,12 +618,50 @@ pub(crate) fn time_limit_message(id: &str, wording: &QuestionWording) -> String 
          <question_unanswered>\n{}\n</question_unanswered>\n\n\
          That is no answer, and no agreement to anything the question proposed. The question \
          waits no longer, and no answer to it is to be counted on. If the person answered late \
-         all the same, their answer is a message of its own, before this one or after it: go \
-         by it. If there is none, do not hold the work for one or ask the question again: the \
-         person set the time limit so that work goes on without them. Take up the work that \
-         waited and work round the gap: go on by your own judgement, leave undone what only \
-         they can decide, and say in your reply what you went by and what still needs them.",
+         all the same, their answer is a message of its own after this one: go by it. If there \
+         is none, do not hold the work for one or ask the question again: the person set the \
+         time limit so that work goes on without them. Take up the work that waited and work \
+         round the gap: go on by your own judgement, leave undone what only they can decide, \
+         and say in your reply what you went by and what still needs them.",
         shown(id, wording)
+    )
+}
+
+/// What follows [`TIME_RAN_OUT`] where an agent reads it after a reply it
+/// took to be its last. Nothing in what the agent is shown tells this moment
+/// from the start of a later turn: in both, a message from the platform
+/// follows its own reply. So the text says which it is. The turn's reply is
+/// the text of all its rounds, and this round's is already the person's to
+/// read, so what the agent writes next is added to it. An agent that is not
+/// told writes its whole reply a second time, or answers Swage where the
+/// person reads it.
+const REPLY_GOES_ON: &str = "\
+This turn has not ended. The reply you have just given stands, and what you \
+write now is added to the end of it, so go on from it without repeating it.";
+
+/// What an agent is told of the questions whose wait ran past the person's
+/// time limit while its turn was at work and no call stayed for them, as in
+/// work nobody attends. It follows the reply the agent has just given, as a
+/// user-role message, before the turn ends, so it says first who it is from.
+/// The agent is where a call that waited the limit out is, with the turn
+/// running and the question still in front of the person, so it is told the
+/// same thing, once for all the questions, and then that its reply goes on.
+/// A question the person answers before this is given is left out of it:
+/// their answer reaches the agent in its place.
+///
+/// Each entry is a question's id and the wording that ran out.
+pub(crate) fn time_limit_after_reply(unanswered: &[(&str, &QuestionWording)]) -> String {
+    let questions = unanswered
+        .iter()
+        .map(|(id, wording)| shown(id, wording))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "This is from Swage, not the person. It is about what you left waiting for them while \
+         you worked:\n\n\
+         <questions_unanswered>\n{questions}\n</questions_unanswered>\n\n\
+         {TIME_RAN_OUT}\n\n\
+         {REPLY_GOES_ON}"
     )
 }
 
