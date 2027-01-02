@@ -242,6 +242,21 @@ describe("conversation compaction", () => {
       component = undefined;
     }
   });
+
+  it("shows what a turn without a message summed up after the message before it", () => {
+    const store = makeConversationStore([
+      { role: "user", content: "Sort the archive", timestamp: "2026-03-20T09:00:00Z", turn_id: "first" },
+      { ...makeAssistantMessage("Half done", undefined, undefined, "failed", "first"), id: "half" },
+      { role: "user", content: "Carry on", timestamp: "2026-03-20T10:05:00Z", turn_id: "third" },
+    ]);
+    store.activeConversation!.compactions = [
+      { sequence: 1, turn_id: "second", after_message_id: "half", round: 2, reason: "The model needed room.", summary: "Shelves A to K" },
+    ];
+    component = mount(MessageDisplay, { target: document.body, props: { store } });
+    flushSync();
+    expect(document.querySelectorAll("details")).toHaveLength(1);
+    expect(document.body.textContent).toMatch(/Half done.*Shelves A to K.*Carry on/s);
+  });
 });
 
 describe("fenced code rendering", () => {

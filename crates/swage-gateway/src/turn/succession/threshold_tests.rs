@@ -105,7 +105,7 @@ async fn assembly_leaves_the_count_and_instruction_selection_to_the_runtime() {
     assert!(outcome.output.report.compaction_applied.is_empty());
     assert!(pending.try_recv().is_err());
     let step = outcome.compaction_summariser.expect("the captured step");
-    let refusal = step.instructions().await.unwrap_err();
+    let refusal = step.wording().await.unwrap_err();
     assert!(refusal.contains("unregistered"));
 }
 
@@ -127,7 +127,11 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
                     "event: message_stop\ndata: {}\n\n"
                 )).into_response()
             } else {
-                ([("content-type", "application/json")], include_str!("../../../../swage-provider/tests/fixtures/claude-succession-response.json")).into_response()
+                // Keep the recorded usage and thinking, with a summary in
+                // the form the conversation now asks for.
+                let mut response: serde_json::Value = serde_json::from_str(include_str!("../../../../swage-provider/tests/fixtures/claude-succession-response.json")).unwrap();
+                response["content"][1]["text"] = serde_json::json!(SUCCESSOR_SUMMARY);
+                Json(response).into_response()
             }
         }
     }));
@@ -179,6 +183,7 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
         let records = only_snapshot_records(&*storage.db.lock().await);
         assert_eq!(records.len(), 1, "one summary: {records:?}");
         assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+        assert_eq!(records[0]["calls"][0]["to_conversation_model"], true);
         let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
         let turn = storage
             .list_turns_by_thread(thread.id)
@@ -202,8 +207,12 @@ async fn continuity_messages_route_records_the_summary_and_its_cost() {
 async fn removing_the_graph_step_leaves_the_runtime_its_own_summariser() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
     let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     let mut graph = TurnGraph::shipped();
     graph.steps.retain(|step| step.slot != TurnSlot::Succession);
     for step in &mut graph.steps {
@@ -246,8 +255,12 @@ async fn removing_the_graph_step_leaves_the_runtime_its_own_summariser() {
 #[tokio::test]
 async fn a_summary_is_counted_once_and_uses_the_sessions_instruction_variant() {
     let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
 
     run_continue_turn(&state, session_id).await;
@@ -336,11 +349,131 @@ async fn the_same_step_writes_each_stretch_and_the_joint_account() {
     }
     let asked = provider.asked.lock().unwrap();
     assert_eq!(asked.len(), 3);
+    for request in asked.iter() {
+        let effort = request.effort.as_ref().expect("the step's effort");
+        assert_eq!(effort.requested, swage_core::Effort::Off);
+    }
     let text = |index: usize| swage_core::transcript_for_model_context(&asked[index].messages);
     assert!(text(0).contains("history message 99"));
     assert!(!text(1).contains("history message 99"));
     assert_eq!(text(2).matches(SUCCESSOR_SUMMARY).count(), 2);
     assert!(!text(2).contains("history message"));
+}
+
+/// What was asked for a summary and an account under each wording can be
+/// told apart afterwards, from the turn's own record.
+#[tokio::test]
+async fn a_compaction_records_the_words_it_was_made_with() {
+    let mut asked = Vec::new();
+    for (forced, wording) in [
+        (None, "summary-and-account"),
+        (Some("single-summary"), "single-summary"),
+    ] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider::default());
+        let (state, session_id) =
+            make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+        let mut config = state.active_config();
+        if let Some(variant) = forced {
+            config.experimentation.locations.insert(
+                crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT.into(),
+                swage_config::model::ExperimentLocationConfig {
+                    enabled: true,
+                    forced_variant: Some(variant.into()),
+                },
+            );
+        }
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
+        run_continue_turn(&state, session_id).await;
+        seed_history(&storage, session_id, 40).await;
+        run_continue_turn(&state, session_id).await;
+
+        let turns = storage.list_turns_by_thread(thread_id).await.unwrap();
+        assert_eq!(turns.len(), 2);
+        for turn in turns {
+            let db = storage.db.lock().await;
+            let (report, _) = db.snapshots.get(&turn.id).expect("the turn's report");
+            let report: serde_json::Value = serde_json::from_str(report).unwrap();
+            assert_eq!(report["compaction_applied"][0]["wording"], wording);
+        }
+        let requests = provider.asked.lock().unwrap();
+        asked.push(
+            requests
+                .iter()
+                .map(|request| request.messages[0].text_content())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let [new, old] = asked.as_slice() else {
+        unreachable!()
+    };
+    assert_ne!(new[0], old[0]);
+    assert_ne!(
+        new[1], new[2],
+        "a summary and an account are asked for apart"
+    );
+    assert_eq!(old[1], old[2], "one instruction served both");
+}
+
+/// A compacted conversation whose work then keeps failing opens with both
+/// what was saved of it and the review of the failures, each by a name of
+/// its own, and the review's notes are written with what was saved in view.
+#[tokio::test]
+async fn a_review_of_failures_stands_apart_from_the_conversations_summary() {
+    use swage_context::succession::wording::{EARLIER_HEADING, REVIEW_HEADING};
+    const SAVED: &str = "Details: The greenhouse is on the south side.";
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider {
+        first_reply: Some(SAVED),
+        ..Default::default()
+    });
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+    let thread_id = seed_history_over_threshold(&state, &storage, session_id).await;
+    run_continue_turn(&state, session_id).await;
+    super::degradation_tests::seed_three_failed_reads(&storage, thread_id).await;
+    seed_history(&storage, session_id, 8).await;
+    let compacted_with = provider.asked.lock().unwrap().len();
+    run_continue_turn(&state, session_id).await;
+
+    let asked = provider.asked.lock().unwrap();
+    let with_the_summary = asked[compacted_with..]
+        .iter()
+        .filter(|request| {
+            request
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains(SAVED))
+        })
+        .count();
+    assert_eq!(with_the_summary, 1, "the notes' writer alone is given it");
+
+    let streamed = provider.streamed.lock().unwrap();
+    let messages = &streamed.last().unwrap().messages;
+    let section = |heading: &str| {
+        assert!(!heading.trim().is_empty());
+        messages
+            .iter()
+            .filter(|m| m.role() == swage_core::Role::System)
+            .map(|m| m.text_content())
+            .find(|text| text.contains(heading))
+            .unwrap_or_else(|| panic!("missing {heading} in {messages:?}"))
+    };
+    let history = section(EARLIER_HEADING);
+    let review = section(REVIEW_HEADING);
+    assert_ne!(history, review);
+    assert_eq!(history.matches(SAVED).count(), 1);
+    assert!(!review.contains(SAVED));
+    assert_eq!(
+        review.matches(SUCCESSOR_SUMMARY).count(),
+        2,
+        "the notes and what went wrong"
+    );
 }
 
 async fn summary_instruction_draws(
@@ -386,7 +519,10 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             .await;
     *state.runtime_provider.write().unwrap() =
         Arc::new(crate::completion_record::RecordingProvider::new(
-            state.active_provider(),
+            Arc::new(
+                MockProvider::new(provider_witness_chunks())
+                    .with_completion_text(SUCCESSOR_SUMMARY),
+            ),
             Arc::clone(&state.storage),
             (*state.secret_manager).clone(),
         ));
@@ -460,6 +596,39 @@ async fn token_threshold_triggers_succession_for_a_turn() {
     assert!(request.contains("[REDACTED_SECRET]"), "{request}");
     assert!(summary_call["response"].is_string(), "{summary_call}");
     assert!(!report_json.contains(secret), "{report_json}");
+}
+
+#[tokio::test]
+async fn an_unflagged_refusal_is_recorded_and_the_original_messages_stay() {
+    let storage = Arc::new(MockStorage::new());
+    let refusal = "I can't write the account from here.";
+    let provider = Arc::new(SummarisingCapturingProvider {
+        reply: Some(refusal),
+        ..Default::default()
+    });
+    let (state, session_id) =
+        make_state_with_provider_and_root(provider.clone(), storage.clone(), None).await;
+    let thread = seed_history_over_threshold(&state, &storage, session_id).await;
+    run_continue_turn(&state, session_id).await;
+
+    assert!(
+        storage
+            .conversation_stretches(thread)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let records = only_snapshot_records(&*storage.db.lock().await);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["messages_removed"], 0);
+    assert!(records[0]["failure_reason"].is_string());
+    let call = &records[0]["calls"][0];
+    assert_eq!(call["response"], refusal);
+    assert!(call["failure_reason"].is_string());
+    let sent =
+        swage_core::transcript_for_model_context(&provider.streamed.lock().unwrap()[0].messages);
+    assert!(sent.contains("history message 0") && sent.contains("history message 100"));
+    assert!(!sent.contains(refusal));
 }
 
 #[tokio::test]
@@ -568,8 +737,12 @@ async fn a_message_threshold_keeps_the_pending_request_and_rendered_briefing() {
 async fn compaction_snapshot_failure_records_reconstruction_gap_through_turn_loop() {
     let storage = Arc::new(MockStorage::new());
     storage.fail_snapshot_writes();
-    let (state, session_id) =
-        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     seed_history_over_threshold(&state, &storage, session_id).await;
 
     run_continue_turn(&state, session_id).await;

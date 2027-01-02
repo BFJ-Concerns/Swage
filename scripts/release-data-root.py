@@ -6,7 +6,8 @@
                                          put there
   release-data-root.py record SWAGE DIR  keep in DIR the files SWAGE writes
                                          beside its store after a save in
-                                         Settings and a model listing read
+                                         Settings and a model listing read,
+                                         and the plugins it ships
 
 OLD, NEW and SWAGE are gateway executables. Everything a gateway writes stays
 in a temporary directory this script makes and removes; the end of the
@@ -41,6 +42,7 @@ TURN_LIMIT = 60
 # only by what the release writes.
 RECORDED_PORT = 38411
 RECORDED = ("config.toml", "model-listings.json")
+SHIPPED = Path("generated", "shipped-plugins")
 
 QUESTION = "Which files are here?"
 ANSWER = "The working directory was listed."
@@ -172,6 +174,9 @@ class Unanswered(Failed):
 
 ARCHIVE_RULE = "Use the archive on Birch Street."
 ARCHIVE_HISTORY = "The archive has moved. " + ARCHIVE_RULE + " bundle" * 22000
+# A summary is taken only where it gives its points under the labels it was
+# asked for.
+ARCHIVE_SUMMARY = f"Rules from the user:\n- {ARCHIVE_RULE}"
 
 
 class StubModel(BaseHTTPRequestHandler):
@@ -203,7 +208,7 @@ class StubModel(BaseHTTPRequestHandler):
             return self.answer("application/json", json.dumps({
                 "id": "archive-summary", "model": request["model"],
                 "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": ARCHIVE_RULE}}],
+                             "message": {"role": "assistant", "content": ARCHIVE_SUMMARY}}],
                 "usage": {"prompt_tokens": 22000, "completion_tokens": 8, "total_tokens": 22008},
             }))
         offered = {tool["function"]["name"] for tool in request.get("tools", [])}
@@ -746,6 +751,21 @@ def found(gateway, work, kept, upgraded):
         read = call("GET", f"/api/conversations/{kept['conversation']}")
         return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
 
+    def shipped_plugins():
+        # Both gateways are asked: the files each installed for the revision
+        # that serves are those it ships.
+        serving = {each["name"]: each["revision"]
+                   for each in call("GET", "/api/plugins")["plugins"]}
+        root = work / "root"
+        stale = [str(file.relative_to(package.parent))
+                 for package in (root / SHIPPED).iterdir()
+                 for file in package.iterdir()
+                 if (root / "plugins" / package.name / str(serving.get(package.name))
+                     / file.name).read_bytes() != file.read_bytes()]
+        if stale:
+            raise Failed("still as the earlier release shipped it: " + ", ".join(stale))
+        return True
+
     def each_skill():
         now = skills(gateway)
         changed = [f"{name} was {'on' if on else 'off'} and is "
@@ -792,6 +812,7 @@ def found(gateway, work, kept, upgraded):
         "the memory entry": memory,
         "the stored secret, which still opens": secret,
         "the installed plugin, by running it": plugin,
+        "the plugins Swage ships, as this one ships them": shipped_plugins,
         "each skill, on or off as it was": each_skill,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
@@ -799,7 +820,7 @@ def found(gateway, work, kept, upgraded):
     }.items():
         try:
             yield name, look(), ""
-        except (Failed, KeyError) as error:
+        except (Failed, KeyError, OSError) as error:
             yield name, False, f": {error!r}"
 
 
@@ -829,7 +850,7 @@ def upgrade(work, old, new):
             take_turn(gateway, archive, "Check the archive.")
             read = gateway.call("GET", f"/api/conversations/{archive}")
             summaries = read.get("compactions", [])
-            if ([entry["summary"] for entry in summaries] != [ARCHIVE_RULE]
+            if ([entry["summary"] for entry in summaries] != [ARCHIVE_SUMMARY]
                     or summaries[0].get("account") is not None
                     or not any(message["content"] == ARCHIVE_HISTORY for message in read["messages"])):
                 raise Failed("the long conversation did not retain its history and one summary")
@@ -919,6 +940,9 @@ def record(work, swage, directory):
     for name in RECORDED:
         shutil.copyfile(work / "root" / name, directory / name)
         print(f"  recorded  {directory / name}")
+    shutil.rmtree(directory / SHIPPED, ignore_errors=True)
+    shutil.copytree(work / "root" / SHIPPED, directory / SHIPPED)
+    print(f"  recorded  {directory / SHIPPED}")
 
 
 def main():

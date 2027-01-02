@@ -2322,7 +2322,7 @@ The shipped locations:
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
-| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.succession_summary` | What the models that write a [compacted](#succession-compaction) conversation's summaries and account are asked, and how the agent is given them, chosen when a session first needs one | `default`, and `single-summary` once the location has an entry of its own |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2392,9 +2392,9 @@ with four globals:
 
 Element names for `add()` and `omit()`: `orientation`, `working_norms`,
 `memory`, `materials` (with active reference material), `prompts`, `skills`,
-`history`, each briefing's `elements/<name>.md` name, and `succession` after a
-compaction. A baseline element neither added nor omitted is restored with a
-warning.
+`history`, each briefing's `elements/<name>.md` name, and `succession` in a
+turn that goes on from a [diagnosis](#wall-triggered-succession). A baseline
+element neither added nor omitted is restored with a warning.
 
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
@@ -2562,10 +2562,31 @@ Swage uses the estimate to decide when to compact and lets the provider
 decide whether the remaining request fits.
 
 When the request passes the threshold, Swage saves a summary of the
-work since the last cut. The first summary opens the conversation after
-the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. The current request,
-corrections and the latest tool exchange stay together. Changes to the
+work since the last cut. If what has to stay already fills the token
+threshold, Swage waits for a summary’s worth of work to accumulate,
+unless the request needs shortening now. A cut made ahead of need is left
+out where nothing shorter came of it last time, until there is twice as
+much to work with, and where the summary could fill the window.
+
+The first summary usually follows the standing instructions. Once there
+are several, Swage draws one account from them, which stands in place of
+the summaries it covers. A summary of work done on your current request
+goes just after that request, and the latest one always stands there by
+itself. In the middle of a long request the agent can therefore have two
+summaries and no account yet. This helps it avoid doing the same work
+twice. A summary holds the details of its own stretch and is never rewritten. The account is short:
+where the work stands now, and the person's rules and decisions with
+their reasons. The agent is told which of the two it has been given, and
+an agent with the `conversation` tool is told to look up what it leaves
+out. The current request and corrections stay in full. Swage keeps the
+latest tool calls and results together, summarising that exchange too
+if the request would otherwise be too long.
+
+An exchange too short to summarise can be given to the agent in its own
+words, under the name of whoever wrote each message. One with a picture
+stays where it is, picture and all, and Swage makes room from what came
+after it. Only if that isn't enough does the agent get its words without
+the picture for that turn. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
@@ -2576,8 +2597,66 @@ agent with the `conversation` tool can search and read them. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
-allows one shorter attempt. If there is nothing left to shorten or
+allows one shorter attempt. Only the model's own refusal counts: a
+[plugin](interfaces-and-tooling.md) that stops a call is not asked again
+with a shorter one. If the request can't be made shorter or
 the second attempt is refused, the turn stops.
+
+An assembly that leaves the history out is sent no account of it. What
+Swage summarises during such a turn, and any note a plugin supplied for one
+turn alone, serves that turn and isn't saved (`Conversation`,
+`swage-agent/src/compaction.rs`).
+
+What the writers are asked and what the agent is told is one
+`CompactionWording` (`swage-context/src/succession/compacting.rs`), which a
+session draws at `prompts.succession_summary`. Each compaction record names
+the one it used in `wording`: `summary-and-account`, which `default` serves,
+or `single-summary`, the one instruction and frame used for both before.
+
+- A summary's writer is given the standing instructions, then the stretch,
+  with a message that stays before the agent shown where it was said. Under
+  `summary-and-account` an account's writer is given every summary of the
+  conversation by number, with the previous account while all of it fits in
+  one request. Under `single-summary` both are asked for alike, from the
+  messages or summaries as one run of text, with no numbers and no previous
+  account.
+- Material too long for the writer's window is written up in parts, and the
+  parts are joined. Later parts repeat the request the work was for, whole
+  wherever it leaves room for some of the work and by its two ends
+  otherwise. Under `summary-and-account` a message that goes on into the
+  next part keeps its speaker's label, a point keeps the label it stood
+  under, and an account's parts carry the numbers they came from.
+- The default instructions ask for labelled points. At least one label
+  must have a point, even in a partial summary. A reply without one
+  stays in the record of the call and cannot replace the conversation.
+- The writer thinks as little as its model allows. Where thinking can't be
+  turned off, the request leaves room for it beside the text
+  (`compaction/writing.rs`).
+- A model call is on the compaction's record once its request has left,
+  with its answer or without one. That holds for a plugin's calls, for those
+  a diagnosis is written from, for a turn stopped while one was waiting, and
+  for a request that failed and was sent again or to another provider: each
+  is listed by itself (`complete_recorded`). Where nothing was written, the
+  turn names no summariser as having served it. `actual_strategy` is then
+  `saved-summaries` where the conversation went on from summaries it had, and
+  `own-words` where messages were only given in less room. An exchange that
+  no summary could shorten is a `failure_reason` only where the whole request
+  came out no shorter.
+- After a refusal for length the known window is in doubt. A picture, or a
+  question whose work is summarised, then stays only where the request and
+  its reply take no more than the conversation's own model was sent and
+  answered while the summary was written (`is_known_to_fit`). All the room
+  asked for the reply counts, whether the request or its adapter names it,
+  and not the fifth of a window that planning sets aside at most. What was
+  answered is read from the request as it left, since a step can shorten it,
+  and only from a call marked `to_conversation_model`. The mark goes by the
+  catalogue entry and the exact model id, as another provider can serve a
+  model of the same name. A custom step's calls have it where they go through
+  `complete_conversation_summary` or a plugin's model grant.
+- A saved stretch names the message or call it came after (`follows`), so
+  that it keeps its place when its own rounds are not read back.
+- The thread is named to the agent only where it has the `conversation` tool
+  and something it was given is stored.
 
 A separate context `budget` can limit what the default assembly takes
 from history in the first place. It drops whole old rounds, keeping
@@ -2605,18 +2684,20 @@ reports in two tagged sections, `part_notes` (the user's rules, then what the
 part established) and `part_failures` (`READER_INSTRUCTIONS`). The synthesis
 (`recorded_failures` and every report in its own `part_report` tag, in
 history order) and the notes (the standing context and the same reports,
-under the `from_part_reports` text of the session's
-`prompts.succession_summary` variant) are then written side by side, never
-from the messages. A reply has no output limit of its own; a reader's report
+under `SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS`) are then written side by
+side, never from the messages. A reply has no output limit of its own; a reader's report
 cut at the provider's limit fails the pass. The successor replaces the older
-history with the notes followed by the synthesis (`turn/succession.rs`).
+history with the notes followed by the synthesis (`turn/succession.rs`),
+under a heading of their own (`SuccessionElement`), since the runtime may put
+a summary or account at the head of the same request.
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
   diagnosis answered carries that diagnosis and its notes again over the same
   split, with no model call. A recorded diagnosis without notes is written
   afresh.
-- **Restoration:** once the checks find no wall, the turn uses full history
-  unless the ordinary compaction threshold is exceeded.
+- **Restoration:** once the checks find no wall, the turn goes on from the
+  conversation's saved summary or account and what came after it, or from its
+  full history where it has not been compacted.
 
 The diagnosis readers and the synthesis are selected by model catalogue entry
 or alias, resolved as ordinary turns resolve a model. When unset, the session's
@@ -7716,7 +7797,7 @@ whose grant is absent is not defined:
 | Grant | Function |
 |---|---|
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
-| `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
+| `model` | `swage.complete({ messages, model?, max_tokens?, temperature?, effort? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
 | `run_turn` | `swage.runTurn({ message, instructions? })`: one agent turn in the session the plugin's slot was invoked for, as that session's agent, recorded as the session's own. A manifest with this grant and no slot is refused; only the memory curator's host serves it, any other answering `HostCapabilityError` "this host runs no turns" |
 
@@ -7729,7 +7810,14 @@ or ambiguous name is refused before any request is sent. Entries of a provider
 that runs an installed program (Codex, Antigravity, Claude subscription) have
 no completion adapter. Omitting `model` uses the model and provider serving
 the conversation. The succession slot receives the catalogue key in its
-request's `model` field. A completion's reply reports the provider-facing
+request's `model` field. If the slot passes on the default summary or account
+instruction and returns the model's reply unchanged, Swage checks that at
+least one requested label has a point. A plugin supplying its own instruction
+or writing its own summary decides its form.
+
+`effort` names a level, resolved for the entry as a
+turn's is (`resolve_turn_effort`), and an unset one leaves the provider's own
+default. A completion's reply reports the provider-facing
 model ID, and its `plugin_completion` audit event records the resolved
 `model_key` and `provider_id`. No other provider answers in place of the one a
 request names; a refusal is recorded as a `completion` event, and each

@@ -1,9 +1,10 @@
 //! The summary writer and the opening used to resume a conversation.
 //!
-//! Ordinary compaction runs on the agent's prepared request. A temporary
-//! diagnosis of repeated failures still replaces history at assembly. Its
-//! readers divide the transcript on the same round boundaries, and the
-//! retained conversation starts with the latest request.
+//! Ordinary compaction runs on the agent's prepared request, in the words
+//! [`compacting`] holds. A temporary diagnosis of repeated failures still
+//! replaces history at assembly. Its readers divide the transcript on the
+//! same round boundaries, and the retained conversation starts with the
+//! latest request.
 
 use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, UnusableSummary};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
@@ -13,11 +14,22 @@ use crate::element::ContextElement;
 use crate::report::CompactionRecord;
 use crate::tokeniser::Tokeniser;
 
+pub mod compacting;
+pub mod wording;
+
 /// The element name the successor's summary is carried under.
 pub const SUCCESSION_ELEMENT: &str = "succession";
 
 /// The strategy a threshold-triggered pass records.
 pub const THRESHOLD_STRATEGY: &str = "succession";
+
+/// What a pass records that had nothing written: the conversation went on
+/// from summaries saved before.
+pub const SAVED_TEXTS_STRATEGY: &str = "saved-summaries";
+
+/// What a pass records that had nothing written and no summary to go on from:
+/// messages were given in their own words, in less room.
+pub const OWN_WORDS_STRATEGY: &str = "own-words";
 
 /// The strategy a degradation-triggered pass records: the summary is a
 /// diagnosis of where the session went wrong, written by readers outside it.
@@ -88,50 +100,44 @@ const EARLIER_MESSAGES_READABLE: &str = "Those messages are kept, so when you ne
     stretch, and its answer says how to search those messages and how to read one \
     stretch's own summary or its messages.";
 
-/// The summary of the conversation's earlier part, as an element.
+/// What stands in for the older messages of a conversation whose work kept
+/// failing, for as long as it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureReview {
+    /// The notes on what the conversation established.
+    pub established: String,
+    /// The account of what went wrong.
+    pub went_wrong: String,
+}
+
+/// A failure review in place of the conversation's earlier part, as an
+/// element.
 #[derive(Debug, Clone)]
 pub struct SuccessionElement {
-    summary: String,
-    /// The thread whose earlier messages the reader can still look up.
-    readable_thread: Option<uuid::Uuid>,
+    review: FailureReview,
     summarised: usize,
     retained: usize,
 }
 
 impl SuccessionElement {
-    /// The summary that stands in for the summarised history.
-    pub fn summary(&self) -> &str {
-        &self.summary
-    }
-
-    pub fn new(summary: impl Into<String>, summarised: usize, retained: usize) -> Self {
+    pub fn new(review: FailureReview, summarised: usize, retained: usize) -> Self {
         Self {
-            summary: summary.into(),
-            readable_thread: None,
+            review,
             summarised,
             retained,
         }
     }
 
-    /// For a reader that can open `thread_id`, say where the messages behind
-    /// its saved summaries are.
-    pub fn with_readable_thread(mut self, thread_id: Option<uuid::Uuid>) -> Self {
-        self.readable_thread = thread_id;
-        self
-    }
-
-    /// The frame comes before the notes, so the reader knows what they are
-    /// before reading them. It says nothing of why the earlier messages were
-    /// replaced or of how many there were: the same frame serves a pass run
-    /// for size and one run for a stall, over any split.
     pub fn render(&self) -> String {
-        let readable = self.readable_thread.map_or_else(String::new, |id| {
-            format!(
-                " {}",
-                EARLIER_MESSAGES_READABLE.replace("{thread_id}", &id.to_string())
-            )
-        });
-        format!("{SUCCESSOR_FRAME}{readable}\n\n{}", self.summary.trim())
+        [
+            wording::REVIEW_HEADING,
+            wording::REVIEW_OPENING,
+            wording::REVIEW_ESTABLISHED_LABEL,
+            self.review.established.trim(),
+            wording::REVIEW_WENT_WRONG_LABEL,
+            self.review.went_wrong.trim(),
+        ]
+        .join("\n\n")
     }
 }
 
@@ -172,45 +178,140 @@ pub async fn complete_summary(
     request: CompletionRequest,
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
-    let model = request.model.clone();
+    summary_observed(provider, request, calls, SummaryCapture::default()).await
+}
+
+/// [`complete_summary`] for a `provider` that is the conversation's own, so
+/// that what its model answers shows how much the conversation can send it.
+pub async fn complete_conversation_summary(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+    calls: &mut Vec<SuccessionCall>,
+) -> Result<String, SuccessionError> {
     let capture = SummaryCapture::default();
-    let started = std::time::Instant::now();
-    let response = swage_provider::attribution::made_for(
+    capture.by_conversation_route(request.model.as_deref().unwrap_or(provider.model_id()));
+    summary_observed(provider, request, calls, capture).await
+}
+
+async fn summary_observed(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+    calls: &mut Vec<SuccessionCall>,
+    capture: SummaryCapture,
+) -> Result<String, SuccessionError> {
+    let form = request
+        .messages
+        .first()
+        .filter(|m| m.role() == Role::System)
+        .and_then(|m| compacting::ReplyForm::for_instruction(&m.text_content()));
+    let (response, call) = swage_provider::attribution::made_for(
         swage_provider::attribution::MadeFor::purpose(
             swage_provider::attribution::ModelCallPurpose::ConversationSummary,
         ),
-        provider.complete_reporting(request, &|observation| capture.observe(observation)),
+        complete_observed(provider, SuccessionStage::Summary, request, calls, capture),
     )
     .await;
-    let mut call = recorded_call(
-        provider,
-        SuccessionStage::Summary,
-        model.as_deref(),
-        &response,
-    );
-    call.duration_ms = Some(elapsed_ms(started));
-    capture.apply(&mut call);
-    let unusable = response.as_ref().ok().and_then(|response| {
-        if let Some(model) = &response.model {
-            call.model.clone_from(model);
-        }
-        call.response = Some(response.content.clone());
-        call.provider_stop_reason = response.provider_stop_reason.clone();
-        UnusableSummary::of(&response.finish_reason, &response.content)
-    });
-    if let Some(unusable) = &unusable {
-        call.failure_reason = Some(unusable.to_string());
-    }
-    calls.push(call);
     let response = response?;
+    call.response = Some(response.content.clone());
+    call.provider_stop_reason = response.provider_stop_reason;
+    let unusable = UnusableSummary::of(&response.finish_reason, &response.content)
+        .map(SuccessionError::from)
+        .or_else(|| form?.check(&response.content).err());
     match unusable {
-        Some(unusable) => Err(unusable.into()),
+        Some(unusable) => {
+            call.failure_reason = Some(unusable.to_string());
+            Err(unusable)
+        }
         None => Ok(response.content),
     }
 }
 
+/// Send a request to `provider` for one stage of a compaction. Everything
+/// that leaves for it goes on `calls`, even where a Stop drops this before
+/// an answer. The answer comes with its own call, for what its stage makes
+/// of it.
+pub async fn complete_recorded<'a>(
+    provider: &dyn LlmProvider,
+    stage: SuccessionStage,
+    request: CompletionRequest,
+    calls: &'a mut Vec<SuccessionCall>,
+) -> (
+    Result<swage_core::CompletionResponse, ProviderError>,
+    &'a mut SuccessionCall,
+) {
+    // On the heap, so that no caller holds both across its await.
+    let capture = SummaryCapture::default();
+    Box::pin(complete_observed(provider, stage, request, calls, capture)).await
+}
+
+async fn complete_observed<'a>(
+    provider: &dyn LlmProvider,
+    stage: SuccessionStage,
+    request: CompletionRequest,
+    calls: &'a mut Vec<SuccessionCall>,
+    capture: SummaryCapture,
+) -> (
+    Result<swage_core::CompletionResponse, ProviderError>,
+    &'a mut SuccessionCall,
+) {
+    let model = request.model.clone();
+    let started = std::time::Instant::now();
+    let mut waiting = Waiting {
+        capture,
+        stage,
+        calls,
+        answered: false,
+    };
+    let response = provider
+        .complete_reporting(request, &|observation| waiting.capture.observe(observation))
+        .await;
+    waiting.answered = true;
+    let mut call = recorded_call(provider, stage, model.as_deref(), &response);
+    call.duration_ms = Some(elapsed_ms(started));
+    waiting.capture.apply(&mut call);
+    if let Ok(response) = &response
+        && let Some(model) = &response.model
+    {
+        call.model.clone_from(model);
+    }
+    let resent = waiting.capture.resent();
+    waiting.record(resent);
+    drop(waiting);
+    calls.push(call);
+    (response, calls.last_mut().expect("the call just added"))
+}
+
+/// A Stop drops a call where it stands. One whose request had gone out was
+/// made all the same, and stays on record without an answer.
+struct Waiting<'a> {
+    capture: SummaryCapture,
+    stage: SuccessionStage,
+    calls: &'a mut Vec<SuccessionCall>,
+    answered: bool,
+}
+
+impl Waiting<'_> {
+    fn record(&mut self, calls: Vec<SuccessionCall>) {
+        let stage = self.stage;
+        self.calls.extend(
+            calls
+                .into_iter()
+                .map(|call| SuccessionCall { stage, ..call }),
+        );
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let unanswered = self.capture.unanswered();
+            self.record(unanswered);
+        }
+    }
+}
+
 /// The summary input handed to a succession slot:
-/// `{ messages: [{ role, content }], model, max_tokens, temperature }`.
+/// `{ messages: [{ role, content }], model, max_tokens, temperature, effort }`.
 pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value {
     serde_json::json!({
         "messages": request
@@ -229,52 +330,133 @@ pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value 
         "model": request.model,
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
+        "effort": request.effort.as_ref().map(|effort| effort.requested),
     })
 }
 
 /// The request and response facts observed while a summary call is in flight.
+/// One call can send more than one request, where a failed one is sent again
+/// or another provider is tried.
 #[derive(Default)]
-pub struct SummaryCapture(std::sync::Mutex<SummaryExchange>);
+pub struct SummaryCapture(std::sync::Mutex<SummaryExchanges>);
+
+#[derive(Default)]
+struct SummaryExchanges {
+    /// Requests that failed and were followed by another.
+    resent: Vec<SuccessionCall>,
+    last: SummaryExchange,
+    /// The conversation's model, where its own route answers this call.
+    conversation_model: Option<String>,
+}
 
 #[derive(Default)]
 struct SummaryExchange {
     model: Option<String>,
+    to_conversation_model: bool,
     request: Option<serde_json::Value>,
     usage: Option<swage_core::TokenUsage>,
+    refused: Option<String>,
+    left: Option<std::time::Instant>,
+    /// Another request of the same call went before it.
+    again: bool,
 }
 
-impl SummaryCapture {
-    pub fn observe(&self, observation: swage_provider::CallObservation) {
-        use swage_provider::CallObservation;
-
-        let mut exchange = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        match observation {
-            CallObservation::RequestSent { model, request } => {
-                // Retries and failover report each send in order. Keep the
-                // latest request together with its own response facts.
-                *exchange = SummaryExchange {
-                    model: Some(model),
-                    request: Some(request),
-                    usage: None,
-                };
-            }
-            CallObservation::ResponseModel(model) => exchange.model = Some(model),
-            CallObservation::Usage(usage) => exchange.usage = Some(usage),
-            CallObservation::Reasoning(_) | CallObservation::Refused { .. } => {}
-        }
-    }
-
-    pub fn apply(&self, call: &mut SuccessionCall) {
-        let exchange =
-            std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()));
-        if let Some(model) = exchange.model {
+impl SummaryExchange {
+    fn apply(self, call: &mut SuccessionCall) {
+        if let Some(model) = self.model {
             call.model = model;
         }
-        call.request = exchange.request;
-        if let Some(usage) = exchange.usage {
+        call.to_conversation_model = self.to_conversation_model;
+        call.request = self.request;
+        if let Some(usage) = self.usage {
             call.input_tokens = usage.input_tokens;
             call.output_tokens = usage.output_tokens;
         }
+        if let Some(left) = self.left.filter(|_| self.again) {
+            call.duration_ms = Some(elapsed_ms(left));
+        }
+    }
+
+    /// The call as it stands with no answer, for the reason the provider
+    /// gave or else `reason`. None where no request had left.
+    fn unanswered(mut self, reason: &str) -> Option<SuccessionCall> {
+        let left = self.left?;
+        let refused = self.refused.take();
+        let mut call = SuccessionCall {
+            stage: SuccessionStage::Summary,
+            model: String::new(),
+            to_conversation_model: false,
+            input_tokens: None,
+            output_tokens: None,
+            cost: None,
+            report: None,
+            failure_reason: Some(refused.unwrap_or_else(|| reason.to_owned())),
+            request: None,
+            response: None,
+            provider_stop_reason: None,
+            duration_ms: Some(elapsed_ms(left)),
+        };
+        self.apply(&mut call);
+        Some(call)
+    }
+}
+
+impl SummaryCapture {
+    fn exchanges(&self) -> std::sync::MutexGuard<'_, SummaryExchanges> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The requests go by the route the conversation's turns take, whose
+    /// model is `model`. One that goes on to another model is still told apart.
+    pub fn by_conversation_route(&self, model: &str) {
+        self.exchanges().conversation_model = Some(model.to_owned());
+    }
+
+    pub fn observe(&self, observation: swage_provider::CallObservation) {
+        use swage_provider::CallObservation;
+
+        let mut exchanges = self.exchanges();
+        let SummaryExchanges {
+            resent,
+            last,
+            conversation_model,
+        } = &mut *exchanges;
+        match observation {
+            CallObservation::RequestSent { model, request } => {
+                // Keep each request together with its own response facts.
+                let before = std::mem::take(last);
+                let earlier = before.unanswered("This failed, and the request was sent again.");
+                last.to_conversation_model = conversation_model.as_ref() == Some(&model);
+                last.model = Some(model);
+                last.request = Some(request);
+                last.left = Some(std::time::Instant::now());
+                last.again = earlier.is_some();
+                resent.extend(earlier);
+            }
+            CallObservation::ResponseModel(model) => last.model = Some(model),
+            CallObservation::Usage(usage) => last.usage = Some(usage),
+            CallObservation::Refused { message, .. } => last.refused = Some(message),
+            CallObservation::Reasoning(_) => {}
+        }
+    }
+
+    /// The requests that another one followed, in order, each once.
+    pub fn resent(&self) -> Vec<SuccessionCall> {
+        std::mem::take(&mut self.exchanges().resent)
+    }
+
+    /// Every request that has left, while no answer has come.
+    pub fn unanswered(&self) -> Vec<SuccessionCall> {
+        let SummaryExchanges {
+            mut resent, last, ..
+        } = std::mem::take(&mut *self.exchanges());
+        resent.extend(last.unanswered("The turn ended before this was answered."));
+        resent
+    }
+
+    /// What was seen of the last request, for the record of its answer.
+    pub fn apply(&self, call: &mut SuccessionCall) {
+        std::mem::take(&mut self.exchanges().last).apply(call);
     }
 }
 
@@ -283,10 +465,8 @@ pub fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Record a completion's destination, usage and provider failure. The caller
-/// records any stage-specific failure, any reader report and how long the
-/// call took afterwards.
-pub fn recorded_call(
+/// Record a completion's destination, usage and provider failure.
+fn recorded_call(
     provider: &dyn LlmProvider,
     stage: SuccessionStage,
     model: Option<&str>,
@@ -297,6 +477,7 @@ pub fn recorded_call(
         Ok(response) => SuccessionCall {
             stage,
             model: response.model.clone().unwrap_or(model),
+            to_conversation_model: false,
             input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
             output_tokens: response
                 .usage
@@ -313,6 +494,7 @@ pub fn recorded_call(
         Err(error) => SuccessionCall {
             stage,
             model,
+            to_conversation_model: false,
             input_tokens: None,
             output_tokens: None,
             cost: None,
@@ -380,19 +562,19 @@ pub fn retained_boundary(history: &[ChatMessage], split: usize) -> Result<usize,
         .ok_or(SuccessionError::TooShort(history_len))
 }
 
-/// The successor's parts from a summary of `request`'s older history,
-/// whoever wrote it, recorded under `strategy`.
+/// The successor's parts from a review of `request`'s older history,
+/// recorded under `strategy`.
 pub fn successor(
     request: &SuccessionRequest<'_>,
-    summary: String,
+    review: FailureReview,
     strategy: &str,
     tokeniser: &dyn Tokeniser,
 ) -> Result<Succession, SuccessionError> {
     let summarised = split_point(request)?;
-    successor_after(request, summarised, summary, strategy, tokeniser)
+    successor_after(request, summarised, review, strategy, tokeniser)
 }
 
-/// The successor's parts when `summary` replaces the first `summarised`
+/// The successor's parts when `review` replaces the first `summarised`
 /// messages of `request`'s history — a split an earlier pass chose, taken
 /// again over the history as it has since grown. A split that summarises
 /// nothing, retains nothing, or leaves the retained history opening other
@@ -400,7 +582,7 @@ pub fn successor(
 pub fn successor_after(
     request: &SuccessionRequest<'_>,
     summarised: usize,
-    summary: String,
+    review: FailureReview,
     strategy: &str,
     tokeniser: &dyn Tokeniser,
 ) -> Result<Succession, SuccessionError> {
@@ -410,12 +592,12 @@ pub fn successor_after(
     {
         return Err(SuccessionError::SplitUnavailable(summarised));
     }
-    if summary.trim().is_empty() {
+    if review.established.trim().is_empty() || review.went_wrong.trim().is_empty() {
         return Err(SuccessionError::Unusable(UnusableSummary::Empty));
     }
     let newer = &request.history[summarised..];
     let tokens_before = tokeniser.count_messages(request.history);
-    let element = SuccessionElement::new(summary, summarised, newer.len());
+    let element = SuccessionElement::new(review, summarised, newer.len());
     let retained_history = newer.to_vec();
     let tokens_after = element.token_count(tokeniser) + tokeniser.count_messages(&retained_history);
     let record = CompactionRecord {
@@ -429,6 +611,7 @@ pub fn successor_after(
         budget: None,
         failure_reason: None,
         focus: request.focus.map(str::to_owned),
+        wording: None,
         diagnosis: None,
         calls: Vec::new(),
         duration_ms: None,
@@ -447,7 +630,7 @@ pub fn failure_record(
     tokeniser: &dyn Tokeniser,
     focus: Option<&str>,
     strategy: &str,
-    error: &SuccessionError,
+    reason: String,
 ) -> CompactionRecord {
     let tokens = tokeniser.count_messages(history);
     CompactionRecord {
@@ -459,39 +642,18 @@ pub fn failure_record(
         tokens_after: tokens,
         source_message_range: None,
         budget: None,
-        failure_reason: Some(error.to_string()),
+        failure_reason: Some(reason),
         focus: focus.map(str::to_owned),
+        wording: None,
         diagnosis: None,
         calls: Vec::new(),
         duration_ms: None,
     }
 }
 
-/// One wording of the hand-over notes' instruction, as a text for each form
-/// a request can carry the earlier conversation in. A variant of the
-/// instruction is one of these, so whoever rewords the notes rewords them
-/// for both forms, and a session is served the wording it drew whichever
-/// form a pass sends. The caller takes the text its request matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SummaryInstructions {
-    /// For a request that carries the earlier messages themselves, in
-    /// `conversation_to_summarise`.
-    pub from_conversation: &'static str,
-    /// For a request that carries readers' reports on those messages, each
-    /// in a `part_report` tag, where the messages are not sent.
-    pub from_part_reports: &'static str,
-}
-
-/// The wording the hand-over notes are written under unless the caller
-/// selects another.
-pub const DEFAULT_SUMMARY_INSTRUCTIONS: SummaryInstructions = SummaryInstructions {
-    from_conversation: SUMMARY_INSTRUCTIONS,
-    from_part_reports: SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS,
-};
-
 /// The default instruction for notes written from the earlier messages
 /// themselves. Instruction text: it decides what every successor knows of
-/// its own conversation. It names the tags `summary_request` wraps each
+/// its own conversation. It names the tags `summary_request_for_text` wraps each
 /// part in, so the two change together. Its word limit is the only bound on
 /// the notes' length: the request sets no output limit of its own, so the
 /// notes are not cut short of what the model itself can write. It speaks of
@@ -617,7 +779,7 @@ pub fn requested_focus(focus: Option<&str>) -> String {
 /// only as readers' reports on it (`from_part_reports`): the carried
 /// context, every report in its own `part_report` tag in the history's
 /// order, and the focus last. The messages themselves are not sent. Like
-/// [`summary_request`] it sets no output limit, so the instruction's word
+/// [`summary_request_for_text`] it sets no output limit, so the instruction's word
 /// limit is the notes' only bound.
 pub fn summary_request_from_part_reports(
     instructions: &str,
@@ -629,24 +791,13 @@ pub fn summary_request_from_part_reports(
     let carried_text = transcript(carried);
     let reports = part_reports(reports);
     let focus_block = requested_focus(focus);
-    CompletionRequest {
-        effort: None,
-        messages: vec![
-            ChatMessage::new(Role::System, instructions),
-            ChatMessage::new(
-                Role::User,
-                format!(
-                    "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n{reports}{focus_block}"
-                ),
-            ),
-        ],
-        model: model.map(str::to_owned),
-        max_tokens: None,
-        temperature: Some(0.3),
-        stop_sequences: None,
-        metadata: None,
-        tool_definitions: vec![],
-    }
+    summary_request(
+        instructions,
+        format!(
+            "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n{reports}{focus_block}"
+        ),
+        model,
+    )
 }
 
 /// The same envelope for a portion of a transcript, or for notes already
@@ -658,31 +809,46 @@ pub fn summary_request_for_text(
     focus: Option<&str>,
     model: Option<&str>,
 ) -> CompletionRequest {
+    summary_request_for_transcript(instructions, &transcript(carried), text, focus, model)
+}
+
+fn summary_request_for_transcript(
+    instructions: &str,
+    carried: &str,
+    text: &str,
+    focus: Option<&str>,
+    model: Option<&str>,
+) -> CompletionRequest {
     let inert = |text: &str| {
-        [
-            "assistant_standing_context",
-            "conversation_to_summarise",
-            "requested_focus",
-        ]
-        .iter()
-        .fold(text.to_owned(), |text, tag| {
-            text.replace(&format!("</{tag}"), &format!("&lt;/{tag}"))
-                .replace(&format!("<{tag}"), &format!("&lt;{tag}"))
-        })
+        inert(
+            text,
+            &[
+                "assistant_standing_context",
+                "conversation_to_summarise",
+                "requested_focus",
+            ],
+        )
     };
     let focus_block = requested_focus(focus.map(inert).as_deref());
-    let carried_text = inert(&transcript(carried));
+    let carried_text = inert(carried);
     let older_text = inert(text);
+    summary_request(
+        instructions,
+        format!(
+            "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n<conversation_to_summarise>\n{older_text}\n</conversation_to_summarise>{focus_block}"
+        ),
+        model,
+    )
+}
+
+/// What every request for a summary comes to: the instruction, and the
+/// material it is to be written from.
+fn summary_request(instructions: &str, material: String, model: Option<&str>) -> CompletionRequest {
     CompletionRequest {
         effort: None,
         messages: vec![
             ChatMessage::new(Role::System, instructions),
-            ChatMessage::new(
-                Role::User,
-                format!(
-                    "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n<conversation_to_summarise>\n{older_text}\n</conversation_to_summarise>{focus_block}"
-                ),
-            ),
+            ChatMessage::new(Role::User, material),
         ],
         model: model.map(str::to_owned),
         max_tokens: None,
@@ -691,6 +857,14 @@ pub fn summary_request_for_text(
         metadata: None,
         tool_definitions: vec![],
     }
+}
+
+/// `text` with nothing in it that reads as one of `tags` opening or closing.
+fn inert(text: &str, tags: &[&str]) -> String {
+    tags.iter().fold(text.to_owned(), |text, tag| {
+        text.replace(&format!("</{tag}"), &format!("&lt;/{tag}"))
+            .replace(&format!("<{tag}"), &format!("&lt;{tag}"))
+    })
 }
 
 /// Messages as labelled prose for a reader outside the conversation, tool
@@ -711,6 +885,13 @@ mod tests {
         CompletionResponse, FinishReason, StreamChunk, ToolCompletionRequest,
         ToolCompletionResponse,
     };
+
+    fn review(went_wrong: &str) -> FailureReview {
+        FailureReview {
+            established: "They want a build.".into(),
+            went_wrong: went_wrong.into(),
+        }
+    }
 
     /// Retained history opens on a person's message, never on delivered
     /// material or a platform notice in the person's role.
@@ -882,7 +1063,7 @@ mod tests {
                 history: &history,
                 focus: None,
             },
-            "The build kept failing on a missing file.".to_string(),
+            review("The build kept failing on a missing file."),
             DEGRADATION_STRATEGY,
             &CharTokeniser,
         )
@@ -922,7 +1103,13 @@ mod tests {
         .expect_err("the provider failed");
         assert!(matches!(error, SuccessionError::Provider(_)));
 
-        let record = failure_record(&history, &CharTokeniser, None, THRESHOLD_STRATEGY, &error);
+        let record = failure_record(
+            &history,
+            &CharTokeniser,
+            None,
+            THRESHOLD_STRATEGY,
+            error.to_string(),
+        );
         assert_eq!(record.actual_strategy, "none");
         assert_eq!(record.messages_removed, 0);
         assert_eq!(record.tokens_before, record.tokens_after);
@@ -987,6 +1174,61 @@ mod tests {
                     .unwrap()
                     .contains("message 0")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_label_with_a_point_can_replace_the_conversation() {
+        use compacting::{Beside, Piece, PieceKind, SUMMARY_AND_ACCOUNT};
+        for kind in [
+            PieceKind::Message { kept: false },
+            PieceKind::PartSummary,
+            PieceKind::Summary { number: 1 },
+            PieceKind::PartAccount { first: 1, last: 2 },
+        ] {
+            let account = matches!(
+                kind,
+                PieceKind::Summary { .. } | PieceKind::PartAccount { .. }
+            );
+            let request = SUMMARY_AND_ACCOUNT.request(
+                &[Piece {
+                    kind,
+                    text: "The door is oak.".into(),
+                }],
+                Beside::default(),
+                682,
+            );
+            for (reply, valid) in [
+                ("I can't write the account from here.", false),
+                ("**Done:**\n# Details\n  - Decided:", false),
+                ("Done yesterday: ordered oak", false),
+                ("Summary\n- **dONe**: ordered oak", true),
+                ("# Asked for: a door", !account),
+                (
+                    "- No pine.\n> __Where the work stands:__\n\n- Ordered oak.",
+                    account,
+                ),
+                ("Details\n- None.", true),
+                ("<notes>\n**Decided:** Oak.", true),
+            ] {
+                let mut calls = Vec::new();
+                let result = complete_summary(
+                    &RecordingProvider::answering(reply),
+                    request.clone(),
+                    &mut calls,
+                )
+                .await;
+                assert_eq!(calls[0].response.as_deref(), Some(reply));
+                assert_eq!(calls[0].failure_reason.is_none(), valid, "{kind:?} {reply}");
+                if valid {
+                    assert_eq!(result.unwrap(), reply);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        calls[0].failure_reason.as_deref().unwrap()
+                    );
+                }
+            }
         }
     }
 
@@ -1107,7 +1349,7 @@ mod tests {
         let succession = successor_after(
             &request,
             2,
-            "The earlier diagnosis.".to_string(),
+            review("The earlier diagnosis."),
             DEGRADATION_STRATEGY,
             &CharTokeniser,
         )
@@ -1121,7 +1363,7 @@ mod tests {
                     successor_after(
                         &request,
                         refused,
-                        "notes".to_string(),
+                        review("notes"),
                         DEGRADATION_STRATEGY,
                         &CharTokeniser
                     ),
@@ -1135,7 +1377,7 @@ mod tests {
     #[test]
     fn the_succession_element_is_baseline_content_a_named_assembly_cannot_drop() {
         assert!(default_assembly_carries(SUCCESSION_ELEMENT));
-        let element = SuccessionElement::new("notes", 4, 2);
+        let element = SuccessionElement::new(review("notes"), 4, 2);
         assert_eq!(element.priority(), SUCCESSION_PRIORITY);
         assert!(element.priority() > 0, "sits directly above history");
         assert_eq!(

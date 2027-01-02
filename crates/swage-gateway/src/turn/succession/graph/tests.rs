@@ -57,7 +57,7 @@ impl LlmProvider for SummaryProvider {
             self.finish_summary.notified().await;
         }
         Ok(CompletionResponse {
-            content: "prepared → summarised".into(),
+            content: "Done: prepared → summarised".into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -176,10 +176,10 @@ async fn assert_succession(
         .unwrap();
     assert_eq!(
         final_step.metadata["result"]["summary"],
-        "prepared → summarised → titled → finished"
+        "Done: prepared → summarised → titled → finished"
     );
     assert_eq!(
-        final_step.metadata["input"]["summary"], "prepared → summarised → titled",
+        final_step.metadata["input"]["summary"], "Done: prepared → summarised → titled",
         "an after step's visit records the summary it was handed"
     );
     for event in completed {
@@ -482,7 +482,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     {
         assert!(request.messages.iter().any(|m| {
             m.text_content()
-                .contains("prepared → summarised → titled → finished")
+                .contains("Done: prepared → summarised → titled → finished")
         }));
         assert!(
             request
@@ -748,20 +748,24 @@ async fn the_runtime_summarises_a_context_programs_additions_through_the_capture
                 .await
                 .is_empty()
         );
-        let mut steps = steps_at_site(&storage, session_id, "compaction").await;
-        steps.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        let steps = steps_at_site(&storage, session_id, "compaction").await;
         assert_eq!(
             steps
                 .iter()
                 .map(|event| event.entity_id.as_str())
-                .collect::<Vec<_>>(),
-            ["add_title", "succession"],
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["add_title", "succession"].into(),
         );
         for step in steps {
             assert_eq!(step.metadata["outcome"], "completed");
             assert_eq!(step.metadata["revision"], revision.revision);
         }
     }
+    // The program adds its notes afresh each turn, so what is saved of the
+    // conversation holds none of them.
+    let saved = storage.conversation_stretches(thread.id).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].summary, "missing notes → titled");
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
@@ -1241,7 +1245,7 @@ impl LlmProvider for KeyRefusedAfter {
             });
         }
         Ok(CompletionResponse {
-            content: "summarised".into(),
+            content: "Done: summarised".into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -1480,4 +1484,86 @@ async fn a_summarys_own_model_whose_key_cannot_be_read_names_its_own_provider() 
     assert!(failure.key_failure);
     assert_eq!(failure.provider_id.as_deref(), Some("elsewhere"));
     assert_eq!(failure.model, "notes");
+}
+
+/// A review of what went wrong leaves out what the agent already has before
+/// it. Saved summaries are that only where the turn opens with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_counts_on_saved_summaries_only_where_the_turn_opens_with_them() {
+    use swage_context::report::{AssemblyOutput, AssemblyReport};
+    use swage_protocol::client::context::DeclaredOmission;
+
+    let storage = swage_storage::SqliteStorage::in_memory().unwrap();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let covered = storage
+        .append_message(swage_storage::fixtures::append_message(
+            thread.id,
+            Role::Assistant,
+            "Oak, then.",
+        ))
+        .await
+        .unwrap();
+    storage
+        .save_stretch(swage_storage::ConversationStretch {
+            thread_id: thread.id,
+            sequence: 1,
+            turn_id: turn.id,
+            round: 1,
+            covered: vec![covered.id],
+            follows: None,
+            verbatim: false,
+            summary: "Oak was chosen.".into(),
+            account: None,
+            reason: "Low space".into(),
+        })
+        .await
+        .unwrap();
+    let asked = ChatMessage::new(Role::User, "What is left?");
+    let passed_on = ChatMessage::new(Role::Assistant, "Oak, then.").with_record_id(covered.id);
+    for (left_out, messages, counted_on) in [
+        (false, vec![asked.clone()], true),
+        (true, vec![asked.clone()], false),
+        // An assembly can say so and still pass on some of it.
+        (true, vec![passed_on, asked], true),
+    ] {
+        let mut report = AssemblyReport::default();
+        report
+            .elements
+            .push(swage_protocol::client::context::ElementReport {
+                name: "history".into(),
+                ..Default::default()
+            });
+        if left_out {
+            report.declared_omissions.push(DeclaredOmission {
+                element: "history".into(),
+                reason: "A fresh start".into(),
+            });
+        }
+        let output = AssemblyOutput::new_unchecked(messages, report);
+        let saved = super::saved_texts(&storage, thread.id, &output).await;
+        assert_eq!(saved.unwrap().is_some(), counted_on);
+    }
 }

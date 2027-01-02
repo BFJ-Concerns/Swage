@@ -1900,6 +1900,8 @@ async fn a_compacted_conversation_opens_with_its_account_and_leads_to_what_is_be
                 turn_id: turn.id,
                 round: sequence,
                 covered,
+                follows: None,
+                verbatim: false,
                 summary: format!("Notes on part {sequence}."),
                 account: account.map(str::to_owned),
                 reason: "Full".into(),

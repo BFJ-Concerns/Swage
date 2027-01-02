@@ -81,7 +81,11 @@ pub(super) async fn run_continue_turn(state: &AppState, session_id: Uuid) {
 /// them, and records each streamed turn request.
 #[derive(Default)]
 pub(super) struct SummarisingCapturingProvider {
+    pub(super) first_reply: Option<&'static str>,
+    pub(super) reply: Option<&'static str>,
     pub(super) completions: AtomicUsize,
+    /// The plain completion, counted from nought, that the key is refused for.
+    pub(super) key_refused_at: Option<usize>,
     pub(super) hold_counts: bool,
     pub(super) hold_stream: bool,
     /// Each held count or completion waits for a reply. Closing the
@@ -92,7 +96,7 @@ pub(super) struct SummarisingCapturingProvider {
     pub(super) asked: std::sync::Mutex<Vec<CompletionRequest>>,
 }
 
-pub(super) const SUCCESSOR_SUMMARY: &str = "The plot is twelve metres by eight.";
+pub(super) const SUCCESSOR_SUMMARY: &str = "Details: The plot is twelve metres by eight.";
 
 impl SummarisingCapturingProvider {
     async fn hold_request(&self) {
@@ -118,15 +122,39 @@ impl LlmProvider for SummarisingCapturingProvider {
         Ok(None)
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: request.model.as_deref().unwrap_or(self.model_id()).into(),
+            request: swage_context::succession::summary_request_record(&request),
+        });
+        self.complete(request).await
+    }
+
     async fn complete(
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.completions.fetch_add(1, Ordering::SeqCst);
+        let number = self.completions.fetch_add(1, Ordering::SeqCst);
+        if self.key_refused_at == Some(number) {
+            return Err(ProviderError::Auth {
+                model: None,
+                provider: "mock".into(),
+            });
+        }
+        let first = number == 0;
+        let reply = if first {
+            self.first_reply.or(self.reply)
+        } else {
+            self.reply
+        };
         self.asked.lock().expect("asked requests").push(request);
         self.hold_request().await;
         Ok(CompletionResponse {
-            content: SUCCESSOR_SUMMARY.into(),
+            content: reply.unwrap_or(SUCCESSOR_SUMMARY).into(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,

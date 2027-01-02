@@ -257,6 +257,8 @@ pub(super) struct RuntimeLaunch<'a> {
     /// What the runtime restates of the changes told in the conversation
     /// when it compacts the context.
     pub(super) standing_changes: Option<Arc<dyn swage_agent::compaction::StandingChanges>>,
+    /// Whether the context was put together without the thread's history.
+    pub(super) history_left_out: bool,
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
@@ -299,6 +301,7 @@ pub(super) async fn launch_turn_runtime(
         assembled_messages,
         compaction_summariser,
         standing_changes,
+        history_left_out,
         model_call_steps,
         step_failures,
         agent_config,
@@ -335,7 +338,8 @@ pub(super) async fn launch_turn_runtime(
         .failure_explanation(Arc::new(failure_wording.clone()))
         .interruption(Arc::clone(&state.turn_interruption))
         .restart_completing_turn(Arc::clone(&state.restart_completing_turn))
-        .context_transfer_config(config.runtime.communication.context_transfer.clone());
+        .context_transfer_config(config.runtime.communication.context_transfer.clone())
+        .history_left_out(history_left_out);
     if let Some(inputs) = corrections {
         agent_builder = agent_builder.request_inputs(inputs);
     }

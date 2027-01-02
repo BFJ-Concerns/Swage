@@ -2158,7 +2158,7 @@ The shipped locations:
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
-| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.succession_summary` | What the models that write a [compacted](#succession-compaction) conversation's summaries and account are asked, and how the agent is given them, chosen when a session first needs one | `default`, and `single-summary` once the location has an entry of its own |
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#what-swage-finds-out-by-asking-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
@@ -2224,9 +2224,10 @@ The script receives four globals:
 The elements a script can `add()` or `omit()` are `orientation`,
 `working_norms`, `memory`, `materials` (where the conversation has reference
 material), `prompts`, `skills` and `history`, one for each briefing, named
-after its file `elements/<name>.md`, and `succession` once a conversation has
-been compacted. One it leaves out without `omit()` is put back, with a warning
-in the turn's report.
+after its file `elements/<name>.md`, and `succession`, the notes that stand
+for the older messages where [repeated failures were
+diagnosed](#wall-triggered-succession). One it leaves out without `omit()` is
+put back, with a warning in the turn's report.
 
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
@@ -2373,10 +2374,31 @@ Swage uses the estimate to decide when to compact and lets the provider
 decide whether the remaining request fits.
 
 When the request passes the threshold, Swage saves a summary of the
-work since the last cut. The first summary opens the conversation after
-the standing instructions. From the second cut onwards an account drawn
-from the individual summaries takes its place. The current request,
-corrections and the latest tool exchange stay together. Changes to the
+work since the last cut. If what has to stay already fills the token
+threshold, Swage waits for a summary’s worth of work to accumulate,
+unless the request needs shortening now. A cut made ahead of need is left
+out where nothing shorter came of it last time, until there is twice as
+much to work with, and where the summary could fill the window.
+
+The first summary usually follows the standing instructions. Once there
+are several, Swage draws one account from them, which stands in place of
+the summaries it covers. A summary of work done on your current request
+goes just after that request, and the latest one always stands there by
+itself. In the middle of a long request the agent can therefore have two
+summaries and no account yet. This helps it avoid doing the same work
+twice. A summary holds the details of its own stretch and is never rewritten. The account is short:
+where the work stands now, and the person's rules and decisions with
+their reasons. The agent is told which of the two it has been given, and
+an agent with the `conversation` tool is told to look up what it leaves
+out. The current request and corrections stay in full. Swage keeps the
+latest tool calls and results together, summarising that exchange too
+if the request would otherwise be too long.
+
+An exchange too short to summarise can be given to the agent in its own
+words, under the name of whoever wrote each message. One with a picture
+stays where it is, picture and all, and Swage makes room from what came
+after it. Only if that isn't enough does the agent get its words without
+the picture for that turn. Changes to the
 [opening](#what-a-conversation-opens-with) are restated on the current
 request when earlier messages go. An installed program that keeps its
 own conversation manages its own space.
@@ -2387,8 +2409,14 @@ agent with the `conversation` tool can search and read them. A branch
 inherits only what was written by the point where it starts. If an
 account update fails, the last account and newer summaries stand in
 until the update succeeds, provided they fit. A refusal for length
-allows one shorter attempt. If there is nothing left to shorten or
+allows one shorter attempt. Only the model's own refusal counts: a
+[plugin](interfaces-and-tooling.md) that stops a call is not asked again
+with a shorter one. If the request can't be made shorter or
 the second attempt is refused, the turn stops.
+
+An assembly that leaves the history out is sent no account of it. What
+Swage summarises during such a turn, and any note a plugin supplied for one
+turn alone, serves that turn and isn't saved.
 
 A separate context `budget` can limit what the default assembly takes
 from history in the first place. It drops whole old rounds, keeping
@@ -2419,16 +2447,17 @@ readers each report on part of it: what that part established and where the
 work went wrong. The readers share the history by size, so a few large tool
 results do not leave one reader with nearly all of it. Two writers then work
 from the readers' reports, side by side and without the messages: one writes
-the notes on what the conversation established, under the session's summary
-instructions, and the other a synthesis of what went wrong. The session goes
+the notes on what the conversation established, and the other a synthesis of what went wrong. The session goes
 on with the notes, so work unrelated to the walls is kept, followed by the
-synthesis.
+synthesis, under a heading that sets them apart from the conversation's own
+summary or account.
 
 - A turn whose walls match the set the previous diagnosis answered carries
   the same notes and synthesis again over the same split, without any model
   call; the messages since that split are kept as they were.
-- Once the checks find no wall, the turn uses full history unless the
-  ordinary compaction threshold is exceeded.
+- Once the checks find no wall, the conversation goes on as it did before the
+  diagnosis: from its summary or account and what came after it if it has
+  been compacted, and from its full history if not.
 
 The diagnosis models are selected by model catalogue entry or alias, resolved
 the same way as ordinary turns resolve a model. `diagnosis_reader_model` names

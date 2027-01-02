@@ -287,6 +287,8 @@ pub struct DelegatedAssembly {
     /// What to restate of the changes told in the child's conversation,
     /// should its context be compacted.
     pub standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
+    /// Whether the child's context was put together without its history.
+    pub history_left_out: bool,
     /// The steps the embedder serves after each of the child's model calls.
     pub model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     /// A reason to fail the turn when a required step record cannot be kept.
@@ -651,6 +653,7 @@ impl DelegationExecutor {
             if let Some(changes) = assembled.standing_changes {
                 builder = builder.standing_changes(changes);
             }
+            builder = builder.history_left_out(assembled.history_left_out);
             if let Some(steps) = assembled.model_call_steps {
                 builder = builder.model_call_steps(steps);
             }
@@ -1232,6 +1235,7 @@ mod tests {
                 observe_end: None,
                 compaction_summariser: None,
                 standing_changes: None,
+                history_left_out: false,
                 model_call_steps: None,
                 required_step_failure: None,
             })

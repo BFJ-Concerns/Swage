@@ -102,6 +102,89 @@ mod tests {
         }
     }
 
+    /// The packages the latest release shipped, as its gateway wrote them.
+    fn released() -> PathBuf {
+        let latest = env!("CARGO_PKG_VERSION");
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../swage-config/tests/release_data_roots")
+            .join(latest)
+            .join(PROJECTION_DIR);
+        assert!(
+            packages.is_dir(),
+            "release {latest} has no shipped plugins recorded: run `just record-release-data-root {latest}` on its commit"
+        );
+        packages
+    }
+
+    fn files(package: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = std::collections::BTreeMap::new();
+        let mut folders = vec![package.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(package).unwrap().to_path_buf();
+                    found.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    /// An install takes each version of a shipped package once, so one that
+    /// has changed under its released version reaches nobody who upgrades.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upgrade_from_the_latest_release_serves_every_package_this_build_ships() {
+        use crate::plugin::{PLUGINS_DIR, PluginService};
+        use std::sync::Arc;
+        use swage_storage::{SqliteStorage, store::PluginStore as _};
+
+        let root = tempfile::tempdir().unwrap();
+        regenerate(root.path()).await.unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let service = PluginService::new(storage.clone(), root.path().join(PLUGINS_DIR));
+        let names = SHIPPED_PLUGINS
+            .iter()
+            .map(|plugin| plugin.name)
+            .collect::<Vec<_>>();
+        // A package is new since the release where the release has none.
+        let released = released();
+        let earlier = names
+            .iter()
+            .copied()
+            .filter(|name| released.join(name).is_dir())
+            .collect::<Vec<_>>();
+        let installed = service.install_shipped(&released, &earlier, &[]).await;
+        assert_eq!(installed.len(), earlier.len());
+
+        service
+            .install_shipped(&super::root(root.path()), &names, &[])
+            .await;
+
+        let revisions = storage.list_plugin_revisions().await.unwrap();
+        for name in names {
+            let serving = service.summary(name).expect("installed");
+            assert!(serving.enabled_for_install, "{name}");
+            let revision = revisions
+                .iter()
+                .find(|r| r.plugin_name == name && r.revision == serving.revision)
+                .expect("the serving revision");
+            let shipped = files(&package_dir(root.path(), name));
+            let served = files(Path::new(&revision.install_dir));
+            for (file, contents) in shipped {
+                assert!(
+                    served.get(&file) == Some(&contents),
+                    "{name}'s {} has changed since release {} and an upgraded install keeps the old one: \
+                     give the package a new version in its plugin.toml",
+                    file.display(),
+                    env!("CARGO_PKG_VERSION"),
+                );
+            }
+        }
+    }
+
     /// The shipped curator on the slot's contract: handed a
     /// `CuratorInput`, it has the host run one turn over the brief, names no
     /// instructions of its own, and answers with a `CuratorOutput` read off

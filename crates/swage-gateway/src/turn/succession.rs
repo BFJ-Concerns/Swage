@@ -19,11 +19,10 @@
 //! its notes again over the same split, sending nothing to a model, and a
 //! turn whose window no longer shows a wall gets its full history back.
 //!
-//! The instruction the conversation summary is written under is the
-//! session's variant at `prompts.succession_summary`
-//! (`SessionSummaryInstructions`), drawn and recorded when a pass first
-//! asks for a summary, so the audit trail names the text behind every
-//! summary and a session that never summarises holds no selection.
+//! The words a compaction's summary and account are asked for and shown in
+//! are the session's variant at `prompts.succession_summary`
+//! (`session_wording`), drawn and recorded when one is first needed, so a
+//! session that never compacts holds no selection.
 
 use crate::state::AppState;
 use std::collections::BTreeMap;
@@ -50,8 +49,9 @@ use swage_context::history::HistoryElement;
 use swage_context::js_assembly::rendered_content;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{
-    self, DEFAULT_SUMMARY_INSTRUCTIONS, DEGRADATION_STRATEGY, SuccessionError, SuccessionRequest,
-    SummaryInstructions, THRESHOLD_STRATEGY,
+    self, DEGRADATION_STRATEGY, FailureReview, SuccessionError, SuccessionRequest,
+    THRESHOLD_STRATEGY,
+    compacting::{CompactionWording, SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT},
 };
 use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_core::ChatMessage;
@@ -59,7 +59,7 @@ use swage_provider::LlmProvider;
 
 /// The name `HistoryElement` reports itself under; the element the pass
 /// replaces.
-const HISTORY_ELEMENT: &str = "history";
+pub(super) const HISTORY_ELEMENT: &str = "history";
 
 /// What the pass needs from the turn beyond the elements themselves.
 struct DiagnosisSite<'a> {
@@ -83,9 +83,9 @@ struct DiagnosisSite<'a> {
     /// they could not be resolved.
     pub diagnosis_models: Result<DiagnosisModels, String>,
     graph_visit: Option<&'a graph::SummaryVisit>,
-    /// Where the conversation summary's instruction comes from, asked only
-    /// when a pass is about to request a summary.
-    pub summary_instructions: &'a dyn SummaryInstructionSource,
+    /// What a compaction saved of the conversation, which opens it beside
+    /// the diagnosis and so need not be told in its notes again.
+    pub saved: Option<ChatMessage>,
 }
 
 impl DiagnosisSite<'_> {
@@ -204,7 +204,9 @@ impl Summariser {
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         match self {
-            Self::Builtin => succession::complete_summary(provider, completion, calls).await,
+            Self::Builtin => {
+                succession::complete_conversation_summary(provider, completion, calls).await
+            }
             Self::Plugin(slot) => slot.summarise(completion, model_key, calls).await,
             Self::Workflow {
                 name,
@@ -264,87 +266,57 @@ mod test_support;
 #[cfg(test)]
 mod threshold_tests;
 
-/// The source of the instruction a conversation summary is written under.
-#[async_trait::async_trait]
-pub(super) trait SummaryInstructionSource: Sync {
-    /// The instruction for the summary about to be requested, as a text for
-    /// each form its request can carry the earlier conversation in; the
-    /// caller takes the one its request matches. A call is a use of the
-    /// instruction: the session's source records its selection here.
-    async fn select(&self) -> Result<SummaryInstructions, VariantSelectionError>;
-}
+/// The variant every session is served unless it drew another.
+const DEFAULT_COMPACTION_WORDING: &str = "default";
 
-/// The variant every session's summaries are written under unless it drew
-/// another.
-const DEFAULT_SUMMARY_INSTRUCTION_VARIANT: &str = "default";
+/// The words of a compaction by variant id, the default first. A row here is
+/// all a further variant needs. The others are drawn only once the location
+/// is configured.
+const COMPACTION_WORDINGS: &[(&str, &CompactionWording)] = &[
+    (DEFAULT_COMPACTION_WORDING, &SUMMARY_AND_ACCOUNT),
+    (SINGLE_SUMMARY.id, &SINGLE_SUMMARY),
+];
 
-/// The summariser instructions by variant id, the default first. A row here
-/// is all a further variant needs: it registers the id for selection and
-/// names the texts it serves, one for each form of request, so a session is
-/// served the wording it drew whichever form a pass sends.
-const SUMMARY_INSTRUCTION_VARIANTS: &[(&str, SummaryInstructions)] = &[(
-    DEFAULT_SUMMARY_INSTRUCTION_VARIANT,
-    DEFAULT_SUMMARY_INSTRUCTIONS,
-)];
-
-/// The texts a variant id names. A session's record can outlive its variant;
-/// such a session is served the default, and the log says so.
-fn summary_instructions_for(variant: &str) -> SummaryInstructions {
-    SUMMARY_INSTRUCTION_VARIANTS
+/// The wording a variant id names. A session's record can outlive its
+/// variant; such a session is served the default, and the log says so.
+fn compaction_wording(variant: &str) -> &'static CompactionWording {
+    COMPACTION_WORDINGS
         .iter()
         .find(|(id, _)| *id == variant)
-        .map(|(_, instructions)| *instructions)
+        .map(|(_, wording)| *wording)
         .unwrap_or_else(|| {
             tracing::warn!(
                 variant,
-                "the session's summary instruction variant is no longer registered; serving the default"
+                "the session's compaction wording is no longer registered; serving the default"
             );
-            DEFAULT_SUMMARY_INSTRUCTIONS
+            &SUMMARY_AND_ACCOUNT
         })
 }
 
-/// A session's summariser instruction: its recorded choice at
-/// `prompts.succession_summary`, or a first draw recorded against the turn
-/// whose pass asked for the summary.
-pub(super) struct SessionSummaryInstructions<'a> {
-    pub state: &'a crate::state::AppState,
-    pub config: &'a swage_config::model::ExperimentationConfig,
-    pub session_id: Uuid,
-    pub turn_id: Uuid,
-}
-
-#[async_trait::async_trait]
-impl SummaryInstructionSource for SessionSummaryInstructions<'_> {
-    async fn select(&self) -> Result<SummaryInstructions, VariantSelectionError> {
-        let registered: Vec<&str> = SUMMARY_INSTRUCTION_VARIANTS
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        let decision = crate::experimentation::select_session_variant(
-            self.state,
-            self.config,
-            crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT,
-            &registered,
-            DEFAULT_SUMMARY_INSTRUCTION_VARIANT,
-            self.session_id,
-            Some(self.turn_id),
-        )
-        .await?;
-        Ok(summary_instructions_for(&decision.variant))
-    }
-}
-
-/// The instruction for the next summary. A selection
-/// that cannot be made (the operator forced a variant nothing registers)
-/// fails the pass like any other cause, so the attempt and every call
-/// already made stay in the turn's record.
-async fn selected_summary_instructions(
-    source: &dyn SummaryInstructionSource,
-) -> Result<SummaryInstructions, SuccessionError> {
-    source
-        .select()
-        .await
-        .map_err(|error| SuccessionError::Instructions(error.to_string()))
+/// The words a session's summaries and account are asked for and shown in:
+/// its recorded choice at `prompts.succession_summary`, or a first draw
+/// recorded against `turn_id`.
+async fn session_wording(
+    state: &AppState,
+    config: &swage_config::model::ExperimentationConfig,
+    session_id: Uuid,
+    turn_id: Uuid,
+) -> Result<&'static CompactionWording, VariantSelectionError> {
+    let location = crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT;
+    let offered =
+        crate::experimentation::only_once_configured(config, location, COMPACTION_WORDINGS);
+    let offered = offered.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let decision = crate::experimentation::select_session_variant(
+        state,
+        config,
+        location,
+        &offered,
+        DEFAULT_COMPACTION_WORDING,
+        session_id,
+        Some(turn_id),
+    )
+    .await?;
+    Ok(compaction_wording(&decision.variant))
 }
 
 /// The provider-facing model ids a diagnosis is sent to; `None` sends a
@@ -427,6 +399,23 @@ pub(crate) fn diagnosis_models(
     })
 }
 
+/// Why the turn ends before its runtime starts, with the assembly's report
+/// where calls were made by then, so that the turn's record can show them.
+#[derive(Debug)]
+pub(super) struct PreparationEnded {
+    pub(super) error: AgentError,
+    pub(super) report: Option<Box<swage_context::report::AssemblyReport>>,
+}
+
+impl From<AgentError> for PreparationEnded {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            report: None,
+        }
+    }
+}
+
 /// Only a diagnosis replaces history at assembly. If one cannot be
 /// written, preserve the assembly and the record of the attempt.
 async fn apply_diagnosis(
@@ -434,7 +423,7 @@ async fn apply_diagnosis(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn super::context_selection::TurnAssembler,
-) -> Result<AssemblyOutput, AgentError> {
+) -> Result<AssemblyOutput, PreparationEnded> {
     let mut output = output;
 
     if let Some(degradation) = &site.degradation
@@ -444,43 +433,49 @@ async fn apply_diagnosis(
             visit.compacting(true).await;
         }
         let started = std::time::Instant::now();
-        let carried = carried_context(&elements, &output, site.variables);
+        let mut carried = carried_context(&elements, &output, site.variables);
+        carried.extend(site.saved.clone());
         let (outcome, diagnosis, calls) =
             succeed_on_degradation(&site, degradation, &history, &carried).await;
         if let Some(visit) = &site.graph_visit {
             visit.compacting(false).await;
         }
-        match outcome {
+        let duration_ms = Some(succession::elapsed_ms(started));
+        // The turn can end here, or go on without the diagnosis. What was
+        // asked for it is on record in both.
+        let (reason, ends) = match outcome {
             Ok(mut succession) => {
-                succession.record.calls = calls;
-                succession.record.diagnosis = Some(diagnosis);
-                succession.record.duration_ms = Some(succession::elapsed_ms(started));
-                return reassemble(
-                    elements,
-                    succession,
-                    assembler,
-                    std::mem::take(&mut output.report.compaction_applied),
-                )
-                .await
-                .map_err(AgentError::RequiredStepFailed);
+                succession.record.calls.clone_from(&calls);
+                succession.record.diagnosis = Some(diagnosis.clone());
+                succession.record.duration_ms = duration_ms;
+                let earlier = output.report.compaction_applied.clone();
+                match reassemble(elements, succession, assembler, earlier).await {
+                    Ok(output) => return Ok(output),
+                    Err(reason) => (reason.clone(), Some(AgentError::RequiredStepFailed(reason))),
+                }
             }
             Err(SuccessionError::Provider(error)) if error.is_key_failure() => {
-                return Err(error.into());
+                (error.to_string(), Some(error.into()))
             }
-            Err(error) => {
-                tracing::warn!(%error, "degradation succession did not run");
-                let mut record = succession::failure_record(
-                    &history,
-                    site.tokeniser,
-                    site.focus,
-                    DEGRADATION_STRATEGY,
-                    &error,
-                );
-                record.calls = calls;
-                record.diagnosis = Some(diagnosis);
-                record.duration_ms = Some(succession::elapsed_ms(started));
-                output.report.compaction_applied.push(record);
-            }
+            Err(error) => (error.to_string(), None),
+        };
+        tracing::warn!(%reason, "degradation succession did not run");
+        let mut record = succession::failure_record(
+            &history,
+            site.tokeniser,
+            site.focus,
+            DEGRADATION_STRATEGY,
+            reason,
+        );
+        record.calls = calls;
+        record.diagnosis = Some(diagnosis);
+        record.duration_ms = duration_ms;
+        output.report.compaction_applied.push(record);
+        if let Some(error) = ends {
+            return Err(PreparationEnded {
+                error,
+                report: Some(Box::new(output.report)),
+            });
         }
     }
     Ok(output)
@@ -943,11 +938,12 @@ part went wrong, say so in one line.";
 /// order, and the agent's focus, when it gave one, in `requested_focus`. The
 /// reports' notes are there as well as their failures because no reader saw
 /// across parts: a rule set in one part and broken in another shows only to
-/// a writer holding both. The reply is joined directly after the
-/// conversation summary, under one frame and with no label of its own, so
-/// the synthesis is asked to open by saying what it is and to leave the
-/// conversation's goal and state to the summary. Neither writer needs the
-/// other's reply, so the two can be asked side by side.
+/// a writer holding both. The reply is placed after the notes on what the
+/// conversation established, under a label of its own that says it is what
+/// went wrong (`swage_context::succession::wording`), so the synthesis is
+/// asked to begin with the failures and to leave the conversation's goal
+/// and state to the notes. Neither writer needs the other's reply, so the
+/// two can be asked side by side.
 const SYNTHESIS_INSTRUCTIONS: &str = "\
 You write the part of an assistant's hand-over notes that says what went \
 wrong. The assistant's conversation stalled: its work kept failing, and it \
@@ -974,9 +970,9 @@ Tell the assistant what kept failing, the most likely cause of each failure, \
 and what not to repeat. No reader saw beyond its own part, so look for what \
 only the reports together show: one failure met in several parts, work in a \
 later part that went against a rule or a finding in an earlier one, a route \
-that was never tried, a fact the attempts overlooked. Open by saying that \
-this is an account of what went wrong before this point, since nothing else \
-introduces it. Write to the assistant as \"you\", in plain text without \
+that was never tried, a fact the attempts overlooked. Your account is placed \
+under a label that says it is what went wrong, so begin with the failures \
+themselves. Write to the assistant as \"you\", in plain text without \
 headings, in no more than 300 words.";
 
 /// The degradation-triggered pass. When the previous turn's diagnosis
@@ -1014,7 +1010,10 @@ async fn succeed_on_degradation(
         match succession::successor_after(
             &request,
             previous.summarised,
-            stall_notes(&previous.notes, &previous.synthesis),
+            FailureReview {
+                established: previous.notes.clone(),
+                went_wrong: previous.synthesis.clone(),
+            },
             DEGRADATION_STRATEGY,
             site.tokeniser,
         ) {
@@ -1031,15 +1030,15 @@ async fn succeed_on_degradation(
         }
     }
     let mut calls = Vec::new();
-    let outcome = diagnose(site, degradation, &request, &mut diagnosis, &mut calls).await;
+    let outcome = Box::pin(diagnose(
+        site,
+        degradation,
+        &request,
+        &mut diagnosis,
+        &mut calls,
+    ))
+    .await;
     (outcome, diagnosis, calls)
-}
-
-/// What a stalled conversation's successor carries in place of its older
-/// history: the notes on what it established, then the account of what
-/// went wrong, which opens by saying what it is.
-fn stall_notes(notes: &str, synthesis: &str) -> String {
-    format!("{notes}\n\n{synthesis}")
 }
 
 /// Why a provider withheld a diagnosis call's reply, when it did: a refusal's
@@ -1083,34 +1082,34 @@ async fn diagnose(
     let findings = futures::future::join_all(slices.iter().map(|slice| async {
         // Race each reader separately so the record keeps completed
         // reports even when Stop drops another reader in the same batch.
-        let started = std::time::Instant::now();
+        let mut made = Vec::new();
+        let reading = succession::complete_recorded(
+            site.diagnosis_providers.reader,
+            SuccessionStage::Reader,
+            diagnosis_request(
+                READER_INSTRUCTIONS,
+                format!(
+                    "<conversation_part>\n{}\n</conversation_part>{focus}",
+                    succession::transcript(slice)
+                ),
+                reader_model,
+            ),
+            &mut made,
+        );
         let finding = site
-            .prepare(made_for_diagnosis(
-                site.diagnosis_providers.reader.complete(diagnosis_request(
-                    READER_INSTRUCTIONS,
-                    format!(
-                        "<conversation_part>\n{}\n</conversation_part>{focus}",
-                        succession::transcript(slice)
-                    ),
-                    reader_model,
-                )),
-            ))
+            .prepare(made_for_diagnosis(async { reading.await.0 }))
             .await;
-        (finding, succession::elapsed_ms(started))
+        (finding, made)
     }))
     .await;
     let mut reports = Vec::new();
     let mut failed_reader = false;
+    let mut key_failure = None;
     let stopped = findings.iter().any(|(finding, _)| finding.is_err());
-    for (finding, duration_ms) in findings {
+    for (finding, made) in findings {
+        calls.extend(made);
         let Ok(finding) = finding else { continue };
-        let mut call = succession::recorded_call(
-            site.diagnosis_providers.reader,
-            SuccessionStage::Reader,
-            reader_model,
-            &finding,
-        );
-        call.duration_ms = Some(duration_ms);
+        let call = calls.last_mut().expect("an answered call is on record");
         match finding {
             Ok(response) => {
                 if let Some(why) = withheld(&response.finish_reason) {
@@ -1132,14 +1131,18 @@ async fn diagnose(
                 if error.is_key_failure()
                     && site.uses_turn_provider(site.diagnosis_providers.reader) =>
             {
-                return Err(error.into());
+                // The other readers were asked beside it, and their calls
+                // belong on the record as well.
+                key_failure = key_failure.or(Some(error));
             }
             Err(error) => {
                 tracing::warn!(%error, "a reader failed");
                 failed_reader = true;
             }
         }
-        calls.push(call);
+    }
+    if let Some(error) = key_failure {
+        return Err(error.into());
     }
     if stopped {
         return Err(SuccessionError::Stopped);
@@ -1154,9 +1157,6 @@ async fn diagnose(
             "no reader reported on the history".to_string(),
         ));
     }
-    let instructions = selected_summary_instructions(site.summary_instructions)
-        .await?
-        .from_part_reports;
     let synthesis_model = models.synthesis.as_deref();
     let synthesis_request = diagnosis_request(
         SYNTHESIS_INSTRUCTIONS,
@@ -1168,25 +1168,25 @@ async fn diagnose(
         synthesis_model,
     );
     let notes_request = succession::summary_request_from_part_reports(
-        instructions,
+        succession::SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS,
         request.carried,
         &reports,
         site.focus,
         site.model,
     );
     let mut notes_calls = Vec::new();
-    let ((synthesis, synthesis_ms), notes) = futures::join!(
-        async {
-            let started = std::time::Instant::now();
-            let synthesis = site
-                .prepare(made_for_diagnosis(
-                    site.diagnosis_providers
-                        .synthesis
-                        .complete(synthesis_request),
-                ))
-                .await;
-            (synthesis, succession::elapsed_ms(started))
-        },
+    let synthesising = async {
+        let (synthesis, call) = made_for_diagnosis(succession::complete_recorded(
+            site.diagnosis_providers.synthesis,
+            SuccessionStage::Synthesis,
+            synthesis_request,
+            calls,
+        ))
+        .await;
+        usable_synthesis(synthesis, call)
+    };
+    let (synthesis, notes) = futures::join!(
+        site.prepare(synthesising),
         site.prepare(succession::complete_summary(
             site.provider,
             notes_request,
@@ -1195,23 +1195,13 @@ async fn diagnose(
     );
     // The synthesis's call first, then the notes', as the record orders
     // its stages.
-    let synthesis = match synthesis {
-        Ok(synthesis) => {
-            let mut call = succession::recorded_call(
-                site.diagnosis_providers.synthesis,
-                SuccessionStage::Synthesis,
-                synthesis_model,
-                &synthesis,
-            );
-            call.duration_ms = Some(synthesis_ms);
-            let usable = usable_synthesis(synthesis, &mut call);
-            calls.push(call);
-            Some(usable)
-        }
-        Err(_) => None,
-    };
     calls.append(&mut notes_calls);
-    let (Some(synthesis), Ok(notes)) = (synthesis, notes) else {
+    // What was written is on record even where the turn ends before the
+    // other half of it came.
+    if let Ok(Ok(written)) = &synthesis {
+        diagnosis.synthesis = Some(written.clone());
+    }
+    let (Ok(synthesis), Ok(notes)) = (synthesis, notes) else {
         return Err(SuccessionError::Stopped);
     };
     if let Err(SuccessionError::Provider(error)) = &notes
@@ -1228,12 +1218,14 @@ async fn diagnose(
         }
         result => result?,
     };
-    diagnosis.synthesis = Some(synthesis.clone());
     let notes = notes?;
     diagnosis.notes = Some(notes.clone());
     succession::successor(
         request,
-        stall_notes(&notes, &synthesis),
+        FailureReview {
+            established: notes,
+            went_wrong: synthesis,
+        },
         DEGRADATION_STRATEGY,
         site.tokeniser,
     )
@@ -1352,7 +1344,7 @@ fn diagnosis_request(
 mod tests {
     use super::*;
     use serde_json::json;
-    use swage_context::succession::SUMMARY_INSTRUCTIONS;
+    use swage_context::succession::SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS;
 
     #[async_trait::async_trait]
     impl<F> super::super::context_selection::TurnAssembler for F
@@ -1716,65 +1708,13 @@ mod tests {
         );
     }
 
-    /// A source that serves one text and counts how often a pass asked for
-    /// it, or refuses as a forced variant nothing registers would.
-    struct ScriptedInstructions {
-        text: &'static str,
-        asked: std::sync::atomic::AtomicUsize,
-        refuses: bool,
-    }
-
-    impl ScriptedInstructions {
-        const fn serving(text: &'static str) -> Self {
-            Self {
-                text,
-                asked: std::sync::atomic::AtomicUsize::new(0),
-                refuses: false,
-            }
-        }
-
-        fn asked(&self) -> usize {
-            self.asked.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SummaryInstructionSource for ScriptedInstructions {
-        async fn select(&self) -> Result<SummaryInstructions, VariantSelectionError> {
-            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.refuses {
-                return Err(VariantSelectionError {
-                    location_id: crate::experimentation::LOCATION_SUCCESSION_SUMMARY_PROMPT
-                        .to_owned(),
-                    forced_variant: "unregistered".to_owned(),
-                    available_variants: vec![DEFAULT_SUMMARY_INSTRUCTION_VARIANT.to_owned()],
-                });
-            }
-            // One scripted text stands for the instruction in either form, so
-            // a test finds it in the summary request whatever that carries.
-            Ok(SummaryInstructions {
-                from_conversation: self.text,
-                from_part_reports: self.text,
-            })
-        }
-    }
-
-    /// The authored text, for tests that are not about its selection.
-    static AUTHORED_INSTRUCTIONS: ScriptedInstructions =
-        ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-
     async fn pass_over_eight_messages(
         provider: &dyn LlmProvider,
-        instructions: &ScriptedInstructions,
         degradation: bool,
-    ) -> Result<AssemblyOutput, AgentError> {
-        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
-        let variables = BTreeMap::new();
-        let history: Vec<_> = (0..8)
-            .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
-            .collect();
-        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
-        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
+    ) -> Result<AssemblyOutput, PreparationEnded> {
+        pass_assembled_by(provider, degradation, &mut |elements: &[Box<
+            dyn ContextElement,
+        >]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -1782,8 +1722,28 @@ mod tests {
                     .collect(),
                 swage_context::report::AssemblyReport::default(),
             )
-        };
-        let output = assemble(&elements);
+        })
+        .await
+    }
+
+    async fn pass_assembled_by(
+        provider: &dyn LlmProvider,
+        degradation: bool,
+        assembler: &mut dyn super::super::context_selection::TurnAssembler,
+    ) -> Result<AssemblyOutput, PreparationEnded> {
+        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
+        let variables = BTreeMap::new();
+        let history: Vec<_> = (0..8)
+            .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
+            .collect();
+        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
+        let output = AssemblyOutput::new_unchecked(
+            elements
+                .iter()
+                .flat_map(|element| element.content())
+                .collect(),
+            swage_context::report::AssemblyReport::default(),
+        );
         apply_diagnosis(
             DiagnosisSite {
                 provider,
@@ -1805,12 +1765,12 @@ mod tests {
                     synthesis: Some("writer".into()),
                     ..Default::default()
                 }),
-                summary_instructions: instructions,
                 graph_visit: None,
+                saved: None,
             },
             elements,
             output,
-            &mut assemble,
+            assembler,
         )
         .await
     }
@@ -1833,9 +1793,10 @@ mod tests {
                 storage.clone(),
                 crate::secret::SecretManager::new(storage),
             );
-            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true).await;
+            let result = pass_over_eight_messages(&provider, true).await;
             let failure = result
                 .expect_err("preparation failed")
+                .error
                 .key_failure("turn-default", None)
                 .unwrap();
             assert_eq!(failure.model, expected);
@@ -1856,44 +1817,51 @@ mod tests {
                 key_refused_at: Some(refused_at),
                 ..Default::default()
             };
-            let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-            let result = pass_over_eight_messages(&provider, &instructions, true).await;
+            let result = pass_over_eight_messages(&provider, true).await;
             assert!(matches!(
-                result,
-                Err(AgentError::ProviderFailed(
-                    swage_core::ProviderError::Auth { .. }
-                ))
+                result.expect_err("the turn ends").error,
+                AgentError::ProviderFailed(swage_core::ProviderError::Auth { .. })
             ));
             assert_eq!(provider.requests.lock().unwrap().len(), expected);
         }
     }
 
     #[tokio::test]
-    async fn the_diagnosis_notes_use_the_selected_instruction() {
+    async fn a_diagnosis_the_turn_could_not_be_assembled_on_is_on_record() {
+        struct Refuses;
+
+        #[async_trait::async_trait]
+        impl crate::turn::context_selection::TurnAssembler for Refuses {
+            async fn assemble(
+                &mut self,
+                _: &[Box<dyn ContextElement>],
+            ) -> Result<AssemblyOutput, String> {
+                Err("the required step failed".into())
+            }
+
+            fn carries_every_element(&self) -> bool {
+                true
+            }
+        }
+
         let provider = RecordingProvider::default();
-        let instructions = ScriptedInstructions::serving("Write the notes this session drew.");
-        let result = pass_over_eight_messages(&provider, &instructions, true)
+        let ended = pass_assembled_by(&provider, true, &mut Refuses)
             .await
-            .unwrap();
-        assert_eq!(instructions.asked(), 1);
-        let requests = provider.requests.lock().unwrap();
-        let summary = requests.last().expect("the summary request");
-        assert_eq!(summary.messages[0].text_content(), instructions.text);
-        assert_eq!(
-            result.report.compaction_applied[0].actual_strategy,
-            THRESHOLD_STRATEGY
-        );
+            .expect_err("the turn ends");
+        assert!(matches!(ended.error, AgentError::RequiredStepFailed(_)));
+        let report = ended.report.expect("the calls were made");
+        let record = &report.compaction_applied[0];
+        assert_eq!(record.calls.len(), READER_COUNT + 2);
+        assert_eq!(record.actual_strategy, "none");
+        assert!(record.failure_reason.is_some());
+        assert!(record.diagnosis.as_ref().unwrap().synthesis.is_some());
     }
 
     #[tokio::test]
-    async fn a_turn_that_asks_for_no_summary_selects_no_instruction() {
+    async fn notes_are_asked_for_only_where_there_is_something_to_write_them_from() {
         // Without a wall, assembly leaves the history for the runtime.
         let provider = RecordingProvider::default();
-        let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-        pass_over_eight_messages(&provider, &instructions, false)
-            .await
-            .unwrap();
-        assert_eq!(instructions.asked(), 0);
+        pass_over_eight_messages(&provider, false).await.unwrap();
         assert!(provider.requests.lock().unwrap().is_empty());
 
         // Readers that could not report are followed by no summary: the
@@ -1902,63 +1870,60 @@ mod tests {
             failing_reader: Some(1),
             ..Default::default()
         };
-        let result = pass_over_eight_messages(&provider, &instructions, true)
-            .await
-            .unwrap();
-        assert_eq!(instructions.asked(), 0);
+        let result = pass_over_eight_messages(&provider, true).await.unwrap();
         assert_eq!(result.report.compaction_applied[0].actual_strategy, "none");
     }
 
     #[tokio::test]
-    async fn an_instruction_that_cannot_be_selected_fails_the_pass_and_keeps_its_record() {
-        for degradation in [false, true] {
-            let provider = RecordingProvider::default();
-            let instructions = ScriptedInstructions {
-                refuses: true,
-                ..ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS)
-            };
-            let result = pass_over_eight_messages(&provider, &instructions, degradation)
-                .await
-                .unwrap();
-
-            let records = &result.report.compaction_applied;
-            if !degradation {
-                assert!(records.is_empty(), "no diagnosis was needed");
-                continue;
-            }
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].actual_strategy, "none");
-            let reason = records[0].failure_reason.as_deref().expect("the cause");
-            assert!(
-                reason.contains("instruction could not be selected")
-                    && reason.contains("unregistered"),
-                "{reason}"
-            );
-            assert_eq!(
-                records[0].calls.len(),
-                READER_COUNT,
-                "the readers' completions stay recorded; neither writer was asked"
-            );
-            assert_eq!(provider.requests.lock().unwrap().len(), READER_COUNT);
+    async fn a_diagnosis_records_the_requests_that_went_on_to_another_provider() {
+        use swage_provider::failover::{FailoverConfig, FailoverProvider};
+        let provider = FailoverProvider::new(
+            vec![
+                std::sync::Arc::new(crate::test_support::OverloadedProvider),
+                std::sync::Arc::new(RecordingProvider {
+                    rewrite_model: true,
+                    ..Default::default()
+                }),
+            ],
+            FailoverConfig {
+                cooldown_duration: std::time::Duration::ZERO,
+            },
+        );
+        let result = pass_over_eight_messages(&provider, true).await.unwrap();
+        let calls = &result.report.compaction_applied[0].calls;
+        let stages: Vec<_> = calls.iter().map(|call| call.stage).collect();
+        let (reader, synthesis, summary) = (
+            SuccessionStage::Reader,
+            SuccessionStage::Synthesis,
+            SuccessionStage::Summary,
+        );
+        assert_eq!(
+            stages,
+            [
+                [reader; 2],
+                [reader; 2],
+                [reader; 2],
+                [synthesis; 2],
+                [summary; 2]
+            ]
+            .concat()
+        );
+        for sent in calls.chunks(2) {
+            assert!(sent.iter().all(|call| call.request.is_some()));
+            assert_eq!(sent[0].model, "overloaded");
+            assert!(sent[0].failure_reason.is_some());
+            assert!(sent[1].failure_reason.is_none());
         }
     }
 
+    /// A record made under a wording that has since been retired still
+    /// resumes its session, and with the words a new session has.
     #[test]
-    fn every_summary_instruction_variant_names_a_text_and_a_stale_one_serves_the_default() {
-        assert_eq!(
-            SUMMARY_INSTRUCTION_VARIANTS[0],
-            (
-                DEFAULT_SUMMARY_INSTRUCTION_VARIANT,
-                DEFAULT_SUMMARY_INSTRUCTIONS
-            )
-        );
-        for (id, instructions) in SUMMARY_INSTRUCTION_VARIANTS {
-            assert_eq!(summary_instructions_for(id), *instructions);
+    fn a_retired_wording_gives_way_to_the_default() {
+        assert_eq!(compaction_wording("retired").id, SUMMARY_AND_ACCOUNT.id);
+        for (variant, wording) in COMPACTION_WORDINGS {
+            assert_eq!(compaction_wording(variant).id, wording.id);
         }
-        assert_eq!(
-            summary_instructions_for("retired-variant"),
-            DEFAULT_SUMMARY_INSTRUCTIONS
-        );
     }
 
     /// A provider that keeps every request and answers each with a fixed
@@ -2006,7 +1971,8 @@ mod tests {
             &self,
             request: CompletionRequest,
         ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
-            let is_summary = request.messages[0].text_content() == SUMMARY_INSTRUCTIONS;
+            let is_summary =
+                request.messages[0].text_content() == SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS;
             let index = {
                 let mut requests = self.requests.lock().expect("requests");
                 let index = requests.len();
@@ -2095,7 +2061,7 @@ mod tests {
                 ..Default::default()
             }),
             graph_visit: None,
-            summary_instructions: &AUTHORED_INSTRUCTIONS,
+            saved: None,
         };
         // A failed call as the gateway replays it: an assistant message
         // carrying the call, then a user message carrying its error result.
@@ -2195,7 +2161,10 @@ mod tests {
             "the synthesis reads the record and every report, in order"
         );
         let notes = &notes_requests[0];
-        assert_eq!(notes.messages[0].text_content(), SUMMARY_INSTRUCTIONS);
+        assert_eq!(
+            notes.messages[0].text_content(),
+            SUMMARY_FROM_PART_REPORTS_INSTRUCTIONS
+        );
         assert_eq!(
             shown(notes),
             format!(
@@ -2214,7 +2183,11 @@ mod tests {
             "succession-degradation"
         );
         assert_eq!(succession.retained_history.len(), 1);
-        assert_eq!(succession.element.summary(), format!("{reply}\n\n{reply}"));
+        assert_eq!(
+            succession.element.render().matches(reply).count(),
+            2,
+            "the session goes on with the notes and with what went wrong"
+        );
 
         let models: Vec<Option<&str>> = requests
             .iter()
@@ -2233,6 +2206,7 @@ mod tests {
         let call = |stage, model: &str, report: Option<&str>| SuccessionCall {
             stage,
             model: model.to_string(),
+            to_conversation_model: false,
             input_tokens: Some(11),
             output_tokens: Some(7),
             cost: Some(0.25),
@@ -2302,7 +2276,7 @@ mod tests {
             degradation: None,
             diagnosis_models: Ok(DiagnosisModels::default()),
             graph_visit: None,
-            summary_instructions: &AUTHORED_INSTRUCTIONS,
+            saved: None,
         };
         let degradation = Degradation {
             signal: WallSignal::RepeatedFailures {
@@ -2374,7 +2348,7 @@ mod tests {
                 degradation: None,
                 diagnosis_models: Ok(DiagnosisModels::default()),
                 graph_visit: None,
-                summary_instructions: &AUTHORED_INSTRUCTIONS,
+                saved: None,
             };
             let history: Vec<_> = (0..8)
                 .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
@@ -2439,6 +2413,7 @@ mod tests {
                 budget: Some(8),
                 failure_reason: None,
                 focus: None,
+                wording: None,
                 diagnosis: None,
                 calls: Vec::new(),
                 duration_ms: None,
@@ -2469,7 +2444,7 @@ mod tests {
             }),
             diagnosis_models: Ok(DiagnosisModels::default()),
             graph_visit: None,
-            summary_instructions: &AUTHORED_INSTRUCTIONS,
+            saved: None,
         };
         let result = apply_diagnosis(
             site,
@@ -2500,9 +2475,7 @@ mod tests {
                 refused_synthesis: mode == "refused",
                 ..Default::default()
             };
-            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true)
-                .await
-                .unwrap();
+            let result = pass_over_eight_messages(&provider, true).await.unwrap();
             let records = &result.report.compaction_applied;
             assert_eq!(records.len(), 1);
             assert_eq!(result.messages.len(), 8);
@@ -2548,9 +2521,7 @@ mod tests {
                 summary_mode: Some(mode),
                 ..Default::default()
             };
-            let result = pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, true)
-                .await
-                .unwrap();
+            let result = pass_over_eight_messages(&provider, true).await.unwrap();
             let records = &result.report.compaction_applied;
             assert_eq!(records.len(), 1, "{mode}");
             let record = &records[0];

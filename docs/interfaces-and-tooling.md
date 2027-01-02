@@ -5798,8 +5798,10 @@ read the model before the secret. A provider adapter serves no one
 conversation, so there it is refused with `HostCapabilityError`.
 
 With the `model` grant, a slot body, step, hook, reply control or tool can
-call `swage.complete({ messages, model?, max_tokens?, temperature? })`.
-Omit `model` to use the conversation's model and provider, including a
+call `swage.complete({ messages, model?, max_tokens?, temperature?, effort? })`.
+`effort` is one of the levels `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh` and `max`, sent as the nearest the model has; `off` asks for as
+little thinking as it can do. Omit `model` to use the conversation's model and provider, including a
 delegated agent's. To choose another route, pass a model catalogue key or
 a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
@@ -5820,11 +5822,18 @@ supplied.
 #### What the succession and context slots are handed
 
 The succession slot receives the summariser's request as the same input
-fields, with the catalogue key in `model`. Its completions become the
+fields, with the catalogue key in `model`. Pass `effort` on with the rest: the
+reply's limit allows for thinking only where the model can't do without it. Its completions become the
 compaction record's summary calls, each with its request and reply. A
 completion that is cut, refused or filtered fails the pass with the reason and
 the provider's words. The turn falls back as it does when the gateway's own
-summary is cut. The context-program slot receives the turn's elements with
+summary is cut. If the slot passes on the default summary or account
+instruction and returns the model's reply unchanged, Swage also checks
+that the reply contains at least one point under a requested label. A
+plugin that supplies its own instruction or writes its own text decides
+the form of its summary.
+
+The context-program slot receives the turn's elements with
 their messages in the conversation's own shape and answers with messages
 handed back as given or composed afresh as `{ role, content }` text; a message
 in neither shape fails the slot and the gateway's own assembly serves. Under
@@ -5885,6 +5894,7 @@ swage.provide.slot("succession", async (input) => {
     model: input.model,
     max_tokens: input.max_tokens,
     temperature: input.temperature,
+    effort: input.effort,
   });
   return { summary: reply.content };
 });

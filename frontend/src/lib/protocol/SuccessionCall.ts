@@ -9,7 +9,12 @@ export type SuccessionCall = { stage: SuccessionStage,
  * The serving model reported by the provider, or the model addressed
  * when the provider gave no model identity.
  */
-model: string, input_tokens?: number | null, output_tokens?: number | null, cost?: number | null,
+model: string,
+/**
+ * The request went to the conversation's own model, by the route the
+ * conversation's turns take.
+ */
+to_conversation_model?: boolean, input_tokens?: number | null, output_tokens?: number | null, cost?: number | null,
 /**
  * What a reader reported on its part of the history: what the part
  * established and where the work went wrong in it. A synthesis's output

@@ -1,15 +1,15 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Value, json};
-use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+use swage_agent::compaction::CompactionSummariser;
 use swage_config::ResolvedConfig;
 use swage_context::{
     element::ContextElement,
     report::AssemblyOutput,
-    succession::{self, SuccessionError},
+    succession::{self, SuccessionError, compacting::CompactionWording},
     tokeniser::TiktokenTokeniser,
 };
-use swage_core::{ChatMessage, CompletionRequest};
+use swage_core::{ChatMessage, CompletionRequest, Role};
 use swage_plugin::InvocationContext;
 use swage_protocol::client::{
     context::SuccessionCall,
@@ -24,9 +24,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DiagnosisProviders, DiagnosisSite, SessionSummaryInstructions, Shadow, ShadowOutcome,
-    Summariser, apply_diagnosis, diagnosis_models, diagnosis_stage_provider, recent_degradation,
-    selected_summary_instructions, summary_text,
+    DiagnosisProviders, DiagnosisSite, PreparationEnded, Shadow, ShadowOutcome, Summariser,
+    apply_diagnosis, diagnosis_models, diagnosis_stage_provider, recent_degradation,
+    session_wording, summary_text,
 };
 use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
@@ -66,7 +66,7 @@ pub(in crate::turn) async fn apply_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, swage_agent::AgentError> {
+) -> Result<SuccessionOutcome, PreparationEnded> {
     // The session provider and each diagnosis stage may need a check
     // before it can serve a call. Include resolution in the turn.
     Box::pin(COMPLETION_ATTRIBUTION.scope(
@@ -84,7 +84,7 @@ async fn attributed_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, swage_agent::AgentError> {
+) -> Result<SuccessionOutcome, PreparationEnded> {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return Ok(SuccessionOutcome {
             output,
@@ -164,7 +164,6 @@ async fn attributed_succession(
             &visit.provider,
         )
         .await;
-        let instructions = visit.instruction_source();
         let site = DiagnosisSite {
             provider: visit.provider.as_ref(),
             diagnosis_providers: DiagnosisProviders {
@@ -178,7 +177,7 @@ async fn attributed_succession(
             degradation: Some(degradation),
             diagnosis_models,
             graph_visit: Some(&visit),
-            summary_instructions: &instructions,
+            saved: saved_texts(turn.state.storage.as_ref(), thread_id, &output).await?,
         };
         Box::pin(apply_diagnosis(site, elements, output, assembler)).await?
     } else {
@@ -196,6 +195,37 @@ async fn attributed_succession(
         },
         compaction_summariser: Some(Arc::new(visit)),
     })
+}
+
+/// The last account of the conversation and the summaries written since, as
+/// its next turn opens with them. None where it opens without them, because
+/// the assembly left the history out.
+async fn saved_texts(
+    storage: &dyn swage_storage::Storage,
+    thread_id: Uuid,
+    output: &AssemblyOutput,
+) -> Result<Option<ChatMessage>, swage_agent::AgentError> {
+    let stretches = storage.conversation_stretches(thread_id).await?;
+    if crate::turn::opening::is_left_out(super::HISTORY_ELEMENT, &output.report)
+        && !swage_agent::compaction::stands_for_any(&stretches, &output.messages)
+    {
+        return Ok(None);
+    }
+    let first = stretches
+        .iter()
+        .rposition(|stretch| stretch.account.is_some())
+        .unwrap_or(0);
+    let texts = stretches[first..]
+        .iter()
+        .map(|stretch| {
+            stretch
+                .account
+                .as_ref()
+                .unwrap_or(&stretch.summary)
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    Ok((!texts.is_empty()).then(|| ChatMessage::new(Role::System, texts.join("\n\n"))))
 }
 
 /// One turn's visits to its captured succession step: the revision, the
@@ -231,15 +261,6 @@ impl SummaryVisit {
                 },
             )
             .await;
-    }
-
-    fn instruction_source(&self) -> SessionSummaryInstructions<'_> {
-        SessionSummaryInstructions {
-            state: &self.state,
-            config: &self.serving.config.experimentation,
-            session_id: self.session_id,
-            turn_id: self.serving.turn_id,
-        }
     }
 
     fn attribution(&self) -> CompletionAttribution {
@@ -364,11 +385,24 @@ impl SummaryVisit {
 
 #[async_trait::async_trait]
 impl CompactionSummariser for SummaryVisit {
-    async fn instructions(&self) -> Result<&'static str, String> {
-        selected_summary_instructions(&self.instruction_source())
-            .await
-            .map(|instructions| instructions.from_conversation)
-            .map_err(|error| error.to_string())
+    async fn wording(&self) -> Result<&'static CompactionWording, String> {
+        session_wording(
+            &self.state,
+            &self.serving.config.experimentation,
+            self.session_id,
+            self.serving.turn_id,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    fn effort(&self) -> Option<swage_core::ResolvedEffort> {
+        Some(crate::turn::runtime_launch::resolve_turn_effort(
+            &self.serving.config,
+            &self.serving.config.models.default,
+            Some(self.provider.as_ref()),
+            swage_core::Effort::Off,
+        ))
     }
 
     fn required_step_failure(&self) -> Option<&str> {
@@ -380,18 +414,14 @@ impl CompactionSummariser for SummaryVisit {
     async fn summarise(
         &self,
         request: CompletionRequest,
-    ) -> Result<SummaryAnswer, swage_core::ProviderError> {
-        let mut calls = Vec::new();
+        calls: &mut Vec<SuccessionCall>,
+    ) -> Result<String, SuccessionError> {
         self.compacting(true).await;
         let summary = COMPLETION_ATTRIBUTION
-            .scope(self.attribution(), self.run(request, &mut calls))
+            .scope(self.attribution(), self.run(request, calls))
             .await;
         self.compacting(false).await;
-        let summary = match summary {
-            Err(SuccessionError::Provider(error)) if error.is_key_failure() => return Err(error),
-            result => result.map_err(|error| error.to_string()),
-        };
-        Ok(SummaryAnswer { summary, calls })
+        summary
     }
 }
 
@@ -416,7 +446,7 @@ impl SummaryExecutor<'_> {
         let secrets = crate::turn_graph::steps::StepSecrets::mask(&visit.state, input);
         let given = secrets.masked().clone();
         let input = given.clone();
-        let mut key_failure = None;
+        let mut refusal = None;
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -452,7 +482,7 @@ impl SummaryExecutor<'_> {
                         )
                         .await
                         .map_err(|failure| {
-                            key_failure = failure.key_failure().cloned();
+                            refusal = failure.refusal().cloned();
                             StepFailure::from(failure)
                         })
                     }
@@ -499,10 +529,12 @@ impl SummaryExecutor<'_> {
                 location.as_deref(),
                 &given,
                 result.as_ref().map(account).map_err(Clone::clone),
-                key_failure.is_some(),
+                refusal
+                    .as_ref()
+                    .is_some_and(swage_core::ProviderError::is_key_failure),
             )
             .await;
-        result.map_err(|error| match key_failure {
+        result.map_err(|error| match refusal {
             Some(refused) => SuccessionError::Provider(refused),
             None => SuccessionError::Summariser(error.to_string()),
         })
@@ -540,6 +572,9 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 if output.model != input_model
                     || output.max_tokens != input.max_tokens
                     || output.temperature != input.temperature
+                    || output.effort.is_some_and(|effort| {
+                        input.effort.as_ref().map(|effort| effort.requested) != Some(effort)
+                    })
                 {
                     return Err(SuccessionError::Summariser(
                         "the step changed the turn's model or generation limits".into(),

@@ -289,8 +289,9 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
 /// nothing but tools. The sender is a person, a schedule or another agent.
 /// The orientation's opening tells the model beforehand that Swage adds
 /// such notes, so that one is not doubted for arriving in a message.
-const CHANGED: &str = "[Platform note: Swage added this note; whoever sent this message did not \
-write it. Something you were given when this conversation opened has changed or been added to. \
+pub(crate) const PLATFORM_NOTE: &str = "[Platform note: Swage added this note; whoever sent this message did not \
+write it. ";
+const CHANGED: &str = "Something you were given when this conversation opened has changed or been added to. \
 From here on, read the rest of this note as part of the system prompt, in place of anything you \
 were told earlier about the same thing. Whatever it does not mention still holds.]";
 const GONE: &str = "These no longer apply, so set aside what you were told about them:";
@@ -313,7 +314,7 @@ pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
     if changes.is_empty() {
         return None;
     }
-    let mut note = CHANGED.to_owned();
+    let mut note = format!("{PLATFORM_NOTE}{CHANGED}");
     let (tools, texts): (Vec<_>, Vec<_>) =
         changes.iter().partition(|change| change.element == TOOLS);
     for change in &texts {
@@ -359,7 +360,9 @@ pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
 
 /// Whether a message part is a [`change_note`], as [`noted`] adds one.
 pub fn is_change_note(part: &str) -> bool {
-    part.trim_start().starts_with(CHANGED)
+    part.trim_start()
+        .strip_prefix(PLATFORM_NOTE)
+        .is_some_and(|rest| rest.starts_with(CHANGED))
 }
 
 /// `message` carrying `note` after its sender's own words and ahead of the
@@ -382,13 +385,14 @@ pub fn noted(message: ChatMessage, note: &str) -> ChatMessage {
 }
 
 /// Tell `note` on `messages[on]`, in place of the notes in `told` wherever
-/// `messages` carry them. A person's own words that read as a note does are
+/// `messages` carry them, and of `note` itself, so that a conversation cut
+/// again is told once. A person's own words that read as a note does are
 /// theirs, and stay.
 pub fn restated(messages: &mut [ChatMessage], on: usize, told: &[String], note: Option<&str>) {
     for (index, message) in messages.iter_mut().enumerate() {
         let told = |part: &ContentPart| {
             matches!(part, ContentPart::Text { text }
-                if told.iter().any(|note| note.trim() == text.trim()))
+                if told.iter().map(String::as_str).chain(note).any(|note| note.trim() == text.trim()))
         };
         if message.role() == Role::User && message.content().iter().any(told) {
             *message = message.clone().without_parts(told);
@@ -495,7 +499,7 @@ mod tests {
             earlier: None,
         }])
         .unwrap();
-        let pasted = format!("{CHANGED}\n\nWhat does this mean?");
+        let pasted = format!("{PLATFORM_NOTE}{CHANGED}\n\nWhat does this mean?");
         let mut messages = [
             noted(ChatMessage::new(Role::User, "Hello"), &note),
             ChatMessage::new(Role::User, pasted.as_str()),

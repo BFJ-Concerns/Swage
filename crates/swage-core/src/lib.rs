@@ -66,7 +66,8 @@ pub use message::{
     ToolReplayPart, ToolResultImage, incomplete_tool_round, step_message, step_message_value,
 };
 pub use message_rendering::{
-    render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,
+    render_message_for_model_context, speaker_label_for_model_context, speaker_opening,
+    transcript_for_model_context,
 };
 pub use messaging::{ContextTransferMode, MessageKind, MessageStatus};
 pub use model_images::{

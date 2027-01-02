@@ -44,6 +44,10 @@ impl WrittenStretch {
         for id in &mut self.stretch.covered {
             *id = *records.get(id)?;
         }
+        self.stretch.follows = self
+            .stretch
+            .follows
+            .and_then(|id| records.get(&id).copied());
         if self.account_written_at.is_some_and(|time| time > through) {
             self.stretch.account = None;
             self.account_written_at = None;

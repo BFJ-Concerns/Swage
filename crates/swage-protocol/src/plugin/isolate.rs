@@ -106,6 +106,9 @@ pub struct PluginCompletionRequest {
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
+    /// How hard the model is to think, as near as it can: `off` asks for no
+    /// thinking, or the least of a model that can't stop.
+    pub effort: Option<crate::client::settings::Effort>,
 }
 
 /// A reply to `swage.complete`. Null token counts denote unreported usage.

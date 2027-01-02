@@ -17,7 +17,8 @@ pub(super) fn read(conn: &Connection, thread_id: Uuid) -> rusqlite::Result<Vec<W
                 swage_mask(reason), written_at, account_written_at,
                 (SELECT json_group_array(record_id ORDER BY position)
                  FROM conversation_stretch_records r
-                 WHERE r.thread_id = s.thread_id AND r.sequence = s.sequence)
+                 WHERE r.thread_id = s.thread_id AND r.sequence = s.sequence),
+                follows_id, verbatim
          FROM conversation_stretches s WHERE thread_id = ?1 ORDER BY sequence",
     )?;
     stmt.query_map([thread_id.to_string()], |row| {
@@ -35,6 +36,18 @@ pub(super) fn read(conn: &Connection, thread_id: Uuid) -> rusqlite::Result<Vec<W
                 Box::new(error),
             )
         })?;
+        let follows = row
+            .get_ref(9)?
+            .as_str_or_null()?
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
         Ok(WrittenStretch {
             stretch: ConversationStretch {
                 thread_id,
@@ -42,7 +55,9 @@ pub(super) fn read(conn: &Connection, thread_id: Uuid) -> rusqlite::Result<Vec<W
                 turn_id,
                 round: row.get::<_, u32>(2)? as usize,
                 covered,
+                follows,
                 summary: row.get(3)?,
+                verbatim: row.get(10)?,
                 account: row.get(4)?,
                 reason: row.get(5)?,
             },
@@ -72,13 +87,15 @@ pub(super) fn append(tx: &Transaction<'_>, entry: &WrittenStretch) -> rusqlite::
     }
     let inserted = tx.execute(
         "INSERT INTO conversation_stretches
-             (thread_id, sequence, turn_id, round, summary, reason, written_at, account, account_written_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+             (thread_id, sequence, turn_id, round, summary, reason, written_at, account, account_written_at,
+              follows_id, verbatim)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
          WHERE EXISTS (SELECT 1 FROM turns WHERE thread_id = ?1 AND id = ?3)
            AND ?2 = (SELECT coalesce(max(sequence), 0) + 1
                      FROM conversation_stretches WHERE thread_id = ?1)",
         params![thread, s.sequence as i64, s.turn_id.to_string(), s.round as i64, s.summary, s.reason,
-            entry.written_at.to_rfc3339(), s.account, entry.account_written_at.map(|at| at.to_rfc3339())],
+            entry.written_at.to_rfc3339(), s.account, entry.account_written_at.map(|at| at.to_rfc3339()),
+            s.follows.map(|id| id.to_string()), s.verbatim],
     )?;
     if inserted == 0 {
         return Ok(false);

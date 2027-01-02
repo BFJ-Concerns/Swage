@@ -225,6 +225,18 @@ async fn a_full_thread_comes_with_its_masked_compactions() {
         .create_turn(NewTurn {
             thread_id: thread.id,
             agent_id: "gateway".into(),
+            state: TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    // Taken up again, and stopped before it wrote a message.
+    let again = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
             state: TurnState::Processing,
             user_input: None,
             parent_turn_id: None,
@@ -250,15 +262,17 @@ async fn a_full_thread_comes_with_its_masked_compactions() {
             .unwrap();
         messages.push(row.id);
     }
-    for sequence in 1..=2 {
+    for sequence in 1..=3 {
         state
             .storage
             .save_stretch(ConversationStretch {
                 thread_id: thread.id,
                 sequence,
-                turn_id: turn.id,
+                turn_id: if sequence == 3 { again.id } else { turn.id },
                 round: sequence + 1,
                 covered: vec![messages[sequence - 1]],
+                follows: None,
+                verbatim: false,
                 summary: format!("Summary {sequence} private-value"),
                 account: (sequence == 2).then(|| "Joint account private-value".into()),
                 reason: "Length limit private-value".into(),
@@ -298,7 +312,9 @@ async fn a_full_thread_comes_with_its_masked_compactions() {
         assert_eq!(detail["messages"][0]["content"], "Original request");
         assert!(!detail.to_string().contains("private-value"));
         let records = detail["compactions"].as_array().unwrap();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2]["after_message_id"], messages[2].to_string());
+        assert!(records[1].get("after_message_id").is_none());
         assert_eq!(records[0]["summary"], "Summary 1 [REDACTED_SECRET]");
         assert!(records[0].get("account").is_none());
         assert_eq!(records[1]["turn_id"], turn.id.to_string());

@@ -7,6 +7,7 @@ swage.provide.slot("succession", async (input) => {
     model: input.model,
     max_tokens: input.max_tokens,
     temperature: input.temperature,
+    effort: input.effort,
   });
   return { summary: reply.content };
 });

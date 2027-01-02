@@ -329,9 +329,14 @@
 
   const messages = $derived(store?.activeConversation?.messages ?? []);
   // Several model requests can make up a single reply. Keep their summaries
-  // together at that reply, or with the last input if no reply arrived.
+  // together at that reply, or with the last input if no reply arrived. A
+  // turn with no message of its own has them follow the message before it.
+  const allCompactions = $derived(store?.activeConversation?.compactions ?? []);
+  const compactionsAfter = $derived(Map.groupBy(
+    allCompactions.filter(record => record.after_message_id), record => record.after_message_id,
+  ));
   const compactions = $derived.by(() => {
-    const records = store?.activeConversation?.compactions ?? [];
+    const records = allCompactions.filter(record => !record.after_message_id);
     const owners = new Map<string, MessageView>();
     if (records.length) {
       for (const message of messages) {
@@ -1085,6 +1090,7 @@
         </div>
       </article>
       {#if summaries && !isReply}{@render conversationSummaries(summaries)}{/if}
+      {@render conversationSummaries(compactionsAfter.get(message.id) ?? [])}
     {/each}
 
     <!-- ---- The running reply, drawn as its frames arrive: each passage and

@@ -28,6 +28,7 @@ use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::tool::Tool;
 
 struct StreamingProvider {
+    input_limit: Option<usize>,
     rounds: Mutex<Vec<Vec<StreamChunk>>>,
     calls: AtomicUsize,
     requests: Mutex<Vec<CompletionRequest>>,
@@ -36,6 +37,7 @@ struct StreamingProvider {
 impl StreamingProvider {
     fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
         Self {
+            input_limit: None,
             rounds: Mutex::new(rounds.into_iter().rev().collect()),
             calls: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
@@ -103,7 +105,7 @@ impl LlmProvider for CompactionStreamingProvider {
             .expect("summary output limits")
             .push(request.max_tokens);
         Ok(CompletionResponse {
-            content: "summary from compacted history".to_string(),
+            content: "Done: summary from compacted history".to_string(),
             usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -183,7 +185,7 @@ impl LlmProvider for NativeCountCompactionProvider {
             .expect("count request lock should not be poisoned")
             .push(request.clone());
         if self.count_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(Some(100))
+            Ok(Some(100_000))
         } else {
             Err(ProviderError::InvalidResponse(
                 "transient native count failure".to_string(),
@@ -196,7 +198,7 @@ impl LlmProvider for NativeCountCompactionProvider {
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
-            content: "brief".to_string(),
+            content: "Done: brief".to_string(),
             usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
@@ -257,10 +259,20 @@ impl LlmProvider for StreamingProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let too_long = self.input_limit.is_some_and(|limit| {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+            let input = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+            input + request.max_tokens.unwrap_or_default() as usize > limit
+        });
         self.requests
             .lock()
             .expect("mock provider request lock should not be poisoned")
             .push(request);
+        if too_long {
+            return Box::pin(stream::iter([StreamChunk::Error {
+                message: "maximum context length exceeded".into(),
+            }]));
+        }
         let chunks = self
             .rounds
             .lock()
@@ -279,12 +291,14 @@ struct TruncatedMetadataTool;
 
 struct CountingTool {
     calls: AtomicUsize,
+    result: fn(usize) -> serde_json::Value,
 }
 
 impl CountingTool {
     fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
+            result: |call| json!({ "call": call }),
         }
     }
 
@@ -317,7 +331,7 @@ impl Tool for CountingTool {
         _ctx: &dyn swage_tool::context::ToolContext,
     ) -> Result<serde_json::Value, ToolError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(json!({ "call": call }))
+        Ok((self.result)(call))
     }
 }
 
@@ -1178,6 +1192,7 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let provider = Arc::new(NativeCountCompactionProvider::new());
     let mut config = resolved_config("agent-a");
+    config.context_window = Some(4096);
     config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(20);
     config.model_id = Some("selected-model".to_string());
     let agent = AgentBuilder::new()
@@ -1199,14 +1214,13 @@ async fn native_count_breach_keeps_its_model_and_survives_a_failed_recount() {
     ];
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    // The summarised prompt is still too large for the byte upper bound to
-    // prove safe, so the confirmed breach stands and the local estimate
-    // cannot talk the turn past its capacity.
+    // The provider counted the whole request and not the summarised one.
+    // Held against that count, the shorter one is still past the window.
     let error = agent
         .process_turn_streaming(request, event_tx)
         .await
-        .expect_err("an unproven prompt keeps the native-count breach");
-    assert!(matches!(error, AgentError::CompactionFailed(_)));
+        .expect_err("the shortened prompt is still past the window");
+    assert!(matches!(error, AgentError::ContextTooLong));
 
     let count_requests = provider.count_requests();
     assert_eq!(count_requests[0].model.as_deref(), Some("selected-model"));
@@ -6375,10 +6389,16 @@ mod concurrent_calls {
 }
 
 mod conversation_compaction {
+    mod going_on;
+
     use super::*;
-    use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+    use swage_agent::compaction::CompactionSummariser;
     use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
-    use swage_storage::ContextSnapshotStore;
+    use swage_context::succession::SuccessionError;
+    use swage_context::succession::compacting::CompactionWording;
+    use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
+    use swage_protocol::plugin::isolate::TextRole;
+    use swage_storage::{ContextSnapshotStore, ProviderRoundStore};
 
     #[derive(Default)]
     struct Notes(Mutex<Vec<String>>);
@@ -6388,19 +6408,20 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let body = swage_core::transcript_for_model_context(&request.messages);
             let mut requests = self.0.lock().expect("summary requests");
             requests.push(body);
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Progress {}", requests.len())),
-                calls: vec![],
-            })
+            Ok(format!("Progress {}", requests.len()))
         }
     }
 
     #[derive(Default)]
     struct Correction {
+        origin: Option<InputOrigin>,
+        after_round: usize,
+        text: Option<&'static str>,
         polled: AtomicUsize,
         offers: Mutex<Vec<InputOffer>>,
     }
@@ -6410,19 +6431,19 @@ mod conversation_compaction {
         async fn pending(
             &self,
             _: &TurnExecutionContext,
-            _: usize,
+            round: usize,
             _: &[ChatMessage],
         ) -> Result<Vec<Arrival>, AgentError> {
-            if self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
+            if round <= self.after_round || self.polled.fetch_add(1, Ordering::SeqCst) > 0 {
                 return Ok(vec![]);
             }
             Ok(vec![Arrival::new(
-                InputOrigin::Person {
+                self.origin.clone().unwrap_or_else(|| InputOrigin::Person {
                     queued_id: Uuid::new_v4(),
-                },
+                }),
                 chrono::Utc::now(),
                 vec![swage_core::ContentPart::Text {
-                    text: "Use violet.".into(),
+                    text: self.text.unwrap_or("Use violet.").into(),
                 }],
             )])
         }
@@ -6503,7 +6524,8 @@ mod conversation_compaction {
                 0,
                 ChatMessage::new(
                     Role::User,
-                    "First get a sample from the shop and check the lighting.",
+                    // Leave more history than the opening on the retry.
+                    "First get a sample from the shop and check the lighting. ".repeat(50),
                 ),
             );
             request.assembled_context.insert(
@@ -6561,6 +6583,972 @@ mod conversation_compaction {
             .collect::<Vec<_>>();
         steps.push(done());
         steps
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_retry_keeps_the_request_and_the_platforms_follow_up_whole() {
+        for correct_output in [false, true] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let mut config = resolved_config("agent-a");
+            let mut rounds = if correct_output {
+                config = config.with_output_schema(json!({"type": "object"}), 1);
+                vec![done()]
+            } else {
+                let mut rounds = counting_rounds(1);
+                // An empty answer after a tool call prompts a closing request.
+                rounds[1] = vec![StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                }];
+                rounds
+            };
+            rounds.push(vec![StreamChunk::Error {
+                message: "maximum context length exceeded".into(),
+            }]);
+            rounds.push(vec![
+                StreamChunk::Delta {
+                    content: r#"{"count":1}"#.into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ]);
+            let provider = Arc::new(StreamingProvider::new(rounds));
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .compaction_summariser(Arc::new(Notes::default()))
+                .model_call_steps(Arc::new(ScriptedRequestStep {
+                    given: Mutex::default(),
+                    stop: None,
+                    edit: |round, mut request| {
+                        if round == 1 {
+                            // A step may replace the original request entirely.
+                            let original = request.messages.iter_mut().find(|message| {
+                                matches!(message, swage_agent::StepMessage::Whole(m) if m.role == Role::User)
+                            }).expect("the original request");
+                            *original = swage_agent::StepMessage::Text {
+                                role: TextRole::User,
+                                content: "Count the deliveries.".into(),
+                                delivered: false,
+                                supplied_reasoning: None,
+                            };
+                        }
+                        request
+                    },
+                }))
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "Count", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(Role::Assistant, "Previous deliveries. ".repeat(500)),
+            );
+            let result = agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .unwrap();
+            assert_eq!(result.response, r#"{"count":1}"#);
+            let sent = provider.requests();
+            let [.., refused, retry] = sent.as_slice() else {
+                panic!("expected a retry")
+            };
+            let follow_up = refused.messages.last().unwrap();
+            assert!(follow_up.is_delivered());
+            assert_eq!(
+                retry.messages.last().unwrap().text_content(),
+                follow_up.text_content()
+            );
+            let text = swage_core::transcript_for_model_context(&retry.messages);
+            assert_eq!(text.matches("Count the deliveries.").count(), 1);
+            assert_eq!(text.matches(&follow_up.text_content()).count(), 1);
+            assert!(!text.contains("Previous deliveries."));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_opening_leaves_short_rounds_alone_until_there_is_room_to_gain() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(20)));
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(8192);
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(8192, None);
+        let writer = Arc::new(Notes::default());
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count twenty times", None);
+        // The opening alone exceeds the automatic threshold (5,243 tokens).
+        request
+            .assembled_context
+            .insert(0, ChatMessage::new(Role::System, " rule".repeat(5400)));
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(reply.response, "Finished.");
+        let sent = provider.requests();
+        assert_eq!(sent.len(), 21);
+        let early = swage_core::transcript_for_model_context(&sent[4].messages);
+        for i in 1..=4 {
+            assert!(early.contains(&format!("count-{i}")));
+        }
+        let calls = writer.0.lock().unwrap();
+        assert!(
+            calls.len() < 5,
+            "{} writing requests in twenty rounds",
+            calls.len()
+        );
+    }
+
+    struct InvoiceReader {
+        copies: bool,
+        branch: bool,
+        terms_before_receipt: usize,
+    }
+
+    #[async_trait]
+    impl Tool for InvoiceReader {
+        fn name(&self) -> &str {
+            "invoice"
+        }
+        fn description(&self) -> &str {
+            "Reads a numbered invoice."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {"number": {"type": "integer"}},
+                "required": ["number"]
+            })
+        }
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let number = params["number"].as_u64().expect("an invoice number");
+            let before = self.terms_before_receipt;
+            if before > 0 {
+                return Ok(json!({
+                    "receipt": format!("{} invoice-{number:02}-paid", " clause".repeat(before)),
+                    "terms": " clause".repeat(500 - before)
+                }));
+            }
+            if self.copies {
+                return Ok(json!({
+                    "receipt": format!("invoice-{number:02}-paid"),
+                    "copy": if number.is_multiple_of(3) { "copy delivered" } else { "copy outstanding" },
+                    "terms": " clause".repeat(500)
+                }));
+            }
+            // Keep the receipt in the preview stored for the next turn.
+            let mut result = json!({
+                "receipt": format!("invoice-{number:02}-paid"),
+                "terms": " clause".repeat(500)
+            });
+            if self.branch {
+                result["branch"] = json!(700 + number);
+            }
+            Ok(result)
+        }
+    }
+
+    const RULE: &str = "Never edit previous deliveries.";
+    const ONCE: &str = "Check previous deliveries for May.";
+    const DECISION: &str = "We chose Leeds for previous deliveries because storage was free.";
+
+    const INVOICE_RUN: usize = 36;
+
+    const PAYMENTS: &str =
+        "Done:\n- The assistant checked the invoice records and confirmed the following payments.";
+
+    #[derive(Clone, Copy)]
+    enum ReceiptList {
+        Brief,
+        Numbered {
+            with_branch: bool,
+            varied: bool,
+        },
+        Copies {
+            status_first: bool,
+        },
+        Inline(&'static str),
+        Points {
+            single: fn(&str) -> String,
+            joined: fn(&str) -> String,
+        },
+        Swapped {
+            repeat_file: bool,
+        },
+        Varied,
+    }
+
+    impl ReceiptList {
+        fn bulleted(joined: fn(&str) -> String) -> Self {
+            Self::Points {
+                single: str::to_owned,
+                joined,
+            }
+        }
+    }
+
+    fn reported_invoice(receipt: &str, swap: bool, repeat_file: bool) -> &str {
+        match (receipt, swap) {
+            ("invoice-08-paid", true) => "Checked beta.csv for order-08 (invoice-09-paid).",
+            ("invoice-09-paid", true) => "Verified alpha.csv for order-09 (invoice-08-paid).",
+            ("invoice-08-paid", false) if repeat_file => {
+                "Checked alpha.csv for order-08 receipt=invoice-08-paid.\nDetails:\n- alpha.csv"
+            }
+            ("invoice-09-paid", false) if repeat_file => {
+                "Verified beta.csv for order-09 receipt=invoice-09-paid.\nDetails:\n- beta.csv"
+            }
+            ("invoice-08-paid", false) => "Checked alpha.csv for order-08 receipt=invoice-08-paid.",
+            ("invoice-09-paid", false) => "Verified beta.csv for order-09 receipt=invoice-09-paid.",
+            _ => receipt,
+        }
+    }
+
+    // Carry through the receipts each portion actually shows. Even one
+    // missing portion would leave the next request short of an invoice.
+    struct Receipts {
+        list: ReceiptList,
+        wording: &'static CompactionWording,
+        conversation: StreamingProvider,
+        writing: Mutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for Receipts {
+        fn model_id(&self) -> &str {
+            self.conversation.model_id()
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.conversation.stream(request)
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("summaries use plain completions")
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+            let source = swage_core::transcript_for_model_context(&request.messages);
+            let size = TiktokenTokeniser::new(self.model_id()).count_messages(&request.messages);
+            let size = size + request.max_tokens.unwrap_or_default() as usize;
+            self.writing.lock().expect("invoice requests").push(request);
+            if self
+                .conversation
+                .input_limit
+                .is_some_and(|limit| size > limit)
+            {
+                return Err(ProviderError::InvalidRequest {
+                    message: "maximum context length exceeded".into(),
+                });
+            }
+            let mut receipts = Vec::new();
+            for number in 1..=INVOICE_RUN {
+                let receipt = format!("invoice-{number:02}-paid");
+                receipts.extend(source.matches(&receipt).map(str::to_owned));
+            }
+            let description = match self.list {
+                ReceiptList::Brief | ReceiptList::Numbered { .. } | ReceiptList::Copies { .. } => {
+                    "Done:"
+                }
+                ReceiptList::Inline(description) => description,
+                ReceiptList::Points { .. } | ReceiptList::Swapped { .. } => PAYMENTS,
+                ReceiptList::Varied if receipts.len() > 1 => {
+                    "Done: Here are the payments confirmed in the register."
+                }
+                ReceiptList::Varied
+                    if (2..=INVOICE_RUN)
+                        .step_by(2)
+                        .any(|n| source.contains(&format!("invoice-{n:02}-paid"))) =>
+                {
+                    "Details: Payment was received for the delivery. The assistant checked the reference in the signed register."
+                }
+                ReceiptList::Varied => {
+                    "Done: The assistant matched the invoice to the original delivery and confirmed that the payment had cleared."
+                }
+            };
+            let mut notes = vec![description.to_owned()];
+            if source.contains("A passing note.")
+                || source.contains("elaborate replacement")
+                || source.contains("Update #")
+            {
+                notes.push("An unnecessarily elaborate replacement for the note.".into());
+            }
+            if source.contains(RULE) {
+                notes.insert(0, format!("Rules from the user: {RULE}\n"));
+            } else if source.contains(ONCE) {
+                notes.insert(0, format!("Details: The user asked once, “{ONCE}”\n"));
+            } else if source.contains(DECISION) {
+                notes.insert(0, format!("Decided: The user said, “{DECISION}”\n"));
+            } else if source.contains("previous deliveries") {
+                notes.push(
+                    "the delivery records. The assistant had already checked the previous deliveries before the invoice review.".into(),
+                );
+            }
+            let content = match self.list {
+                ReceiptList::Brief if receipts.len() == 1 => {
+                    format!(
+                        "Done:\n- Checked {} against register. Payment confirmed.",
+                        receipts[0]
+                    )
+                }
+                ReceiptList::Numbered {
+                    with_branch,
+                    varied,
+                } if !receipts.is_empty() => {
+                    let points = receipts.iter().map(|receipt| {
+                        let number = &receipt[8..10];
+                        let branch = if with_branch { format!(" from branch 7{number}") } else { String::new() };
+                        if receipts.len() == 1 {
+                            let verb = if varied {
+                                ["Checked", "Verified", "Reviewed"][number.parse::<usize>().expect("invoice number") % 3]
+                            } else { "Checked" };
+                            format!("{verb} invoice {number}{branch} against register. Payment confirmed with receipt {receipt}.")
+                        } else {
+                            format!("{number}{branch} {receipt}")
+                        }
+                    }).collect::<Vec<_>>();
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
+                ReceiptList::Copies { status_first } if !receipts.is_empty() => {
+                    let mut points = Vec::new();
+                    for receipt in &receipts {
+                        let line = source
+                            .lines()
+                            .find(|line| line.contains(receipt))
+                            .expect("receipt");
+                        let delivered =
+                            line.contains("copy delivered") || line.contains("already received");
+                        let outstanding =
+                            line.contains("copy outstanding") || line.contains("still needs");
+                        assert_ne!(
+                            delivered, outstanding,
+                            "copy status supplied with {receipt}"
+                        );
+                        if receipts.len() > 1 {
+                            let status = if delivered {
+                                "copy delivered"
+                            } else {
+                                "copy outstanding"
+                            };
+                            points.push(format!("{receipt} {status}"));
+                        } else {
+                            let status = if delivered {
+                                "The customer has already received the requested copy."
+                            } else {
+                                "The customer still needs a copy of the receipt."
+                            };
+                            points.push(if status_first {
+                                let number = &receipt[8..10];
+                                format!("{status} Invoice {number}, confirmed in the register with receipt {receipt}.")
+                            } else {
+                                format!("The assistant verified payment in the register for {receipt} {status}")
+                            });
+                        }
+                    }
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
+                ReceiptList::Points { single, .. } if receipts.len() == 1 => {
+                    format!("{description} {}", single(&receipts[0]))
+                }
+                ReceiptList::Points { joined, .. } if receipts.len() > 1 => {
+                    let points = receipts.iter().map(|r| joined(r)).collect::<Vec<_>>();
+                    format!("Done:\n- {}", points.join("\n- "))
+                }
+                ReceiptList::Swapped { repeat_file } if !receipts.is_empty() => {
+                    // Swap both kinds of evidence in any joint reply spanning
+                    // the ninth update. On replay there are no temporary notes.
+                    let swap = self.conversation.call_count() <= INVOICE_RUN
+                        && source.contains("invoice-08-paid")
+                        && source.contains("invoice-09-paid");
+                    let points = receipts
+                        .iter()
+                        .map(|r| reported_invoice(r, swap, repeat_file))
+                        .collect::<Vec<_>>();
+                    if receipts.len() == 1 {
+                        format!("{description} {}", points[0])
+                    } else {
+                        format!("Done:\n- {}", points.join("\n- "))
+                    }
+                }
+                _ => {
+                    notes.extend(receipts);
+                    notes.join(" ")
+                }
+            };
+            Ok(CompletionResponse {
+                content,
+                usage: None,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+                upstream: None,
+            })
+        }
+    }
+
+    // The gateway returns failed completions in the step's answer together
+    // with the calls it made. An embedder can also return the provider error.
+    #[async_trait]
+    impl CompactionSummariser for Receipts {
+        async fn wording(&self) -> Result<&'static CompactionWording, String> {
+            Ok(self.wording)
+        }
+
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            calls: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            swage_context::succession::complete_summary(self, request, calls).await
+        }
+    }
+
+    fn invoice_batch() -> Vec<StreamChunk> {
+        let mut batch = (1..=18)
+            .map(|number| StreamChunk::ToolUse {
+                call_id: format!("read-{number}"),
+                name: "invoice".into(),
+                arguments: json!({"number":number}),
+            })
+            .collect::<Vec<_>>();
+        batch.push(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        });
+        batch
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_part_of_a_batch_has_the_question_even_after_a_long_paste() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+        const FIRST: &str = "Use the signed copies.";
+        const LAST: &str = "Check all eighteen invoices. Preserve the exact terms of clause seven.";
+        const ALSO: &str = "Include the June invoices as well.";
+        // As long a question as can go whole with some of the work, however
+        // long the writer's own instruction is.
+        let instruction = swage_context::succession::wording::STRETCH_SUMMARY_INSTRUCTIONS;
+        let whole = 2945 - TiktokenTokeniser::new("test-model").count_text(instruction);
+        let close = whole - 15;
+        for (window, items, corrected, wording, terms_before_receipt) in [
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 189),
+            (Some(4096), close, false, &SUMMARY_AND_ACCOUNT, 188),
+            (None, close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(32768), close, false, &SUMMARY_AND_ACCOUNT, 190),
+            (Some(4096), close, false, &SINGLE_SUMMARY, 190),
+            (Some(4096), whole, false, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 600, true, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 2100, true, &SUMMARY_AND_ACCOUNT, 0),
+            (None, whole, true, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(32768), whole, false, &SUMMARY_AND_ACCOUNT, 0),
+            (Some(4096), 2100, true, &SINGLE_SUMMARY, 0),
+            (None, 2100, false, &SINGLE_SUMMARY, 0),
+        ] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(Receipts {
+                list: ReceiptList::Inline("Details: Checked"),
+                wording,
+                conversation: StreamingProvider {
+                    input_limit: Some(4096),
+                    ..StreamingProvider::new(vec![invoice_batch(), done()])
+                },
+                writing: Mutex::default(),
+            });
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            config.compaction_threshold =
+                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None);
+            let builder = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage)
+                .compaction_summariser(provider.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                    terms_before_receipt,
+                    copies: false,
+                    branch: false,
+                })
+                    as Arc<dyn Tool>]));
+            let builder = if corrected {
+                builder.request_inputs(Arc::new(Correction {
+                    text: Some(ALSO),
+                    ..Default::default()
+                }))
+            } else {
+                builder
+            };
+            let agent = builder.build().unwrap();
+            let task = format!("{FIRST}\n{}\n{LAST}", " item".repeat(items));
+            agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, &task, None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+            let codec = TiktokenTokeniser::new(provider.model_id());
+            let mut parts = 0;
+            let mut results = String::new();
+            for request in provider.writing.lock().unwrap().iter() {
+                let size =
+                    codec.count_messages(&request.messages) + request.max_tokens.unwrap() as usize;
+                if window == Some(4096) {
+                    assert!(size <= 4096);
+                }
+                let body = request.messages.last().unwrap().text_content();
+                if size <= 4096 && body.contains(" clause clause") {
+                    parts += 1;
+                    results.push_str(&body);
+                    results.push('\n');
+                    // Where the window has to be guessed, a little less of it
+                    // is used and a question this long gives up its middle.
+                    if items <= whole && window == Some(4096) {
+                        assert!(body.contains(&task));
+                    }
+                    for fact in [FIRST, LAST].into_iter().chain(corrected.then_some(ALSO)) {
+                        assert_eq!(
+                            body.matches(fact).count(),
+                            1,
+                            "{window:?}, {items} items, portion {parts}: {fact}"
+                        );
+                    }
+                }
+            }
+            assert!(parts > 1);
+            let sent = provider.conversation.requests();
+            let text = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+            assert_eq!(text.matches(&task).count(), 1);
+            for number in 1..=18 {
+                let receipt = format!("invoice-{number:02}-paid");
+                assert_eq!(
+                    results.matches(&receipt).count(),
+                    1,
+                    "writer lost {receipt} after {terms_before_receipt} clauses at {items} items, {window:?}"
+                );
+                assert_eq!(text.matches(&receipt).count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_of_results_too_large_for_the_next_request_reaches_it_as_a_whole() {
+        // Enforce the actual limit on every send, including the one retry.
+        // A provider may also have less room than its advertised window.
+        #[derive(Clone, Copy)]
+        enum History {
+            Empty,
+            Stored(usize),
+            User(&'static str),
+            Temporary(usize),
+            EarlierCut,
+        }
+        #[derive(Clone, Copy)]
+        enum Note {
+            Absent,
+            Short,
+            Long,
+            Oversized,
+        }
+        use History::{EarlierCut, Empty, Stored, Temporary, User};
+        use Note::{Absent, Long, Oversized, Short};
+        const JUNE: &str = "Include the June invoices as well.";
+        for ((window, limit, history, through_step, supplied), speaker, corrected) in [
+            (Some(8192), 8192, User(RULE), false, Oversized),
+            (None, 8192, User(ONCE), true, Oversized),
+            (Some(32768), 4096, User(DECISION), false, Oversized),
+            (Some(8192), 8192, User(RULE), true, Short),
+            (Some(8192), 8192, Stored(1), false, Oversized),
+            (None, 8192, Stored(1), true, Oversized),
+            (Some(32768), 4096, Stored(1), false, Oversized),
+            (Some(8192), 8192, Stored(1), false, Short),
+            (Some(8192), 8192, Stored(1), true, Long),
+            (None, 8192, Stored(1), true, Short),
+            (Some(32768), 4096, Stored(1), false, Short),
+            (Some(8192), 8192, EarlierCut, false, Absent),
+            (None, 8192, EarlierCut, true, Absent),
+            (Some(8192), 8192, Empty, false, Absent),
+            (Some(8192), 8192, Temporary(100), true, Absent),
+            (None, 8192, Empty, false, Absent),
+            (None, 8192, Temporary(100), true, Absent),
+            (None, 8192, Temporary(1), false, Absent),
+            (None, 8192, Stored(100), true, Absent),
+            (None, 8192, Stored(1), false, Absent),
+            (Some(32768), 8192, Stored(100), true, Absent),
+            (None, 4096, Empty, true, Absent),
+            (Some(32768), 4096, Empty, false, Absent),
+            (Some(32768), 4096, Stored(100), false, Absent),
+            (Some(8192), 8192, Empty, false, Short),
+            (None, 8192, Empty, true, Short),
+            (Some(32768), 4096, Empty, false, Short),
+            (Some(32768), 4096, Stored(100), false, Short),
+        ]
+        .into_iter()
+        .flat_map(|case| {
+            let speakers = if matches!(case.4, Absent) {
+                &NOTE_SPEAKERS[..1]
+            } else {
+                &NOTE_SPEAKERS[..]
+            };
+            speakers.iter().flat_map(move |&speaker| {
+                let amend =
+                    matches!(case.2, Empty) || matches!((case.2, case.4), (Stored(1), Oversized));
+                std::iter::once((case, speaker, false))
+                    .chain(amend.then_some((case, speaker, true)))
+            })
+        }) {
+            let stored = matches!(history, Stored(_) | User(_) | EarlierCut);
+            let (role, original) = match history {
+                User(text) => (Role::User, text),
+                _ => (Role::Assistant, "I checked the previous deliveries."),
+            };
+            let note = !matches!(supplied, Absent);
+            let long_note = matches!(supplied, Long | Oversized);
+            let oversized = matches!(supplied, Oversized);
+            let earlier = match history {
+                EarlierCut => 100,
+                User(_) => 1,
+                Empty => 0,
+                Stored(n) | Temporary(n) => n,
+            };
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let batch = invoice_batch();
+            let provider = Arc::new(Receipts {
+                list: ReceiptList::Inline("Details: Checked"),
+                wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
+                conversation: StreamingProvider {
+                    input_limit: Some(limit),
+                    ..StreamingProvider::new(vec![batch, done(), done()])
+                },
+                writing: Mutex::default(),
+            });
+            let mut config = resolved_config("agent-a");
+            config.context_window = window;
+            config.compaction_threshold = if matches!(history, EarlierCut) {
+                swage_agent::CompactionThreshold::TokenCount(400)
+            } else {
+                swage_agent::CompactionThreshold::for_window(window.unwrap_or(32768), None)
+            };
+            let builder = AgentBuilder::new()
+                .config(config)
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                    terms_before_receipt: 0,
+                    copies: false,
+                    branch: false,
+                })
+                    as Arc<dyn Tool>]));
+            let correction = Arc::new(Correction {
+                text: Some(JUNE),
+                ..Default::default()
+            });
+            let builder = if corrected {
+                builder.request_inputs(correction.clone())
+            } else {
+                builder
+            };
+            let builder = if note {
+                builder.model_call_steps(Arc::new(SuppliesNote {
+                    speaker,
+                    before_request: None,
+                    after_results: vec![1],
+                    numbered: false,
+                    padding: if oversized {
+                        1700
+                    } else if long_note {
+                        20
+                    } else {
+                        0
+                    },
+                }))
+            } else {
+                builder
+            };
+            let agent = if through_step {
+                builder.compaction_summariser(provider.clone())
+            } else {
+                builder
+            }
+            .build()
+            .unwrap();
+            let task = "Check all eighteen invoices.";
+            let mut request = test_request(topic.id, session.id, thread.id, task, None);
+            if earlier > 0 {
+                let mut text = format!("{original} ").repeat(earlier);
+                if matches!(supplied, Long) {
+                    swage_storage::SecretStore::registered_secret_values(storage.as_ref())
+                        .replace(vec!["hidden-value".into()]);
+                    text.push_str("Key hidden-value.");
+                }
+                let mut message = ChatMessage::new(role, text.clone());
+                if stored {
+                    let row = storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id, role, &text,
+                        ))
+                        .await
+                        .unwrap();
+                    message = message.with_record_id(row.id);
+                }
+                request.assembled_context.insert(0, message);
+            }
+            let (events, recorded) = mpsc::unbounded_channel();
+            let result = agent.process_turn_streaming(request, events).await.unwrap();
+            assert_eq!(result.response, "Finished.");
+            assert_eq!(
+                storage
+                    .list_tool_calls_by_turn(result.turn_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                18
+            );
+            let earlier_cut = matches!(history, EarlierCut);
+            let history = storage.conversation_stretches(thread.id).await.unwrap();
+            if earlier_cut {
+                assert!(history[0].round < history[1].round);
+                assert!(
+                    history[1]
+                        .account
+                        .as_deref()
+                        .unwrap()
+                        .contains("invoice-18-paid")
+                );
+            }
+            assert_eq!(history.len(), 1 + usize::from(stored));
+            for stretch in &history {
+                for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
+                    assert!(
+                        !text.contains("passing note") && !text.contains("elaborate replacement")
+                    );
+                }
+            }
+            let sent = provider.conversation.requests();
+            let refused = usize::from(window != Some(8192));
+            assert_eq!(sent.len(), 2 + refused * (1 + usize::from(oversized)));
+            let check_speaker = |text: &str| {
+                let speaker = if role == Role::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                assert_eq!(text.matches(original).count(), 1);
+                let (before, _) = text.split_once(original).unwrap();
+                assert!(
+                    before
+                        .split_whitespace()
+                        .next_back()
+                        .unwrap()
+                        .contains(speaker),
+                    "{before}"
+                );
+            };
+            if oversized {
+                // The note alone needed a cut, before any tools could run.
+                let first = swage_core::transcript_for_model_context(&sent[refused].messages);
+                assert_eq!(first.matches(task).count(), 1);
+                let (earlier, _) = first.split_once("elaborate replacement").unwrap();
+                assert_eq!(first.matches("previous deliveries").count(), 1);
+                check_speaker(earlier);
+                assert!(
+                    earlier.contains(task),
+                    "the shortened note moved ahead of the request"
+                );
+                assert!(!first.contains("It says a little more."));
+                assert!(history[0].round < history[1].round);
+            }
+            let last = &sent.last().unwrap().messages;
+            let transcript = swage_core::transcript_for_model_context(last);
+            assert_eq!(transcript.matches(task).count(), 1);
+            let marker = if long_note {
+                "elaborate replacement"
+            } else {
+                "A passing note."
+            };
+            let after_request = transcript.split_once(task).unwrap().1;
+            if corrected {
+                let offers = correction.offers.lock().unwrap();
+                assert_eq!(offers.len(), 1 + refused * usize::from(oversized));
+                for (request, offer) in sent.iter().zip(offers.iter()) {
+                    assert_eq!(request.messages[offer.position].text_content(), JUNE);
+                }
+                assert_eq!(transcript.matches(JUNE).count(), 1);
+                let after_correction = after_request.split_once(JUNE).unwrap().1;
+                assert!(
+                    after_correction.contains("invoice-01-paid"),
+                    "work preceded the correction"
+                );
+                if note {
+                    assert!(after_correction.contains(marker));
+                }
+            } else {
+                let current = last
+                    .iter()
+                    .find(|m| m.text_content().starts_with(task))
+                    .unwrap();
+                assert!(
+                    current.text_content()[task.len()..].contains(&history.last().unwrap().summary)
+                );
+            }
+            assert!(!transcript.contains("hidden-value"));
+            assert_eq!(transcript.matches(marker).count(), usize::from(note));
+            if !long_note {
+                assert!(!transcript.contains("elaborate replacement"));
+            }
+
+            {
+                use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+                let codec = TiktokenTokeniser::new(provider.model_id());
+                let requests = provider.writing.lock().unwrap();
+                if role == Role::User {
+                    // Inspect the evidence the account writer has to go on.
+                    // Its judgement of what is a rule is a model trial.
+                    let account = requests
+                        .iter()
+                        .find(|r| {
+                            let body = r.messages[1].text_content();
+                            body.contains(original) && body.contains("invoice-18-paid")
+                        })
+                        .expect("an account written from both stretches");
+                    let material = account.messages[1].text_content();
+                    check_speaker(&material);
+                    assert!(
+                        !material.contains(task)
+                            && !material.contains("passing note")
+                            && !material.contains("elaborate replacement")
+                    );
+                }
+                let size = |request: &CompletionRequest| {
+                    codec.count_messages(&request.messages) + request.max_tokens.unwrap() as usize
+                };
+                let mut parts = 0;
+                for request in requests.iter() {
+                    let size = size(request);
+                    if let Some(window) = window {
+                        assert!(size <= window as usize);
+                    }
+                    if size > limit {
+                        continue;
+                    }
+                    let material = request.messages[1].text_content();
+                    if material.contains(" clause") {
+                        parts += 1;
+                        assert_eq!(material.matches(task).count(), 1);
+                        let after = material.split_once(task).unwrap().1;
+                        assert!(after.split_once(" clause").unwrap().0.contains("tool"));
+                    }
+                }
+                assert!(parts > 1, "the invoice results must span requests");
+                let refused = requests
+                    .iter()
+                    .filter(|request| size(request) > limit)
+                    .count();
+                let calls = drain_events(recorded)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        AgentEvent::CompactionApplied { record, .. } => Some(record.calls),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(calls.len(), requests.len());
+                assert_eq!(
+                    calls.iter().filter(|c| c.failure_reason.is_some()).count(),
+                    refused
+                );
+                if window == Some(8192) {
+                    assert_eq!(refused, 0);
+                }
+            }
+            assert!(!transcript.contains(" clause") && !transcript.contains("read-1"));
+            if earlier > 0 {
+                assert_eq!(transcript.matches("previous deliveries").count(), 1);
+                assert!(
+                    transcript
+                        .split_once(task)
+                        .unwrap()
+                        .0
+                        .contains("previous deliveries")
+                );
+            }
+            if note {
+                let (before, after) = transcript.split_once(marker).unwrap();
+                assert!(before.contains(task), "note preceded the request");
+                assert!(
+                    after.contains("invoice-01-paid"),
+                    "{speaker:?} note followed the invoices"
+                );
+                if earlier > 0 {
+                    assert!(before.contains("previous deliveries"));
+                    if earlier == 1 {
+                        check_speaker(before);
+                    }
+                }
+            }
+            let check_receipts = |text: &str| {
+                for number in 1..=18 {
+                    let receipt = format!("invoice-{number:02}-paid");
+                    assert_eq!(text.matches(&receipt).count(), 1, "{receipt}");
+                }
+            };
+            check_receipts(&transcript);
+            if stored || note {
+                // On the next turn the complete record stands alone.
+                let next = AgentBuilder::new()
+                    .config(resolved_config("agent-a"))
+                    .provider(provider.clone())
+                    .storage(storage.clone())
+                    .build()
+                    .unwrap();
+                next.process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, "Which were paid?", None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+                let sent = provider.conversation.requests();
+                let resumed =
+                    swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+                assert_eq!(
+                    resumed.matches("previous deliveries").count(),
+                    usize::from(stored)
+                );
+                if role == Role::User {
+                    assert_eq!(resumed.matches(original).count(), 1);
+                }
+                assert!(
+                    !resumed.contains("passing note") && !resumed.contains("elaborate replacement")
+                );
+                assert!(!resumed.contains("hidden-value"));
+                check_receipts(&resumed);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6663,7 +7651,7 @@ mod conversation_compaction {
                 request
                     .messages
                     .iter()
-                    .any(|m| m.text_content() == "Count sixteen times")
+                    .any(|m| matches!(m.content().first(), Some(swage_core::ContentPart::Text { text }) if text == "Count sixteen times"))
             );
             let transcript = swage_core::transcript_for_model_context(&request.messages);
             assert!(
@@ -6783,7 +7771,8 @@ mod conversation_compaction {
         async fn summarise(
             &self,
             request: CompletionRequest,
-        ) -> Result<SummaryAnswer, ProviderError> {
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let mut requests = self.requests.lock().expect("journal requests");
             requests.push(swage_core::transcript_for_model_context(&request.messages));
             let summary = match requests.len() {
@@ -6795,10 +7784,9 @@ mod conversation_compaction {
                 5 | 6 => Ok("No glue. Chose oak. Legs fitted. Oil next."),
                 _ => panic!("rewrote a saved stretch"),
             };
-            Ok(SummaryAnswer {
-                summary: summary.map(str::to_owned).map_err(str::to_owned),
-                calls: vec![],
-            })
+            summary
+                .map(str::to_owned)
+                .map_err(|reason| SuccessionError::Summariser(reason.into()))
         }
     }
 
@@ -6822,7 +7810,9 @@ mod conversation_compaction {
             .enumerate()
             {
                 let mut config = resolved_config("agent-a");
-                config.context_window = Some(4096);
+                // Each log fits one writer request, so every update can
+                // be traced back to its original stretch.
+                config.context_window = Some(8192);
                 config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(900);
                 let mut agent = AgentBuilder::new()
                     .config(config)
@@ -6900,7 +7890,6 @@ mod conversation_compaction {
                 for stretch in &history {
                     assert!(update.contains(&stretch.summary));
                 }
-                assert!(!update.contains("Fit legs next"));
             }
         }
     }
@@ -6909,16 +7898,17 @@ mod conversation_compaction {
 
     #[async_trait]
     impl CompactionSummariser for StopDuringUpdate {
-        async fn summarise(&self, _: CompletionRequest) -> Result<SummaryAnswer, ProviderError> {
+        async fn summarise(
+            &self,
+            _: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
             let call = self.1.fetch_add(1, Ordering::SeqCst);
             if call == 2 {
                 self.0.cancel();
                 return std::future::pending().await;
             }
-            Ok(SummaryAnswer {
-                summary: Ok(format!("Recorded step {call}.")),
-                calls: vec![],
-            })
+            Ok(format!("Recorded step {call}."))
         }
     }
 
@@ -6971,8 +7961,40 @@ mod conversation_compaction {
         assert!(counting.call_count() < 8);
     }
 
+    #[derive(Default)]
+    struct ArchiveWriter {
+        refused: AtomicUsize,
+        accepted: Notes,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for ArchiveWriter {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            calls: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
+            if TiktokenTokeniser::new("streaming-mock").count_messages(&request.messages) > 4096 {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(ProviderError::HttpError {
+                    status: 400,
+                    body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
+                }
+                .into());
+            }
+            self.accepted.summarise(request, calls).await
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn moving_to_a_small_window_combines_every_part_of_an_interrupted_account() {
+        for window in [Some(4096), None] {
+            resume_archive(window).await;
+        }
+    }
+
+    async fn resume_archive(window: Option<u64>) {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let prior = storage
             .create_turn(NewTurn {
@@ -6983,7 +8005,7 @@ mod conversation_compaction {
                 parent_turn_id: None,
             })
             .await
-            .unwrap();
+            .expect("create the archive turn");
         for sequence in 1..=20 {
             let row = storage
                 .append_message(swage_storage::fixtures::append_message(
@@ -6992,7 +8014,7 @@ mod conversation_compaction {
                     format!("Volume {sequence}"),
                 ))
                 .await
-                .unwrap();
+                .expect("record the volume");
             storage
                 .save_stretch(swage_storage::ConversationStretch {
                     turn_id: prior.id,
@@ -7000,55 +8022,2529 @@ mod conversation_compaction {
                     sequence,
                     round: sequence,
                     covered: vec![row.id],
-                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(70)),
+                    summary: format!("Volume #{sequence}:{}", " catalogue".repeat(300)),
                     account: (sequence > 1 && sequence < 20)
                         .then(|| "Previously catalogued".to_owned()),
                     reason: "Low space".to_owned(),
+                    follows: None,
+                    verbatim: false,
                 })
                 .await
-                .unwrap();
+                .expect("save its summary");
         }
-        let writer = Arc::new(Notes::default());
+        let writer = Arc::new(ArchiveWriter::default());
         let provider = Arc::new(StreamingProvider::new(vec![done()]));
         let mut config = resolved_config("agent-a");
-        config.context_window = Some(1024);
-        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(1024, None);
+        config.context_window = window;
+        config.compaction_threshold = swage_agent::CompactionThreshold::for_window(4096, None);
         let agent = AgentBuilder::new()
             .config(config)
             .provider(provider.clone())
             .storage(storage.clone())
             .compaction_summariser(writer.clone())
             .build()
-            .unwrap();
+            .expect("build the archive agent");
         let request = test_request(topic.id, session.id, thread.id, "Where were we?", None);
         agent
             .process_turn_streaming(request, mpsc::unbounded_channel().0)
             .await
-            .unwrap();
-        let saved = storage.conversation_stretches(thread.id).await.unwrap();
-        let last = saved.last().unwrap().account.as_deref().unwrap();
+            .expect("resume the archive");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("read the updated archive");
+        let last = saved
+            .last()
+            .expect("saved stretches")
+            .account
+            .as_deref()
+            .expect("completed account");
         assert!(
             provider.requests()[0]
                 .messages
                 .iter()
                 .any(|m| m.text_content().contains(last))
         );
-        let requests = writer.0.lock().unwrap();
+        assert_eq!(writer.refused.load(Ordering::SeqCst) > 0, window.is_none());
+        let requests = writer.accepted.0.lock().expect("accepted archive requests");
         assert!(requests.len() > 2);
-        let combined = requests.join(
-            "
-",
-        );
+        let combined = requests.join("\n");
         for sequence in 1..=20 {
             assert_eq!(combined.matches(&format!("Volume #{sequence}:")).count(), 1);
         }
+        // However many steps the parts are joined in, each is joined once.
         for index in 1..requests.len() {
-            assert!(
-                requests
-                    .last()
-                    .unwrap()
-                    .contains(&format!("Progress {index}"))
+            let part = format!("Progress {index}");
+            let uses = |request: &String| request.lines().filter(|line| *line == part).count();
+            assert_eq!(
+                requests[index..].iter().map(uses).sum::<usize>(),
+                1,
+                "{part}"
             );
         }
+    }
+
+    /// A provider that says how large a request is only the first time.
+    struct CountsOnce {
+        first: u64,
+        counted: AtomicUsize,
+        replies: StreamingProvider,
+    }
+
+    #[async_trait]
+    impl LlmProvider for CountsOnce {
+        fn model_id(&self) -> &str {
+            "counts-once"
+        }
+
+        async fn count_tokens(&self, _: &CompletionRequest) -> Result<Option<u64>, ProviderError> {
+            Ok((self.counted.fetch_add(1, Ordering::SeqCst) == 0).then_some(self.first))
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("the summaries have a writer of their own")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("the turn streams")
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.replies.stream(request)
+        }
+    }
+
+    /// Without a window only the provider can say that a request is too
+    /// long, so losing its count partway is no reason to end the turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_window_leaves_an_uncounted_request_to_the_provider() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(CountsOnce {
+            first: 40_000,
+            counted: AtomicUsize::new(0),
+            replies: StreamingProvider::new(vec![done()]),
+        });
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        // Too many bytes to be known to be short, and few enough tokens.
+        let asked = format!("What of these? {}", " sample".repeat(5_000));
+        let mut request = test_request(topic.id, session.id, thread.id, &asked, None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(12_000)),
+        );
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await;
+        assert_eq!(result.expect("the provider decides").response, "Finished.");
+        let sent = provider.replies.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains("Progress"))
+        );
+    }
+
+    fn length_refusal() -> Vec<StreamChunk> {
+        vec![StreamChunk::Error {
+            message: "maximum context length exceeded".into(),
+        }]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_length_refusal_is_not_answered_with_a_request_as_long() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![length_refusal(), done()]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        // All that can go is shorter than what would introduce its summary.
+        let mut request = test_request(topic.id, session.id, thread.id, "Paint the room", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "The sample looks good."),
+        );
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await;
+        assert!(matches!(result, Err(AgentError::ContextTooLong)));
+        assert_eq!(
+            provider.call_count(),
+            1,
+            "the second try would be no shorter"
+        );
+    }
+
+    struct TellsAgain {
+        told: Vec<String>,
+        now: String,
+    }
+
+    impl swage_agent::compaction::StandingChanges for TellsAgain {
+        fn restate(&self, messages: &mut [ChatMessage], on: usize) {
+            swage_context::opening::restated(messages, on, &self.told, Some(&self.now));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_changes_are_told_again_once_however_often_the_turn_is_cut() {
+        use swage_context::opening::{OpeningChange, change_note, noted};
+        let change = |name: &str| OpeningChange {
+            element: "guidance".into(),
+            key: name.into(),
+            label: name.into(),
+            text: Some(format!("{name}, as it now stands")),
+            earlier: None,
+        };
+        let (first, second) = (change("House rules"), change("Paint list"));
+        let told = [&first, &second]
+            .map(|change| change_note(std::slice::from_ref(change)).unwrap())
+            .to_vec();
+        let now = change_note(&[first, second]).unwrap();
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(12)));
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(Notes::default()))
+            .standing_changes(Arc::new(TellsAgain {
+                told: told.clone(),
+                now,
+            }))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Count", None);
+        request.assembled_context = vec![
+            noted(ChatMessage::new(Role::User, "Hello"), &told[0]),
+            noted(ChatMessage::new(Role::User, "Count"), &told[1]),
+        ];
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .conversation_stretches(thread.id)
+                .await
+                .unwrap()
+                .len()
+                > 2
+        );
+        let sent = provider.requests();
+        let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+        for text in [
+            "House rules, as it now stands",
+            "Paint list, as it now stands",
+        ] {
+            assert_eq!(last.matches(text).count(), 1, "{last}");
+        }
+    }
+
+    const METRIC: &str = "Use metric units for this answer.";
+
+    /// Repeats what it was given to sum up, so what a summary covers can be
+    /// read from the summary.
+    struct Covers(&'static CompactionWording);
+
+    #[async_trait]
+    impl CompactionSummariser for Covers {
+        async fn wording(&self) -> Result<&'static CompactionWording, String> {
+            Ok(self.0)
+        }
+
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            let body = request.messages.last().expect("the request").text_content();
+            if (body.contains("A passing note.") || body.contains("A later note."))
+                && !body.contains("It says a little more.")
+            {
+                return Ok("Details: An unnecessarily elaborate replacement for the note.".into());
+            }
+            let facts = counts_in_order(&body, &["passing note", "later note", METRIC]);
+            Ok(format!("From the log: {}", facts.join(", ")))
+        }
+    }
+
+    fn counts_in_order<'a>(body: &str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut seen = ["count-1", "count-2", "count-3", "count-4", "count-5"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .filter_map(|text| body.find(text).map(|at| (at, text)))
+            .collect::<Vec<_>>();
+        seen.sort_unstable();
+        seen.into_iter().map(|(_, text)| text).collect()
+    }
+
+    const NOTE_SPEAKERS: [(TextRole, bool); 3] = [
+        (TextRole::Assistant, false),
+        (TextRole::User, false),
+        (TextRole::User, true),
+    ];
+
+    struct SuppliesNote {
+        speaker: (TextRole, bool),
+        padding: usize,
+        before_request: Option<usize>,
+        after_results: Vec<usize>,
+        numbered: bool,
+    }
+
+    #[async_trait]
+    impl swage_agent::ModelCallSteps for SuppliesNote {
+        async fn before(&self, round: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+            let mut request = swage_agent::model_request(&messages);
+            let (role, delivered) = self.speaker;
+            let note = |name| {
+                let mut text = if self.numbered {
+                    format!("Update #{round}.")
+                } else {
+                    format!("A {name} note.")
+                };
+                text.push_str(&" It says a little more.".repeat(self.padding));
+                swage_agent::StepMessage::Text {
+                    role,
+                    content: text,
+                    delivered,
+                    supplied_reasoning: None,
+                }
+            };
+            if self.before_request == Some(round) {
+                let at = messages
+                    .iter()
+                    .position(|m| m.role() == Role::User)
+                    .expect("the person's request");
+                request.messages.insert(at, note("passing"));
+            }
+            if self.after_results.contains(&round) {
+                let first =
+                    self.before_request.is_none() && self.after_results.first() == Some(&round);
+                request
+                    .messages
+                    .push(note(if first { "passing" } else { "later" }));
+            }
+            swage_agent::accept_request(request).expect("valid note from the plugin")
+        }
+
+        fn serves_after(&self) -> bool {
+            false
+        }
+
+        async fn after(
+            &self,
+            _: usize,
+            reply: swage_agent::ModelReply,
+            _: swage_agent::ReplyCalls,
+        ) -> swage_agent::ModelReply {
+            reply
+        }
+    }
+
+    // Replay the original request, one stored call per round, any input
+    // offered between rounds, and the completed reply. Preserve
+    // the record IDs used by the gateway when rebuilding a thread.
+    async fn replay_tool_rounds(
+        storage: &SqliteStorage,
+        turn_id: Uuid,
+        mut history: Vec<ChatMessage>,
+        correction: Option<(usize, &ChatMessage)>,
+        reply: ChatMessage,
+    ) -> Vec<ChatMessage> {
+        let calls = storage
+            .list_tool_calls_by_turn(turn_id)
+            .await
+            .expect("stored calls");
+        for (index, call) in calls.into_iter().enumerate() {
+            if let Some((after, message)) = correction
+                && index == after
+            {
+                history.push(message.clone());
+            }
+            let mut messages = swage_core::build_tool_round_messages(
+                &[swage_core::ToolCall {
+                    name: call.tool,
+                    call_id: call.call_id.clone(),
+                    arguments: serde_json::from_str(&call.arguments).expect("valid arguments"),
+                }],
+                &[swage_core::ToolResult {
+                    call_id: call.call_id,
+                    content: call.model_result.expect("stored result"),
+                    is_error: false,
+                }],
+                "",
+            );
+            messages[0] = messages[0].clone().with_record_id(call.id);
+            history.extend(messages);
+        }
+        history.push(reply);
+        history
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulleted_receipts_stay_on_the_right_side_of_each_note() {
+        check_invoice_list(ReceiptList::bulleted(str::to_owned), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulleted_receipts_with_full_stops_stay_in_order() {
+        check_invoice_list(ReceiptList::bulleted(|r| format!("{r}.")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bulleted_receipts_with_a_repeated_verb_stay_in_order() {
+        check_invoice_list(ReceiptList::bulleted(|r| format!("Confirmed {r}")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_colon_after_each_receipt_keeps_the_payment_in_order() {
+        check_invoice_list(ReceiptList::bulleted(|r| format!("{r}: confirmed")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parentheses_around_each_receipt_keep_the_payment_in_order() {
+        check_invoice_list(ReceiptList::bulleted(|r| format!("Confirmed ({r}).")), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_receipt_and_its_confirmation_stay_together() {
+        run_invoices(
+            swage_agent::CompactionThreshold::MessageCount(5),
+            Some(NOTE_SPEAKERS[2]),
+            1,
+            ReceiptList::bulleted(|r| format!("{r} confirmed.")),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn brief_payment_reports_fit_between_updates() {
+        check_invoice_list(ReceiptList::Brief, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invoice_numbers_and_receipts_stay_together_between_updates() {
+        check_invoice_list(
+            ReceiptList::Numbered {
+                with_branch: false,
+                varied: false,
+            },
+            1,
+        )
+        .await;
+        run_invoices(
+            swage_agent::CompactionThreshold::MessageCount(5),
+            Some(NOTE_SPEAKERS[2]),
+            1,
+            ReceiptList::Numbered {
+                with_branch: true,
+                varied: false,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn varying_reports_keep_the_invoice_branch_and_receipt_between_updates() {
+        check_invoice_list(
+            ReceiptList::Numbered {
+                with_branch: true,
+                varied: true,
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_invoice_keeps_its_copy_status_between_updates() {
+        check_invoice_list(
+            ReceiptList::Copies {
+                status_first: false,
+            },
+            1,
+        )
+        .await;
+        for interval in [1, 2] {
+            run_invoices(
+                swage_agent::CompactionThreshold::MessageCount(5),
+                Some(NOTE_SPEAKERS[2]),
+                interval,
+                ReceiptList::Copies { status_first: true },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn field_labelled_receipts_stay_with_their_updates() {
+        check_invoice_list(
+            ReceiptList::Points {
+                single: |r| format!("receipt={r}"),
+                joined: |r| format!("{r}: confirmed"),
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_description_unique_to_one_invoice_can_recur_in_every_point() {
+        check_invoice_list(
+            ReceiptList::Points {
+                single: |r| {
+                    if r == "invoice-09-paid" {
+                        format!("Confirmed {r}")
+                    } else {
+                        r.to_owned()
+                    }
+                },
+                joined: |r| format!("Confirmed ({r})."),
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_between_two_repeated_descriptions_keeps_its_place() {
+        run_invoices(
+            swage_agent::CompactionThreshold::for_window(4096, None),
+            Some(NOTE_SPEAKERS[0]),
+            1,
+            ReceiptList::Points {
+                single: |r| format!("({r}): the assistant found this payment in the signed register and matched it to its delivery."),
+                joined: |r| format!("Paid: {r}"),
+            },
+        ).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn swapped_files_and_receipts_cannot_cross_an_update() {
+        for repeat_file in [false, true] {
+            run_invoices(
+                swage_agent::CompactionThreshold::MessageCount(5),
+                Some(NOTE_SPEAKERS[2]),
+                1,
+                ReceiptList::Swapped { repeat_file },
+            )
+            .await;
+        }
+    }
+
+    async fn check_invoice_list(list: ReceiptList, interval: usize) {
+        use swage_agent::CompactionThreshold;
+        let five = CompactionThreshold::MessageCount(5);
+        run_invoices(five.clone(), None, interval, list).await;
+        for speaker in NOTE_SPEAKERS {
+            for threshold in [five.clone(), CompactionThreshold::for_window(4096, None)] {
+                run_invoices(threshold, Some(speaker), interval, list).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_after_a_correction_still_fits_after_many_cuts() {
+        use ReceiptList::{Inline, Varied};
+        let five = swage_agent::CompactionThreshold::MessageCount(5);
+        const BRIEF: &str = "Details: Checked";
+        const FULL: &str = "Asked for:\n- The user asked the assistant to check the invoices and \
+            include the June deliveries.\nDone:\n- The assistant checked the invoice records and \
+            confirmed the payments shown in the register.\nDetails:\n- The following receipts \
+            confirm which invoices have been paid.";
+        for (description, interval) in [(BRIEF, 2), (PAYMENTS, 1), (FULL, 2)] {
+            check_invoice_list(Inline(description), interval).await;
+        }
+        run_invoices(five.clone(), Some(NOTE_SPEAKERS[2]), 1, Inline(BRIEF)).await;
+        run_invoices(five.clone(), Some(NOTE_SPEAKERS[1]), 1, Inline(FULL)).await;
+        // Also vary the descriptions from one summary to the next.
+        run_invoices(five, Some(NOTE_SPEAKERS[0]), 1, Varied).await;
+    }
+
+    fn check_copy_statuses(text: &str, completed: usize) {
+        let status = |words: &str| {
+            (
+                words.contains("copy delivered") || words.contains("already received"),
+                words.contains("copy outstanding") || words.contains("still needs"),
+            )
+        };
+        let separator = |c: char| !c.is_alphanumeric();
+        for number in 1..=completed.min(INVOICE_RUN) {
+            let receipt = format!("invoice-{number:02}-paid");
+            let line = text
+                .lines()
+                .find(|line| line.contains(&receipt))
+                .expect("invoice");
+            // Either read the outcome directly or find the name shared
+            // by the result and its description in this same input.
+            let mut outcome = status(line);
+            if outcome == (false, false) {
+                let (before, _) = line.split_once(&receipt).expect("receipt");
+                // A source heading can recur too. Only follow a name
+                // that brackets an outcome before its first receipt.
+                let prior = text.split_once(&receipt).expect("receipt").0;
+                let words = prior
+                    .split(separator)
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>();
+                outcome = before
+                    .rsplit(separator)
+                    .filter(|name| name.chars().any(char::is_alphabetic))
+                    .find_map(|name| {
+                        let mut mentions = words.split(|word| *word == name);
+                        let description = mentions.nth(1)?;
+                        mentions.next()?;
+                        let value = status(&description.join(" "));
+                        (!description.contains(&"paid") && value != (false, false)).then_some(value)
+                    })
+                    .unwrap_or_else(|| panic!("no copy status for {receipt} in {line}"));
+            }
+            assert_eq!(
+                outcome,
+                (number % 3 == 0, number % 3 != 0),
+                "after {completed} invoices: {receipt} in {line}"
+            );
+        }
+    }
+
+    async fn run_invoices(
+        threshold: swage_agent::CompactionThreshold,
+        notes: Option<(TextRole, bool)>,
+        interval: usize,
+        list: ReceiptList,
+    ) {
+        // The earlier account cannot cross the correction. There is room
+        // for the receipts, but not a separate summary for every invoice.
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut rounds = (1..=INVOICE_RUN)
+            .map(|number| {
+                vec![
+                    StreamChunk::ToolUse {
+                        call_id: format!("read-{number}"),
+                        name: "invoice".into(),
+                        arguments: json!({"number":number}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::ToolUse),
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        rounds.extend([done(), done()]);
+        let provider = Arc::new(Receipts {
+            list,
+            wording: &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
+            conversation: StreamingProvider {
+                input_limit: Some(4096),
+                ..StreamingProvider::new(rounds)
+            },
+            writing: Mutex::default(),
+        });
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(4096);
+        config.compaction_threshold = threshold;
+        let amendment = "Include June.";
+        let builder = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .request_inputs(Arc::new(Correction {
+                after_round: 2,
+                text: Some(amendment),
+                ..Default::default()
+            }))
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(InvoiceReader {
+                terms_before_receipt: 0,
+                copies: matches!(list, ReceiptList::Copies { .. }),
+                branch: matches!(
+                    list,
+                    ReceiptList::Numbered {
+                        with_branch: true,
+                        ..
+                    }
+                ),
+            }) as Arc<dyn Tool>]));
+        let agent = if let Some(speaker) = notes {
+            builder.model_call_steps(Arc::new(SuppliesNote {
+                speaker,
+                padding: 0,
+                before_request: None,
+                after_results: (4..=INVOICE_RUN).step_by(interval).collect(),
+                numbered: true,
+            }))
+        } else {
+            builder
+        }
+        .build()
+        .expect("build the invoice agent");
+        let task = if matches!(list, ReceiptList::Copies { .. }) {
+            "Check the invoices. Which customers still need receipt copies?"
+        } else {
+            "Check the invoices."
+        };
+        let mut request = test_request(topic.id, session.id, thread.id, task, None);
+        request
+            .assembled_context
+            .insert(0, ChatMessage::new(Role::System, " guidance".repeat(1780)));
+        let opening = request.assembled_context.clone();
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("finish the invoices");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("stored stretches");
+        if matches!(list, ReceiptList::Swapped { .. }) {
+            assert!(
+                saved
+                    .iter()
+                    .filter_map(|s| s.account.as_deref())
+                    .any(|account| account
+                        .contains("Checked beta.csv for order-08 (invoice-09-paid)")
+                        && account.contains("Verified alpha.csv for order-09 (invoice-08-paid)")),
+                "the writer actually exchanged the files and receipts in a synthesis"
+            );
+        }
+        assert!(saved.len() > 10);
+        for stretch in &saved {
+            assert!(!stretch.summary.contains("Update #"));
+            assert!(
+                !stretch
+                    .account
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Update #")
+            );
+        }
+        let sent = provider.conversation.requests();
+        assert_eq!(sent.len(), INVOICE_RUN + 1);
+        let offered = sent[2]
+            .messages
+            .iter()
+            .find(|m| m.text_content() == amendment)
+            .expect("correction after invoice two");
+        let mut history = replay_tool_rounds(
+            &storage,
+            result.turn_id,
+            opening,
+            Some((2, offered)),
+            ChatMessage::new(Role::Assistant, result.response),
+        )
+        .await;
+        let mut next = test_request(topic.id, session.id, thread.id, "What is left?", None);
+        history.append(&mut next.assembled_context);
+        next.assembled_context = history;
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(4096);
+        AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .build()
+            .expect("build the follow-up agent")
+            .process_turn_streaming(next, mpsc::unbounded_channel().0)
+            .await
+            .expect("continue after restoring the invoices");
+        let sent = provider.conversation.requests();
+        assert_eq!(sent.len(), INVOICE_RUN + 2);
+        for (completed, request) in sent.iter().enumerate().skip(2) {
+            let text = swage_core::transcript_for_model_context(&request.messages);
+            if notes.is_some() && completed <= INVOICE_RUN {
+                for round in (4..=(completed + 1).min(INVOICE_RUN)).step_by(interval) {
+                    let note = format!("Update #{round}.");
+                    assert_eq!(text.matches(&note).count(), 1, "after {completed}: {note}");
+                    let (before, after) = text.split_once(&note).expect("note in the ongoing turn");
+                    assert!(before.contains(&format!("invoice-{:02}-paid", round - 1)));
+                    if round <= completed {
+                        assert!(after.contains(&format!("invoice-{round:02}-paid")));
+                    }
+                }
+            } else {
+                assert!(!text.contains("Update #"));
+            }
+            if let ReceiptList::Swapped { repeat_file } = list {
+                // Check each result from the send that first uses its
+                // saved summary, including the restored conversation.
+                for (file, result, before_note) in [
+                    (
+                        "alpha.csv",
+                        "Checked alpha.csv for order-08 receipt=invoice-08-paid",
+                        true,
+                    ),
+                    (
+                        "beta.csv",
+                        "Verified beta.csv for order-09 receipt=invoice-09-paid",
+                        false,
+                    ),
+                ] {
+                    let stored = saved
+                        .iter()
+                        .find(|s| s.summary.contains(result))
+                        .expect("original result");
+                    if completed + 1 < stored.round {
+                        continue;
+                    }
+                    assert_eq!(text.matches(result).count(), 1, "after {completed}");
+                    // The second writer names the file again under Details.
+                    assert_eq!(text.matches(file).count(), if repeat_file { 2 } else { 1 });
+                    if completed <= INVOICE_RUN {
+                        let (before, after) = text.split_once("Update #9.").expect("ninth update");
+                        assert!(!if before_note { after } else { before }.contains(file));
+                    }
+                }
+            }
+            if matches!(list, ReceiptList::Copies { .. }) {
+                check_copy_statuses(&text, completed);
+            }
+            let after_request = text.split_once(task).expect("original task").1;
+            let (before, after) = after_request
+                .split_once(amendment)
+                .expect("correction after the task");
+            let mut remaining = text.as_str();
+            for i in 1..=completed.min(INVOICE_RUN) {
+                let receipt = format!("invoice-{i:02}-paid");
+                let (since_previous, rest) = remaining
+                    .split_once(&receipt)
+                    .expect("receipts in check order");
+                if let ReceiptList::Numbered { with_branch, .. } = list
+                    && saved
+                        .iter()
+                        .any(|s| s.round <= completed + 1 && s.summary.contains(&receipt))
+                {
+                    let number = format!("{i:02}");
+                    let mut values = since_previous.split(|c: char| !c.is_alphanumeric());
+                    assert!(
+                        values.any(|word| word == number),
+                        "invoice number missing for {receipt} after {completed}: {since_previous}"
+                    );
+                    if with_branch {
+                        let branch = format!("7{number}");
+                        assert!(
+                            values.any(|word| word == branch),
+                            "branch missing for {receipt} after {completed}: {since_previous}"
+                        );
+                    }
+                }
+                remaining = rest;
+                assert_eq!(
+                    text.matches(&receipt).count(),
+                    1,
+                    "after {completed} invoices: {receipt}"
+                );
+                assert!(if i <= 2 { before } else { after }.contains(&receipt));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_cut_keeps_completed_work_after_the_uninterrupted_request() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let provider = Arc::new(StreamingProvider::new(counting_rounds(5)));
+            let mut config = resolved_config("agent-a");
+            config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(5);
+            let task = "Count the deliveries.";
+            let agent = AgentBuilder::new()
+                .config(config)
+                .storage(storage.clone())
+                .provider(provider.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .compaction_summariser(Arc::new(Covers(wording)))
+                .build()
+                .unwrap();
+            agent
+                .process_turn_streaming(
+                    test_request(topic.id, session.id, thread.id, task, None),
+                    mpsc::unbounded_channel().0,
+                )
+                .await
+                .unwrap();
+            let saved = storage.conversation_stretches(thread.id).await.unwrap();
+            assert!(saved.len() >= 3);
+            for (round, request) in (1..).zip(provider.requests()) {
+                let text = swage_core::transcript_for_model_context(&request.messages);
+                assert_eq!(text.matches(task).count(), 1);
+                let after = text.split_once(task).unwrap().1;
+                for i in 1..round {
+                    let fact = format!("count-{i}");
+                    assert!(
+                        after.contains(&fact),
+                        "{round}: {fact} missing after request"
+                    );
+                    if saved
+                        .iter()
+                        .any(|s| s.round <= round && s.summary.contains(&fact))
+                    {
+                        assert_eq!(text.matches(&fact).count(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_request_can_give_way_to_its_saved_work_when_the_window_shrinks() {
+        for window in [Some(4096), None] {
+            shrink_restored_history(window, None, 0).await;
+            for speaker in NOTE_SPEAKERS {
+                // Before and after the earlier correction, then a note
+                // that must itself be shortened to fit.
+                for (at, padding) in [(1, 0), (2, 0), (2, 5000)] {
+                    shrink_restored_history(window, Some((speaker, at)), padding).await;
+                }
+            }
+        }
+    }
+
+    async fn shrink_restored_history(
+        window: Option<u64>,
+        note: Option<((TextRole, bool), usize)>,
+        padding: usize,
+    ) {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let prior = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Count boxes".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("earlier turn");
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, " box".repeat(5000)),
+            (Role::User, "Just the blue ones.".into()),
+            (Role::Assistant, "I counted six.".into()),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
+                .await
+                .expect("history");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        storage
+            .save_stretch(swage_storage::ConversationStretch {
+                thread_id: thread.id,
+                sequence: 1,
+                turn_id: prior.id,
+                round: 2,
+                covered: vec![history[2].id()],
+                summary: "Six blue boxes.".into(),
+                account: None,
+                reason: "Low space".into(),
+                follows: None,
+                verbatim: false,
+            })
+            .await
+            .expect("saved count");
+        let provider = Arc::new(StreamingProvider {
+            input_limit: Some(4096),
+            ..StreamingProvider::new(vec![done()])
+        });
+        let mut config = resolved_config("agent-a");
+        config.context_window = window;
+        let mut request = test_request(topic.id, session.id, thread.id, "How many again?", None);
+        if let Some(((role, delivered), at)) = note {
+            history.insert(
+                at,
+                ChatMessage::new(
+                    role.into(),
+                    format!("{METRIC}{}", " measurement".repeat(padding)),
+                )
+                .with_delivered(delivered),
+            );
+        }
+        history.append(&mut request.assembled_context);
+        request.assembled_context = history;
+        AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .compaction_summariser(Arc::new(Covers(
+                &swage_context::succession::compacting::SUMMARY_AND_ACCOUNT,
+            )))
+            .build()
+            .expect("small-window agent")
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("continue with the saved count");
+        let sent = provider.requests();
+        assert_eq!(sent.len(), 1 + usize::from(window.is_none()));
+        let body =
+            swage_core::transcript_for_model_context(&sent.last().expect("follow-up").messages);
+        for request in &sent {
+            let text = swage_core::transcript_for_model_context(&request.messages);
+            let (before, _) = text.split_once("Six blue boxes.").expect("saved count");
+            assert_eq!(
+                text.matches(METRIC).count(),
+                usize::from(note.is_some()),
+                "{note:?} {window:?}"
+            );
+            assert_eq!(
+                before.matches(METRIC).count(),
+                usize::from(note.is_some()),
+                "{note:?} {window:?}"
+            );
+        }
+        assert_eq!(body.matches("Six blue boxes.").count(), 1);
+        assert!(
+            body.split_once("Six blue boxes.")
+                .expect("count")
+                .1
+                .contains("How many again?")
+        );
+        assert_eq!(
+            storage
+                .conversation_stretches(thread.id)
+                .await
+                .expect("original summary")
+                .len(),
+            1
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FollowUp {
+        Restore,
+        EmptyAccount,
+        CompleteAccount,
+        LongReply,
+        SplitResult,
+        RetryAnswer,
+    }
+
+    const JUNE_DELIVERIES: &str =
+        "Include June. Keep the exact dispatch code for the fifth delivery.";
+    const DISPATCH: &str = "dispatch-5-verified";
+
+    // The writer saves the detail from the tool when asked for it.
+    // An account can carry it on only if a summary includes it.
+    struct CountHistory {
+        wording: &'static CompactionWording,
+        follow_up: FollowUp,
+        requested_detail: (&'static str, &'static str, &'static str),
+        new_inputs: Vec<&'static str>,
+        requests: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for CountHistory {
+        async fn wording(&self) -> Result<&'static CompactionWording, String> {
+            Ok(self.wording)
+        }
+
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            let body = request
+                .messages
+                .last()
+                .expect("material to summarise")
+                .text_content();
+            let (instruction, source, detail) = self.requested_detail;
+            let mut requests = self.requests.lock().expect("writing requests");
+            let repeat = self.follow_up == FollowUp::RetryAnswer
+                && body.contains(source)
+                && !requests.iter().any(|s| s.contains(source));
+            requests.push(body.clone());
+            let summary = if repeat {
+                // Leave the answer for the next cut after saving its question.
+                body
+            } else if self.follow_up == FollowUp::EmptyAccount
+                && body.contains("count-1")
+                && body.contains("Finished.")
+            {
+                String::new()
+            } else {
+                let mut details = vec!["Finished.", "Check July.", "depot"];
+                details.extend_from_slice(&self.new_inputs);
+                if body.contains(instruction) || !body.contains(source) {
+                    details.push(detail);
+                }
+                let facts = counts_in_order(&body, &details);
+                if facts.is_empty() {
+                    "Details: Depot data.".into()
+                } else {
+                    facts.join(" ")
+                }
+            };
+            Ok(summary)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_historical_answer_keeps_its_question_when_current_work_is_cut_too() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            mixed_history(wording, None, FollowUp::CompleteAccount).await;
+            mixed_history(wording, None, FollowUp::Restore).await;
+            for speaker in [
+                (Role::User, false),
+                (Role::User, true),
+                (Role::Assistant, false),
+            ] {
+                mixed_history(wording, Some(speaker), FollowUp::CompleteAccount).await;
+                mixed_history(wording, Some(speaker), FollowUp::RetryAnswer).await;
+                mixed_history(wording, Some(speaker), FollowUp::Restore).await;
+            }
+        }
+    }
+
+    async fn mixed_history(
+        wording: &'static CompactionWording,
+        speaker: Option<(Role, bool)>,
+        follow_up: FollowUp,
+    ) {
+        const ASK: &str = "List the boxes. Keep the reference.";
+        const REFERENCE: &str = "carton-ref-44";
+        const NOTE: &str = "A temporary instruction.";
+        const CURRENT: &str = "What arrived?";
+        const SEAL: &str = "seal-88-checked";
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, ASK),
+            (
+                Role::Assistant,
+                "The packing list shows three large boxes with reference carton-ref-44.",
+            ),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
+                .await
+                .expect("stored exchange");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        if follow_up == FollowUp::Restore {
+            // Restore either a saved question awaiting its answer or
+            // a complete exchange now interrupted by a temporary note.
+            let prior = storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "agent-a".into(),
+                    state: TurnState::Completed,
+                    user_input: Some(ASK.into()),
+                    parent_turn_id: None,
+                })
+                .await
+                .expect("earlier turn");
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    thread_id: thread.id,
+                    sequence: 1,
+                    turn_id: prior.id,
+                    round: 1,
+                    covered: if speaker.is_some() {
+                        history.iter().map(ChatMessage::id).collect()
+                    } else {
+                        vec![history[0].id()]
+                    },
+                    summary: if speaker.is_some() {
+                        format!("Three boxes with reference {REFERENCE}.")
+                    } else {
+                        "Asked for the boxes and their reference.".into()
+                    },
+                    account: None,
+                    reason: "Low space".into(),
+                    follows: None,
+                    verbatim: false,
+                })
+                .await
+                .expect("saved question");
+        }
+        let mut request = test_request(topic.id, session.id, thread.id, CURRENT, None);
+        history.append(&mut request.assembled_context);
+        request.assembled_context = history.clone();
+        if let Some((role, delivered)) = speaker {
+            request
+                .assembled_context
+                .insert(1, ChatMessage::new(role, NOTE).with_delivered(delivered));
+        }
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(4096);
+        let retry = follow_up == FollowUp::RetryAnswer;
+        config.compaction_threshold =
+            swage_agent::CompactionThreshold::MessageCount(if retry { 5 } else { 6 });
+        let writer = Arc::new(CountHistory {
+            wording,
+            follow_up,
+            new_inputs: vec![NOTE, SEAL],
+            requested_detail: (ASK, "packing list", REFERENCE),
+            requests: Mutex::default(),
+        });
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(2)));
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+                result: |call| {
+                    if call == 1 {
+                        json!({"call": call, "packing": " paper".repeat(600), "seal": SEAL})
+                    } else {
+                        json!({"call": call})
+                    }
+                },
+                ..CountingTool::new()
+            }) as Arc<dyn Tool>]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .expect("agent");
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("count arrivals");
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("saved work");
+        let requests = writer.requests.lock().expect("writer requests").clone();
+        let answers = requests
+            .iter()
+            .filter(|body| body.contains("packing list"))
+            .collect::<Vec<_>>();
+        assert_eq!(answers.len(), 1 + usize::from(retry));
+        for answer in answers {
+            assert_eq!(answer.matches(ASK).count(), 1, "{answer}");
+            assert!(!answer.contains(NOTE));
+            assert!(!answer.contains(CURRENT));
+        }
+        let work = requests
+            .iter()
+            .find(|body| body.contains("count-1") && body.contains(CURRENT))
+            .expect("current work");
+        assert!(!work.contains(ASK) && !work.contains(REFERENCE));
+        assert!(saved[0].account.is_none());
+        let covered: Vec<_> = saved.iter().flat_map(|s| &s.covered).copied().collect();
+        assert_eq!(covered.len(), 3);
+        assert_eq!(&covered[..2], &[history[0].id(), history[1].id()]);
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|s| s.summary.contains(REFERENCE))
+                .count(),
+            1
+        );
+        for stretch in &saved {
+            assert!(!stretch.summary.contains(NOTE));
+            assert!(
+                !stretch
+                    .account
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(NOTE)
+            );
+        }
+        let history = replay_tool_rounds(
+            &storage,
+            result.turn_id,
+            history,
+            None,
+            ChatMessage::new(Role::Assistant, result.response),
+        )
+        .await;
+        // A real follow-up unpins the earlier request. The stored tool
+        // preview lacks the seal, so only the saved work can supply it.
+        assert!(!swage_core::transcript_for_model_context(&history).contains(SEAL));
+        assert!(saved.iter().any(|s| s.summary.contains(SEAL)));
+        let mut next = test_request(
+            topic.id,
+            session.id,
+            thread.id,
+            "Was the seal checked?",
+            None,
+        );
+        next.assembled_context.splice(..0, history.iter().cloned());
+        let provider_next = Arc::new(StreamingProvider::new(vec![done()]));
+        AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .storage(storage.clone())
+            .provider(provider_next.clone())
+            .compaction_summariser(writer.clone())
+            .build()
+            .expect("follow-up agent")
+            .process_turn_streaming(next, mpsc::unbounded_channel().0)
+            .await
+            .expect("ask about the seal");
+        let follow_up = provider_next.requests();
+        let continued = swage_core::transcript_for_model_context(&follow_up[0].messages);
+        assert_eq!(continued.matches(SEAL).count(), 1, "{continued}");
+        assert!(!continued.contains("three large boxes"));
+        assert!(!continued.contains("paper paper"));
+        // An unfinished account can be retried from the summaries.
+        // The original exchange and tool rounds must not be rewritten.
+        for body in &writer.requests.lock().expect("requests")[requests.len()..] {
+            assert!(body.contains(REFERENCE) && body.contains(SEAL), "{body}");
+            assert!(!body.contains("packing list") && !body.contains("paper paper"));
+        }
+
+        let replay = agent
+            .restored_conversation(thread.id, history)
+            .await
+            .expect("replay");
+        let sent = provider.requests();
+        let last = &sent.last().expect("continuing request").messages;
+        for (messages, notes) in [
+            (last, usize::from(speaker.is_some())),
+            (&replay, 0),
+            (&follow_up[0].messages, 0),
+        ] {
+            let text = swage_core::transcript_for_model_context(messages);
+            assert_eq!(text.matches(NOTE).count(), notes);
+            assert_eq!(text.matches(REFERENCE).count(), 1);
+            assert_eq!(text.matches("count-1").count(), 1);
+            let (before, after) = text.split_once(CURRENT).expect("current request");
+            assert!(after.contains("count-1"));
+            assert!(before.contains(REFERENCE));
+            if notes == 1 {
+                assert!(before.split_once(NOTE).expect("note").1.contains(REFERENCE));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_account_can_span_a_recorded_request_on_a_later_turn() {
+        let (storage, _, _, thread) = setup_conversation("agent-a").await;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Check the seal.".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("completed turn");
+        let mut history = Vec::new();
+        for (role, text) in [
+            (Role::User, "Count the boxes."),
+            (Role::Assistant, "I found three."),
+            (Role::User, "Check the seal."),
+            (Role::Assistant, "The seal was intact."),
+            (Role::Assistant, "All done."),
+            (Role::User, "What is left?"),
+        ] {
+            let row = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, role, text,
+                ))
+                .await
+                .expect("recorded message");
+            history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+        }
+        // The first summary was written while the request to check
+        // the seal was still live, so that request stays visible.
+        for (sequence, covered, summary, account) in [
+            (
+                1,
+                vec![history[0].id(), history[1].id(), history[3].id()],
+                "Three boxes, seal 88 intact.",
+                None,
+            ),
+            (
+                2,
+                vec![history[4].id()],
+                "Finished.",
+                Some("All three boxes checked with seal 88 intact.".into()),
+            ),
+        ] {
+            storage
+                .save_stretch(swage_storage::ConversationStretch {
+                    thread_id: thread.id,
+                    sequence,
+                    turn_id: turn.id,
+                    round: sequence,
+                    covered,
+                    summary: summary.into(),
+                    account,
+                    reason: "Low space".into(),
+                    follows: None,
+                    verbatim: false,
+                })
+                .await
+                .expect("saved work");
+        }
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![])))
+            .storage(storage)
+            .build()
+            .expect("agent");
+        let restored = agent
+            .restored_conversation(thread.id, history)
+            .await
+            .expect("replay");
+        let body = swage_core::transcript_for_model_context(&restored);
+        assert!(!body.contains("I found three."), "{body}");
+        let after = body.split_once("Check the seal.").expect("request").1;
+        assert_eq!(
+            after
+                .matches("All three boxes checked with seal 88 intact.")
+                .count(),
+            1
+        );
+        assert_eq!(body.matches("seal 88").count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_split_reply_has_only_its_own_instructions_even_across_a_temporary_note() {
+        for (size, with_note) in [(0, false), (2500, false), (0, true), (2500, true)] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let mut history = Vec::new();
+            let mut stored = Vec::new();
+            for (question, detail) in [
+                ("List the boxes.", " carton"),
+                ("List the letters.", " envelope"),
+            ] {
+                for (role, text) in [
+                    (
+                        Role::User,
+                        format!("{question}{} Keep the reference.", " list".repeat(size)),
+                    ),
+                    (Role::Assistant, detail.repeat(5000)),
+                ] {
+                    if with_note && role == Role::Assistant {
+                        history.push(ChatMessage::new(Role::User, "A temporary instruction."));
+                    }
+                    let row = storage
+                        .append_message(swage_storage::fixtures::append_message(
+                            thread.id, role, text,
+                        ))
+                        .await
+                        .expect("stored message");
+                    stored.push(row.id);
+                    history.push(ChatMessage::new(role, row.content).with_record_id(row.id));
+                }
+            }
+            let mut request = test_request(topic.id, session.id, thread.id, "What arrived?", None);
+            history.append(&mut request.assembled_context);
+            request.assembled_context = history;
+            let mut config = resolved_config("agent-a");
+            config.context_window = Some(4096);
+            let notes = Arc::new(Notes::default());
+            AgentBuilder::new()
+                .config(config)
+                .provider(Arc::new(StreamingProvider::new(vec![done()])))
+                .storage(storage.clone())
+                .compaction_summariser(notes.clone())
+                .build()
+                .expect("agent")
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .expect("follow-up");
+            let stretches = storage
+                .conversation_stretches(thread.id)
+                .await
+                .expect("stretches");
+            let covered: Vec<_> = stretches
+                .iter()
+                .flat_map(|s| s.covered.iter().copied())
+                .collect();
+            assert_eq!(covered, stored);
+            let requests = notes.0.lock().expect("writing requests");
+            for (question, other, detail) in [
+                ("List the boxes.", "List the letters.", "carton carton"),
+                ("List the letters.", "List the boxes.", "envelope envelope"),
+            ] {
+                let portions = requests
+                    .iter()
+                    .filter(|body| body.contains(detail))
+                    .collect::<Vec<_>>();
+                assert!(portions.len() > 1);
+                for body in portions {
+                    assert_eq!(
+                        body.matches(question).count(),
+                        1,
+                        "missing {question} after {size} with_note={with_note}"
+                    );
+                    assert!(
+                        !body.contains(other),
+                        "unexpected {other} with_note={with_note}"
+                    );
+                    assert!(body.contains("Keep the reference."));
+                    assert!(!body.contains("A temporary instruction."));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn corrections_stay_between_the_steps_done_before_and_after_them() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            resume_counting(wording, 5, true, 2, FollowUp::LongReply, None).await;
+            for speaker in NOTE_SPEAKERS {
+                for follow_up in [FollowUp::LongReply, FollowUp::Restore] {
+                    // At five messages the first two results have separate
+                    // summaries. At nine they share one.
+                    for threshold in [5, 9] {
+                        for after in [0, 1] {
+                            resume_counting(
+                                wording,
+                                threshold,
+                                true,
+                                2,
+                                follow_up,
+                                Some((speaker, after)),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            for (threshold, board) in [(5, false), (9, false), (5, true), (9, true)] {
+                for follow_up in [
+                    FollowUp::Restore,
+                    FollowUp::EmptyAccount,
+                    FollowUp::CompleteAccount,
+                ] {
+                    resume_counting(wording, threshold, board, 2, follow_up, None).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_correction_guides_each_part_of_the_restored_exchange() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for wording in [&SUMMARY_AND_ACCOUNT, &SINGLE_SUMMARY] {
+            for threshold in [9, 99] {
+                for board in [false, true] {
+                    for follow_up in [FollowUp::SplitResult, FollowUp::LongReply] {
+                        resume_counting(wording, threshold, board, 4, follow_up, None).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resume_counting(
+        wording: &'static CompactionWording,
+        threshold: u32,
+        board: bool,
+        after_round: usize,
+        follow_up: FollowUp,
+        note: Option<((TextRole, bool), usize)>,
+    ) {
+        const NOTE: &str = "A temporary observation.";
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut rounds = counting_rounds(5);
+        if follow_up == FollowUp::LongReply {
+            rounds[5].insert(
+                0,
+                StreamChunk::Delta {
+                    content: " depot".repeat(5000),
+                },
+            );
+        }
+        rounds.push(done());
+        let provider = Arc::new(StreamingProvider::new(rounds));
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(threshold);
+        let amendment = Arc::new(Correction {
+            origin: board.then(|| InputOrigin::Board {
+                run_id: Uuid::new_v4(),
+                post_id: Uuid::new_v4(),
+                member_id: Uuid::new_v4(),
+                author_id: Uuid::new_v4(),
+                source: swage_protocol::client::workflow::WorkflowRunEventSource {
+                    surface: "board".into(),
+                    agent_id: None,
+                    agent_display_name: None,
+                    session_id: None,
+                    turn_id: None,
+                },
+            }),
+            after_round,
+            text: Some(JUNE_DELIVERIES),
+            ..Default::default()
+        });
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .request_inputs(amendment.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([Arc::new(CountingTool {
+                result: if follow_up == FollowUp::SplitResult {
+                    // Dense enough to split, short enough to survive the stored preview.
+                    |call| match call {
+                        5 => json!({ "call": call, "data": "aB3!".repeat(420), "dispatch_code": DISPATCH }),
+                        _ => json!({ "call": call }),
+                    }
+                } else {
+                    |call| match call {
+                        5 => json!({ "call": call, "dispatch_code": DISPATCH }),
+                        _ => json!({ "call": call }),
+                    }
+                },
+                ..CountingTool::new()
+            }) as Arc<dyn Tool>]))
+            .compaction_summariser(Arc::new(Covers(wording)))
+            .build()
+            .expect("counting agent");
+        let task = "Count the deliveries.";
+        let mut request = test_request(topic.id, session.id, thread.id, task, None);
+        let ask = storage
+            .append_message(swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                task,
+            ))
+            .await
+            .expect("stored request");
+        request.assembled_context[0] = request.assembled_context[0].clone().with_record_id(ask.id);
+        let mut change =
+            swage_storage::fixtures::append_message(thread.id, Role::User, JUNE_DELIVERIES);
+        change.delivered = board;
+        let change = storage
+            .append_message(change)
+            .await
+            .expect("stored correction");
+        let opening = request.assembled_context.clone();
+        let result = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .expect("count deliveries");
+        let sent = provider.requests();
+        let offers = amendment.offers.lock().expect("offers").clone();
+        assert_eq!(offers.len(), 1);
+        let offered = &sent[after_round].messages[offers[0].position];
+        assert_eq!(offered.text_content(), JUNE_DELIVERIES);
+        assert_eq!(offered.is_delivered(), board);
+        let reply = storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .expect("stored messages")
+            .into_iter()
+            .find(|m| m.turn_id == Some(result.turn_id) && m.role == Role::Assistant)
+            .expect("stored answer");
+        let mut history = replay_tool_rounds(
+            &storage,
+            result.turn_id,
+            opening,
+            Some((after_round, &offered.clone().with_record_id(change.id))),
+            ChatMessage::new(Role::Assistant, reply.content).with_record_id(reply.id),
+        )
+        .await;
+        // A later request which really does belong in the new stretch
+        // must not reset the position of that stretch on another replay.
+        if follow_up == FollowUp::CompleteAccount {
+            let july = storage
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id,
+                    Role::User,
+                    "Check July.",
+                ))
+                .await
+                .expect("later request");
+            history.push(ChatMessage::new(Role::User, july.content).with_record_id(july.id));
+        }
+        let mut next = test_request(topic.id, session.id, thread.id, "What is left?", None);
+        history.append(&mut next.assembled_context);
+        next.assembled_context = history.clone();
+        if let Some(((role, delivered), after)) = note {
+            let at = if after == 0 {
+                1
+            } else {
+                history
+                    .iter()
+                    .position(ChatMessage::carries_tool_result)
+                    .expect("first result")
+                    + 1
+            };
+            next.assembled_context.insert(
+                at,
+                ChatMessage::new(role.into(), NOTE).with_delivered(delivered),
+            );
+        }
+        let mut config = resolved_config("agent-a");
+        if matches!(follow_up, FollowUp::LongReply | FollowUp::SplitResult) {
+            config.context_window = Some(4096);
+        }
+        if follow_up != FollowUp::Restore {
+            config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(3);
+        }
+        let first_cut = threshold == 99;
+        let late = after_round == 4;
+        let mut new_inputs = vec![NOTE];
+        if first_cut {
+            new_inputs.push(task);
+        }
+        if late {
+            new_inputs.push(JUNE_DELIVERIES);
+        }
+        let writer = Arc::new(CountHistory {
+            new_inputs,
+            wording,
+            follow_up,
+            requested_detail: (JUNE_DELIVERIES, "dispatch_code", DISPATCH),
+            requests: Mutex::default(),
+        });
+        let next_agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .compaction_summariser(writer.clone())
+            .build()
+            .expect("follow-up agent");
+        next_agent
+            .process_turn_streaming(next, mpsc::unbounded_channel().0)
+            .await
+            .expect("follow-up turn");
+        let sent = provider.requests();
+        assert_eq!(amendment.offers.lock().expect("offers").len(), 1);
+        let saved = storage
+            .conversation_stretches(thread.id)
+            .await
+            .expect("saved stretches");
+        if follow_up != FollowUp::Restore {
+            let requests = writer.requests.lock().expect("writing requests");
+            let last = saved.last().expect("new stretch");
+            assert!(last.covered.contains(&reply.id));
+            assert_eq!(
+                last.account.is_some(),
+                !first_cut && follow_up != FollowUp::EmptyAccount
+            );
+            if let Some(account) = &last.account {
+                assert!(account.contains(DISPATCH));
+            }
+            let portions = requests
+                .iter()
+                .filter(|body| {
+                    body.contains("dispatch_code")
+                        || body.contains("depot depot")
+                        || body.contains("aB3!")
+                })
+                .collect::<Vec<_>>();
+            assert!(portions.iter().any(|body| body.contains(DISPATCH)));
+            if follow_up == FollowUp::LongReply {
+                assert!(portions.len() > 1);
+            }
+            for body in requests.iter().filter(|body| body.contains(NOTE)) {
+                assert!(
+                    !body.contains(JUNE_DELIVERIES),
+                    "correction applied too early"
+                );
+            }
+            for tail in portions {
+                assert!(
+                    !tail.contains(NOTE),
+                    "temporary material reached the saved summary"
+                );
+                for instruction in [task, JUNE_DELIVERIES] {
+                    assert_eq!(
+                        tail.matches(instruction).count(),
+                        1,
+                        "missing context: {instruction}"
+                    );
+                }
+                let rest = tail.split_once(task).expect("original task").1;
+                let rest = rest.split_once(JUNE_DELIVERIES).expect("correction").1;
+                assert!(
+                    rest.contains(DISPATCH)
+                        || rest.contains("depot depot")
+                        || rest.contains("aB3!")
+                );
+                assert!(!tail.contains("What is left?"));
+                if late {
+                    for count in ["count-1", "count-2", "count-3", "count-4"] {
+                        assert!(!rest.contains(count), "correction before {count}");
+                    }
+                } else {
+                    assert!(!tail.contains("count-1"));
+                }
+            }
+            assert!(last.summary.contains(DISPATCH));
+            assert_eq!(last.covered.contains(&ask.id), first_cut);
+            assert_eq!(last.covered.contains(&change.id), late);
+            for id in [ask.id, change.id, reply.id] {
+                assert!(saved.iter().filter(|s| s.covered.contains(&id)).count() <= 1);
+            }
+            let mut rest = if first_cut {
+                assert_eq!(saved.len(), 1);
+                last.summary.as_str()
+            } else {
+                let account = requests
+                    .iter()
+                    .find(|body| body.contains("Finished.") && body.contains("count-1"))
+                    .expect("updated account");
+                assert!(!account.contains(task));
+                assert_eq!(account.contains(JUNE_DELIVERIES), late);
+                account.as_str()
+            };
+            for fact in [
+                "count-1",
+                "count-2",
+                "count-3",
+                "count-4",
+                "count-5",
+                DISPATCH,
+                "Finished.",
+            ] {
+                rest = rest.split_once(fact).expect("account in order").1;
+            }
+        }
+        let continuation = swage_core::transcript_for_model_context(
+            &sent.last().expect("continuing request").messages,
+        );
+        assert_eq!(
+            continuation.matches(NOTE).count(),
+            usize::from(note.is_some())
+        );
+        if let Some((_, after)) = note {
+            let (earlier, later) = if after == 0 {
+                (task, "count-1")
+            } else {
+                ("count-1", "count-2")
+            };
+            let after_task = continuation.split_once(earlier).expect("earlier message").1;
+            let before_work = after_task.split_once(later).expect("following work").0;
+            assert!(before_work.contains(NOTE), "{note:?}: {continuation}");
+            assert!(saved.iter().all(|s| !s.summary.contains(NOTE)
+                && !s.account.as_deref().unwrap_or_default().contains(NOTE)));
+        }
+        let replay = next_agent
+            .restored_conversation(thread.id, history)
+            .await
+            .expect("reopen the thread after the follow-up cut");
+        assert!(!swage_core::transcript_for_model_context(&replay).contains(NOTE));
+        for (round, messages) in (1..)
+            .zip(sent.iter().map(|r| &r.messages).chain([&replay]))
+            .skip(after_round)
+        {
+            let text = swage_core::transcript_for_model_context(messages);
+            assert_eq!(text.matches(task).count(), 1);
+            assert_eq!(text.matches(JUNE_DELIVERIES).count(), 1);
+            let mut rest = text.split_once(task).expect("the original request").1;
+            for i in 1..round.min(6) {
+                let fact = format!("count-{i}");
+                if saved.iter().any(|s| {
+                    (s.turn_id == result.turn_id || round > 6)
+                        && s.round <= round
+                        && s.summary.contains(&fact)
+                }) {
+                    // A native result also cites its call id. Count the call or
+                    // the fact in the text that has replaced it.
+                    let occurrences = messages
+                        .iter()
+                        .map(|m| {
+                            m.raised_call_ids().filter(|id| *id == fact).count()
+                                + m.text_content().matches(&fact).count()
+                        })
+                        .sum::<usize>();
+                    assert_eq!(occurrences, 1, "{round}: {fact}");
+                }
+                rest = rest
+                    .split_once(&fact)
+                    .unwrap_or_else(|| panic!("round {round}: {fact} missing or out of order"))
+                    .1;
+                if i == after_round {
+                    rest = rest
+                        .split_once(JUNE_DELIVERIES)
+                        .expect("correction between counts")
+                        .1;
+                }
+            }
+            if round > 6 {
+                assert_eq!(text.matches(DISPATCH).count(), 1);
+                rest = rest
+                    .split_once(DISPATCH)
+                    .expect("dispatch code with the fifth result")
+                    .1;
+                rest = rest
+                    .split_once("Finished.")
+                    .expect("reply after the last count")
+                    .1;
+                if follow_up == FollowUp::CompleteAccount {
+                    rest = rest
+                        .split_once("Check July.")
+                        .expect("new request after the reply")
+                        .1;
+                }
+                assert!(rest.contains("What is left?"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_supplied_for_one_turn_is_never_saved_and_stays_in_its_place() {
+        use swage_context::succession::compacting::{SINGLE_SUMMARY, SUMMARY_AND_ACCOUNT};
+        for ((wording, short), speaker) in [
+            (&SUMMARY_AND_ACCOUNT, true),
+            (&SINGLE_SUMMARY, true),
+            (&SUMMARY_AND_ACCOUNT, false),
+            (&SINGLE_SUMMARY, false),
+        ]
+        .into_iter()
+        .flat_map(|case| NOTE_SPEAKERS.map(|speaker| (case, speaker)))
+        {
+            // A note before any work, between two results, after the latest
+            // result held whole, or between results taken in the same cut.
+            for (before_request, after_results, threshold) in [
+                (Some(1), &[][..], 5),
+                (Some(3), &[], 5),
+                (None, &[1], 5),
+                (None, &[2], 5),
+                (None, &[2], 3),
+                (None, &[2], 7),
+                (Some(1), &[2], 5),
+                (None, &[2, 4], 5),
+            ] {
+                let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+                let mut rounds = counting_rounds(5);
+                rounds.push(done());
+                let provider = Arc::new(StreamingProvider::new(rounds));
+                let mut config = resolved_config("agent-a");
+                config.compaction_threshold =
+                    swage_agent::CompactionThreshold::MessageCount(threshold);
+                let agent = |steps: bool| {
+                    let builder = AgentBuilder::new()
+                        .config(config.clone())
+                        .provider(provider.clone())
+                        .storage(storage.clone())
+                        .tool_dispatcher(ToolDispatcher::allow_all([
+                            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                        ]))
+                        .compaction_summariser(Arc::new(Covers(wording)));
+                    if steps {
+                        builder.model_call_steps(Arc::new(SuppliesNote {
+                            speaker,
+                            padding: if short { 0 } else { 20 },
+                            before_request,
+                            after_results: after_results.to_vec(),
+                            numbered: false,
+                        }))
+                    } else {
+                        builder
+                    }
+                    .build()
+                    .unwrap()
+                };
+                let request = test_request(topic.id, session.id, thread.id, "Count", None);
+                agent(true)
+                    .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap();
+                let saved = storage.conversation_stretches(thread.id).await.unwrap();
+                assert!(saved.iter().any(|s| s.account.is_some()), "{saved:?}");
+                for stretch in &saved {
+                    for text in std::iter::once(&stretch.summary).chain(&stretch.account) {
+                        assert!(
+                            !text.contains("passing note") && !text.contains("later note"),
+                            "{stretch:?}"
+                        );
+                    }
+                }
+                let sent = provider.requests();
+                let mut notes = Vec::new();
+                if let Some(round) = before_request {
+                    notes.push((round, 0));
+                }
+                notes.extend(after_results.iter().map(|&round| (round, round - 1)));
+                for (index, (from, after)) in notes.into_iter().enumerate() {
+                    let name = if index == 0 {
+                        "passing note"
+                    } else {
+                        "later note"
+                    };
+                    for (round, request) in (1..).zip(&sent).skip(from - 1) {
+                        let text = swage_core::transcript_for_model_context(&request.messages);
+                        assert!(!text.contains("elaborate replacement"), "{text}");
+                        assert_eq!(text.matches(name).count(), 1, "{text}");
+                        if short {
+                            assert!(text.contains(&format!("A {name}.")), "{text}");
+                        }
+                        let (earlier, later) = text.split_once(name).unwrap();
+                        assert_eq!(
+                            earlier.contains("Count"),
+                            before_request != Some(from),
+                            "round {round}: {name} on the wrong side of the request"
+                        );
+                        for count in 1..round {
+                            let fact = format!("count-{count}");
+                            // A live call and its result share an ID. Once
+                            // summarised it belongs in just one place.
+                            if saved
+                                .iter()
+                                .any(|s| s.round <= round && s.summary.contains(&fact))
+                            {
+                                assert_eq!(text.matches(&fact).count(), 1, "round {round}: {text}");
+                            }
+                            assert_eq!(
+                                (earlier.contains(&fact), later.contains(&fact)),
+                                (count <= after, count > after),
+                                "round {round}, {fact} on the wrong side of {name}: {text}"
+                            );
+                        }
+                    }
+                }
+
+                agent(false)
+                    .process_turn_streaming(
+                        test_request(topic.id, session.id, thread.id, "What now?", None),
+                        mpsc::unbounded_channel().0,
+                    )
+                    .await
+                    .unwrap();
+                let sent = provider.requests();
+                let next = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+                assert!(
+                    !next.contains("passing note") && !next.contains("later note"),
+                    "{next}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_reply_after_a_length_refusal_is_no_unreported_tool_work() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let empty = vec![StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        }];
+        let provider = Arc::new(StreamingProvider::new(vec![
+            length_refusal(),
+            empty,
+            done(),
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(100)),
+        );
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(reply.response, "");
+        assert_eq!(provider.call_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn thinking_shown_before_a_length_refusal_is_kept() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                StreamChunk::Reasoning {
+                    content: "The walls were white.".into(),
+                    details: None,
+                },
+                StreamChunk::Error {
+                    message: "maximum context length exceeded".into(),
+                },
+            ],
+            done(),
+        ]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(100)),
+        );
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let kept = storage
+            .list_provider_round_text(reply.turn_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|round| round.reasoning.unwrap_or_default())
+            .map(|passage| passage.text)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["The walls were white."]);
+    }
+
+    /// Whatever ended the turn, its record says what was summed up and which
+    /// requests that took.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_account_leaves_the_compaction_on_record() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(8)));
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let request = test_request(topic.id, session.id, thread.id, "Take eight steps", None);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(Arc::new(StopDuringUpdate(
+                request.cancellation_token.clone(),
+                AtomicUsize::new(0),
+            )))
+            .build()
+            .unwrap();
+        let (events, received) = mpsc::unbounded_channel();
+        let result = agent.process_turn_streaming(request, events).await;
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let records = drain_events(received)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::CompactionApplied { record, .. } => Some(record),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        let stopped = &records[1];
+        assert!(stopped.messages_removed > 0);
+        assert!(stopped.tokens_after < stopped.tokens_before);
+        assert!(stopped.failure_reason.is_some());
+    }
+
+    /// Losing the count of a request that was cut to a fraction of the
+    /// counted one is no reason to stop, known window or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_that_fails_after_a_deep_cut_does_not_end_the_turn() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(CountsOnce {
+            first: 60_000,
+            counted: AtomicUsize::new(0),
+            replies: StreamingProvider {
+                input_limit: Some(32_768),
+                ..StreamingProvider::new(vec![done()])
+            },
+        });
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(32_768);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(Notes::default()))
+            .build()
+            .unwrap();
+        let asked = format!("What of these? {}", " sample".repeat(5_000));
+        let mut request = test_request(topic.id, session.id, thread.id, &asked, None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(12_000)),
+        );
+        let reply = agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        assert_eq!(reply.response, "Finished.");
+        assert_eq!(provider.replies.call_count(), 1);
+    }
+
+    /// Writes a complete summary that the local tokeniser counts well above
+    /// the limit the writing model was given and kept to.
+    struct CountsItsOwnWay;
+
+    #[async_trait]
+    impl CompactionSummariser for CountsItsOwnWay {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            let limit = request.max_tokens.expect("a limit") as usize;
+            Ok(format!("Oak it is.{}", " ᚠᛇᚻ".repeat(limit / 8)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_complete_summary_stands_whatever_another_tokeniser_makes_of_it() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![done()]));
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(16_000);
+        config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(6_000);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage)
+            .compaction_summariser(Arc::new(CountsItsOwnWay))
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "And now?", None);
+        request.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "A long report. ".repeat(2_500)),
+        );
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let sent = swage_core::transcript_for_model_context(&provider.requests()[0].messages);
+        assert!(sent.contains("Oak it is.") && !sent.contains("A long report."));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_put_together_without_its_history_gets_no_account_of_it() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let prior = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "agent-a".into(),
+                state: TurnState::Completed,
+                user_input: Some("Choose the wood".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let row = storage
+            .append_message(swage_storage::fixtures::append_message(
+                thread.id,
+                Role::Assistant,
+                "We chose oak.",
+            ))
+            .await
+            .unwrap();
+        storage
+            .save_stretch(swage_storage::ConversationStretch {
+                turn_id: prior.id,
+                thread_id: thread.id,
+                sequence: 1,
+                round: 1,
+                covered: vec![row.id],
+                summary: "Chose oak.".into(),
+                account: None,
+                reason: "Low space".into(),
+                follows: None,
+                verbatim: false,
+            })
+            .await
+            .unwrap();
+        let mut rounds = counting_rounds(6);
+        rounds.extend([done(), done()]);
+        let provider = Arc::new(StreamingProvider::new(rounds));
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(5);
+        let agent = |left_out: bool| {
+            AgentBuilder::new()
+                .config(config.clone())
+                .provider(provider.clone())
+                .storage(storage.clone())
+                .tool_dispatcher(ToolDispatcher::allow_all([
+                    Arc::new(CountingTool::new()) as Arc<dyn Tool>
+                ]))
+                .compaction_summariser(Arc::new(Notes::default()))
+                .history_left_out(left_out)
+                .build()
+                .unwrap()
+        };
+        let request = || test_request(topic.id, session.id, thread.id, "Count", None);
+        agent(true)
+            .process_turn_streaming(request(), mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let sent = provider.requests();
+        let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+        assert!(last.contains("Progress"), "the turn itself is still cut");
+        for request in &sent {
+            let body = swage_core::transcript_for_model_context(&request.messages);
+            assert!(!body.contains("Chose oak."), "{body}");
+        }
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert_eq!(
+            saved.len(),
+            1,
+            "what a turn did apart is no stretch of the whole"
+        );
+
+        // Declared left out, and yet a message the summary covers is there:
+        // the assembly passed the history on by hand.
+        let mut by_hand = request();
+        by_hand.assembled_context.insert(
+            0,
+            ChatMessage::new(Role::Assistant, "We chose oak.").with_record_id(row.id),
+        );
+        agent(true)
+            .process_turn_streaming(by_hand, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let sent = provider.requests();
+        let last = swage_core::transcript_for_model_context(&sent.last().unwrap().messages);
+        assert!(last.contains("Chose oak.") && !last.contains("We chose oak."));
+    }
+
+    /// Keeps the requests it is sent, and answers with less than it was given.
+    #[derive(Default)]
+    struct KeepsRequests(Mutex<Vec<CompletionRequest>>);
+
+    #[async_trait]
+    impl CompactionSummariser for KeepsRequests {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+            _: &mut Vec<SuccessionCall>,
+        ) -> Result<String, SuccessionError> {
+            let mut requests = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            requests.push(request);
+            Ok(format!("Text {}", requests.len()))
+        }
+    }
+
+    /// In the middle of a turn the writer has the request that the work was
+    /// for, where it was made, and is told that it stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_summary_of_work_is_written_beside_the_request_it_was_for() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(counting_rounds(8)));
+        let writer = Arc::new(KeepsRequests::default());
+        let mut config = resolved_config("agent-a");
+        config.compaction_threshold = swage_agent::CompactionThreshold::MessageCount(6);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "Take stock", None);
+        request
+            .assembled_context
+            .insert(0, ChatMessage::new(Role::System, "Work in the archive."));
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let requests = std::mem::take(&mut *writer.0.lock().unwrap());
+        let first = requests[0].messages[1].text_content();
+        let (standing, work) = first.split_once("Take stock").unwrap();
+        assert!(standing.contains("Work in the archive."));
+        assert!(work.contains("counting") && !work.contains("Take stock"));
+
+        // Each account gets the numbered summaries in order and only the
+        // previous account. The person's request stays out of it.
+        let saved = storage.conversation_stretches(thread.id).await.unwrap();
+        assert!(saved.len() > 2);
+        let accounts = requests
+            .iter()
+            .map(|request| request.messages[1].text_content())
+            .filter(|material| material.contains(&saved[0].summary))
+            .collect::<Vec<_>>();
+        assert_eq!(accounts.len(), saved.len() - 1);
+        for (index, material) in accounts.iter().enumerate() {
+            assert!(!material.contains("Take stock"));
+            for stretch in &saved {
+                if let Some(account) = &stretch.account {
+                    assert_eq!(material.contains(account), stretch.sequence == index + 1);
+                }
+            }
+            let mut rest = material.as_str();
+            for stretch in &saved[..index + 2] {
+                let (before, after) = rest.split_once(&stretch.summary).unwrap();
+                assert!(before.contains(&stretch.sequence.to_string()), "{material}");
+                rest = after;
+            }
+        }
+        // The person should not appear to have written the summary on
+        // the next cut. The assistant gets the latest steps once, after
+        // the request, preceded by the account of work already done on it.
+        for request in &requests {
+            let material = request.messages[1].text_content();
+            if material.contains("Take stock") {
+                assert!(!material.contains("Text "));
+            }
+        }
+        let sent = provider.requests();
+        for (index, stretch) in saved.iter().enumerate() {
+            let messages = &sent[stretch.round - 1].messages;
+            let current = messages
+                .iter()
+                .find(|m| m.text_content().starts_with("Take stock"))
+                .unwrap();
+            let words = current.text_content();
+            let text = swage_core::transcript_for_model_context(messages);
+            assert_eq!(text.matches("Take stock").count(), 1);
+            let (before_latest, _) = words.split_once(&stretch.summary).unwrap();
+            assert_eq!(text.matches(&stretch.summary).count(), 1);
+            if index > 0 {
+                let prior = &saved[index - 1];
+                let earlier = prior.account.as_ref().unwrap_or(&prior.summary);
+                assert!(before_latest.contains(earlier));
+                assert_eq!(text.matches(earlier).count(), 1);
+                assert!(!text.contains(stretch.account.as_deref().unwrap()));
+            }
+            // One account covers all the older steps, even after many cuts.
+            assert_eq!(text.matches("Text ").count(), (index + 1).min(2));
+        }
+    }
+
+    /// A provider whose model thinks unless it is told not to, where it can
+    /// be told.
+    struct Thinks {
+        can_stop: bool,
+        replies: StreamingProvider,
+    }
+
+    #[async_trait]
+    impl LlmProvider for Thinks {
+        fn model_id(&self) -> &str {
+            "thinks"
+        }
+
+        fn effort_capability(&self, _: &str) -> Option<swage_core::EffortCapability> {
+            Some(swage_core::EffortCapability::Levels {
+                levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                can_disable: self.can_stop,
+            })
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("the summaries have a writer of their own")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("the turn streams")
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.replies.stream(request)
+        }
+    }
+
+    /// Thinking comes out of the same reply as the summary, and a summary
+    /// that is cut off is lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_summary_is_asked_for_with_the_least_thinking_and_room_for_what_is_left_of_it() {
+        let mut limits = Vec::new();
+        for can_stop in [true, false] {
+            let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+            let writer = Arc::new(KeepsRequests::default());
+            let mut config = resolved_config("agent-a");
+            config.context_window = Some(8_192);
+            config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(2_000);
+            let agent = AgentBuilder::new()
+                .config(config)
+                .provider(Arc::new(Thinks {
+                    can_stop,
+                    replies: StreamingProvider::new(vec![done()]),
+                }))
+                .storage(storage)
+                .compaction_summariser(writer.clone())
+                .build()
+                .unwrap();
+            let mut request = test_request(topic.id, session.id, thread.id, "And now?", None);
+            request.assembled_context.insert(
+                0,
+                ChatMessage::new(Role::Assistant, "A long report. ".repeat(600)),
+            );
+            agent
+                .process_turn_streaming(request, mpsc::unbounded_channel().0)
+                .await
+                .unwrap();
+            let asked = writer.0.lock().unwrap()[0].clone();
+            let control = asked.effort.unwrap().control;
+            if can_stop {
+                assert_eq!(control, swage_core::EffortControl::Disabled);
+            } else {
+                assert_eq!(
+                    control,
+                    swage_core::EffortControl::Level {
+                        level: swage_core::Effort::Low
+                    }
+                );
+            }
+            limits.push(asked.max_tokens.unwrap());
+        }
+        assert!(limits[1] >= 2 * limits[0], "{limits:?}");
+    }
+
+    /// What has to be read in parts takes no more requests than its size
+    /// calls for, whatever short message stands before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_message_before_a_very_long_one_gets_no_request_of_its_own() {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let writer = Arc::new(KeepsRequests::default());
+        let mut config = resolved_config("agent-a");
+        config.context_window = Some(16_384);
+        config.compaction_threshold = swage_agent::CompactionThreshold::TokenCount(4_000);
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(Arc::new(StreamingProvider::new(vec![done()])))
+            .storage(storage)
+            .compaction_summariser(writer.clone())
+            .build()
+            .unwrap();
+        let mut request = test_request(topic.id, session.id, thread.id, "And now?", None);
+        request.assembled_context.splice(
+            0..0,
+            [
+                ChatMessage::new(Role::User, "Review the minutes."),
+                ChatMessage::new(Role::Assistant, " meeting".repeat(12_000)),
+            ],
+        );
+        agent
+            .process_turn_streaming(request, mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+        let requests = writer.0.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two parts, then one text from both");
+        let first = requests[0].messages[1].text_content();
+        assert!(first.contains("Review the minutes.") && first.contains(" meeting meeting"));
     }
 }

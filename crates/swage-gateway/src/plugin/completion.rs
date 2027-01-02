@@ -130,11 +130,29 @@ impl InvocationEffect for ModelCompletion {
                 let model = self.config.default_model_id();
                 (provider, (!model.is_empty()).then(|| model.to_owned()))
             };
+            // Two entries can name one model id on two providers, so the
+            // entry says which model this is.
+            if let Some(capture) = &self.summary_capture
+                && (!explicit
+                    || route.is_some_and(|route| route.model_key == self.config.models.default))
+            {
+                let model = model.as_deref().unwrap_or_else(|| provider.model_id());
+                capture.exchange.by_conversation_route(model);
+            }
+            let effort = input.effort.map(|requested| {
+                crate::turn::resolve_turn_effort(
+                    &self.config,
+                    route.map_or(&self.config.models.default, |route| route.model_key),
+                    Some(provider.as_ref()),
+                    requested,
+                )
+            });
             request_completion(
                 call,
                 provider.as_ref(),
                 input,
                 model,
+                effort,
                 self.summary_capture.as_deref(),
             )
             .await
@@ -273,7 +291,7 @@ fn provider_error(
     error: swage_core::ProviderError,
     capture: Option<&SummaryAttempt>,
 ) -> HostCallFailure {
-    if error.is_key_failure()
+    if (error.is_key_failure() || swage_provider::refused_for_length(&error))
         && let Some(capture) = capture
     {
         let _ = capture.refusal.set(error.clone());
@@ -289,6 +307,7 @@ async fn request_completion(
     provider: &dyn LlmProvider,
     input: PluginCompletionRequest,
     model: Option<String>,
+    effort: Option<swage_core::ResolvedEffort>,
     summary_capture: Option<&SummaryAttempt>,
 ) -> Result<PluginCompletionReply, HostCallFailure> {
     let completion = CompletionRequest {
@@ -298,7 +317,7 @@ async fn request_completion(
             .map(|message| ChatMessage::new(message.role.into(), message.content))
             .collect(),
         model: model.clone(),
-        effort: None,
+        effort,
         max_tokens: input.max_tokens,
         temperature: input.temperature,
         stop_sequences: None,

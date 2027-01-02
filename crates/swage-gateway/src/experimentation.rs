@@ -82,11 +82,12 @@ pub const LOCATION_SHORT_REPLIES_DEFAULT: &str = "turn.short_replies_default";
 /// under. The authored default is the first variant.
 pub const LOCATION_MEMORY_CURATOR_PROMPT: &str = "prompts.memory_curator";
 
-/// The succession summariser's instruction: the text the hand-over notes
-/// are written under when a session's history outgrows its room or keeps
-/// hitting walls. Drawn when a summary is first asked for, never before, so
-/// a session that never summarises holds no selection. The authored default
-/// is the first variant.
+/// The words of a compaction: what the writers of a stretch's summary and of
+/// the joint account are asked, and what the agent that goes on is told of
+/// their texts (`swage_context::succession::compacting`). Drawn when they are
+/// first needed, never before, so a session that never compacts holds no
+/// selection. The authored default is the first variant, and another is
+/// served only once the location is configured ([`only_once_configured`]).
 pub const LOCATION_SUCCESSION_SUMMARY_PROMPT: &str = "prompts.succession_summary";
 
 /// The delivered-material frame: the wording around material nobody in the

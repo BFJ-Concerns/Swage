@@ -4,6 +4,11 @@ import type { SuccessionCall } from "./SuccessionCall";
 
 export type CompactionRecord = { element: string, requested_strategy: string, actual_strategy: string, messages_removed: number, tokens_before: number, tokens_after: number, source_message_range?: [number, number] | null, budget?: number | null, failure_reason?: string | null, focus?: string | null,
 /**
+ * The words the summary and the account were asked for and shown in, so
+ * that the conversations written in each can be compared.
+ */
+wording?: string | null,
+/**
  * Every model call this succession pass made, in order: readers,
  * synthesis, then summary. A reused diagnosis makes no call: it
  * carries the notes and synthesis of the pass that wrote it. Ordinary

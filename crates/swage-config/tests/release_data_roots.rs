@@ -22,6 +22,10 @@ fn data_root_as(version: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("a data root");
     for entry in std::fs::read_dir(&recorded).expect("the release's files are recorded") {
         let entry = entry.unwrap();
+        // The plugins a release shipped are read by the gateway's own test.
+        if entry.path().is_dir() {
+            continue;
+        }
         std::fs::copy(entry.path(), root.path().join(entry.file_name())).unwrap();
     }
     root

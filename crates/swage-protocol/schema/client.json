@@ -3176,6 +3176,13 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "wording": {
+          "description": "The words the summary and the account were asked for and shown in, so\nthat the conversations written in each can be compared.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3534,6 +3541,14 @@
       "properties": {
         "account": {
           "description": "The joint account as it stood then, once there were several summaries.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "after_message_id": {
+          "description": "The message it follows, where its turn was stopped before it had one\nof its own.",
+          "format": "uuid",
           "type": [
             "string",
             "null"
@@ -17721,6 +17736,10 @@
         },
         "stage": {
           "$ref": "#/$defs/SuccessionStage"
+        },
+        "to_conversation_model": {
+          "description": "The request went to the conversation's own model, by the route the\nconversation's turns take.",
+          "type": "boolean"
         }
       },
       "required": [

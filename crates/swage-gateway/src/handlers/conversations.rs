@@ -8,7 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
@@ -171,6 +171,7 @@ async fn compactions(
     messages: &[MessageView],
     provenance: &MessageProvenance,
 ) -> Result<(Vec<ConversationCompaction>, SummarisedMessages), ApiError> {
+    let failed = |error| ApiError::from(swage_core::GatewayError::Storage(error));
     let stretches = if messages.is_empty() {
         Vec::new()
     } else {
@@ -178,18 +179,41 @@ async fn compactions(
             .storage
             .conversation_stretches(thread_id)
             .await
-            .map_err(swage_core::GatewayError::Storage)?
+            .map_err(failed)?
     };
-    let turns: HashSet<_> = messages
+    let last_of: HashMap<_, _> = messages
         .iter()
-        .filter_map(|message| message.turn_id)
+        .filter_map(|message| Some((message.turn_id?, message.id)))
         .collect();
+    // A worker's work can be taken up again in a turn that is stopped before
+    // it writes a message. What it summed up follows the turn before it.
+    let turns = if stretches.iter().all(|s| last_of.contains_key(&s.turn_id)) {
+        Vec::new()
+    } else {
+        state
+            .storage
+            .list_turn_ids_in_written_order(thread_id)
+            .await
+            .map_err(failed)?
+    };
+    let follows = |turn_id: Uuid| {
+        let at = turns.iter().position(|&id| id == turn_id)?;
+        turns[..at]
+            .iter()
+            .rev()
+            .find_map(|id| last_of.get(id))
+            .copied()
+    };
     let mut summarised = SummarisedMessages::default();
     let mut texts = Vec::new();
     for stretch in stretches {
-        if stretch.thread_id != thread_id || !turns.contains(&stretch.turn_id) {
+        let after_message_id = if last_of.contains_key(&stretch.turn_id) {
+            None
+        } else if let Some(message) = follows(stretch.turn_id) {
+            Some(message)
+        } else {
             continue;
-        }
+        };
         let holding = |record: &Uuid| provenance.holding(*record);
         summarised
             .each
@@ -205,6 +229,7 @@ async fn compactions(
         texts.push(ConversationCompaction {
             sequence: stretch.sequence,
             turn_id: stretch.turn_id,
+            after_message_id,
             round: stretch.round,
             reason: stretch.reason,
             summary: stretch.summary,

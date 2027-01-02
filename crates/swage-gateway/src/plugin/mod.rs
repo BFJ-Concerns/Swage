@@ -1645,14 +1645,15 @@ mod tests {
             .await
             .unwrap();
         let manifest = packages.join("succession-summariser/plugin.toml");
+        let shipped = format!("version = \"{}\"", summary.version);
         let newer = std::fs::read_to_string(&manifest)
             .unwrap()
-            .replace("version = \"1.0.0\"", "version = \"1.1.0\"");
+            .replace(&shipped, "version = \"99.0.0\"");
         std::fs::write(&manifest, newer).unwrap();
         let reinstalled = service.install_shipped(&packages, &names, &[]).await;
         assert_eq!(reinstalled.len(), 1);
         assert_eq!(reinstalled[0].revision, 2);
-        assert_eq!(reinstalled[0].version, "1.1.0");
+        assert_eq!(reinstalled[0].version, "99.0.0");
         assert!(!reinstalled[0].enabled_for_install);
         assert_eq!(reinstalled[0].revisions.len(), 2);
 

@@ -31,6 +31,10 @@ one place for each kind of data:
   that refuses something a release accepted is named in the changelog as a
   thing to check before upgrading, in an entry under
   `changelog.d/before-upgrading/`.
+- **A shipped plugin.** An install takes each version of a package under
+  `shipped/plugins/` once, so one that has changed since the latest release
+  takes a new version in its `plugin.toml`. A test fails until it does,
+  against the packages kept beside that release's configuration.
 - **A break.** Data the new form needs that the old store never recorded, or
   has no place for, may be left behind only by the release that opens a new
   line. Say so in your report and in a changelog entry under

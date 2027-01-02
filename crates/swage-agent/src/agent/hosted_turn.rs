@@ -1199,6 +1199,7 @@ mod tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let (event_tx, events) = mpsc::unbounded_channel();
@@ -1839,6 +1840,7 @@ mod tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let (events_tx, _events_rx) = mpsc::unbounded_channel();

@@ -283,6 +283,7 @@ async fn seed_diagnosed_report(
         budget: None,
         failure_reason: None,
         focus: None,
+        wording: None,
         calls: Vec::new(),
         diagnosis: Some(DiagnosisRecord {
             signal: "The `file_read` tool failed three times.".to_string(),
@@ -370,7 +371,8 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     assert_eq!(diagnosis["walls"], serde_json::json!(walls));
     let text = streamed_text(&provider);
     assert!(
-        text.contains(&format!("{PRIOR_NOTES}\n\n{PRIOR_DIAGNOSIS}")),
+        text.split_once(PRIOR_NOTES)
+            .is_some_and(|(_, after)| after.contains(PRIOR_DIAGNOSIS)),
         "the successor carries the notes, then the diagnosis: {text}"
     );
     assert!(
@@ -641,10 +643,8 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
     );
 }
 
-/// Each writer passes on what it was sent in place of notes, so what reaches
-/// the successor is what the product sent: a reader reports its part
-/// whole, the notes are every report, and a summary from the messages is
-/// those messages. The synthesis names the failure and nothing else.
+/// Pass the fixture's facts on only where they reached this writer.
+/// The diagnosis reports the failure alone.
 #[derive(Default)]
 struct TranscriptSummarisingProvider(SummarisingCapturingProvider);
 
@@ -657,30 +657,20 @@ impl LlmProvider for TranscriptSummarisingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let material = request
-            .messages
-            .iter()
-            .map(ChatMessage::text_content)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let between = |open: &str, close: &str| {
-            material
-                .split_once(open)
-                .and_then(|(_, rest)| rest.rsplit_once(close))
-                .map(|(inner, _)| inner.to_owned())
-        };
-        let summary = if material.contains("<recorded_failures>") {
+        let material = swage_core::transcript_for_model_context(&request.messages);
+        let summary = if material.contains(super::SYNTHESIS_INSTRUCTIONS) {
             "The missing-file reads failed repeatedly.".to_owned()
         } else {
-            between("<conversation_part>\n", "\n</conversation_part>")
-                .or_else(|| between("<part_report>\n", "\n</part_report>"))
-                .or_else(|| {
-                    between(
-                        "<conversation_to_summarise>\n",
-                        "\n</conversation_to_summarise>",
-                    )
-                })
-                .expect("a reader's, the notes' or a summary's request")
+            let mut facts = vec!["Details:"];
+            for fact in [
+                "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard.",
+                "FIXTURE_WRITTEN_AND_VALIDATED",
+            ] {
+                if material.contains(fact) {
+                    facts.push(fact);
+                }
+            }
+            facts.join(" ")
         };
         Ok(CompletionResponse {
             content: summary,
@@ -909,6 +899,47 @@ async fn a_diagnosis_that_cannot_be_written_is_recorded_and_the_turn_goes_on() {
             .all(|call| call["stage"] == "reader" && call["failure_reason"].is_string()),
         "each with why it failed: {calls:?}"
     );
+}
+
+/// A refused key ends the turn. What had been asked by then was asked, and
+/// some of it answered.
+#[tokio::test]
+async fn a_turn_ended_by_a_refused_key_keeps_the_record_of_its_diagnosis() {
+    // One of the readers, the synthesis, and the notes beside it.
+    for (refused_at, made) in [(0, 3), (3, 5), (4, 5)] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = Arc::new(SummarisingCapturingProvider {
+            key_refused_at: Some(refused_at),
+            ..Default::default()
+        });
+        let (state, session_id) =
+            make_state_with_provider_and_root(provider.clone(), Arc::clone(&storage), None).await;
+        let thread_id = seed_history(&storage, session_id, 8).await;
+        seed_three_failed_reads(&storage, thread_id).await;
+        run_continue_turn(&state, session_id).await;
+
+        assert!(provider.streamed.lock().unwrap().is_empty());
+        let conversation =
+            crate::service::ConversationService::new(storage.clone(), storage.clone())
+                .get_conversation(session_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            conversation.messages.last().unwrap().turn_state,
+            Some(swage_protocol::client::conversation::TurnState::Failed)
+        );
+        let db = storage.db.lock().await;
+        let records = only_snapshot_records(&db);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(records[0]["failure_reason"].is_string());
+        let calls = records[0]["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), made);
+        assert!(calls.iter().all(|call| call["request"].is_object()));
+        let failed = calls.iter().filter(|c| c["failure_reason"].is_string());
+        assert_eq!(failed.count(), 1);
+        let synthesis = &records[0]["diagnosis"]["synthesis"];
+        assert_eq!(synthesis.is_string(), refused_at == 4, "what was written");
+    }
 }
 
 #[tokio::test]

@@ -740,6 +740,7 @@ mod approval_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {
@@ -1439,6 +1440,7 @@ mod approval_tests {
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 standing_changes: None,
+                history_left_out: false,
                 failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1664,7 +1666,7 @@ mod compaction_caller_tests {
             _request: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
             Ok(CompletionResponse {
-                content: "brief".into(),
+                content: "Done: brief".into(),
                 usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
@@ -1810,6 +1812,7 @@ mod compaction_caller_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: Some(Arc::new(RestatesOneLine)),
+            history_left_out: false,
             failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2286,6 +2289,7 @@ pub struct Agent {
     /// What the conversation has told the model of its instructions since
     /// they were first sent, for a context that is compacted.
     pub(crate) standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
+    pub(crate) history_left_out: bool,
     /// How a failed turn's explanation is worded where the embedder shows
     /// the person its own wording; otherwise the agent's own is recorded.
     pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
@@ -2599,15 +2603,16 @@ impl Agent {
             if round_tool_calls.is_empty() {
                 if crate::closing_account::closing_account_due(
                     &round_text,
-                    round,
+                    total_tool_calls > 0,
                     closing_account_requested,
                 ) {
                     closing_account_requested = true;
                     // The platform's request, not the person's.
-                    llm_request.messages.push(
+                    let closing =
                         ChatMessage::new(Role::User, self.config.closing_account_request.clone())
-                            .with_delivered(true),
-                    );
+                            .with_delivered(true);
+                    conversation.pin(closing.id());
+                    llm_request.messages.push(closing);
                     continue 'outer;
                 }
                 if closing_account_requested && round_text.trim().is_empty() {
@@ -2776,6 +2781,7 @@ impl Agent {
                 let assistant_msg = ChatMessage::new(Role::Assistant, &accumulated);
                 // The platform's notice, not the person's request.
                 let feedback_msg = ChatMessage::new(Role::User, feedback).with_delivered(true);
+                conversation.pin(feedback_msg.id());
                 let mut updated_messages = llm_request.messages.clone();
                 updated_messages.push(assistant_msg);
                 updated_messages.push(feedback_msg);
@@ -3527,6 +3533,17 @@ impl Agent {
                                     && !stopped_by_plugin && !error.is_key_failure()
                                     && swage_provider::is_context_length_refusal(&message)
                                 {
+                                    // The person has seen this thinking, and the
+                                    // shorter request begins a round of its own.
+                                    self.persist_terminal_reasoning_best_effort(
+                                        execution.turn_id,
+                                        round,
+                                        &text,
+                                        reply_events,
+                                        &mut passages,
+                                        event_tx,
+                                    )
+                                    .await;
                                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                         turn_id: execution.turn_id, round, at: chrono::Utc::now(),
                                         outcome: ProviderRoundOutcome::Failed { message },
@@ -7203,6 +7220,7 @@ mod judge_seam_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             standing_changes: None,
+            history_left_out: false,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {
