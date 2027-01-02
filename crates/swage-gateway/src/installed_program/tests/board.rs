@@ -647,7 +647,7 @@ async fn a_call_stopped_at_its_question_answers_a_post_handed_to_antigravity() {
 
 /// Brings what `arrivals` does, but is still at the first when the program
 /// finishes its round.
-struct PickedUpLate {
+pub(super) struct PickedUpLate {
     arrivals: Arc<dyn swage_agent::request_input::RequestInputs>,
     picked_up: Arc<tokio::sync::Notify>,
     once: std::sync::atomic::AtomicBool,
@@ -681,12 +681,8 @@ impl swage_agent::request_input::RequestInputs for PickedUpLate {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_picked_up_as_a_round_ends_is_sent_in_the_next() {
     let (team, mut session) = Team::with(Program::ClaudeCode).await;
-    let picked_up = Arc::new(tokio::sync::Notify::new());
-    session.inputs = Some(Arc::new(PickedUpLate {
-        arrivals: team.arrivals(&session.state),
-        picked_up: picked_up.clone(),
-        once: Default::default(),
-    }));
+    let (late, picked_up) = PickedUpLate::of(team.arrivals(&session.state));
+    session.inputs = Some(late);
     // A reply of the wrong shape is what has the turn go on to another round.
     let shape = json!({
         "type": "object", "properties": { "answer": { "type": "string" } },
@@ -707,6 +703,21 @@ async fn a_post_picked_up_as_a_round_ends_is_sent_in_the_next() {
                     stage.say(claude_done()).await;
                     assert!(stage.hear().await.is_none());
                 }),
+impl PickedUpLate {
+    /// With what tells that the first has been picked up.
+    pub(super) fn of(
+        arrivals: Arc<dyn swage_agent::request_input::RequestInputs>,
+    ) -> (Arc<Self>, Arc<tokio::sync::Notify>) {
+        let picked_up = Arc::new(tokio::sync::Notify::new());
+        let late = Self {
+            arrivals,
+            picked_up: picked_up.clone(),
+            once: Default::default(),
+        };
+        (Arc::new(late), picked_up)
+    }
+}
+
                 part(move |mut stage| async move {
                     let first = claude_takes_messages(&mut stage).await;
                     let post = claude_hears(&mut stage, "Use wide gutters.").await;

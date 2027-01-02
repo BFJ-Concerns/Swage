@@ -114,6 +114,10 @@ impl Conversation {
         self.pinned.insert(id);
     }
 
+    pub fn is_pinned(&self, id: Uuid) -> bool {
+        self.pinned.contains(&id)
+    }
+
     /// Restore before asking sources what has arrived or running plugins.
     /// Use durable record identities, since edits, retries, and tool replay
     /// can all change the number and positions of messages.

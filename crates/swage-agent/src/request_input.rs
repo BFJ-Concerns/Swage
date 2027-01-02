@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use swage_core::{ChatMessage, ContentPart, Role, board_post};
 pub use swage_storage::request_input::{InputOffer, InputOrigin, InputReceipt, ReceivedBy};
+use uuid::Uuid;
 
 use crate::{AgentError, context::TurnExecutionContext};
 
@@ -79,9 +80,10 @@ pub trait RequestInputs: Send + Sync {
     /// addressed to this exact session, thread and turn. Use the source's
     /// sequence within each queue or board. The messages let a source see
     /// what the request already carries, including manual reads. Reuse the
-    /// admitted parts and source timestamp when offering an item again. The
-    /// caller puts in none that is there already, so an item it never got to
-    /// put in can be returned until it does.
+    /// admitted parts and source timestamp when offering an item again. Return
+    /// an item until it is received. The caller puts in none that is there
+    /// already, and no message of the person's that it has put in before, so
+    /// one it never got to put in goes with its next request.
     async fn pending(
         &self,
         execution: &TurnExecutionContext,
@@ -103,12 +105,22 @@ pub trait RequestInputs: Send + Sync {
     async fn offered(&self, offers: Vec<InputOffer>) -> Result<(), AgentError>;
 }
 
-/// A still-pending offer may already be in the context the loop kept.
-pub(crate) fn append(messages: &mut Vec<ChatMessage>, arrivals: &[Arrival]) {
+/// A still-pending offer may already be in the context the loop kept. What
+/// the person wrote is put in once: a step or a compaction that has since
+/// taken it out of the context is not undone, and `placed` says which have
+/// been. A post is put in until the model is known to have had it.
+pub(crate) fn append(
+    messages: &mut Vec<ChatMessage>,
+    arrivals: &[Arrival],
+    placed: impl Fn(Uuid) -> bool,
+) {
     for arrival in arrivals {
-        if !messages
-            .iter()
-            .any(|m| m.id() == arrival.message.id() || arrival.is_in(m))
+        let taken_out =
+            matches!(arrival.origin, InputOrigin::Person { .. }) && placed(arrival.message.id());
+        if !taken_out
+            && !messages
+                .iter()
+                .any(|m| m.id() == arrival.message.id() || arrival.is_in(m))
         {
             messages.push(arrival.message.clone());
         }

@@ -2982,10 +2982,12 @@ impl Agent {
                         .await?;
                     for inputs in &self.request_inputs {
                         let arrivals = inputs.pending(execution, round, &request.messages).await?;
+                        crate::request_input::append(&mut request.messages, &arrivals, |id| {
+                            conversation.is_pinned(id)
+                        });
                         for arrival in &arrivals {
                             conversation.pin(arrival.message().id());
                         }
-                        crate::request_input::append(&mut request.messages, &arrivals);
                         batches.push((inputs, arrivals));
                     }
                     if let Some(steps) = &self.model_call_steps {
