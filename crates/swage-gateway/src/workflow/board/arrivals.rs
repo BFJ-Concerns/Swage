@@ -79,19 +79,28 @@ pub(crate) struct Arrivals {
     // never asked for.
     turn: OnceLock<Uuid>,
     tools: BoardTools,
-    // What this turn is to be given, by post, or `None` for what it had read
-    // for itself. It waits until the request is on record, and until then it
-    // is given again each time: whoever makes the request knows whether the
-    // post is in it, and one picked up as a program finished a round is not.
-    given: Mutex<HashMap<Uuid, Option<Given>>>,
+    given: Mutex<HashMap<Uuid, Given>>,
     // What the worker read for itself where an installed program keeps the
     // conversation.
     read: std::sync::Mutex<Vec<Value>>,
 }
 
-struct Given {
-    arrival: Arrival,
-    shown: String,
+/// How a waiting post reaches this turn.
+enum Given {
+    /// With the turn's task, which has its own record.
+    Opening,
+    /// Brought to it. It waits until the request is on record, and until then
+    /// it is given again each time: whoever makes the request knows whether
+    /// the post is in it, and one picked up as a program finished a round is
+    /// not.
+    Brought {
+        arrival: Box<Arrival>,
+        shown: String,
+    },
+    /// The worker read it for itself. Nothing is put in, but every request
+    /// has it from then on, and one that is never answered leaves as much
+    /// doubt as an offer would. The round is the last one recorded.
+    Read { recorded: Option<usize> },
 }
 
 impl Arrivals {
@@ -121,18 +130,23 @@ impl Drop for Arrivals {
     }
 }
 
-fn carried_in(board_run: Uuid, post: &BoardPost, sent: &Value) -> bool {
+/// How `sent` holds a post already, if it does.
+fn held_in(board_run: Uuid, post: &BoardPost, sent: &Value) -> Option<Given> {
     let (run, id) = (board_run.to_string(), post.id.to_string());
     let discussion = Mailbox::discussion_of(post).map(|id| id.to_string());
-    board_evidence::Post {
+    let post = board_evidence::Post {
         run: &run,
         discussion: discussion.as_deref(),
         id: &id,
         seq: post.seq,
         body: &post.post.body,
+    };
+    let carried = post.carried(sent);
+    if carried.delivered.is_some() {
+        Some(Given::Opening)
+    } else {
+        carried.whole.then_some(Given::Read { recorded: None })
     }
-    .carried(sent)
-    .is_any()
 }
 
 pub(super) fn origin(run_id: Uuid, member_id: Uuid, post: &BoardPost) -> InputOrigin {
@@ -158,7 +172,7 @@ impl RequestInputs for Arrivals {
     async fn pending(
         &self,
         execution: &TurnExecutionContext,
-        _round: usize,
+        round: usize,
         messages: &[ChatMessage],
     ) -> Result<Vec<Arrival>, AgentError> {
         if self.turn.set(execution.turn_id).is_ok() {
@@ -183,10 +197,10 @@ impl RequestInputs for Arrivals {
         if !reads.is_empty() {
             let reads = Value::Array(reads.clone());
             for post in mailbox.waiting() {
-                if given.get(&post.id).is_some_and(Option::is_some)
-                    && carried_in(run_id, post, &reads)
+                if matches!(given.get(&post.id), Some(Given::Brought { .. }))
+                    && let Some(held) = held_in(run_id, post, &reads)
                 {
-                    given.insert(post.id, None);
+                    given.insert(post.id, held);
                 }
             }
         }
@@ -198,8 +212,8 @@ impl RequestInputs for Arrivals {
             let sent = json!([messages, reads]);
             let mut joining = HashSet::new();
             for post in fresh {
-                if carried_in(run_id, post, &sent) {
-                    given.insert(post.id, None);
+                if let Some(held) = held_in(run_id, post, &sent) {
+                    given.insert(post.id, held);
                 } else {
                     joining.insert(post.id);
                 }
@@ -207,19 +221,45 @@ impl RequestInputs for Arrivals {
             for (post, text, shown) in mailbox.arriving(&joining, self.tools) {
                 given.insert(
                     post.id,
-                    Some(Given {
-                        arrival: arrival(run_id, member_id, post, text),
+                    Given::Brought {
+                        arrival: Box::new(arrival(run_id, member_id, post, text)),
                         shown: shown.to_owned(),
-                    }),
+                    },
                 );
+            }
+        }
+        let read: Vec<_> = mailbox
+            .waiting()
+            .filter(|post| {
+                matches!(given.get(&post.id),
+                    Some(Given::Read { recorded }) if *recorded != Some(round))
+            })
+            .collect();
+        if !read.is_empty() {
+            let offers = read.iter().map(|post| BoardOffer {
+                offer: InputOffer {
+                    turn_id: execution.turn_id,
+                    round,
+                    // It has no place of its own: it is in a tool's result.
+                    position: 0,
+                    origin: origin(run_id, member_id, post),
+                },
+                shown_body: post.post.body.clone(),
+            });
+            storage.offer_board_posts(offers.collect()).await?;
+            for post in read {
+                let recorded = Some(round);
+                given.insert(post.id, Given::Read { recorded });
             }
         }
         // Offered again with every request, since only the one that was
         // answered proves which of them carried it.
         Ok(mailbox
             .waiting()
-            .filter_map(|post| given.get(&post.id)?.as_ref())
-            .map(|given| given.arrival.clone())
+            .filter_map(|post| match given.get(&post.id)? {
+                Given::Brought { arrival, .. } => Some(arrival.as_ref().clone()),
+                Given::Opening | Given::Read { .. } => None,
+            })
             .collect())
     }
 
@@ -235,10 +275,12 @@ impl RequestInputs for Arrivals {
         let offers = offers
             .into_iter()
             .filter_map(|offer| {
-                let given = given.get(&offer.origin.message_id())?.as_ref()?;
+                let Given::Brought { shown, .. } = given.get(&offer.origin.message_id())? else {
+                    return None;
+                };
                 Some(BoardOffer {
                     offer,
-                    shown_body: given.shown.clone(),
+                    shown_body: shown.clone(),
                 })
             })
             .collect();

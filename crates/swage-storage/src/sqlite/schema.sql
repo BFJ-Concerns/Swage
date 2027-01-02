@@ -2031,7 +2031,8 @@ CREATE TRIGGER trg_board_turn_ending
 
 -- A waiting post put before a worker's model and not known to have been
 -- answered: with the task a turn opened on, as round 0, or in a request of a
--- turn under way, before the request leaves. It proves nothing: a later round
+-- turn under way, before the request leaves, whether Swage put it there or the
+-- worker had read it with a tool. It proves nothing: a later round
 -- may offer the same post again, and settling the delivery removes all its
 -- offers. One left by a turn that has ended is how whoever is sent the post
 -- again is told that they may have had it.

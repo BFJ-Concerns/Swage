@@ -1,5 +1,6 @@
 //! Posts on their way to a worker's model. An offer names the request a
-//! waiting post was put into, or the turn whose task it came with. The post
+//! waiting post was put into, or went with because the worker had read it for
+//! itself, or the turn whose task it came with. The post
 //! stays waiting until such a request is known to have been answered, or a
 //! program that runs its own requests says that it took the post. Whichever
 //! proof comes first settles the delivery, and fixes the place in the turn of

@@ -2357,6 +2357,28 @@ impl OneWorker {
         (post, going_on)
     }
 
+    async fn writer(&self) -> Uuid {
+        use swage_storage::SessionStore;
+        let topic = self.storage.general_scope().await.unwrap().id;
+        let sessions = SessionStore::list_by_topic(self.storage.as_ref(), topic)
+            .await
+            .unwrap();
+        sessions.iter().find(|s| s.agent_id == "editor").unwrap().id
+    }
+
+    /// The person stops the worker, and the script goes on.
+    async fn stop(&self) {
+        let (status, _) = live_http_json(
+            self.gateway.address,
+            Method::POST,
+            &format!("/api/conversations/{}/cancel", self.writer().await),
+            None,
+        )
+        .await;
+        assert!(status.is_success(), "{status}");
+        self.gateway.wait(self.run, "stage.next").await;
+    }
+
     async fn delivery(&self, body: &str) -> BoardDeliveryState {
         delivery_to(&self.gateway.board(self.run).await, body, "writer")
     }
@@ -2380,7 +2402,7 @@ impl OneWorker {
 async fn a_post_is_read_by_a_stopped_worker_only_where_its_answer_is_kept() {
     journey(async {
         use swage_protocol::client::turn_graph::StepPosition;
-        use swage_storage::{SessionStore, ThreadStore, TurnStore};
+        use swage_storage::{ThreadStore, TurnStore};
         const CHANGE: &str = "Change the title.";
         let goes_over = (StepPosition::After, "(reply) => reply");
         let goes_on = r#"(reply) => {
@@ -2406,12 +2428,7 @@ async fn a_post_is_read_by_a_stopped_worker_only_where_its_answer_is_kept() {
                     finish_reason: Some(swage_core::FinishReason::Stop),
                 }]);
             }
-            let topic = team.storage.general_scope().await.unwrap().id;
-            let sessions = SessionStore::list_by_topic(team.storage.as_ref(), topic)
-                .await
-                .unwrap();
-            let writer = sessions.iter().find(|s| s.agent_id == "editor").unwrap().id;
-            let thread = ThreadStore::list_by_session(team.storage.as_ref(), writer)
+            let thread = ThreadStore::list_by_session(team.storage.as_ref(), team.writer().await)
                 .await
                 .unwrap()[0]
                 .id;
@@ -2429,15 +2446,7 @@ async fn a_post_is_read_by_a_stopped_worker_only_where_its_answer_is_kept() {
                 team.delivery(CHANGE).await,
                 BoardDeliveryState::Waiting { .. }
             ));
-            let (status, _) = live_http_json(
-                team.gateway.address,
-                Method::POST,
-                &format!("/api/conversations/{writer}/cancel"),
-                None,
-            )
-            .await;
-            assert!(status.is_success(), "{status}");
-            team.gateway.wait(team.run, "stage.next").await;
+            team.stop().await;
             let reply = team.storage.get_turn(turn).await.unwrap().unwrap();
             let reply = reply.assistant_response.unwrap_or_default();
             assert_eq!(reply.contains("Changing it to"), kept, "{reply}");
@@ -2477,6 +2486,50 @@ fn not_now() -> Vec<StreamChunk> {
     vec![StreamChunk::Error {
         message: "not now".into(),
     }]
+}
+
+/// A worker can read a waiting post for itself before it is brought to it.
+/// Stopped before its model answers, it may have acted on the post as much as
+/// on one it was given, so it is told so when it is given the post again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_a_stopped_worker_had_just_read_for_itself_may_have_arrived() {
+    journey(async {
+        const CHANGE: &str = "Change the title.";
+        let mut team = OneWorker::with_step(None).await;
+        let drafting = team.next().await;
+        team.tell(CHANGE).await;
+        drafting.answer(call(
+            "read",
+            "workflow_inspect",
+            json!({"view": "messages"}),
+        ));
+        let going_on = team.next().await;
+        assert_eq!(going_on.text().matches(CHANGE).count(), 1);
+        team.stop().await;
+        let delivery = team.delivery(CHANGE).await;
+        assert!(
+            matches!(
+                delivery,
+                BoardDeliveryState::Waiting {
+                    may_have_arrived: true
+                }
+            ),
+            "{delivery:?}"
+        );
+        team.stage_next().await;
+        let next = team.next().await;
+        // What it read stays in its history as a record of that call.
+        let task = next.request.messages.last().unwrap().text_content();
+        assert_eq!(task.matches(CHANGE).count(), 1, "{task}");
+        next.answer(text_round("Changed."));
+        team.gateway.wait(team.run, "stage.next").await;
+        assert!(matches!(
+            team.delivery(CHANGE).await,
+            BoardDeliveryState::Sent { joined: false, .. }
+        ));
+        team.gateway.server.abort();
+    })
+    .await;
 }
 
 /// A request the provider turned away with nothing said gave the worker

@@ -815,6 +815,47 @@ impl Tool for SlowRead {
     }
 }
 
+/// A worker's program ends just after its model was handed the board with a
+/// waiting post in it. Nobody can tell whether the model saw it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_read_just_before_the_program_ended_may_have_arrived() {
+    let (team, session) = Team::with(Program::ClaudeCode).await;
+    let post = team.post("Use wide gutters.").await;
+    let read = json!({
+        "run_id": team.run, "post": {"post_id": post.id, "body": "Use wide gutters."}
+    });
+    let ran = session
+        .run_with_dispatcher(
+            vec![user("Draft the page.")],
+            "Draft the page.",
+            [part(move |mut stage| async move {
+                let first = stage.hear().await.unwrap();
+                let mut init = claude_opens("one");
+                init["claude_code_version"] = json!("2.1.358");
+                stage.say(init).await;
+                stage.say(claude_requesting(&[&first["uuid"]])).await;
+                claude_calls(&mut stage, "workflow_inspect").await;
+                let patience = Duration::from_secs(5);
+                let tool = "workflow_inspect";
+                assert!(claude_call_over_the_link(&stage, tool, &read, patience).await);
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            })],
+            ToolDispatcher::allow_all([Arc::new(SlowRead) as Arc<dyn Tool>]),
+        )
+        .await;
+    assert!(ran.result.is_err());
+    let delivery = team.delivery(&ran).await;
+    assert!(
+        matches!(
+            delivery,
+            BoardDeliveryState::Waiting {
+                may_have_arrived: true
+            }
+        ),
+        "{delivery:?}"
+    );
+}
+
 /// What the worker's model read for itself is not sent to it again. A read
 /// it gave up on gave it nothing, and the post is then still to be sent.
 #[tokio::test(flavor = "multi_thread")]
