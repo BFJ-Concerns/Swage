@@ -744,17 +744,9 @@ async fn a_hold_queued_before_a_timer_keeps_the_engine_until_the_timer_fires() {
         .expect("timer reply")
         .expect("timer result");
     assert_eq!(fired, serde_json::json!({"fired": true}));
-    let (confirm_reply, confirm_receive) = oneshot::channel();
-    tx.send(HostCommand::ConfirmTimer {
-        timer_id: 0,
-        reply: confirm_reply,
-    })
-    .expect("confirm the winning timer");
-    confirm_receive
-        .await
-        .expect("timer confirmation reply")
-        .expect("confirm timer");
 
+    // The timer is the other call still at work until its win is confirmed.
+    // Once it is, the run may sleep on the open question.
     let hold_id = wait_for_open_hold(&storage, run.id).await;
     let waiting = storage
         .get_workflow_run(run.id)
@@ -765,6 +757,16 @@ async fn a_hold_queued_before_a_timer_keeps_the_engine_until_the_timer_fires() {
     assert!(waiting.wake_at.is_none());
 
     answer_open_hold(&state, hold_id).await;
+    let (confirm_reply, confirm_receive) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer {
+        timer_id: 0,
+        reply: confirm_reply,
+    })
+    .expect("confirm the winning timer");
+    confirm_receive
+        .await
+        .expect("timer confirmation reply")
+        .expect("confirm timer");
     let answer = hold_receive
         .await
         .expect("hold reply")
@@ -909,13 +911,14 @@ async fn a_command_arriving_during_hold_parking_is_not_dispatched() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
-    let provider = Arc::new(ScriptedGateProvider {
-        replies: std::sync::Mutex::new(std::collections::VecDeque::from([
-            r#"{"wake":true,"reasoning":"the gate ran on a live run"}"#,
-        ])),
-        calls: AtomicUsize::new(0),
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = Arc::new(BlockingGateProvider {
+        workers: AtomicUsize::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
     });
-    let (storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (storage, state, run) = event_gate_fixture(provider).await;
     let park = CancellationToken::new();
     let (tx, rx) = mpsc::unbounded_channel();
     let admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
@@ -1000,11 +1003,19 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
     assert_eq!(first["verdict"], "ship");
 
     // The second hold is processed with the gate still queued behind it:
-    // it must not park, so the gate runs on a live run.
-    late_gate
+    // it must not park, so the gate runs on a live run. Once the gate has
+    // ended the run may sleep, so look while the model is still judging it.
+    tokio::time::timeout(crate::test_support::HANG_BOUND, entered.notified())
         .await
         .expect("a command a failed park handed back runs on the live run");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let second_id = storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .expect("list holds")
+        .into_iter()
+        .find(|hold| hold.state == "open")
+        .expect("the second hold is open before the gate starts")
+        .id;
     assert_eq!(
         storage
             .get_workflow_run(run.id)
@@ -1017,19 +1028,13 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
     );
     assert!(!park.is_cancelled());
 
-    let second_id = storage
-        .list_workflow_run_holds(run.id)
-        .await
-        .expect("list holds")
-        .into_iter()
-        .find(|hold| hold.state == "open")
-        .expect("the second hold is still open")
-        .id;
     answer_open_hold(&state, second_id).await;
     let second = second_hold
         .await
         .expect("the watched second hold reaches the script");
     assert_eq!(second["verdict"], "ship");
+    release.notify_one();
+    late_gate.await.expect("the gate is judged");
 
     drop(host);
     task.await.expect("host loop");
