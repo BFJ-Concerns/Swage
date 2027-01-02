@@ -396,3 +396,86 @@ async fn a_post_only_codex_s_helper_was_handed_is_still_sent_to_the_worker() {
         assert!(as_expected, "{read:?}: {delivery:?}");
     }
 }
+
+/// Goes over each reply, and is stopped as it does where it is told to be.
+struct GoesOver {
+    stopped: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl ModelCallSteps for GoesOver {
+    async fn before(&self, _: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        messages
+    }
+
+    fn serves_after(&self) -> bool {
+        true
+    }
+
+    async fn after(&self, _: usize, reply: ModelReply, _: ReplyCalls) -> ModelReply {
+        if let Some(stopped) = &self.stopped {
+            stopped.cancel();
+            std::future::pending::<()>().await;
+        }
+        reply
+    }
+}
+
+/// Codex says which request took a post and that it was answered whole. A
+/// step that goes over the reply can still drop it, so a turn stopped in one
+/// leaves the post to be given again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_codex_answered_waits_until_the_steps_have_settled_the_reply() {
+    use super::super::super::tests::board::Team;
+    use swage_protocol::client::workflow::board::BoardDeliveryState;
+    for stopped in [false, true] {
+        let (team, session) = Team::new().await;
+        let post = team.post("Use wide gutters.").await;
+        let started = json!({"jsonrpc":"2.0","method":"turn/started","params":{
+            "threadId":"fake-thread","turn":{"id":"fake-turn","rootTurnId":"fake-turn"}
+        }});
+        let mut end = vec![
+            json!({"jsonrpc":"2.0","id":"$request_id","result":{"turnId":"fake-turn"}}),
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{
+                "completedAtMs":1,"threadId":"fake-thread","turnId":"fake-turn","item":{
+                    "id":"correction","type":"userMessage",
+                    "clientId":"$client_user_message_id","content":"$input"
+                }
+            }}),
+            response("answer"),
+        ];
+        end.extend(successful_turn_notifications());
+        let steps = vec![
+            opening(),
+            turn_sending([started, user_item("opening", "scripted turn")]),
+            json!({
+                "receive":{"method":"turn/steer","params":{
+                    "threadId":"fake-thread","clientUserMessageId":post.id
+                }},
+                "send":end
+            }),
+            commands_stopped("fake-thread"),
+        ];
+        let mut scripted = Scripted::new(json!({"steps":steps}));
+        scripted.session = Some(session);
+        scripted.model_call_steps = Some(Arc::new(GoesOver {
+            stopped: stopped.then(|| scripted.cancellation.clone()),
+        }));
+        let (state, _) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            team.storage.clone(),
+            None,
+        )
+        .await;
+        let arrivals = team.arrivals(&state);
+        let ran = scripted.run_on(team.storage.clone(), Some(arrivals)).await;
+        assert_eq!(ran.result.is_err(), stopped);
+        let delivery = team.delivery_after(ran.turn_id, &ran.events).await;
+        let as_expected = match &delivery {
+            BoardDeliveryState::Waiting { .. } => stopped,
+            BoardDeliveryState::Sent { joined: true, .. } => !stopped,
+            _ => false,
+        };
+        assert!(as_expected, "stopped: {stopped}: {delivery:?}");
+    }
+}
