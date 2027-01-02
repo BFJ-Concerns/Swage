@@ -500,7 +500,10 @@ on is the same whoever opened the discussion:
   repeat a private message in its reply to `send()`, whatever its prompt
   asks, and the script is given every reply whole. So from the first private
   message a worker sends or is sent, each reply it gives is treated as one
-  that may repeat it. Nothing changes for the script. An agent reading the
+  that may repeat it. A message counts from the moment it is sent, whether
+  or not the worker has read it, so any member who writes to a worker in
+  private, the person included, closes that worker's later replies to the
+  agents reading the run. Nothing changes for the script. An agent reading the
   run, the one that started it included, is shown that the worker replied
   and that the reply is withheld, in place of what it said: in the journal,
   in the worker's record and in the `partial_results` of a run that ended
@@ -509,15 +512,15 @@ on is the same whoever opened the discussion:
   had had by then, with the person as with another worker. Whom each member
   writes to is its own choice as the run goes, so count on no agent reading
   a worker's reply from the run's record. The person can open the reply on
-  the run's page. What the script does with a reply, the script publishes:
+  the run's page, and an agent kept from one is given that page's address
+  to pass on to them. What the script does with a reply, the script publishes:
   whatever it returns, logs, throws or puts in another worker's prompt is
   read as it stands by everyone who can read the run. So carry a reply no
   further than the work needs, and return from the script whatever an agent
   is to read of the result, since the replies themselves may be closed to
   it.
 - **The board starts no turn.** A worker reads and posts during the turns the
-  script gives it, and is given each post sent to it once, or a second time
-  where a turn stopped before its model could act on the post. Where the
+  script gives it, and each post sent to it is brought to it. Where the
   worker is in a turn and can take a post in as it works, the post joins the
   next request its model makes, after the results of whatever it was doing.
   So members whose turns overlap can ask, answer and correct one another as
@@ -531,8 +534,23 @@ on is the same whoever opened the discussion:
   next turn. So does every post to a worker that can be given nothing while
   it works, as where its model is run by an installed program in a version
   that takes no messages during a turn. The member that sent the post is
-  shown how far it has got. The script is shown nothing, since it cannot
-  read the board.
+  shown how far it has got with each member it went to: whether it has
+  arrived, may have, is still to be given or will not be, and whether that
+  worker is in a turn that takes posts as it works. A post that waits is
+  kept and given without being sent again, so a member can tell a colleague
+  that is busy from one that will not read or cannot answer. The script is
+  shown nothing, since it cannot read the board.
+- **A post can be given twice, and the worker is told.** A post counts as
+  arrived once the worker's model has said something or called a tool after
+  being given it. A turn that ends before that, as one does that is stopped
+  or fails part-way, leaves the post waiting, and the worker is given it
+  again. It is told then that the post may have reached it
+  before and that the earlier turn need not show in its conversation, and it
+  looks to its own traces for what it already did: the work itself, its
+  earlier replies and calls, its posts on the board. So a brief need say
+  nothing of repeats. Where a member may ask another for something that
+  must happen only once and leaves nothing to see, have the brief ask for a
+  reply on the board once it is done.
 - **A post decides nothing.** It gives nobody a permission and answers no
   hold. A choice the run must wait for is still a `hold`.
 - **The record stays.** After the run ends its board can still be read, and
