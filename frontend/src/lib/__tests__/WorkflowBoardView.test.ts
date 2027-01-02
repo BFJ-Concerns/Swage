@@ -519,6 +519,28 @@ it("shows how each piece of work stands and links to the answer", async () => {
   expect(all("a").filter(item => item.getAttribute("href")?.endsWith("/found"))).toHaveLength(1);
 });
 
+it("leads from an answer to the work that gave it, and claims no more than is known", async () => {
+  const call = (seq: number, label: string) => ({
+    id: `call-${seq}`, seq: BigInt(seq), kind: "agent_call", status: "completed", label, request: {},
+    result: { kind: "agent_call", output: "", usage: {}, session_id: "reader", turn_id: `turn-${seq}` },
+    started_at: "2026-12-30T00:01:00Z", completed_at: `2026-12-30T00:0${seq}:00Z`,
+  });
+  const work = async (source: WorkflowBoard["posts"][number]["source"]) => {
+    await visit("proof/found", { ...asked, posts: asked.posts.map(post => post.id === "found" ? { ...post, source } : post) });
+    flushSync(() => page!.$set({ detail: detail([call(2, "first look"), call(3, "price check")] as never) }));
+    const links = [...document.querySelectorAll("article.linked a")]
+      .filter(item => item.getAttribute("href")?.startsWith("/conversations/"));
+    const told = links.map(item => [item.textContent, item.getAttribute("href")]);
+    page!.$destroy();
+    page = undefined;
+    return told;
+  };
+  const agent = { surface: "agent", agent_id: "librarian", session_id: "reader" };
+  expect(await work({ ...agent, turn_id: "turn-3" })).toEqual([["price check", "/conversations/reader"]]);
+  expect(await work(agent)).toEqual([["agent librarian", "/conversations/reader"]]);
+  expect(await work({ surface: "script" })).toEqual([]);
+});
+
 it("opens the findings under the answer once the run is over, after a failed try", async () => {
   await visit("proof/found", asked);
   const link = all("a").find(item => item.textContent === "Read the findings")!;

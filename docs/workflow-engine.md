@@ -469,8 +469,9 @@ await openBoard({
 and `address`. `run` returns a short `summary`, which is posted as the answer
 where the work was asked for, and optionally `findings`, Markdown kept with
 that answer for anyone on the board to open. `session` names the worker the
-answer came from. The reply links to the turn that gave it, or to the worker
-alone where that turn can't be told. If `run` throws, the asker is told why.
+answer came from. On the run's page the reply names that worker's call and when
+it finished, and links to the worker's conversation. Where the call can't be
+told, it names the agent alone. If `run` throws, the asker is told why.
 
 The person chooses a specialist in the page's picker, which marks it as
 starting new work, and a worker names it in `request_work`. Its name in the
@@ -495,8 +496,8 @@ itself and did not wait for still finish before the run ends. If Swage stops
 in the meantime, the next start finishes those alone, starts nothing for a
 specialist, and keeps what the script returned.
 
-If Swage can't save a step of this, such as the reply, it tries again until it
-can, and the work itself is not repeated.
+If Swage can't save a step of this, such as the reply, it tries again, and the
+work itself is not repeated.
 
 A script that wants the last answers calls `await specialistsFinished()`
 before it returns. It resolves once every request on the board has its reply,

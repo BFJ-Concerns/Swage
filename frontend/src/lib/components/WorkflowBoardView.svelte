@@ -9,6 +9,7 @@
   import type { WorkflowBoard } from "../protocol/WorkflowBoard";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import { randomUuid } from "../random-uuid";
+  import { conversationPath } from "../router";
   import { formatRunTime } from "../run-times";
   import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
   import {
@@ -29,6 +30,18 @@
   const checks = $derived(detail.journal.flatMap(({ id, result, started_at, completed_at }) =>
     result?.kind === "board" && result.requests
       ? [{ id, at: completed_at ?? started_at, requests: result.requests }] : []));
+  // The worker and call behind a specialist's answer, under the name the run's
+  // list of workers gives it. Only the agent is known where the call is not.
+  function workBehind({ author_id, source }: BoardPost) {
+    if (!source.session_id || !view?.isSpecialist(author_id)) return undefined;
+    const call = source.turn_id ? detail.journal.find(({ result }) =>
+      result?.kind === "agent_call" && result.turn_id === source.turn_id) : undefined;
+    return {
+      href: conversationPath(source.session_id),
+      name: call ? call.label ?? `worker ${call.seq}` : describeAnswerer(source),
+      finished: call?.completed_at,
+    };
+  }
   let journalOpen = $state(false);
   const ended = $derived(board?.ended || !runTakesAnswers(detail.run));
   let disposed = false;
@@ -582,6 +595,7 @@
 {#snippet card(post: BoardPost)}
   {@const question = post.post.answers ? view?.posts.get(post.post.answers) : undefined}
   {@const earlier = post.post.reply_to ? view?.posts.get(post.post.reply_to) : undefined}
+  {@const work = workBehind(post)}
   <article tabindex="-1" id={postAnchor(post)} class:linked={linked?.id === post.id}>
     {#if discussion && linked?.id === post.id}
       <a class="context" href="{path}/{discussion.id}">{discussion.title} · Run {runId.slice(0, 8)}</a>
@@ -603,6 +617,9 @@
       </a>
     {/if}
     <p class="body">{post.post.body}</p>
+    {#if work}
+      <p class="meta">Work by <a href={work.href}>{work.name}</a>{#if work.finished}, finished {formatRunTime(work.finished)}{/if}</p>
+    {/if}
     {#if post.findings_chars}
       {#if openFindings === post.id}
         <a href={postLink(post)}>Hide the findings</a>

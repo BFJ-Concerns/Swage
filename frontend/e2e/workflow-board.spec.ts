@@ -314,6 +314,7 @@ test("a person asks a worker in a discussion and in private, and sees what becam
 });
 
 test("a person asks a specialist for work and reads what it found, now and after the run", async ({ page, request }) => {
+  test.slow();
   await page.setViewportSize({ width: 1440, height: 800 });
   const created = await request.post("/api/topics", { data: { name: `Newsroom ${randomUUID()}` } });
   const topic: TopicResponse = await created.json();
@@ -327,10 +328,14 @@ test("a person asks a specialist for work and reads what it found, now and after
           address: "research",
           responsibility: "Looks into how others do it",
           run: async ({ task }) => {
-            const said = await agent("Look into: " + task + ". stream reasoning " + args.held);
+            const call = agentStart("Look into: " + task + ". stream reasoning " + args.held, {
+              label: task.includes("printer") ? "ask the printer" : "ask the papers",
+            });
+            const said = await call.result;
+            const session = call.session;
             return task.includes("printer")
-              ? { summary: "By the page. " + said, findings: "## Printers that were asked\\n\\n- *Quayside Press* wants tenpence." }
-              : { summary: "On Thursdays. " + said, findings: "## Papers that were asked\\n\\n- The *Harbour Echo* prints on Thursdays." };
+              ? { session, summary: "By the page. " + said, findings: "## Printers that were asked\\n\\n- *Quayside Press* wants tenpence." }
+              : { session, summary: "On Thursdays. " + said, findings: "## Papers that were asked\\n\\n- The *Harbour Echo* prints on Thursdays." };
           },
         }] });
         await openDiscussion({ title: "Print day", body: "Which day suits the market?" });
@@ -400,9 +405,10 @@ test("a person asks a specialist for work and reads what it found, now and after
   expect(await agentCalls()).toBe(2);
   await expect(journal).toContainText("No outstanding requests");
   // Each request leads to its own answer, and that answer to its own findings.
-  for (const [wanted, summary, heading, detail] of [
-    ["what does the printer charge?", "By the page.", "Printers that were asked", "Quayside Press"],
-    ["what do the others do?", "On Thursdays.", "Papers that were asked", "Harbour Echo"],
+  const conversations = new Set<string | null>();
+  for (const [wanted, summary, heading, detail, worker] of [
+    ["what does the printer charge?", "By the page.", "Printers that were asked", "Quayside Press", "ask the printer"],
+    ["what do the others do?", "On Thursdays.", "Papers that were asked", "Harbour Echo", "ask the papers"],
   ]) {
     await link("Asked (2)").click();
     await board.getByRole("link").filter({ hasText: wanted }).click();
@@ -413,9 +419,15 @@ test("a person asks a specialist for work and reads what it found, now and after
     await expect(answer).toBeInViewport();
     await expect(answer).toContainText(summary);
     await expect(answer).not.toContainText(detail);
+    // And to the conversation of the agent that did that piece of work.
+    const work = answer.getByRole("link", { name: worker, exact: true });
+    const listed = page.getByRole("region", { name: "Workers so far" }).getByRole("link", { name: worker, exact: true });
+    expect(await work.getAttribute("href")).toBe(await listed.getAttribute("href"));
+    conversations.add(await work.getAttribute("href"));
     await answer.getByRole("link", { name: "Read the findings" }).click();
     await expect(answer.getByRole("heading", { name: heading })).toBeVisible();
   }
+  expect(conversations.size).toBe(2);
   expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 
   // The agent has gone and the run is over. The same link still opens them.
