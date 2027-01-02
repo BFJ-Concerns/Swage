@@ -12,7 +12,7 @@ use crate::{
     state::AppState,
     telegram::ChatQuestion,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::sync::atomic::Ordering;
 use swage_core::GatewayError;
 use swage_protocol::client::agent_question::{AgentQuestion, PersonAnswer, RespondToQuestion};
@@ -442,6 +442,8 @@ pub(crate) fn marked_question(body: &str) -> bool {
 pub(crate) struct Shown {
     last_message: Option<i64>,
     at: DateTime<Utc>,
+    /// Until when a part that Telegram never confirmed may have arrived.
+    arriving_until: Option<DateTime<Utc>>,
     pub(crate) open: bool,
     /// Whether it was open as they wrote, rather than closed just before.
     pub(crate) open_then: bool,
@@ -453,10 +455,19 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
-    fn of(copy: &ChatCopy, closed_at: Option<DateTime<Utc>>, written: Written) -> Self {
+    fn of(
+        copy: &ChatCopy,
+        closed_at: Option<DateTime<Utc>>,
+        written: Written,
+        part_takes: Duration,
+    ) -> Self {
         Self {
-            last_message: copy.message_ids.last().copied(),
+            last_message: written.last_seen(&copy.message_ids),
             at: copy.delivered_at.unwrap_or(copy.started_at),
+            arriving_until: copy
+                .pending
+                .as_ref()
+                .map(|part| part.started_at + part_takes),
             open: closed_at.is_none(),
             open_then: closed_at.is_none_or(|at| at.timestamp() >= written.at().timestamp()),
             current: closed_at.is_none_or(|at| written.just_after(at)),
@@ -467,6 +478,9 @@ impl Shown {
 
     /// Whether the chat shows it below a message sent at `at`.
     pub(crate) fn below(&self, message: Option<i64>, at: DateTime<Utc>) -> bool {
+        if self.arriving_until.is_some_and(|until| until > at) {
+            return true;
+        }
         match (self.last_message, message) {
             (Some(own), Some(other)) => own > other,
             _ => self.at > at,
@@ -474,9 +488,9 @@ impl Shown {
     }
 }
 
-/// The agents' questions a chat had been shown when a message was written.
-/// A closed one is still on show there, and so is one whose conversation has
-/// been deleted.
+/// Every copy of an agent's question a chat had been shown when a message was
+/// written. A closed one is still on show there, and so is one whose
+/// conversation has been deleted.
 pub(crate) async fn shown_to(
     state: &AppState,
     origin: &ChannelOrigin,
@@ -488,23 +502,37 @@ pub(crate) async fn shown_to(
             && copy.begun()
             && written.may_have_seen(copy.started_at, &copy.message_ids)
     };
+    let part_takes = state
+        .telegram
+        .as_ref()
+        .and_then(|client| Duration::from_std(client.request_timeout).ok())
+        .unwrap_or_default();
     let mut shown = Vec::new();
     for row in state
         .storage
         .agent_questions(Scope::Chat(chat.clone()))
         .await?
     {
-        let Some(copy) = row.chats.iter().rfind(|copy| seen(copy)) else {
-            continue;
-        };
-        let mut question = Shown::of(copy, row.closed_at, written);
-        question.for_chat = question.current && entitled(state, &row, &chat).await?;
-        question.answered_here = row.answered_from.as_ref() == Some(&chat);
-        shown.push(question);
+        let mut for_chat = None;
+        for copy in row.chats.iter().filter(|copy| seen(copy)) {
+            let mut question = Shown::of(copy, row.closed_at, written, part_takes);
+            question.for_chat = question.current
+                && match for_chat {
+                    Some(known) => known,
+                    None => *for_chat.insert(entitled(state, &row, &chat).await?),
+                };
+            question.answered_here = row.answered_from.as_ref() == Some(&chat);
+            shown.push(question);
+        }
     }
     for removed in state.storage.removed_question_copies(&chat).await? {
         if seen(&removed.copy) {
-            shown.push(Shown::of(&removed.copy, Some(removed.closed_at), written));
+            shown.push(Shown::of(
+                &removed.copy,
+                Some(removed.closed_at),
+                written,
+                part_takes,
+            ));
         }
     }
     Ok(shown)

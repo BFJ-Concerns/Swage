@@ -983,6 +983,24 @@ async fn an_answer_taken_as_swage_stops_is_neither_lost_nor_given_twice() {
     }
 }
 
+/// Answer the first question of `turn` in another window.
+pub(crate) async fn answer_question(gateway: &Fixture, turn: Uuid, text: &str) {
+    let rows = gateway.storage.agent_questions(Scope::Turn(turn)).await;
+    let row = rows.unwrap().remove(0);
+    let answer = RespondToQuestion::Send {
+        revision: row.view.revision,
+        answer: PersonAnswer::Text { text: text.into() },
+    };
+    let _answered = respond(
+        State(gateway.state.clone()),
+        RouteCaller::PERSON,
+        Path(row.view.id),
+        Json(answer),
+    )
+    .await
+    .unwrap();
+}
+
 pub(crate) async fn answer_in_browser(
     gateway: &Fixture,
     run: &TurnExecutionContext,

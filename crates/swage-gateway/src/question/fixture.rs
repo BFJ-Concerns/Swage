@@ -124,10 +124,29 @@ impl Fixture {
         session_id: Uuid,
         prompt: String,
     ) -> ApprovalRequest {
-        use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
+        use swage_protocol::client::question::QuestionSubject;
         use swage_protocol::client::resource::{Resource, ResourceItem};
-        use swage_storage::NewApprovalRequest;
         let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+        self.ask_about(session_id, subject, prompt).await
+    }
+
+    /// Ask whether a change made in the conversation is to stay.
+    pub(crate) async fn ask_to_keep_a_change(&self) -> ApprovalRequest {
+        let subject = swage_protocol::client::question::QuestionSubject::KeepChange {
+            change: "the default model".into(),
+        };
+        self.ask_about(self.session_id, subject, "Keep the new model?".into())
+            .await
+    }
+
+    async fn ask_about(
+        &self,
+        session_id: Uuid,
+        subject: swage_protocol::client::question::QuestionSubject,
+        prompt: String,
+    ) -> ApprovalRequest {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::NewApprovalRequest;
         let place = crate::question::question_place(&self.state, session_id)
             .await
             .unwrap();

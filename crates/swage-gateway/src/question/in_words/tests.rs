@@ -812,7 +812,7 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
         "reject it",
     ];
 
-    for closed in [false, true] {
+    for closing in ["still open", "withdrawn", "answered in another window"] {
         let gateway = started().await;
         let open = left(&gateway, "example.org", None).await;
         let turn = crate::question::fixture::running(&gateway, false)
@@ -830,7 +830,7 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
             .await
             .unwrap()
             .unwrap();
-        if closed {
+        if closing == "withdrawn" {
             let withdraw = Change::Edit {
                 turn,
                 hold: false,
@@ -848,19 +848,19 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
                     .is_ok()
             );
         }
+        if closing == "answered in another window" {
+            crate::agent_questions::tests::answer_question(&gateway, turn, "The second one").await;
+        }
         for shown in [Some(open), None] {
             for words in phrases {
                 let err = answer(&gateway.state, gateway.session_id, None, words, shown)
                     .await
                     .err();
-                assert!(
-                    err.is_some(),
-                    "closed={closed}, shown={shown:?}, words={words:?}"
-                );
+                assert!(err.is_some(), "{closing}, shown={shown:?}, words={words:?}");
                 assert_eq!(
                     state_of(&gateway, open).await,
                     ApprovalState::Pending,
-                    "closed={closed}, shown={shown:?}, words={words:?}"
+                    "{closing}, shown={shown:?}, words={words:?}"
                 );
             }
         }
@@ -873,11 +873,11 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
         )
         .await
         .unwrap();
-        assert!(decided.is_some(), "closed={closed}");
+        assert!(decided.is_some(), "{closing}");
         assert_eq!(
             state_of(&gateway, open).await,
             ApprovalState::Approved,
-            "closed={closed}"
+            "{closing}"
         );
     }
 
@@ -931,4 +931,47 @@ async fn a_scoped_yes_never_approves_a_permission_beside_an_agents_question() {
         .is_some()
     );
     assert_eq!(state_of(&gateway, open).await, ApprovalState::Approved);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_it_beside_an_agents_question_changes_nothing() {
+    use swage_protocol::client::agent_question::QuestionWording;
+    use swage_storage::agent_questions::Edit;
+
+    for answered in [false, true] {
+        let gateway = started().await;
+        let change = left_about(
+            &gateway,
+            QuestionSubject::KeepChange {
+                change: "the default model".into(),
+            },
+            None,
+        )
+        .await;
+        let turn = crate::question::fixture::running(&gateway, false)
+            .await
+            .turn_id;
+        let ask = Edit::Ask {
+            wording: QuestionWording {
+                question: "Keep the old layout?".into(),
+                suggestions: Vec::new(),
+                multiple: false,
+            },
+            wait: true,
+        };
+        crate::agent_questions::ask(&gateway.state, turn, None, vec![ask])
+            .await
+            .unwrap()
+            .unwrap();
+        if answered {
+            crate::agent_questions::tests::answer_question(&gateway, turn, "No").await;
+        }
+        for words in ["keep it", "put it back", "yes"] {
+            for shown in [Some(change), None] {
+                let told = answer(&gateway.state, gateway.session_id, None, words, shown).await;
+                assert!(told.is_err(), "{words}, answered: {answered}");
+                assert_eq!(state_of(&gateway, change).await, ApprovalState::Pending);
+            }
+        }
+    }
 }

@@ -1779,6 +1779,8 @@ mod tests {
         pause_poll: Arc<AtomicBool>,
         pause_second: Arc<AtomicBool>,
         hold_receipt: Arc<AtomicBool>,
+        /// Hold the next message before it reaches the chat.
+        hold_arrival: Arc<AtomicBool>,
         polling: Arc<Notify>,
         resume: Arc<Notify>,
         updates: Arc<Mutex<Vec<TelegramUpdate>>>,
@@ -1903,6 +1905,10 @@ mod tests {
             if state.sent.lock().unwrap().len() == 1
                 && state.pause_second.swap(false, Ordering::SeqCst)
             {
+                state.polling.notify_one();
+                state.resume.notified().await;
+            }
+            if state.hold_arrival.swap(false, Ordering::SeqCst) {
                 state.polling.notify_one();
                 state.resume.notified().await;
             }
@@ -3675,6 +3681,202 @@ mod tests {
             Box::pin(poll_once(state, &client)).await.unwrap();
             assert_eq!(standing().await, ApprovalState::Approved, "{closing}");
         }
+    }
+
+    /// Close every agent's question as `ago`, as though elsewhere.
+    async fn closed_elsewhere(
+        gateway: &crate::question::fixture::Fixture,
+        turn: Uuid,
+        ago: chrono::Duration,
+    ) {
+        use swage_storage::agent_questions::{Change, Edit};
+        let withdraw = Change::Edit {
+            turn,
+            hold: false,
+            minutes: None,
+            route: Default::default(),
+            edits: vec![Edit::Withdraw { number: 1 }],
+        };
+        let changed = gateway.state.storage.change_agent_questions(withdraw).await;
+        assert!(changed.unwrap().is_ok());
+        gateway
+            .storage
+            .with_conn(move |db| {
+                db.execute(
+                    "UPDATE agent_questions SET record = json_set(record, '$.closed_at', ?1)",
+                    [(chrono::Utc::now() - ago).to_rfc3339()],
+                )
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Making a question wait sends it to the chat again. The chat can get
+    /// the first copy last, below a request for permission that came between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_below_a_late_copy_of_an_agents_question_never_gives_a_permission() {
+        use swage_storage::ApprovalState;
+        use swage_storage::agent_questions::Edit;
+
+        for receipt_lost in [false, true] {
+            let (gateway, client, telegram) = linked_questions().await;
+            let state = &gateway.state;
+            let turn = crate::question::fixture::running(&gateway, false)
+                .await
+                .turn_id;
+            telegram.hold_arrival.store(true, Ordering::SeqCst);
+            ask_in_telegram(state, turn, "Is Bath close enough?".into()).await;
+            telegram.polling.notified().await;
+            let wait_less = Edit::Revise {
+                number: 1,
+                question: None,
+                suggestions: None,
+                multiple: None,
+                wait: Some(false),
+            };
+            crate::agent_questions::ask(state, turn, None, vec![wait_less])
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while telegram.sent.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the second copy arrives while the first is held");
+            let permit = gateway
+                .ask_for_administrator(gateway.session_id, "Restart the server?".into())
+                .await;
+            telegram.lose_answer.store(receipt_lost, Ordering::SeqCst);
+            telegram.resume.notify_one();
+            state.drain_sends().await;
+            telegram.lose_answer.store(false, Ordering::SeqCst);
+            {
+                let sent = telegram.sent.lock().unwrap();
+                let texts: Vec<_> = sent.iter().map(|m| m.text.as_str()).collect();
+                assert!(texts[0].contains("Is Bath close enough?"), "{texts:?}");
+                assert!(texts[1].contains("Restart the server?"), "{texts:?}");
+                assert!(texts[2].contains("Is Bath close enough?"), "{texts:?}");
+            }
+            closed_elsewhere(&gateway, turn, chrono::Duration::hours(1)).await;
+            let standing = async || {
+                let stored = state.storage.get_approval(permit.id).await;
+                stored.unwrap().unwrap().state
+            };
+            for words in ["yes", "yes 1", "Approved", "yes, always"] {
+                say_in_chat(&telegram, words);
+                Box::pin(poll_once(state, &client)).await.unwrap();
+                assert_eq!(
+                    standing().await,
+                    ApprovalState::Pending,
+                    "{words}, receipt lost: {receipt_lost}"
+                );
+            }
+            say_in_chat(&telegram, "allow #1");
+            Box::pin(poll_once(state, &client)).await.unwrap();
+            assert_eq!(standing().await, ApprovalState::Approved);
+        }
+    }
+
+    /// A copy Telegram never confirmed arrived, if at all, before its request
+    /// ran out. It doesn't stand below everything that is asked afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_yes_still_answers_a_permission_asked_long_after_an_unconfirmed_question() {
+        let (gateway, client, telegram) = linked_questions().await;
+        let state = &gateway.state;
+        let turn = crate::question::fixture::running(&gateway, false)
+            .await
+            .turn_id;
+        telegram.lose_answer.store(true, Ordering::SeqCst);
+        ask_in_telegram(state, turn, "Is Bath close enough?".into()).await;
+        state.drain_sends().await;
+        telegram.lose_answer.store(false, Ordering::SeqCst);
+        closed_elsewhere(&gateway, turn, chrono::Duration::minutes(30)).await;
+        gateway
+            .storage
+            .with_conn(|db| {
+                db.execute(
+                    "UPDATE agent_questions SET record = json_set(record,
+                         '$.chats[0].started_at', ?1, '$.chats[0].pending.started_at', ?1)",
+                    [(chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()],
+                )
+            })
+            .await
+            .unwrap();
+        let permit = gateway
+            .ask_for_administrator(gateway.session_id, "Restart the server?".into())
+            .await;
+        say_in_chat(&telegram, "yes");
+        Box::pin(poll_once(state, &client)).await.unwrap();
+        let stored = state.storage.get_approval(permit.id).await;
+        assert_eq!(
+            stored.unwrap().unwrap().state,
+            swage_storage::ApprovalState::Approved
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_it_beside_an_agents_question_keeps_no_change() {
+        use swage_storage::ApprovalState;
+
+        for (unclear, clear, expected) in [
+            ("keep it", "keep it #1", ApprovalState::Approved),
+            ("put it back", "put it back #1", ApprovalState::Rejected),
+            ("Keep that.", "allow", ApprovalState::Approved),
+            ("undo it 1", "undo it #1", ApprovalState::Rejected),
+        ] {
+            for closed in [false, true] {
+                let (gateway, client, telegram) = linked_questions().await;
+                let state = &gateway.state;
+                let change = gateway.ask_to_keep_a_change().await;
+                let turn = crate::question::fixture::running(&gateway, false)
+                    .await
+                    .turn_id;
+                ask_in_telegram(state, turn, "Keep the old layout?".into()).await;
+                state.drain_sends().await;
+                state
+                    .occupy_session(gateway.session_id, Default::default())
+                    .await;
+                if closed {
+                    closed_elsewhere(&gateway, turn, chrono::Duration::hours(1)).await;
+                }
+                for (words, expected) in
+                    [(unclear, ApprovalState::Pending), (clear, expected.clone())]
+                {
+                    say_in_chat(&telegram, words);
+                    Box::pin(poll_once(state, &client)).await.unwrap();
+                    let stored = state.storage.get_approval(change.id).await;
+                    let stored = stored.unwrap().unwrap().state;
+                    assert_eq!(stored, expected, "{words}, closed: {closed}");
+                    let notice = telegram.sent.lock().unwrap().last().unwrap().text.clone();
+                    if expected == ApprovalState::Pending {
+                        assert!(notice.contains("keep it #1"), "{notice}");
+                    }
+                }
+            }
+        }
+
+        // With no change to keep, the words are for the agent.
+        let (gateway, client, telegram) = linked_questions().await;
+        let state = &gateway.state;
+        let turn = crate::question::fixture::running(&gateway, false)
+            .await
+            .turn_id;
+        ask_in_telegram(state, turn, "Keep the old layout?".into()).await;
+        state.drain_sends().await;
+        state
+            .occupy_session(gateway.session_id, Default::default())
+            .await;
+        say_in_chat(&telegram, "keep it");
+        Box::pin(poll_once(state, &client)).await.unwrap();
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(gateway.session_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].content, "keep it");
     }
 
     #[tokio::test(flavor = "multi_thread")]

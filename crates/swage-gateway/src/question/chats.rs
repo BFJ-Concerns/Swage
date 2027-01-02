@@ -618,6 +618,14 @@ impl Written {
         }
     }
 
+    /// The last of the messages a question came in that the person had then.
+    pub(crate) fn last_seen(self, message_ids: &[i64]) -> Option<i64> {
+        message_ids
+            .iter()
+            .rfind(|id| self.message_id.is_none_or(|written| **id < written))
+            .copied()
+    }
+
     /// Whether words written then may be meant for a question that closed at
     /// `closed_at`.
     pub(crate) fn just_after(self, closed_at: DateTime<Utc>) -> bool {
@@ -814,16 +822,17 @@ pub(crate) async fn answer_with_origin_meta(
         }
     }
 
-    // A plain yes or no could as well answer an agent's question. The chat
-    // goes on showing one that has closed, so weigh what it showed the person
-    // as they wrote. Only a # or a native reply names the permission.
+    // A plain yes or no could as well answer an agent's question, and so
+    // could "keep it". The chat goes on showing one that has closed, so weigh
+    // what it showed the person as they wrote. Only a # or a native reply
+    // names the request to Swage.
     let named = reply_to_message_id.is_some()
         || reference.is_some()
             && message
                 .split_whitespace()
                 .last()
                 .is_some_and(|word| word.starts_with('#'));
-    let asked = if said.is_bare() && !named {
+    let asked = if said.fits_an_agents_question() && !named {
         crate::agent_questions::chats::shown_to(state, chat, written).await?
     } else {
         Vec::new()
@@ -889,13 +898,9 @@ pub(crate) async fn answer_with_origin_meta(
                         ))
             })
         {
-            let words = if said.allows() {
-                "allow"
-            } else {
-                "don’t allow"
-            };
             return Ok(Some(Reply::Notice(format!(
-                "That could answer the agent’s question as well, so nothing has changed. For permission use “{words} #{label}”."
+                "That could answer the agent’s question as well, so nothing has changed. {}",
+                replies(&question, &format!(" #{label}"))
             ))));
         }
         return match said.addressed().to(&question) {
@@ -948,15 +953,21 @@ pub(crate) async fn answer_with_origin_meta(
         .into_iter()
         .filter(|(d, _, _, _)| fits_said(d))
         .collect();
-    let permission_waits = applicable.iter().any(|(d, still_for_chat, _, _)| {
-        *still_for_chat && d.question.state == ApprovalState::Pending
-    });
+    let waiting: Vec<_> = applicable
+        .iter()
+        .filter(|(d, still_for_chat, _, _)| {
+            *still_for_chat && d.question.state == ApprovalState::Pending
+        })
+        .collect();
+    let permission_waits = !waiting.is_empty();
     // One that is no longer for this chat still keeps the words from a
     // request for permission beside it.
     if let Some(question) = asked
         .iter()
         .filter(|q| {
-            q.current && (!q.answered_here || q.open_then) && (q.for_chat || permission_waits)
+            q.current
+                && (!q.answered_here || q.open_then)
+                && (permission_waits || q.for_chat && said.is_bare())
         })
         .max_by_key(|q| q.open && q.for_chat)
     {
@@ -976,10 +987,21 @@ pub(crate) async fn answer_with_origin_meta(
         } else {
             "The agent’s question has closed, so nothing has changed."
         };
-        let permission = if permission_waits {
-            "For permission use “allow” or “don’t allow”."
+        let changes: Vec<_> = waiting
+            .iter()
+            .filter(|(d, _, _, _)| matches!(d.question.subject, QuestionSubject::KeepChange { .. }))
+            .collect();
+        let permission = if let [(change, _, _, label)] = changes[..]
+            && waiting.len() == 1
+        {
+            format!(
+                "About the change Swage asks you to keep: {}",
+                replies(&change.question, &format!(" #{label}"))
+            )
+        } else if permission_waits {
+            "For permission use “allow” or “don’t allow”.".into()
         } else {
-            "You can still send a message."
+            "You can still send a message.".into()
         };
         return Ok(Some(Reply::Notice(format!("{question} {permission}"))));
     }
