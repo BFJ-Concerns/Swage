@@ -5,11 +5,11 @@ use swage_core::StorageError;
 use uuid::Uuid;
 
 use super::{SqliteStorage, turn::LIVE_TURN_STATES, turn_queue::TURN_STOP_REQUESTED};
-use crate::INSTALLED_PROGRAM_TURN_EVENT;
 use crate::agent_questions::{
     AgentQuestionStore, AskingTurn, Change, Changed, ChangedIn, Record, Refused, RemovedCopy,
     Scope, TakingCall, ending,
 };
+use crate::{INSTALLED_PROGRAM_TURN_EVENT, QueuedTurnOptions};
 
 fn invalid(error: impl std::fmt::Display) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -113,7 +113,8 @@ fn owe_reply(conn: &Connection, turn: Uuid) -> rusqlite::Result<()> {
 }
 
 /// Whether a message the person wrote instead of answering is still waiting
-/// for the agent of `thread`, at work on `turn`, to read it.
+/// for the agent of `thread`, at work on `turn`, to read it. One sent to
+/// another turn is not ([`QueuedTurnOptions::lets_go_of`]).
 ///
 /// A message stays in the queue until the record shows that it was read, which
 /// can come after the agent's next call. One that was in a request of the
@@ -124,6 +125,7 @@ fn unread_message(conn: &Connection, thread: Uuid, turn: Uuid) -> rusqlite::Resu
     conn.prepare_cached(&format!(
         "SELECT 1 FROM turn_queue q
          WHERE thread_id = ?1 AND json_extract(turn_options, '$.lets_go')
+           AND COALESCE(json_extract(turn_options, '$.steer_turn_id'), ?2) = ?2
            AND (NOT EXISTS (SELECT 1 FROM steering_offers o
                             WHERE o.queued_id = q.id AND o.turn_id = ?2)
                 OR EXISTS (SELECT 1 FROM audit_events e
@@ -134,8 +136,16 @@ fn unread_message(conn: &Connection, thread: Uuid, turn: Uuid) -> rusqlite::Resu
 }
 
 /// Let the calls that stay for an answer in `thread` go on, as a message to
-/// its agent is saved. What an ended turn left waiting goes on waiting.
-pub(super) fn let_go(conn: &Connection, thread: Uuid) -> rusqlite::Result<()> {
+/// its agent is saved with `options`, where they say so. What an ended turn
+/// left waiting goes on waiting.
+pub(super) fn let_go(
+    conn: &Connection,
+    thread: Uuid,
+    options: &QueuedTurnOptions,
+) -> rusqlite::Result<()> {
+    if !options.lets_go {
+        return Ok(());
+    }
     let running: Option<String> = conn
         .query_row(
             &format!("SELECT id FROM turns WHERE thread_id = ?1 AND state IN {LIVE_TURN_STATES}"),
@@ -147,6 +157,9 @@ pub(super) fn let_go(conn: &Connection, thread: Uuid) -> rusqlite::Result<()> {
         return Ok(());
     };
     let turn = turn.parse().map_err(invalid)?;
+    if !options.lets_go_of(turn) {
+        return Ok(());
+    }
     for mut row in read(conn, Scope::Turn(turn), Utc::now())? {
         if row.open() && row.holds_call() {
             row.let_go();

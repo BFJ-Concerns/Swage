@@ -43,14 +43,15 @@ impl InMemoryDb {
 
     /// As the store does in the write that saves a message sent in place of
     /// an answer.
-    pub(super) fn let_go(&mut self, thread: Uuid) {
+    pub(super) fn let_go(&mut self, thread: Uuid, options: &swage_storage::QueuedTurnOptions) {
         self.refresh_questions(chrono::Utc::now());
         for row in &mut self.agent_questions {
             let live = self
                 .turns
                 .get(&row.view.turn_id)
                 .is_some_and(|turn| !turn.state.is_terminal());
-            if live && row.view.thread_id == thread && row.open() && row.holds_call() {
+            let meant = live && options.lets_go_of(row.view.turn_id);
+            if meant && row.view.thread_id == thread && row.open() && row.holds_call() {
                 row.let_go();
             }
         }
@@ -123,7 +124,10 @@ impl AgentQuestionStore for MockStorage {
         if let Ok(changed) = &mut result {
             let unread = db.turn_queue.iter().any(|input| {
                 input.thread_id == owner.thread_id
-                    && input.turn_options.as_ref().is_some_and(|o| o.lets_go)
+                    && input
+                        .turn_options
+                        .as_ref()
+                        .is_some_and(|o| o.lets_go_of(owner.turn_id))
             });
             for row in changed.iter_mut().filter(|row| row.holds_call()) {
                 if holds && unread {

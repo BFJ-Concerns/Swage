@@ -4053,7 +4053,7 @@ pub struct QueuedTurnOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_links: Option<Vec<crate::agent_questions::QuestionLink>>,
     /// A person's message that a call staying for their answer goes on for.
-    /// No call of its thread stays for an answer while it is unread.
+    /// See [`Self::lets_go_of`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lets_go: bool,
     /// The chats whose answers take this work up. Each waits to hear how it
@@ -4117,6 +4117,15 @@ impl QueuedTurnOptions {
             lets_go: true,
             ..Self::default()
         }
+    }
+
+    /// Whether no call of `turn`, a turn of the message's own thread, stays
+    /// for an answer while the message is unread. One sent to a turn is for
+    /// that turn alone: the person had not seen what a later one asks. One
+    /// that names none, as a chat's does, is next for whatever turn is at
+    /// work.
+    pub fn lets_go_of(&self, turn: Uuid) -> bool {
+        self.lets_go && self.steer_turn_id.is_none_or(|target| target == turn)
     }
 
     /// Whether this is the continuation of the turn or workflow run `work`.

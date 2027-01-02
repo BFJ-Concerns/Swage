@@ -852,6 +852,46 @@ async fn a_chats_message_is_not_kept_behind_a_question_asked_after_it() {
     assert_eq!(talk.replies(2).await, ["The shelf can wait.", "Painted."]);
 }
 
+/// The person wrote to work that had ended by the time their message came. It
+/// is not for the work going on now, whose questions they had not seen, so
+/// each of those waits for its answer and the message comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_work_that_has_ended_leaves_what_later_work_asks_waiting() {
+    let talk = Conversation::with(vec![
+        says("The shelf is up."),
+        asks("Which wood?", true),
+        asks("Which colour?", true),
+        says("The table is done."),
+        says("Painted."),
+    ])
+    .await;
+    talk.send("Build the shelf").await;
+    talk.replies(1).await;
+    let turns = talk.state.storage.list_turns_by_thread(talk.thread);
+    let shelf = turns.await.unwrap().remove(0).id;
+    talk.send("Build a table").await;
+    let asked = async |text: &str| {
+        talk.comes_to(text, async || {
+            let mut asked = talk.questions().await.into_iter();
+            asked.find(|question| question.wording.question == text)
+        })
+        .await
+    };
+    for (sends, text) in [(true, "Which wood?"), (false, "Which colour?")] {
+        let question = asked(text).await;
+        if sends {
+            let late = json!({"content": "Paint the shelf", "steer_turn_id": shelf});
+            talk.send_with(late).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(asked(text).await.waiting, "{text}");
+        talk.answer(&question, PersonAnswer::Choices { indices: vec![1] })
+            .await;
+    }
+    let replies = ["The shelf is up.", "The table is done.", "Painted."];
+    assert_eq!(talk.replies(3).await, replies);
+}
+
 /// The person chose to have this message wait its turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_put_in_the_queue_leaves_the_question_waiting() {

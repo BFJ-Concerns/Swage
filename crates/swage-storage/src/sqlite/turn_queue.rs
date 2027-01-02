@@ -338,8 +338,8 @@ fn enqueue_inputs(
         }
         // In the write that saves the message, so neither stands without the
         // other, and a question asked once it is read waits as any does.
-        if input.turn_options.as_ref().is_some_and(|o| o.lets_go) {
-            super::agent_questions::let_go(tx, input.thread_id)?;
+        if let Some(options) = &input.turn_options {
+            super::agent_questions::let_go(tx, input.thread_id, options)?;
         }
         queued.push(QueuedTurnInput {
             requested_model: input.requested_model,
