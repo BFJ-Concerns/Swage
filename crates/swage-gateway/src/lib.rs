@@ -159,6 +159,7 @@ pub(crate) mod test_support {
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
+    mod stopped_gateway;
     mod waiting;
 
     pub(crate) use gateway_state::*;
@@ -167,6 +168,7 @@ pub(crate) mod test_support {
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
     pub(crate) type ProcessEnvGuard = crate::fixtures::ProcessEnvGuard<ProcessEnvLock>;
+    pub(crate) use stopped_gateway::*;
     pub(crate) use waiting::*;
 
     /// A workspace session that asks the person before it changes anything.

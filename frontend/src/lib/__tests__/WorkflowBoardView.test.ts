@@ -3,6 +3,7 @@ import { flushSync } from "svelte";
 import { createClassComponent } from "svelte/legacy";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import WorkflowBoardView from "../components/WorkflowBoardView.svelte";
+import { readableText } from "./readable-text";
 import { openShelf } from "../kept-in-browser";
 import type { BoardPostRequest } from "../protocol/BoardPostRequest";
 import type { WorkflowBoard } from "../protocol/WorkflowBoard";
@@ -249,6 +250,17 @@ it("asks a member in private when the person needs an answer", async () => {
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].destination).toEqual({ kind: "direct" });
   expect(requests[0].addressed).toEqual([{ kind: "question", member_id: "press" }]);
+});
+
+it.each(["private", "private/press"])("says before anything is written how far a private message can travel (%s)", async place => {
+  await visit(place);
+  const sentences = readableText().split(".");
+  const told = (...parts: RegExp[]) => sentences.some(sentence => parts.every(part => part.test(sentence)));
+  // Each way out, with who it reaches.
+  expect(told(/\bevent\b/, /\b(every|any)(one|body)\b/, /\brun\b/)).toBe(true);
+  expect(told(/\breply\b/, /\bworkflow\b/, /\bpass\b/)).toBe(true);
+  expect(told(/\bagents\b/i, /\bconversations\b/)).toBe(true);
+  expect(told(/\bagents\b/i, /\bread this board for you\b/)).toBe(true);
 });
 
 it("shows an asker who still owes an answer and links to the one that came", async () => {

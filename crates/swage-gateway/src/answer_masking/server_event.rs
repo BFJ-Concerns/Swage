@@ -402,6 +402,7 @@ mod tests {
                     result: Some(WorkflowJournalResult::WorkflowCall {
                         output: json!({"kind": "workflow_call"}),
                     }),
+                    private_exchange: None,
                     error_message: None,
                     agent_call: None,
                     effect: None,

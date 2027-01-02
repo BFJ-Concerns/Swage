@@ -21385,6 +21385,17 @@
               "null"
             ]
           },
+          "private_exchange": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowPrivateExchange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set where `result` holds a worker's reply that may repeat private\nmessages the reader had no part in."
+          },
           "request": true,
           "result": {
             "anyOf": [
@@ -22160,6 +22171,17 @@
               "null"
             ]
           },
+          "private_exchange": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowPrivateExchange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set as the account is read, never stored."
+          },
           "seq": {
             "format": "uint64",
             "minimum": 0,
@@ -22191,6 +22213,21 @@
           "results"
         ],
         "type": "object"
+      },
+      "WorkflowPrivateExchange": {
+        "description": "What became, for this reader, of a worker's reply written after private\nmessages on the run's board that the reader had no part in. The reply may\nrepeat them.",
+        "oneOf": [
+          {
+            "const": "reply_may_repeat",
+            "description": "The person's view. The reply is here, to be opened knowingly.",
+            "type": "string"
+          },
+          {
+            "const": "reply_withheld",
+            "description": "An agent's view. `output` is null in place of what the worker replied.",
+            "type": "string"
+          }
+        ]
       },
       "WorkflowProviderRound": {
         "description": "One provider request round inside a worker call.\n\nA round with no `completed_at` is still outstanding: the request went to\nthe provider and no response has come back. A settled round names what\ncame back, so a tool loop (rounds settling with tool calls), a hung\nrequest (an outstanding round), and a slow response (a settled round with\na long span) are told apart from the record alone. A round the\ninterruption caught also ends — at the moment the request became\nunanswerable rather than at a response — and its outcome says so.",

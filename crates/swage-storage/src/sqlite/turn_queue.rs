@@ -536,8 +536,7 @@ impl TurnQueueStore for SqliteStorage {
         let mut reason = reason.to_owned();
         self.mask(&mut reason);
         self.mask(&mut input.content);
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.with_conn(move |conn| self.ending_turn(conn, parent_turn_id, |tx| {
             // Consume the recovery mark in the same transaction as the queue
             // write, so a second startup cannot enqueue this parent again.
             // The continuation answers the admitted inputs. A neighbour
@@ -558,7 +557,7 @@ impl TurnQueueStore for SqliteStorage {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
             super::tool_call::settle_started_calls(
-                &tx,
+                tx,
                 parent_turn_id,
                 crate::store::INTERRUPTED_TOOL_RESULT,
                 crate::store::INTERRUPTED_TOOL_STATUS,
@@ -582,11 +581,10 @@ impl TurnQueueStore for SqliteStorage {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
             }
-            let queued = enqueue_inputs(&tx, vec![input], None)?
+            let queued = enqueue_inputs(tx, vec![input], None)?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            tx.commit()?;
             Ok(queued)
-        }).await
+        })).await
     }
 
     async fn queued_api_request(

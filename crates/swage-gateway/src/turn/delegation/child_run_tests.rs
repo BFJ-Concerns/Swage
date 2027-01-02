@@ -3,7 +3,7 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
 use swage_storage::store::{
-    AgentDefinitionStore, AgentMessageStore, ContextSnapshotStore, SessionStore,
+    AgentDefinitionStore, AgentMessageStore, ContextSnapshotStore, SecretStore, SessionStore,
     SkillActivationStore, TaskDefinitionStore, ThreadStore, TopicStore, TurnStore,
 };
 use swage_tool::tool::Tool;
@@ -2204,9 +2204,20 @@ async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
-    let _swage_home = SwageHomeGuard::isolate();
+/// A child of `root` that is part way through its answer to `task`, which
+/// `delegating` waits for.
+struct ChildAtWork {
+    storage: Arc<swage_storage::SqliteStorage>,
+    state: AppState,
+    stop: CancellationToken,
+    delegating: futures::future::BoxFuture<'static, Result<DelegationOutcome, AgentError>>,
+    turn_id: Uuid,
+    events: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+    /// What its model was sent first, as recorded.
+    sent: String,
+}
+
+async fn child_at_work(task: &'static str) -> ChildAtWork {
     let fixture = delegation_bounds_state(vec![], swage_config::ResolvedConfig::default()).await;
     let state = AppState::for_test(
         fixture.storage.clone(),
@@ -2239,7 +2250,7 @@ async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
             .unwrap();
     }
     let stop = CancellationToken::new();
-    let delegating = tokio::spawn({
+    let mut delegating = Box::pin({
         let (handler, stop) = (
             GatewayDelegationHandler::unlimited_for_tests(state.clone()),
             stop.clone(),
@@ -2248,7 +2259,7 @@ async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
             handler
                 .handle_delegation(
                     "reader",
-                    "Sort the entries.",
+                    task,
                     None,
                     None,
                     None,
@@ -2267,25 +2278,55 @@ async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
                 .await
         }
     });
-    let child = crate::test_support::observe_until(async || {
-        let children = fixture.storage.list_sessions_by_agent_id("reader").await;
-        children.unwrap().first().map(|session| session.id)
-    })
-    .await
-    .expect("the child has a conversation");
+    let at_work = async {
+        let child = crate::test_support::observe_until(async || {
+            let children = fixture.storage.list_sessions_by_agent_id("reader").await;
+            children.unwrap().first().map(|session| session.id)
+        })
+        .await
+        .expect("the child has a conversation");
 
-    let (turn_id, mut events) = crate::test_support::open_half_written_turn(&state, child).await;
-    let sent = crate::test_support::observe_until(async || {
-        let report = fixture.storage.get_snapshot(turn_id).await.unwrap()?;
-        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
-        let request = report["provider_visible"]["requests"].get(0)?;
-        Some(request["request"].to_string())
-    })
-    .await
-    .expect("what the child's model was sent is recorded while it answers");
+        let (turn_id, events) = crate::test_support::open_half_written_turn(&state, child).await;
+        let sent = crate::test_support::observe_until(async || {
+            let report = fixture.storage.get_snapshot(turn_id).await.unwrap()?;
+            let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+            let request = report["provider_visible"]["requests"].get(0)?;
+            Some(request["request"].to_string())
+        })
+        .await
+        .expect("what the child's model was sent is recorded while it answers");
+        (turn_id, events, sent)
+    };
+    let (turn_id, events, sent) = tokio::select! {
+        _ = &mut delegating => unreachable!("the child is not told to stop"),
+        at_work = at_work => at_work,
+    };
+    ChildAtWork {
+        storage: fixture.storage.clone(),
+        state: state.clone(),
+        stop,
+        delegating,
+        turn_id,
+        events,
+        sent,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let ChildAtWork {
+        storage,
+        state,
+        stop,
+        delegating,
+        turn_id,
+        mut events,
+        sent,
+    } = child_at_work("Sort the entries.").await;
     assert!(sent.contains("Sort the entries."), "{sent}");
     stop.cancel();
-    let _ = delegating.await.unwrap();
+    let _ = delegating.await;
     // What it wrote is recorded, and the view hears the end of it once.
     let ended = crate::test_support::observe_until(async || {
         std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
@@ -2308,4 +2349,81 @@ async fn a_delegated_child_at_work_can_be_watched_and_its_requests_read() {
         .is_some(),
         "nothing more is kept of a child that has ended"
     );
+    state.record_writes.close();
+    state.record_writes.wait().await;
+    let unfinished = storage.unfinished_snapshots().await.unwrap();
+    assert!(unfinished.is_empty(), "its report has had its last write");
+}
+
+/// The tool call that waits for the child goes away, or Swage does, before or
+/// after any write the child still makes from its Stop on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_report_is_finished_though_its_waiting_parent_goes_before_the_last_write() {
+    const SAVED: &str = "token-saved-before-the-stop";
+    const LATE: &str = "token-given-as-the-wait-ended";
+    let _swage_home = SwageHomeGuard::isolate();
+    let directory = tempfile::tempdir().unwrap();
+    let mut last_write_waited = false;
+    for writes in 0.. {
+        let ChildAtWork {
+            storage,
+            state,
+            stop,
+            mut delegating,
+            turn_id,
+            events: _events,
+            sent,
+        } = child_at_work("Sort token-saved-before-the-stop, token-given-as-the-wait-ended.").await;
+        assert!(sent.contains(SAVED) && sent.contains(LATE), "{sent}");
+        crate::test_support::save_login(&state, SAVED).await;
+
+        let mut held = crate::test_support::HeldStore::hold(&storage).await;
+        stop.cancel();
+        let finished = held.let_through(writes, &mut delegating).await;
+        // A crash here would leave the store as it is now. The copy is next
+        // to have the connection, before what the child still has to write.
+        let path = directory.path().join(format!("{writes}.db"));
+        let copy = path.to_str().unwrap().to_owned();
+        let mut crashed =
+            Box::pin(storage.with_conn(|conn| conn.execute("VACUUM INTO ?1", [copy])));
+        assert!(futures::poll!(&mut crashed).is_pending());
+        storage.registered_secret_values().keep_given(LATE);
+        drop(delegating);
+        drop(held);
+        crashed.await.unwrap();
+        state.record_writes.close();
+        state.record_writes.wait().await;
+        assert!(storage.unfinished_snapshots().await.unwrap().is_empty());
+        let left = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+        assert!(!left.contains(SAVED));
+
+        let crashed = swage_storage::SqliteStorage::open(&path).unwrap();
+        let marked = crashed.unfinished_snapshots().await.unwrap() == [turn_id];
+        let ended = crashed.get_turn(turn_id).await.unwrap().unwrap().state;
+        let held = crashed.get_snapshot(turn_id).await.unwrap().unwrap();
+        assert!(
+            marked || !held.contains(SAVED),
+            "stopped after {writes} writes"
+        );
+        assert!(
+            !marked || !left.contains(LATE),
+            "left after {writes} writes"
+        );
+        last_write_waited |= marked && ended.is_terminal();
+        drop(crashed);
+
+        let next = crate::test_support::Started::on(&path)
+            .await
+            .settled()
+            .await;
+        let ended = next.get_turn(turn_id).await.unwrap().unwrap().state;
+        assert!(ended.is_terminal());
+        let stored = next.get_snapshot(turn_id).await.unwrap().unwrap();
+        assert!(!stored.contains(SAVED));
+        assert!(stored.contains("[REDACTED_SECRET]"));
+        if finished {
+            break;
+        }
+    }
+    assert!(last_write_waited);
 }

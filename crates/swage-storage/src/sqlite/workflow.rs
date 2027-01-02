@@ -614,6 +614,17 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
+    async fn workflow_private_replies(
+        &self,
+        run_ids: &[Uuid],
+        reader: Option<Uuid>,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        let ids = serde_json::to_string(run_ids)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        self.with_conn(move |conn| board::private_replies(conn, &ids, reader))
+            .await
+    }
+
     async fn board_worker(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
         self.with_conn(move |conn| board::worker(conn, session_id))
             .await

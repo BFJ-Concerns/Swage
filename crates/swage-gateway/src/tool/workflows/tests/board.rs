@@ -1824,3 +1824,406 @@ async fn a_question_arrives_whole_behind_a_long_followed_post() {
     assert!(turn.contains(question));
     assert!(turn.contains("detail detail") && !turn.contains(&long));
 }
+
+/// Whatever a worker repeats of a private message in its reply, an agent
+/// that was no part of the exchange reads only that a reply is withheld, by
+/// every way there is to read a run. Other replies stay readable, and so does
+/// the exchange to a worker that was in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_repeats_a_private_message_is_kept_from_agents_outside_it() {
+    const REPEATED: &str = "the embargo lifts on Friday";
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker", "printer"]).await;
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    let calls: Vec<_> = journal
+        .iter()
+        .filter(|entry| entry.kind == "agent_call")
+        .cloned()
+        .collect();
+    let reply = async |call: Uuid, said: &str| {
+        let result = json!({
+            "output": said,
+            "usage": {"availability":"known","input_tokens":1,"output_tokens":1}
+        });
+        store
+            .complete_workflow_journal_entry(call, result)
+            .await
+            .unwrap();
+    };
+    let request = calls[0].request.clone();
+    let before = store
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 20,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    reply(before, "The first draft is done.").await;
+
+    let d = member_tools();
+    let writer = context(&state, sessions[0], &d);
+    d.dispatch(
+        WORKFLOW_CONTROL,
+        json!({
+            "action":"message_member", "to":"checker", "send_id":"embargo",
+            "body":format!("Tell nobody, but {REPEATED}.")
+        }),
+        &writer,
+        "gateway",
+    )
+    .await
+    .unwrap();
+    let told = format!("The writer told me that {REPEATED}.");
+    reply(calls[0].id, &told).await;
+    reply(calls[2].id, "The plates are ready.").await;
+
+    let anywhere = dispatcher(&["workflow"]);
+    let here = dispatcher(&["workflow_run_status", "workflow_run_account"]);
+    let observer = store
+        .create_session(fixtures::new_session(topic))
+        .await
+        .unwrap()
+        .id;
+    let read = async |tools: &Arc<ToolDispatcher>, session: Uuid, name: &str, args: Value| {
+        tools
+            .dispatch(name, args, &context(&state, session, tools), "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let detail = json!({"operation":"get_workflow_run","path":{"id":run}});
+    let entry = |view: &Value, id: Uuid| {
+        let entries = view["journal"].as_array().unwrap();
+        entries
+            .iter()
+            .find(|entry| entry["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+
+    let journal = read(&anywhere, observer, "workflow", detail.clone()).await;
+    let withheld = entry(&journal, calls[0].id);
+    assert_eq!(withheld["private_exchange"], "reply_withheld");
+    assert!(withheld["result"]["output"].is_null());
+    assert_eq!(withheld["status"], "completed");
+    for (id, said) in [
+        (before, "The first draft is done."),
+        (calls[2].id, "The plates are ready."),
+    ] {
+        let open = entry(&journal, id);
+        assert_eq!(open["result"]["output"], said);
+        assert!(open.get("private_exchange").is_none());
+    }
+    // The checker was told it, and is still at work.
+    let correspondent = read(&anywhere, sessions[1], "workflow", detail).await;
+    assert_eq!(entry(&correspondent, calls[0].id)["result"]["output"], told);
+
+    let going = [
+        journal,
+        read(
+            &anywhere,
+            observer,
+            WORKFLOW_INSPECT,
+            json!({"view":"journal","any_topic":true,"run_id":run}),
+        )
+        .await,
+        read(
+            &here,
+            observer,
+            WORKFLOW_INSPECT,
+            json!({"run_id":run,"worker_id":calls[0].id}),
+        )
+        .await,
+        read(
+            &here,
+            observer,
+            "workflow_run_status",
+            json!({"run_id":run,"worker_id":calls[0].id}),
+        )
+        .await,
+        read(
+            &here,
+            observer,
+            WORKFLOW_INSPECT,
+            json!({"view":"ending","run_id":run}),
+        )
+        .await,
+    ];
+
+    let recovered = |id: Uuid, seq: u64, output: &str| json!({"journal_entry_id":id, "seq":seq, "output":output});
+    store
+        .set_workflow_run_terminal_account(
+            run,
+            json!({
+                "ending": {"ending":"cancelled"},
+                "workers": {"done":[], "failed":[], "cut_short":[], "unsettled":[]},
+                "partial_results": {
+                    "reason": "the run was cancelled before returning",
+                    "results": [
+                        recovered(calls[0].id, calls[0].seq, &told),
+                        recovered(calls[2].id, calls[2].seq, "The plates are ready."),
+                    ]
+                },
+                "settled_at": "2026-12-31T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let listing = json!({"operation":"list_workflow_runs","path":{"id":topic}});
+    let ended = [
+        read(
+            &anywhere,
+            observer,
+            WORKFLOW_INSPECT,
+            json!({"view":"ending","any_topic":true,"run_id":run}),
+        )
+        .await,
+        read(
+            &here,
+            observer,
+            "workflow_run_account",
+            json!({"run_id":run}),
+        )
+        .await,
+        read(&anywhere, observer, "workflow", listing).await,
+    ];
+    for view in &ended {
+        assert!(view.to_string().contains("The plates are ready."), "{view}");
+    }
+    for view in going.iter().chain(&ended) {
+        assert!(view.to_string().contains("reply_withheld"), "{view}");
+        assert!(!view.to_string().contains(REPEATED), "{view}");
+    }
+}
+
+/// The person reads what was written to them and by them. What two workers
+/// said between themselves is marked, wherever a reply may repeat it, and the
+/// reply is there to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_is_warned_of_a_reply_only_where_an_exchange_left_them_out() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker", "printer"]).await;
+    let d = member_tools();
+    for (from, to) in [(0, "checker"), (2, "operator")] {
+        d.dispatch(
+            WORKFLOW_CONTROL,
+            json!({"action":"message_member", "to":to, "body":"Hold page four.", "send_id":to}),
+            &context(&state, sessions[from], &d),
+            "gateway",
+        )
+        .await
+        .unwrap();
+    }
+    let calls: Vec<_> = store
+        .list_workflow_journal(run)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == "agent_call")
+        .collect();
+    for call in &calls {
+        let result = json!({
+            "output": "I was asked to hold page four.",
+            "usage": {"availability":"known","input_tokens":1,"output_tokens":1}
+        });
+        store
+            .complete_workflow_journal_entry(call.id, result)
+            .await
+            .unwrap();
+    }
+    let page =
+        crate::workflow::get_run(axum::extract::State(state.clone()), crate::error::Path(run))
+            .await
+            .unwrap()
+            .0;
+    let page = serde_json::to_value(page).unwrap();
+    let marks: Vec<_> = page["journal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "agent_call")
+        .map(|entry| {
+            assert_eq!(entry["result"]["output"], "I was asked to hold page four.");
+            entry["private_exchange"].as_str()
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [Some("reply_may_repeat"), Some("reply_may_repeat"), None]
+    );
+}
+
+/// Somebody a worker wrote to in private reads what it replies next. Once it
+/// has also written to somebody else, neither of them reads what follows,
+/// and only the worker that gave it does. Nobody is at work on the board once
+/// the run is over, so its recovered replies are kept from them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else() {
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker", "printer"]).await;
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    // The writer's session works on the call its board knows, so that one
+    // stays open until both messages are sent.
+    let second = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .unwrap();
+    let first = store
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 20,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&second.request),
+            request: second.request.clone(),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    let members = member_tools();
+    for (call, to, said) in [
+        (first.id, "checker", "Checker, page four is late."),
+        (second.id, "printer", "Printer, page four is here."),
+    ] {
+        members
+            .dispatch(
+                WORKFLOW_CONTROL,
+                json!({"action":"message_member", "to":to, "send_id":to, "body":said}),
+                &context(&state, sessions[0], &members),
+                "gateway",
+            )
+            .await
+            .unwrap();
+        let result = json!({
+            "output": said,
+            "usage": {"availability":"known","input_tokens":1,"output_tokens":1}
+        });
+        store
+            .complete_workflow_journal_entry(call, result)
+            .await
+            .unwrap();
+    }
+    // The writer's next turn is a call of its own.
+    let next = store
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq: 21,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&second.request),
+            request: second.request.clone(),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_session_metadata_key(sessions[0], "agent_call_scope", json!(next.id))
+        .await
+        .unwrap();
+
+    let tools = dispatcher(&["workflow_run_status", "workflow_run_account"]);
+    let ending = async |session: Uuid| {
+        tools
+            .dispatch(
+                WORKFLOW_INSPECT,
+                json!({"view":"ending", "run_id":run}),
+                &context(&state, session, &tools),
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result
+    };
+    let seen = |replies: &Value, id: &str, output: fn(&Value) -> &Value| {
+        [first.id, second.id].map(|reply| {
+            let replies = replies.as_array().unwrap();
+            let reply = replies
+                .iter()
+                .find(|entry| entry[id] == json!(reply))
+                .unwrap();
+            match output(reply).as_str() {
+                Some(said) => said.to_owned(),
+                None => reply["private_exchange"].as_str().unwrap().to_owned(),
+            }
+        })
+    };
+    let checker = ["Checker, page four is late.", "reply_withheld"];
+    let printer = ["reply_withheld", "reply_withheld"];
+    let writer = [checker[0], "Printer, page four is here."];
+    let readers = [
+        (sessions[0], writer),
+        (sessions[1], checker),
+        (sessions[2], printer),
+    ];
+    // A run that stopped with the gateway can still go on, and its workers
+    // with it.
+    for stop in [false, true] {
+        if stop {
+            store
+                .record_gateway_interruption(chrono::Utc::now())
+                .await
+                .unwrap();
+        }
+        for (session, expected) in readers {
+            let going = ending(session).await;
+            let read = seen(&going["workers"], "id", |entry| &entry["result"]["output"]);
+            assert_eq!(read, expected, "stopped: {stop}");
+        }
+    }
+
+    // It is over once its script is found missing, though its workers' last
+    // calls were never settled.
+    let recovered = [(&first, writer[0]), (second, writer[1])]
+        .map(|(call, said)| json!({"journal_entry_id":call.id, "seq":call.seq, "output":said}));
+    store
+        .set_workflow_run_terminal_account(
+            run,
+            json!({
+                "ending": {"ending":"interrupted_without_resume", "reason":"script gone"},
+                "workers": {"done":[], "failed":[], "cut_short":[], "unsettled":[]},
+                "partial_results": {"reason": "the run was interrupted", "results": recovered},
+                "settled_at": "2026-12-31T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let journal = store.list_workflow_journal(run).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|entry| entry.id == next.id && entry.status == "started")
+    );
+    for (session, _) in readers {
+        let ended = ending(session).await;
+        let results = &ended["partial_results"]["results"];
+        let read = seen(results, "journal_entry_id", |result| &result["output"]);
+        assert_eq!(read, ["reply_withheld"; 2]);
+        let record = tools
+            .dispatch(
+                WORKFLOW_INSPECT,
+                json!({"run_id":run, "worker_id":first.id}),
+                &context(&state, session, &tools),
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .result;
+        assert!(record.to_string().contains("reply_withheld"), "{record}");
+        assert!(!record.to_string().contains(writer[0]), "{record}");
+    }
+}

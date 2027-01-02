@@ -267,6 +267,14 @@ impl swage_storage::WorkflowStore for MockStorage {
         Ok(HashMap::new())
     }
 
+    async fn workflow_private_replies(
+        &self,
+        _: &[Uuid],
+        _: Option<Uuid>,
+    ) -> Result<HashSet<Uuid>, StorageError> {
+        Ok(HashSet::new())
+    }
+
     async fn workflow_board(&self, _: Uuid) -> Result<Option<BoardDirectory>, StorageError> {
         Ok(None)
     }
@@ -4154,13 +4162,18 @@ impl ContextSnapshotStore for MockStorage {
     }
 
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
+        // Counted once it is settled whether the write fails, so that a test
+        // which has seen it counted can change that for the next one only.
+        let fails = self.fail_snapshot_writes.load(Ordering::SeqCst);
         self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
-        if self.fail_snapshot_writes.load(Ordering::SeqCst) {
+        if fails {
             return Err(StorageError::QueryFailed(
                 "injected snapshot write failure".into(),
             ));
         }
-        let report: serde_json::Value = serde_json::from_str(report_json)
+        let mut report_json = report_json.to_owned();
+        self.secret_values.mask(&mut report_json);
+        let report: serde_json::Value = serde_json::from_str(&report_json)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let history_compacted = report["compaction_applied"]
             .as_array()
@@ -4182,7 +4195,7 @@ impl ContextSnapshotStore for MockStorage {
             });
         }
         db.snapshots
-            .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
+            .insert(turn_id, (report_json, chrono::Utc::now()));
         if history_compacted {
             db.history_compacted.insert(turn_id);
         } else {

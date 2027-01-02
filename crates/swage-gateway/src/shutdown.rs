@@ -292,18 +292,20 @@ pub async fn shutdown_active_turns(state: &AppState) {
         }
     }
     state.plugin_invocations.stop();
-    // A record write a stopped turn left running on its own is waited for:
-    // each is one write, so the wait is short.
+    // Waited for: the last of what each stopped turn records, until its
+    // runtime has returned and its report is finished, and the record writes
+    // turns left running on their own. What the wait is too short for is left
+    // for the next start (`UnfinishedReports`).
     state.record_writes.close();
     if time::timeout(RECORD_WRITES_WAIT, state.record_writes.wait())
         .await
         .is_err()
     {
-        warn!("record writes left by stopped turns were still running at shutdown");
+        warn!("stopped turns were still being recorded at shutdown");
     }
 }
 
-/// How long shutdown waits for record writes stopped turns left running.
+/// How long shutdown waits for what stopped turns have yet to record.
 const RECORD_WRITES_WAIT: Duration = Duration::from_secs(5);
 
 /// Transition all in-progress turns to Interrupted.
