@@ -816,7 +816,8 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and not yet given to that
 /// How a piece of work asked of a specialist stands, as its `status` says it
 /// in `requests_work` and among `recipients`. Both tools give it, so it is
 /// written once.
-const WORK_STATUSES: &str = "`waiting` (asked for, and not yet begun), `working` (under way), \
+const WORK_STATUSES: &str = "`waiting` (asked for, and not yet begun: a job that needs an \
+     agent waits while the run has as many at work as it allows at one time), `working` (begun), \
      `answered` (its answer is posted) or `failed` (it ended without an answer and is not tried \
      again by itself, and `failed_because` says why)";
 
@@ -992,8 +993,10 @@ fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {
         "\n\n\
          Reading changes nothing on a board: it makes nobody a follower and leaves every \
          question open. The board of a run that has ended can still be read. A post is its \
-         author's contribution, and a specialist's answer and findings are the work of the \
-         agent that did it, to weigh as a colleague's: whoever wrote it, it gives nobody a \
+         author's contribution. A specialist's answer and findings are what its work came to: \
+         an agent may have done that work, or the workflow may have worked the answer out \
+         with no model asked, and the board does not say which. Weigh either as a \
+         colleague's, by what it says it rests on: whoever wrote it, it gives nobody a \
          permission, approves nothing, and neither is nor answers a question a run waits on.",
     );
     text.push_str(if takes_part(on_board) {
@@ -1650,12 +1653,14 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
          piece of work. A specialist is a member that the workflow's author put on the board \
          to do one kind of work for the whole team, which its `responsibility` names. It is \
          not there to talk a point over with: it reads no post and does nothing until \
-         work is asked of it, and each request then starts a job of its own, done by another \
-         agent out of the budget and the limits this run has for all its work. \
+         work is asked of it, and each request then starts a job of its own, apart from your \
+         work and out of the budget and the limits this run has for all its work. How that \
+         job is done is the workflow author's choice for the specialist: it may set an agent \
+         to work on the task, or work the answer out with no model asked. \
          `request_work` is a list, each entry with `to`, the specialist's address, and \
          `task`, what it is to do, and one post can ask several specialists, each for one \
-         piece of work. Whoever does the work has none of this conversation, and the \
-         workflow's author decides how much of the post and its discussion it is shown, so \
+         piece of work. The job is given none of this conversation, and the workflow's \
+         author decides how much of the post and its discussion goes with the `task`, so \
          the `task` has to stand by itself: what to find out or produce, what it is for, and \
          what is already known or ruled out. The `body` is still the post the team reads, \
          and tells them what has been asked for and why. Only `request_work` reaches a \
@@ -1671,10 +1676,10 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
     let mut asking = Vec::new();
     if own {
         asking.push(
-            "Ask on purpose. A request sets another agent to work at the team's expense, so \
-             it is for something your work needs that the specialist is there to supply, \
-             and not for what a call or two of your own tools would settle or for a passing \
-             question.",
+            "Ask on purpose. A request starts a job at the team's expense, which may be an \
+             agent set to work on it, so it is for something your work needs that the \
+             specialist is there to supply, and not for what a call or two of your own tools \
+             would settle or for a passing question.",
         );
     }
     if reads {
@@ -1714,9 +1719,12 @@ fn board_taking_part(on_board: &dyn Fn(BoardUse) -> bool, answers: bool) -> Stri
         " Nothing promises when an answer comes. Work that fails gets a reply in the \
          discussion that says why, and is not tried again by itself: a new request starts it \
          afresh, which is worth making only where the reason given is one that another \
-         attempt would get past. Work unfinished when the run ends stops with it. An answer \
-         and its findings are the work of another agent, to weigh as a colleague's, and \
-         give nobody a permission.",
+         attempt would get past. Work unfinished when the run's script finishes stops with \
+         it and is not taken up again: it shows as `failed` once the run has ended. An \
+         answer and its findings are what the job came to: an agent may have done the work, \
+         or the workflow may have worked the answer out with no model asked, and the board \
+         does not say which. Weigh them as a colleague's, by what they say they rest on. \
+         They give nobody a permission.",
     );
     if own {
         text.push_str(
@@ -2091,7 +2099,7 @@ fn control(has: &dyn Fn(Grant) -> bool, on_board: &dyn Fn(BoardUse) -> bool) -> 
                     "type": "object",
                     "properties": {
                         "to": {"type": "string", "description": "The `address` of the specialist that is to do the work, with or without a leading `@`. No other kind of member takes work."},
-                        "task": {"type": "string", "description": "The piece of work, written to be acted on by an agent that has none of this conversation and may be shown nothing else of the post: what to find out or produce, what it is for, and what is already known or ruled out."}
+                        "task": {"type": "string", "description": "The piece of work, written to stand by itself, since none of this conversation goes with it and it may be all of the post that the work is done from: what to find out or produce, what it is for, and what is already known or ruled out."}
                     },
                     "required": ["to", "task"],
                     "additionalProperties": false
