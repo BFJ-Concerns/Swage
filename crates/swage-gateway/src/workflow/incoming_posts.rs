@@ -45,7 +45,8 @@
 //!   reaches whoever asked for the same reason as a post that names them, so
 //!   the text gives the two one mark and says it can mean either.
 //! - A question is owed an answer whichever way it came. It stays open until
-//!   the worker answers it, however many turns pass, and is delivered once.
+//!   the worker answers it, however many turns pass, and is delivered once,
+//!   or again where nothing showed that the first delivery arrived.
 //!   An answer to it goes where it was asked, in the discussion or in
 //!   private, and names it in [`IncomingPost::answers`].
 //! - A worker is asked whether or not it can post. One that cannot is told
@@ -68,14 +69,27 @@
 //!   ordinary post. The worker judges that from the post.
 //! - A private message is between its author and this worker. Nobody else on
 //!   the board sees it, the person and the script included. The worker's
-//!   reply to the turn goes to the script, which can hand on what it says,
-//!   and the person can open it on the run's page, while other agents are
-//!   kept from it. So the worker is told to repeat no private message there.
-//!   One may name
-//!   a post in a discussion by its [`IncomingPost::reply_to`].
-//! - A post is given again after a turn that ended before it showed whether
-//!   the worker had read it ([`IncomingPost::may_have_arrived`]), and says so,
-//!   so that the worker acts on it once.
+//!   reply to the turn is not private: it goes whole to the script, which
+//!   can return it, log it or hand it to another worker, and the person can
+//!   open it on the run's page. That is the reason the worker is given for
+//!   repeating no private message there, and it is told so only where a
+//!   private message is in front of it. Other agents are kept from such a
+//!   reply, which the worker is not told: nothing it decides turns on it, and
+//!   it could be taken for leave to repeat the message. One may name a post
+//!   in a discussion by its [`IncomingPost::reply_to`].
+//! - A post is given again after a turn that ended with nothing to show
+//!   whether the worker's model had it ([`IncomingPost::may_have_arrived`]).
+//!   The worker is told three things, since it can neither skip the post on
+//!   that word alone nor do its work twice: that it may have had the post;
+//!   that the post need not be anywhere in its conversation, so that not
+//!   finding it there settles nothing; and where its own traces are, by
+//!   which it judges what is still undone. A question still marked as one
+//!   has no answer of the worker's on the board, which is known, so a worker
+//!   that can post is told that much outright.
+//! - Words that a step before the model changed are shown, in a turn shown
+//!   again, as the words the worker was given, with the fact that they
+//!   differ from the author's. What the author wrote is not shown and the
+//!   text guesses at none of it.
 //! - The ids are the ones `workflow_inspect` and `workflow_control` take:
 //!   the worker copies a `post_id` to read a post whole or to answer the
 //!   question it asks, and a `discussion_id` to reply or leave.
@@ -226,10 +240,11 @@ impl ArrivingPost<'_> {
                 }
             }
             Thread::Private => text.push_str(
-                "\n\nA private message to you, seen by you and its author and by nobody else \
-                 on the board. Your reply to this turn goes to the run's script, which can pass \
-                 on what it says, and the person can read it on the run's page, so do not repeat \
-                 the message there.",
+                "\n\nA private message to you, shown on the board to you and its author and to \
+                 nobody else. Your reply to this turn is not private: it goes whole to the \
+                 run's script, which can return it, log it or hand it to another worker, and \
+                 the person can open it on the run's page. So repeat nothing from this message \
+                 there.",
             ),
         }
         // A turn shown again is told nothing of what its worker can call.
@@ -419,11 +434,23 @@ impl IncomingPosts<'_> {
         text.push_str(
             "A post marked as sent to you in particular was addressed to you by its author, or \
              answers a question of yours. Any unmarked post in a discussion reached you \
-             because you followed that discussion when it was made. Private messages are seen \
-             by you and their author and by nobody else on the board. Your reply to this turn \
-             goes to the run's script, which can pass on what it says, and the person can read \
-             it on the run's page, so do not repeat one there.]",
+             because you followed that discussion when it was made.",
         );
+        // Said only where a private message is in front of the worker.
+        if self
+            .threads
+            .iter()
+            .any(|thread| matches!(thread.thread, Thread::Private))
+        {
+            text.push_str(
+                " A private message is shown on the board to you and its author and to nobody \
+                 else. Your reply to this turn is not private: it goes whole to the run's \
+                 script, which can return it, log it or hand it to another worker, and the \
+                 person can open it on the run's page. So repeat nothing from a private \
+                 message there.",
+            );
+        }
+        text.push(']');
         let _ = write!(
             text,
             "\n\nRun id: {}\nYour address on this board: {}",
@@ -512,19 +539,48 @@ impl IncomingPost<'_> {
                 | BoardDeliveryReason::Specialist => "",
             });
         }
-        // Once the turn is over, whatever it was told of this has been said.
-        if self.may_have_arrived && tools.is_some() {
-            text.push_str(
-                "\nYou may have been given this post before, in an earlier turn of yours that \
-                 ended before it showed whether you had read it. If you have already done what \
-                 it calls for, do not do it again.",
-            );
-        }
         if let Some(question) = self.answers {
             let _ = write!(
                 text,
                 "\n{}'s answer to the question in post_id {question}.",
                 self.author
+            );
+        }
+        // A turn shown again is told nothing of this: the turn is over, and
+        // the word was for the worker that had still to act.
+        if self.may_have_arrived
+            && let Some(tools) = tools
+        {
+            text.push_str(
+                "\nThis post may have reached you before. An earlier turn of yours was sent it \
+                 and ended with nothing to show whether you had read it. A post from such a turn \
+                 need not appear earlier in your conversation, so not finding it there shows \
+                 nothing.",
+            );
+            // Known, and not a matter for the worker to judge: the board
+            // holds no answer of its own to this question.
+            if self.reason == BoardDeliveryReason::Question
+                && self.answer_post_id.is_none()
+                && tools.takes_part
+            {
+                text.push_str(
+                    " It is still marked as a question to you, so you have not answered it.",
+                );
+            }
+            text.push_str(
+                " Before you act on it, look for what you may already have done about it: in \
+                 the work itself",
+            );
+            // Only a worker that can read the board can look there.
+            text.push_str(if tools.reads {
+                ", in what you said and the calls you made earlier in this conversation, and \
+                 among your own posts on the board"
+            } else {
+                ", and in what you said and the calls you made earlier in this conversation"
+            });
+            text.push_str(
+                ". Do what is still undone and leave what is done. Where nothing shows that you \
+                 acted on it, act on it as you would a post you had never seen.",
             );
         }
         // The post's own id marks where its words begin and end. Its author
@@ -534,14 +590,18 @@ impl IncomingPost<'_> {
             PostBody::Whole(body) => (Some(*body), String::new()),
             PostBody::Changed(shown) => (
                 Some(*shown),
-                "\nThe words here are those you were given. They had been changed before they \
-                 reached you, and are not all as the author wrote them."
-                    .to_owned(),
+                format!(
+                    "\nThe words below are the ones you were given. They were changed on the \
+                     way to you and differ from what {} wrote, which is not shown here.",
+                    self.author
+                ),
             ),
+            // Why is not known of a turn shown again: only the size is.
             PostBody::Withheld { chars } if tools.is_none() => (
                 None,
                 format!(
-                    "\nYou were given none of this post's words: it is {chars} characters long."
+                    "\nYou were given none of this post's words, only its length: {chars} \
+                     characters."
                 ),
             ),
             PostBody::Beginning { shown, of_chars } => (
