@@ -10,6 +10,7 @@ use crate::workflow::child_run::{
     admit_child_workflow, complete_workflow_call_entry, find_composed_workflow,
     missing_composed_workflow,
 };
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::{journal_entry_at, recorded_call};
 
 pub(super) async fn admit(
@@ -31,6 +32,10 @@ pub(super) async fn admit(
     } else {
         if journal_entry_at(&run.replay, current_seq).is_some() {
             return Outcome::Direct(Err("NondeterministicReplayError".into()));
+        }
+        if run.withdraws(None) {
+            run.take_seq();
+            return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
         }
         let admission = match find_composed_workflow(&run.state, run_id, topic_id, &request).await {
             Ok(Some(script)) => {
@@ -77,6 +82,9 @@ pub(super) async fn admit(
         }
     };
     run.take_seq();
+    if run.withdraws(Some(&entry)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     if entry.status == "failed" {
         let error = entry
             .error_message

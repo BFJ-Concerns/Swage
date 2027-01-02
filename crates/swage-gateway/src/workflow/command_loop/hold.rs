@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{Outcome, Run};
 use crate::websocket::ServerEvent;
 use crate::workflow::hold::settle_answered_hold;
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 use crate::workflow::parking::Question;
 
@@ -35,6 +36,9 @@ pub(super) async fn raise(
     });
     let hash = journal_args_hash(&request_json);
     let existing = journal_entry_at(&run.replay, current_seq).cloned();
+    if run.withdraws(existing.as_ref()) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     if existing
         .as_ref()
         .is_some_and(|entry| entry.args_hash != hash)

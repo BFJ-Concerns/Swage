@@ -11,8 +11,9 @@ use uuid::Uuid;
 use super::{HostCommand, RunParking};
 use crate::state::AppState;
 use crate::workflow::hold::settle_answered_hold;
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::replay_order::Answering;
-use crate::workflow::run_event::complete_await_event;
+use crate::workflow::run_event::answer_await_event;
 
 pub(in crate::workflow) enum Question {
     Hold {
@@ -41,9 +42,10 @@ impl Waiting {
                 cancellation,
             } => {
                 if cancellation.is_cancelled() {
-                    return Err("WorkflowCancelledError: workflow stopped".into());
+                    return Err(WORK_STOPPED.into());
                 }
-                complete_await_event(state, run_id, self.entry_id, self.seq, kinds).await
+                answer_await_event(state, run_id, self.entry_id, self.seq, kinds, cancellation)
+                    .await
             }
             Question::Hold { id, cancellation } => {
                 if cancellation.is_cancelled() {

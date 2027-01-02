@@ -765,6 +765,14 @@ const HOST_SHIM: &str = r#"
                             }
                             return value;
                         };
+                        // Which turn left a worker's session as it is, by the object
+                        // the script was given for it. Scripts see only the session.
+                        const turnBehind = new WeakMap();
+                        const copySession = session => {
+                            const copy = { ...session };
+                            turnBehind.set(copy, turnBehind.get(session));
+                            return copy;
+                        };
                         // Agent responses carry a continuation token beside the
                         // value; only agentStart handles surface it.
                         const unwrapAgentResponse = (json, request, beforeRoles) => {
@@ -791,6 +799,7 @@ const HOST_SHIM: &str = r#"
                                 }
                                 throw error;
                             }
+                            if (response.session) turnBehind.set(response.session, response.turn_id);
                             return {
                                 value: request.identity === true
                                     ? markIdentifiedAgentEnvelope(response.value, beforeRoles)
@@ -1191,7 +1200,7 @@ const HOST_SHIM: &str = r#"
                                 creation: {enumerable: true, get: () => workerView(state) === state
                                     ? JSON.parse(JSON.stringify(state.creation)) : state.release.creation},
                                 session: {enumerable: true, get: () => workerView(state) === state
-                                    ? state.session && {...state.session} : state.release.session},
+                                    ? state.session && copySession(state.session) : state.release.session},
                                 turns: {enumerable: true, get: () => workerView(state).turns},
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
@@ -1316,7 +1325,7 @@ const HOST_SHIM: &str = r#"
                                     handle.workingDirectory = response.workingDirectory;
                                     if (!beforeRoles) handle.answeredBy = response.answeredBy;
                                     for (const turn of turns) {
-                                        if (response.session) turn.session = {...response.session};
+                                        if (response.session) turn.session = copySession(response.session);
                                         turn.turns += 1;
                                         turn.answeredBy = response.answeredBy;
                                     }
@@ -1470,11 +1479,15 @@ const HOST_SHIM: &str = r#"
                         const settleRequest = boardCall("settleRequest");
                         const outstandingRequests = async () =>
                             unwrapHostResponse(await __call("outstandingRequests"));
-                        // While true, requests are being taken up.
+                        // Whether the board has specialists, and once requests are
+                        // no longer taken up, why.
                         let serving = false;
-                        // Requests that failed without a reply. No other
-                        // attempt is made, so nothing may wait for them.
-                        const unanswerable = new Set();
+                        let servingEnded = null;
+                        // Requests being worked on, and those no reply could be
+                        // posted for, each with why. No other attempt is made at
+                        // one of those, so nothing may wait for it.
+                        const inHand = new Set();
+                        const unanswerable = new Map();
                         const requestKey = ({ post_id, member_id }) => `${post_id} ${member_id}`;
                         let onProgress = [];
                         const progressed = () => { for (const wake of onProgress.splice(0)) wake(); };
@@ -1493,10 +1506,12 @@ const HOST_SHIM: &str = r#"
                                 summary,
                                 findings: findings?.trim() ? findings : null,
                                 session_id: typeof session?.session_id === "string" ? session.session_id : null,
+                                turn_id: turnBehind.get(session) ?? null,
                             };
                         };
                         // Every ending of the script's function gives whoever
-                        // asked a reply, so nothing here may reject.
+                        // asked a reply. This rejects only where none could be
+                        // posted, or the work was stopped.
                         const answerRequest = async (run, { member_id, refusal, ...request }) => {
                             // The script's function is given the request
                             // itself, and may write to it.
@@ -1518,11 +1533,20 @@ const HOST_SHIM: &str = r#"
                                 }
                                 result = specialistResult(await answer);
                             } catch (error) {
-                                if (stopped(error)) return;
+                                if (stopped(error)) throw error;
                                 const reason = String(error?.message ?? error).trim();
                                 result = { outcome: "failed", reason: reason || "The work stopped without giving a reason." };
                             }
-                            await settleRequest({ discussion_id, post_id, member_id, result });
+                            const reply = { discussion_id, post_id, member_id };
+                            try {
+                                await settleRequest({ ...reply, result });
+                            } catch (error) {
+                                if (stopped(error) || result.outcome === "failed") throw error;
+                                // Whoever asked is told of an answer that the board
+                                // would not take, rather than left waiting for it.
+                                const reason = `The work finished, but its answer could not be posted: ${error?.message ?? error}`;
+                                await settleRequest({ ...reply, result: { outcome: "failed", reason } });
+                            }
                         };
                         // Requests are taken up as they come and worked on
                         // side by side. The run's own limits decide how many
@@ -1538,16 +1562,21 @@ const HOST_SHIM: &str = r#"
                                 try {
                                     request = await takeRequest(event.payload);
                                 } catch (error) {
-                                    if (stopped(error)) return;
+                                    if (stopped(error)) throw error;
                                     __log(`a request to a specialist was not taken up: ${error.name}: ${error.message}`);
-                                    unanswerable.add(requestKey(event.payload));
+                                    unanswerable.set(requestKey(event.payload), error.message);
                                     progressed();
                                     continue;
                                 }
+                                const key = requestKey(request);
+                                inHand.add(key);
                                 answerRequest(runs.get(request.address), request).catch(error => {
-                                    unanswerable.add(requestKey(request));
+                                    unanswerable.set(key, error?.message);
                                     if (!stopped(error)) __log(`no reply was posted for @${request.address}: ${error?.message}`);
-                                }).finally(progressed);
+                                }).finally(() => {
+                                    inHand.delete(key);
+                                    progressed();
+                                });
                             }
                         };
                         globalThis.openBoard = async options => {
@@ -1571,9 +1600,8 @@ const HOST_SHIM: &str = r#"
                                     if (served.waiting) localWork();
                                 });
                                 serveSpecialists(runs).catch(error => {
-                                    if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${error?.message}`);
-                                }).finally(() => {
-                                    serving = false;
+                                    servingEnded = String(error?.message ?? error);
+                                    if (!stopped(error)) __log(`requests to specialists are no longer taken up: ${servingEnded}`);
                                     progressed();
                                 });
                             }
@@ -1592,7 +1620,16 @@ const HOST_SHIM: &str = r#"
                                 // reply posted meanwhile is not missed.
                                 const progress = new Promise(resolve => { onProgress.push(resolve); });
                                 const { requests } = await outstandingRequests();
-                                if (requests.every(request => unanswerable.has(requestKey(request)))) return;
+                                if (requests.length === 0) return;
+                                // Why each that is still open gets no reply,
+                                // for those that get none.
+                                const why = requests.map(requestKey).map(key =>
+                                    unanswerable.get(key) ?? (inHand.has(key) ? undefined : servingEnded ?? undefined));
+                                if (why.every(reason => reason !== undefined)) {
+                                    throw boardError(
+                                        `${why.length} of the requests to specialists will get no reply: ${[...new Set(why)].join("; ")}`
+                                    );
+                                }
                                 await progress;
                             }
                         };
@@ -4949,6 +4986,13 @@ mod tests {
             })
         }
 
+        fn no_longer_open(&self, post: uuid::Uuid) {
+            self.outstanding
+                .lock()
+                .unwrap()
+                .retain(|asked| asked["post_id"] != json!(post));
+        }
+
         /// Runs the script. `awaitEvent` for `test.replied` returns once
         /// every request has its reply.
         async fn run(self: &Arc<Self>, source: &str) -> Value {
@@ -5014,6 +5058,12 @@ mod tests {
             }
             assert_eq!(request.kinds, ["board.specialist_requested"]);
             let next = self.waiting.lock().unwrap().front().cloned();
+            if next
+                .as_ref()
+                .is_some_and(|asked| asked["address"] == "unheard")
+            {
+                return Err("the store is closed".into());
+            }
             match next {
                 Some(asked) => Ok(json!({
                     "seq": 1,
@@ -5032,7 +5082,11 @@ mod tests {
             let asked = self.waiting.lock().unwrap().pop_front().unwrap();
             assert_eq!(asked["post_id"], json!(request.post_id));
             if asked["address"] == "gone" {
+                self.no_longer_open(request.post_id);
                 return Err("BoardError: already answered".into());
+            }
+            if asked["address"] == "lost" {
+                return Err("the store is full".into());
             }
             Ok(asked)
         }
@@ -5053,10 +5107,12 @@ mod tests {
             reply: crate::SpecialistReply,
             _: CancellationToken,
         ) -> Result<Value, String> {
-            self.outstanding
-                .lock()
-                .unwrap()
-                .retain(|asked| asked["post_id"] != json!(reply.post_id));
+            if let crate::SpecialistResult::Answered { summary, .. } = &reply.result
+                && summary == "refused"
+            {
+                return Err("the store is full".into());
+            }
+            self.no_longer_open(reply.post_id);
             let mut replies = self.replies.lock().unwrap();
             replies.push(reply);
             // `gone` is refused when it is taken up and gets none.
@@ -5108,6 +5164,7 @@ mod tests {
                     summary: "ok".into(),
                     findings: Some("# Sources".into()),
                     session_id: Some(uuid::Uuid::from_u128(0xA).to_string()),
+                    turn_id: None,
                 }
             );
         }
@@ -5190,7 +5247,7 @@ mod tests {
     }
 
     /// The script waits from the moment the board opens, when no request has
-    /// been taken up. The refused one gets no reply and holds nothing up.
+    /// been taken up. One that had its answer already holds nothing up.
     #[tokio::test(flavor = "current_thread")]
     async fn a_script_can_wait_for_every_request_made_so_far() {
         let host = SpecialistBoard::with(&["research", "gone", "research"]);
@@ -5215,6 +5272,72 @@ mod tests {
             .await;
         assert_eq!(output, json!(2));
         assert_eq!(host.replies.lock().unwrap().len(), 2);
+    }
+
+    /// What a script that waits for two requests is told, and how much of the
+    /// work had been done by then.
+    async fn waiting_for(asked: &[&str]) -> (Arc<SpecialistBoard>, Value) {
+        let host = SpecialistBoard::with(asked);
+        let output = host
+            .run(
+                r#"
+                let finished = 0;
+                const listed = {
+                    responsibility: "Looks things up",
+                    run: async ({ task }) => {
+                        const summary = await agent(task);
+                        finished += 1;
+                        return { summary };
+                    },
+                };
+                await openBoard({ workers: [], specialists: [{ ...listed, address: "research" }] });
+                try { await specialistsFinished(); }
+                catch (error) { return { name: error.name, message: error.message, finished }; }
+                return "finished";
+                "#,
+            )
+            .await;
+        (host, output)
+    }
+
+    /// A request the store will not give up, and every request after the
+    /// script can hear of no more, leave the script with an incomplete
+    /// report. It is told so, once the work that can finish has.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_is_told_of_a_request_that_gets_no_reply() {
+        for (asked, why) in [
+            (["lost", "research"], "the store is full"),
+            (["research", "unheard"], "the store is closed"),
+        ] {
+            let (host, told) = waiting_for(&asked).await;
+            assert_eq!(told["name"], "BoardError", "{told}");
+            assert!(told["message"].as_str().unwrap().contains(why), "{told}");
+            assert_eq!(told["finished"], 1, "{told}");
+            assert_eq!(host.replies.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// Whoever asked is told that an answer could not be posted, and why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_the_board_does_not_take_leaves_a_failure_in_its_place() {
+        let host = SpecialistBoard::with(&["research"]);
+        host.run(
+            r#"
+            await openBoard({ workers: [], specialists: [{
+                address: "research", responsibility: "Looks things up",
+                run: () => ({ summary: "refused" }),
+            }] });
+            await specialistsFinished();
+            "#,
+        )
+        .await;
+        let replies = host.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].result, crate::SpecialistResult::Failed { reason }
+                if reason.contains("the store is full")),
+            "{replies:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

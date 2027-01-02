@@ -591,9 +591,9 @@ async fn replayed_posts_and_gates_return_recorded_results_without_reexecution() 
     );
 }
 
-/// A gate that says nothing worth waking for is refused before anything is
-/// recorded or asked, whatever is pending. One a run already recorded so
-/// still replays to its recorded verdict.
+/// A gate that says nothing worth waking for is refused before a model is
+/// asked, whatever is pending, and the refusal is on record. One a run already
+/// recorded with a verdict still replays to that verdict.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gate_without_criteria_is_refused_unless_the_run_already_recorded_it() {
     let provider = Arc::new(ScriptedGateProvider {
@@ -608,16 +608,20 @@ async fn a_gate_without_criteria_is_refused_unless_the_run_already_recorded_it()
     }
     drop(tx);
     task.await.expect("host loop");
-    assert!(
-        storage
-            .list_workflow_journal(run.id)
-            .await
-            .expect("journal")
-            .is_empty()
-    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let refusals = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    assert_eq!(refusals.len(), 2);
+    assert!(refusals.iter().all(|entry| entry.status == "failed"));
 
     // With nothing pending a gate answers without a model, so an accepted
     // gate's record, its criteria then blanked, stands for an older run's.
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(run.topic_id))
+        .await
+        .expect("run");
     let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
     let live = send_gate(&tx, "wake on any escalation")
         .await

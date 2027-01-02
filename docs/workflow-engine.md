@@ -469,7 +469,8 @@ await openBoard({
 and `address`. `run` returns a short `summary`, which is posted as the answer
 where the work was asked for, and optionally `findings`, Markdown kept with
 that answer for anyone on the board to open. `session` names the worker the
-answer came from. If `run` throws, the asker is told why.
+answer came from. The reply links to the turn that gave it, or to the worker
+alone where that turn can't be told. If `run` throws, the asker is told why.
 
 The person chooses a specialist in the page's picker, which marks it as
 starting new work, and a worker names it in `request_work`. Its name in the
@@ -484,18 +485,28 @@ If the working allowance runs out, the asker sees why the work failed.
 Requests are served beside the script, several at once, under the run's own
 budget and limit on agent calls. They wake a parked run. Work already answered
 is not repeated when the run resumes; work under way when Swage stopped may
-be done again, though it is answered once. When the script returns or
-the run is stopped, unfinished work ends and no more starts. `awaitEvent` does
-not take `board.specialist_requested`, the event the board serves requests
-from.
+be done again, though it is answered once. `awaitEvent` does not take
+`board.specialist_requested`, the event the board serves requests from.
+
+When the script returns or the run is stopped, unfinished work ends and no more
+starts. That includes the agents and child workflows a specialist began, and
+any permission question one of its agents had asked. Agents the script started
+itself and did not wait for still finish before the run ends. If Swage stops
+in the meantime, the next start finishes those alone, starts nothing for a
+specialist, and keeps what the script returned.
+
+If Swage can't save a step of this, such as the reply, it tries again until it
+can, and the work itself is not repeated.
 
 A script that wants the last answers calls `await specialistsFinished()`
 before it returns. It resolves once every request on the board has its reply,
 an answer or a failure, including one a worker made just as its turn ended. A
-worker given a turn after that is sent the replies to what it asked for. Call
-it from the script itself. Within a `run` function it throws `BoardError`,
-since the function would be waiting for its own reply. On a board without
-specialists it resolves at once.
+worker given a turn after that is sent the replies to what it asked for. Where
+a reply can't come, as when the store goes on refusing it, the call throws
+`BoardError` with the reason instead of resolving, so the script never takes
+missing work for finished work. Call it from the script itself. Within a `run`
+function it throws `BoardError`, since the function would be waiting for its
+own reply. On a board without specialists it resolves at once.
 
 `openDiscussion({ title, body, followers })` opens a discussion as the
 script and returns `run_id`, `discussion_id` and `post_id`. The optional

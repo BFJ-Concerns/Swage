@@ -3287,6 +3287,58 @@ async fn replay_waits_for_a_follow_up_queued_behind_an_open_decision() {
     }).await;
 }
 
+/// A timer's win and its place before the answers it beat are one record. A
+/// gateway that stops as they are written leaves neither, and not a win that
+/// the next start would hear after those answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timers_win_is_not_kept_without_its_place() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let (tx, host) = spawn_event_loop(state, run.id, topic.id, vec![]);
+    let (reply, fired) = oneshot::channel();
+    tx.send(HostCommand::Timer {
+        ms: 1,
+        timer_id: 7,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .unwrap();
+    fired.await.unwrap().unwrap();
+    let (reply, budget) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot { reply }).unwrap();
+    let status_of = async |kind: &str| {
+        let journal = storage.list_workflow_journal(run.id).await.unwrap();
+        let entry = journal.into_iter().find(|entry| entry.kind == kind);
+        entry.map(|entry| entry.status)
+    };
+    crate::test_support::observe_until(async || {
+        (status_of("budget").await.as_deref() == Some("completed")).then_some(())
+    })
+    .await
+    .expect("the answer the timer beat is written");
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER stopped BEFORE UPDATE OF completed_order ON workflow_journal
+                 WHEN OLD.kind='budget' BEGIN SELECT RAISE(FAIL, 'stopped here'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let (reply, confirmation) = oneshot::channel();
+    tx.send(HostCommand::ConfirmTimer { timer_id: 7, reply })
+        .unwrap();
+    assert!(confirmation.await.unwrap().is_err());
+    assert_eq!(status_of("timer").await.as_deref(), Some("started"));
+    budget.await.unwrap().unwrap();
+    drop(tx);
+    host.await.unwrap();
+}
+
 /// A firing keeps its turn through confirmation. The other answer may
 /// finish in the meantime, but must still come second on restart.
 #[tokio::test(flavor = "multi_thread")]

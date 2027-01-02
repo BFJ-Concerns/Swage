@@ -116,6 +116,9 @@ pub enum SpecialistResult {
         /// The session the script says did the work. The host names its
         /// agent as the author only where the session is one of this run's.
         session_id: Option<String>,
+        /// The turn of that session whose answer this is, where the script
+        /// gave the session as the host's reply left it.
+        turn_id: Option<Uuid>,
     },
     Failed {
         reason: String,
@@ -358,9 +361,15 @@ pub trait WorkflowHost: Send + Sync {
     ) {
     }
 
-    /// The end of a specialist's work. A child can record its own Stop, so
-    /// its parent must first make any engine limit durable.
-    fn specialist_stop(&self, _child: bool, halt: CancellationToken) -> CancellationToken {
+    /// What ends a call, where `child` says it runs a child workflow and
+    /// `specialist` that it is part of a specialist's work. A child can record
+    /// its own Stop, so its parent must first make any engine limit durable.
+    fn stop_for(
+        &self,
+        _child: bool,
+        _specialist: bool,
+        halt: CancellationToken,
+    ) -> CancellationToken {
         halt
     }
 

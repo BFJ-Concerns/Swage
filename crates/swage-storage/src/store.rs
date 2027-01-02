@@ -3487,6 +3487,18 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         result: serde_json::Value,
     ) -> Result<WorkflowJournalRecord, StorageError>;
+    /// Withdraw the permission questions of run `run_id` whose work has ended,
+    /// and say how many there were.
+    async fn withdraw_ended_worker_questions(&self, run_id: Uuid) -> Result<u64, StorageError>;
+    /// Complete an entry and order it as [`Self::order_workflow_answer`] does,
+    /// both or neither.
+    async fn complete_heard_workflow_entry(
+        &self,
+        id: Uuid,
+        result: serde_json::Value,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<WorkflowJournalRecord, StorageError>;
     /// Order the settled entry at `seq` before those whose answers the script
     /// has yet to hear: the entries at `unheard` and any from `from` on. The
     /// script is about to hear this one, and a run taken up again repeats the
@@ -6337,6 +6349,18 @@ mod tests {
             &self,
             _: Uuid,
             _: serde_json::Value,
+        ) -> Result<WorkflowJournalRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn withdraw_ended_worker_questions(&self, _: Uuid) -> Result<u64, StorageError> {
+            unimplemented!()
+        }
+        async fn complete_heard_workflow_entry(
+            &self,
+            _: Uuid,
+            _: serde_json::Value,
+            _: Vec<u64>,
+            _: u64,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

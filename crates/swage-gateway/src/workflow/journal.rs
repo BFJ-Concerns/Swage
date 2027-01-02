@@ -55,6 +55,23 @@ impl AppState {
         Ok(entry)
     }
 
+    /// Complete an entry as the script hears it, ahead of the answers it has
+    /// yet to hear.
+    pub(super) async fn complete_heard_workflow_entry(
+        &self,
+        id: Uuid,
+        result: Value,
+        unheard: Vec<u64>,
+        from: u64,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        let entry = self
+            .storage
+            .complete_heard_workflow_entry(id, result, unheard, from)
+            .await?;
+        self.broadcast_terminal_workflow_entry(&entry);
+        Ok(entry)
+    }
+
     pub(super) async fn create_failed_workflow_journal_entry(
         &self,
         intent: NewWorkflowJournalIntent,
@@ -857,6 +874,11 @@ fn journal_result_tag_matches_kind(kind: WorkflowJournalEntryKind, tag: &str) ->
             | (WorkflowJournalEntryKind::WindDown, "wind_down")
             | (WorkflowJournalEntryKind::Board, "board")
     )
+}
+
+/// A child workflow that one of the script's specialists began.
+pub(super) fn is_specialist_child(entry: &WorkflowJournalRecord) -> bool {
+    entry.kind == "workflow_call" && !entry.request["specialist_request"].is_null()
 }
 
 pub(super) fn is_positional_journal_entry(entry: &WorkflowJournalRecord) -> bool {

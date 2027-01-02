@@ -16,6 +16,7 @@ use super::internal;
 use super::resolution::{EffectiveWorkflow, discover_skills_for_topic, resolve_workflow_by_name};
 use super::resumption::ResumeFailure;
 use super::start::{check_workflow_arguments, source_hash};
+use super::store_retry::Pauses;
 
 use crate::error::ApiError;
 use crate::{state::AppState, turn::Limits};
@@ -302,9 +303,11 @@ pub(super) async fn stop_of_its_parent(
         .await
         .map_err(internal)?
     {
-        Some(parent) => super::resumption::parent_stopped_at(state.storage.as_ref(), &parent)
-            .await
-            .map_err(internal)?,
+        Some(parent) => {
+            super::resumption::parent_stopped_at(state.storage.as_ref(), &parent, child.parent_seq)
+                .await
+                .map_err(internal)?
+        }
         None => None,
     };
     Ok(stopped_at
@@ -481,11 +484,6 @@ async fn try_stop_child(
 #[cfg(test)]
 mod tests;
 
-/// The first pause before a parent's Stop of its child is tried again, and
-/// the longest.
-const CHILD_STOP_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-const CHILD_STOP_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Stop a cancelled parent's child as a person's Stop would, so a parked or
 /// interrupted child is ended in its record and never wakes after its
 /// parent has stopped. A running child whose Stop cannot be recorded is
@@ -496,15 +494,14 @@ const CHILD_STOP_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_
 /// a child whose parent has ended or been stopped.
 async fn stop_child_of_stopped_parent(state: &AppState, child_id: Uuid) {
     let request = parent_stop(chrono::Utc::now());
-    let mut pause = CHILD_STOP_RETRY_FIRST;
+    let mut pauses = Pauses::default();
     loop {
         if try_stop_child(state, child_id, &request).await {
             return;
         }
         tokio::select! {
             () = state.workflow_shutdown.cancelled() => return,
-            () = tokio::time::sleep(pause) => {}
+            () = tokio::time::sleep(pauses.next()) => {}
         }
-        pause = (pause * 2).min(CHILD_STOP_RETRY_LONGEST);
     }
 }

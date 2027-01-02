@@ -1473,6 +1473,11 @@ impl SharedKeyCatalogues {
 
 /// Ask the specialist on a running board as the person using the page.
 pub(super) async fn ask_specialist(state: &AppState, run: Uuid) {
+    ask_specialist_for(state, run, "Compare print days").await;
+}
+
+/// The same for a task of the test's own. Gives back the request's post.
+pub(super) async fn ask_specialist_for(state: &AppState, run: Uuid, task: &str) -> Uuid {
     use super::board::{BoardAccess, BoardCaller};
     use swage_protocol::client::workflow::board::{
         BoardDestination, BoardPostRequest, BoardRole, BoardTarget,
@@ -1497,7 +1502,7 @@ pub(super) async fn ask_specialist(state: &AppState, run: Uuid) {
                 body: "Which day?".into(),
                 addressed: vec![BoardTarget::Specialist {
                     member_id: specialist.id,
-                    task: "Compare print days".into(),
+                    task: task.into(),
                 }],
                 answers: None,
                 reply_to: None,
@@ -1505,5 +1510,7 @@ pub(super) async fn ask_specialist(state: &AppState, run: Uuid) {
             vec![],
         )
         .await
-        .unwrap();
+        .unwrap()
+        .post
+        .id
 }

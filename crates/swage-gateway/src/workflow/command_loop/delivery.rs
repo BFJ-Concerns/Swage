@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{Outcome, Run};
 use crate::workflow::effect::complete_effect_entry;
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 use crate::workflow_delivery::capability_from_grant;
 
@@ -24,6 +25,9 @@ pub(super) async fn deliver(
     let current_seq = run.take_seq();
     let current_effect = run.effect_seq;
     let existing = journal_entry_at(&run.replay, current_seq);
+    if run.withdraws(existing) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let result = if let Some(entry) = existing {
         if entry.args_hash != hash {
             Err("NondeterministicReplayError".into())

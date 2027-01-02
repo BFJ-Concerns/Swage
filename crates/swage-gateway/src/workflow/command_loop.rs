@@ -23,7 +23,7 @@ use super::budget::{
 };
 use super::handover::FailedAgentCallRef;
 use super::held_worker::HeldWorker;
-use super::host::{HostCommand, HostCommandAdmission};
+use super::host::{HostCommand, HostCommandAdmission, Received, WORK_STOPPED};
 use super::parking::{Question, RunParking, Waiting, Wake};
 use super::replay_order::{Answering, ReplayOrder};
 
@@ -174,9 +174,27 @@ struct Run {
     // Only successful deliveries advance this count, including on replay.
     effect_seq: u64,
     timer_entries: HashMap<u64, (u64, Option<Uuid>)>,
+    /// The command in hand is a specialist's whose script has returned.
+    withdrawn: bool,
 }
 
 impl Run {
+    /// Whether the command in hand, whose place in the journal is `existing`,
+    /// must start nothing. It still takes its position, so that the script's
+    /// own calls keep theirs when a run is taken up again, and still hears
+    /// what the journal holds.
+    fn withdraws(&self, existing: Option<&WorkflowJournalRecord>) -> bool {
+        self.withdrawn
+            && existing.is_none_or(|entry| !matches!(entry.status.as_str(), "completed" | "failed"))
+    }
+
+    fn specialists_stopped(&self) -> bool {
+        self.admission
+            .lock()
+            .expect("host command admission")
+            .specialists_stopped()
+    }
+
     fn next_seq(&self) -> u64 {
         self.seq.load(Ordering::SeqCst)
     }
@@ -314,6 +332,7 @@ async fn run_host_commands_inner(
         delivery_grant,
         effect_seq: 0,
         timer_entries,
+        withdrawn: false,
     };
     let driver = CommandLoop {
         state: run.state.clone(),
@@ -545,12 +564,18 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
         if run.state.workflow_shutdown.is_cancelled()
             || (closed.is_cancelled() && !matches!(command, HostCommand::Record { .. }))
         {
-            command.reject("WorkflowCancelledError: workflow stopped");
+            command.reject(WORK_STOPPED);
             continue;
         }
-        let Some((command, heard)) = command.attended() else {
+        let Some(Received {
+            command,
+            heard,
+            withdrawn,
+        }) = command.attended(&run.admission)
+        else {
             continue;
         };
+        run.withdrawn = withdrawn;
         driver.parking.track_reply(&heard);
 
         match command {
@@ -633,7 +658,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                 cancellation,
                 reply,
             } => {
-                let command = Box::pin(board::execute(&run, action, cancellation));
+                let command = Box::pin(board::execute(&run, action, &cancellation));
                 driver.inline(heard, reply, command).await;
             }
             HostCommand::PostEvent { event, reply } => {
@@ -661,7 +686,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
                     let _ = reply.send(Err("WaitTimerError: unknown timer id".into()));
                     continue;
                 };
-                let result = timer::confirm(&run, &driver.replay_order, entry).await;
+                let result = timer::confirm(&run, &driver.replay_order, seq, entry).await;
                 let _ = reply.send(result);
                 let order = driver.replay_order.clone();
                 driver.host_tasks.spawn(async move {
@@ -720,6 +745,7 @@ async fn serve(mut driver: CommandLoop, mut run: Run) {
             HostCommand::CapturedSources { reply } => {
                 driver.inline(heard, reply, sources::captured(&run)).await;
             }
+            HostCommand::Starting { .. } if run.specialists_stopped() => {}
             HostCommand::Starting { request, delegated } => {
                 // A direct hand-off waits for its worker's place. If the
                 // function is still computing at the next watch interval,

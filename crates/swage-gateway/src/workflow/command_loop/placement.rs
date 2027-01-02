@@ -6,6 +6,7 @@ use swage_storage::NewWorkflowJournalIntent;
 use swage_workflow::{ResolvedWorkerPlacement, journal_args_hash};
 
 use super::{Outcome, Run};
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 use crate::workflow::worker_placement::{
     complete_worker_placement_listing, provision_worker_command, resolve_worker_directory_command,
@@ -19,6 +20,9 @@ pub(super) async fn provision(
 ) -> Outcome<Result<Option<ResolvedWorkerPlacement>, String>> {
     let (run_id, topic_id) = (run.run_id, run.topic_id);
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let result = provision_worker_command(
         &run.state,
         run_id,
@@ -40,6 +44,9 @@ pub(super) async fn resolve_directory(
 ) -> Outcome<Result<Option<ResolvedWorkerPlacement>, String>> {
     let (run_id, topic_id) = (run.run_id, run.topic_id);
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let result = resolve_worker_directory_command(
         &run.state,
         run_id,
@@ -56,6 +63,9 @@ pub(super) async fn resolve_directory(
 pub(super) async fn list(run: &Run) -> Outcome<Result<Value, String>> {
     let run_id = run.run_id;
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let request = serde_json::json!({"action": "list"});
     let hash = journal_args_hash(&request);
     let existing = journal_entry_at(&run.replay, current_seq);

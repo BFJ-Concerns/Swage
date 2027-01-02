@@ -92,10 +92,13 @@ mod run_projection;
 mod scripts;
 mod staffing;
 mod start;
+mod store_retry;
 mod wake_gate;
 mod worker_answers;
 mod worker_placement;
 
+#[cfg(test)]
+mod specialist_tests;
 #[cfg(test)]
 mod staged_pauses;
 #[cfg(test)]

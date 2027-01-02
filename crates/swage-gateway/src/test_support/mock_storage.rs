@@ -638,6 +638,18 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
+    async fn withdraw_ended_worker_questions(&self, _: Uuid) -> Result<u64, StorageError> {
+        unimplemented!()
+    }
+    async fn complete_heard_workflow_entry(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+        _: Vec<u64>,
+        _: u64,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
     async fn order_workflow_answer(
         &self,
         _: Uuid,

@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{Outcome, Run};
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 use crate::workflow::replay_order::ReplayOrder;
 
@@ -30,7 +31,11 @@ pub(super) async fn arm(
     // parked run's wake replays through exactly this arm). The
     // intent is written here, in the loop, so timer_entries is
     // populated before any ConfirmTimer can arrive.
-    let (entry_id, effective_ms) = match journal_entry_at(&run.replay, current_seq) {
+    let existing = journal_entry_at(&run.replay, current_seq);
+    if run.withdraws(existing) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
+    let (entry_id, effective_ms) = match existing {
         Some(entry) if entry.args_hash != hash => {
             return Outcome::Direct(Err("NondeterministicReplayError".into()));
         }
@@ -108,19 +113,19 @@ pub(super) async fn fire(
 pub(super) async fn confirm(
     run: &Run,
     order: &ReplayOrder,
+    seq: u64,
     entry: Option<Uuid>,
 ) -> Result<(), String> {
     let Some(entry_id) = entry else {
         // A replayed win already has its place.
         return Ok(());
     };
-    let entry = run
-        .state
-        .complete_workflow_journal_entry(entry_id, serde_json::json!({"fired": true}))
+    // The win and its place go in together. A run that stopped between the
+    // two would hear the answers this timer beat before it.
+    let (unheard, from) = order.still_unheard(seq);
+    run.state
+        .complete_heard_workflow_entry(entry_id, serde_json::json!({"fired": true}), unheard, from)
         .await
-        .map_err(|error| error.to_string())?;
-    order
-        .put_before_the_unheard(run.state.storage.as_ref(), run.run_id, entry.seq)
-        .await;
-    Ok(())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }

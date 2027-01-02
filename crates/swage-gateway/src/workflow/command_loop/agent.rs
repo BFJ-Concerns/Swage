@@ -29,6 +29,7 @@ use crate::workflow::budget::{
 };
 use crate::workflow::handover::FailedAgentCallRef;
 use crate::workflow::held_worker::{HeldWorkerTurnState, check_held_worker_turn};
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::{
     is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
@@ -131,6 +132,22 @@ async fn place(
         return Outcome::Direct(Err(WorkflowHostError::Message(error)));
     }
     let placement_seq = run.next_seq();
+    if agent_call_seq > placement_seq && request.session.is_none() {
+        // The checkout is the call's own, so one that will not be made
+        // needs none. A recorded refusal is heard again below.
+        let placement = journal_entry_at(&run.replay, placement_seq);
+        if run.withdraws(placement) {
+            run.take_seq();
+            return Outcome::Ordered(placement_seq, Err(WORK_STOPPED.into()));
+        }
+        if placement.is_some_and(|entry| entry.status == "completed")
+            && run.withdraws(journal_entry_at(&run.replay, agent_call_seq))
+        {
+            run.take_seq();
+            run.take_seq();
+            return Outcome::Ordered(agent_call_seq, Err(WORK_STOPPED.into()));
+        }
+    }
     let resolved_working_directory = match resolve_agent_placement_command(
         &run.state,
         run_id,
@@ -200,6 +217,11 @@ pub(super) async fn admit(
         let result =
             replayed_agent_call(entry, held_worker_turn.as_ref(), &run.failed_agent_calls).await;
         return Outcome::Ordered(current_seq, result);
+    }
+    // A wind-down in this place is the run's, and asks no model.
+    if run.withdraws(existing_call) && existing_call.is_none_or(|entry| entry.kind != "wind_down") {
+        run.take_seq();
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
     }
     let recorded_route = existing_call
         .filter(|entry| matches!(entry.kind.as_str(), "agent_call" | "wind_down"))
@@ -723,6 +745,8 @@ pub(super) async fn admit(
     let failed_agent_calls = Arc::clone(&run.failed_agent_calls);
     let recovered_spend = Arc::clone(&run.recovered_spend);
     let held_worker_id = request.worker;
+    let specialist = request.specialist_request.is_some();
+    let stopped = cancellation.clone();
 
     Outcome::Pending(current_seq, async move {
         let mut place = match WorkerPlace::take(semaphore, &cancellation).await {
@@ -843,6 +867,10 @@ pub(super) async fn admit(
                     tracing::warn!(%run_id, %worker_id, %error, "failed to reconsider board wakes after worker turn");
                 }
             }
+        }
+        // It may have asked something just as its script returned.
+        if specialist && stopped.is_cancelled() {
+            crate::workflow::engine_supervision::withdraw_ended_questions(&state, run_id).await;
         }
         let mut accounting = token_budget.lock().await;
         reservations.release(&mut accounting);

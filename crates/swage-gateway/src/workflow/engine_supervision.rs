@@ -29,6 +29,7 @@ use super::internal;
 use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
 use super::run_projection::{budget_wire, run_wire};
 use super::start::ServedTurn;
+use super::store_retry::Pauses;
 use super::worker_placement::runtime_worker_placement;
 
 use crate::error::ApiError;
@@ -245,6 +246,13 @@ impl ActiveWorkflowRun {
         }
     }
 
+    /// The script returned in an earlier generation: its specialists'
+    /// children are over, and a Stop leaves the ending the script's own.
+    fn take_up_after_return(&self) {
+        self.finish_specialist_children();
+        self.result_taken.store(true, Ordering::SeqCst);
+    }
+
     fn stop_for_child(&self, seq: Option<u64>) -> CancellationToken {
         if seq.is_some_and(|seq| {
             self.specialist_calls
@@ -378,6 +386,8 @@ struct PreparedGeneration {
     journal: Vec<swage_storage::WorkflowJournalRecord>,
     args_json: String,
     work: Option<LiveWork>,
+    /// What the script returned in an earlier generation, as its JSON.
+    returned: Option<String>,
 }
 
 async fn prepare_generation(
@@ -415,7 +425,7 @@ async fn prepare_generation(
         .map_err(internal)?;
     // A parked child can wake before the parent replays its call.
     for entry in &journal {
-        if entry.kind == "workflow_call" && !entry.request["specialist_request"].is_null() {
+        if super::journal::is_specialist_child(entry) {
             generation.note_specialist_child(entry.seq);
         }
     }
@@ -430,6 +440,17 @@ async fn prepare_generation(
             }
         }
     }
+    let returned = if resuming {
+        super::reached_ending::recorded_script_return(state.storage.as_ref(), record.id)
+            .await
+            .map_err(internal)?
+            .map(|(output, _)| output)
+    } else {
+        None
+    };
+    if returned.is_some() {
+        generation.take_up_after_return();
+    }
     // A composed child whose parent was stopped before this never starts.
     // One whose parent is stopped after it finds the child's generation.
     if let Some(stop) = super::child_run::stop_of_its_parent(state, record).await? {
@@ -441,6 +462,7 @@ async fn prepare_generation(
         journal,
         args_json,
         work: provider_work(state, record, resuming),
+        returned,
     })
 }
 
@@ -481,16 +503,15 @@ pub(super) async fn return_unlaunched_run(
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let mut pause = ENDING_RETRY_FIRST;
+        let mut pauses = Pauses::default();
         loop {
             tokio::select! {
                 () = state.workflow_shutdown.cancelled() => break,
-                () = tokio::time::sleep(pause) => {}
+                () = tokio::time::sleep(pauses.next()) => {}
             }
             if try_return_unlaunched_run(&state, run_id).await {
                 break;
             }
-            pause = (pause * 2).min(ENDING_RETRY_LONGEST);
         }
         remove_active_workflow_generation(&active, run_id, &generation).await;
     });
@@ -586,11 +607,6 @@ async fn fail_unlaunched_run(
     }
 }
 
-/// The first pause before a failed ending's write is tried again, and the
-/// longest.
-const ENDING_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-const ENDING_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
-
 async fn record_reached_ending(
     state: &AppState,
     run_id: Uuid,
@@ -628,15 +644,52 @@ async fn record_limit_before_halt(
         cancellation: None,
         events,
     };
-    let mut pause = ENDING_RETRY_FIRST;
+    let mut pauses = Pauses::default();
     while !record_reached_ending(state, run_id, &outcome).await {
         tokio::select! {
             () = halt.cancelled() => return false,
-            () = tokio::time::sleep(pause) => {}
+            () = tokio::time::sleep(pauses.next()) => {}
         }
-        pause = (pause * 2).min(ENDING_RETRY_LONGEST);
     }
     true
+}
+
+/// Put it on record that a script returned while calls it did not wait for
+/// are at work, trying again until it is or the gateway stops. Until then a
+/// start could not tell that its specialists have nothing more to do.
+async fn record_script_return(state: &AppState, run_id: Uuid, output: &str) {
+    let mut pauses = Pauses::default();
+    loop {
+        let event = super::reached_ending::script_return_event(run_id, output);
+        match state.storage.create_audit_event(event).await {
+            Ok(_) => break,
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "could not record that a workflow's script returned; trying again");
+            }
+        }
+        tokio::select! {
+            () = state.workflow_shutdown.cancelled() => return,
+            () = tokio::time::sleep(pauses.next()) => {}
+        }
+    }
+    withdraw_ended_questions(state, run_id).await;
+}
+
+/// Take back the permission questions of work that has ended, which nobody's
+/// answer can matter to any more.
+pub(super) async fn withdraw_ended_questions(state: &AppState, run_id: Uuid) {
+    match state.storage.withdraw_ended_worker_questions(run_id).await {
+        Ok(0) => {}
+        Ok(_) => {
+            let _ = state
+                .broadcast
+                .send(ServerEvent::WorkflowRunUpdated { run_id });
+        }
+        // The run's ending takes them back too.
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not withdraw the questions of ended workflow work");
+        }
+    }
 }
 
 /// Write a run's ending, trying again while the write fails, so the outcome
@@ -657,7 +710,7 @@ async fn write_ending_until_written(
     outcome: WorkflowRunOutcome,
     mut reached_recorded: bool,
 ) -> bool {
-    let mut pause = ENDING_RETRY_FIRST;
+    let mut pauses = Pauses::default();
     let mut told = false;
     loop {
         match finalise_workflow_run(state, run_id, budget, outcome.clone()).await {
@@ -681,9 +734,8 @@ async fn write_ending_until_written(
                 tracing::warn!(%run_id, "the gateway stopped before the workflow run's ending was written");
                 return false;
             }
-            () = tokio::time::sleep(pause) => {}
+            () = tokio::time::sleep(pauses.next()) => {}
         }
-        pause = (pause * 2).min(ENDING_RETRY_LONGEST);
     }
 }
 
@@ -731,6 +783,7 @@ async fn start_generation(
         journal,
         args_json,
         work,
+        returned,
     } = prepared;
     let topic_id = record.topic_id;
     let run_budget = budget_wire(&record.budget);
@@ -789,10 +842,13 @@ async fn start_generation(
     // Specialists cannot publish once the script returns. A slow inline
     // delivery must not delay their cancellation until the queue drains.
     let specialists = closed.child_token();
+    let offers_specialists = Arc::new(AtomicBool::new(false));
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
+        offers_specialists: Arc::clone(&offers_specialists),
         closed: closed.clone(),
         specialists: specialists.clone(),
         specialist_children: generation.specialist_children.clone(),
+        returned: returned.is_some(),
         script_idle: Some(script_idle),
         legacy_worker_options_through: record.legacy_worker_options_through,
         ..Default::default()
@@ -975,6 +1031,8 @@ async fn start_generation(
         generation,
         park,
         generation_ended,
+        returned,
+        offers_specialists,
         result_rx,
         host_task,
         failed_agent_calls,
@@ -999,8 +1057,10 @@ async fn supervise_generation(
     generation: ActiveWorkflowRun,
     park: CancellationToken,
     generation_ended: CancellationToken,
+    returned: Option<String>,
+    offers_specialists: Arc<AtomicBool>,
     result_rx: tokio::sync::oneshot::Receiver<Result<String, swage_workflow::WorkflowEngineError>>,
-    host_task: tokio::task::JoinHandle<()>,
+    mut host_task: tokio::task::JoinHandle<()>,
     failed_agent_calls: Arc<
         Mutex<std::collections::HashMap<String, super::handover::FailedAgentCallRef>>,
     >,
@@ -1008,13 +1068,30 @@ async fn supervise_generation(
     let _generation_ended = generation_ended.drop_guard();
     let storage = Arc::clone(&state.storage);
     let active = Arc::clone(&state.active_workflow_runs);
-    let engine_result = result_rx.await;
+    let mut engine_result = result_rx.await;
     // An engine halted before its script came to an ending says so, whatever
     // else was happening: any other result is the script's own.
-    let halted = matches!(
+    let mut halted = matches!(
         &engine_result,
         Ok(Err(swage_workflow::WorkflowEngineError::Cancelled))
     );
+    // A script that returned in an earlier generation keeps what it returned,
+    // whatever this one came to. Where it would sleep, a Stop ended it or a
+    // limit did, nothing is left for the run to wait for. Only the gateway
+    // stopping leaves its calls for the next start.
+    let returned_before = returned.is_some();
+    let cut_off = halted
+        && state.workflow_shutdown.is_cancelled()
+        && !park.is_cancelled()
+        && !generation.is_stopped();
+    let output_settled = match returned.filter(|_| !cut_off) {
+        Some(output) => {
+            engine_result = Ok(Ok(output));
+            halted = false;
+            true
+        }
+        None => false,
+    };
     #[cfg(test)]
     super::staged_pauses::workflow_pause_test_hook::pause(
         super::staged_pauses::PAUSE_AFTER_ENGINE_RESULT,
@@ -1024,8 +1101,17 @@ async fn supervise_generation(
     // A Stop records its request and halts under the active-run lock, so
     // reading it under the same lock sees a Stop whole or not at all.
     let mut stopped = generation
-        .take_result(&state, !halted && !park.is_cancelled())
-        .await;
+        .take_result(&state, returned_before || (!halted && !park.is_cancelled()))
+        .await
+        && !output_settled;
+    // A Stop the generation took on by itself, as when its parent ended,
+    // reached the work in flight but not what had gone on from it.
+    if generation
+        .requester()
+        .is_some_and(|requester| !requester.recorded)
+    {
+        crate::resumption::stop_what_follows(&state, run_id, None).await;
+    }
     let mut events = Vec::new();
     let mut reached_recorded = false;
     if let Ok(Err(problem @ swage_workflow::WorkflowEngineError::Terminated(reason))) =
@@ -1062,7 +1148,24 @@ async fn supervise_generation(
         run_id,
     )
     .await;
-    let _ = host_task.await;
+    match &engine_result {
+        Ok(Ok(output))
+            if !returned_before
+                && !park.is_cancelled()
+                && offers_specialists.load(Ordering::SeqCst) =>
+        {
+            tokio::select! {
+                biased;
+                _ = &mut host_task => {}
+                () = record_script_return(&state, run_id, output) => {
+                    let _ = host_task.await;
+                }
+            }
+        }
+        _ => {
+            let _ = host_task.await;
+        }
+    }
     // A run that goes on later has not ended. One that parked is recorded so
     // with its wake time, and the waker relaunches it by replay. One the
     // gateway's shutdown halted stays `running`, its in-flight entries
@@ -1072,7 +1175,8 @@ async fn supervise_generation(
     // here and ends the run, and a later one of a parked run finds no
     // generation and ends it in its record.
     let parked = park.is_cancelled();
-    let left_to_resume = parked || (halted && state.workflow_shutdown.is_cancelled());
+    let left_to_resume =
+        !output_settled && (parked || (halted && state.workflow_shutdown.is_cancelled()));
     if left_to_resume && !stopped {
         stopped = release_generation(&active, run_id, &generation, true).await;
         if !stopped && parked {

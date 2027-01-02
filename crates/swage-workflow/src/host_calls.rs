@@ -128,12 +128,13 @@ impl HostCalls for WorkflowHostCalls {
             Ok(call) => call,
             Err(refusal) => return refusal,
         };
-        let mut cancellation = self.cancellation.clone();
         // Picking up a request and publishing its reply bookend the
         // specialist function, outside its async context.
-        if served.is_some() || matches!(name, "awaitRequest" | "takeRequest" | "settleRequest") {
-            cancellation = self.host.specialist_stop(name == "workflow", cancellation);
-        }
+        let specialist =
+            served.is_some() || matches!(name, "awaitRequest" | "takeRequest" | "settleRequest");
+        let cancellation =
+            self.host
+                .stop_for(name == "workflow", specialist, self.cancellation.clone());
         match name {
             "agent" => {
                 let prompt = string_argument(&arguments, 0);
@@ -482,6 +483,7 @@ impl WorkflowHostCalls {
                     "ok": true,
                     "value": value,
                     "session": session,
+                    "turn_id": result.turn_id,
                     "working_directory": result.working_directory,
                     "answered_by": answered_by,
                 })

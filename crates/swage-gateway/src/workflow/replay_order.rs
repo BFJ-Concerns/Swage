@@ -205,6 +205,14 @@ impl ReplayOrder {
         self.state.lock().expect("replay order").take_turn(seq)
     }
 
+    /// What the script has yet to hear as it takes the answer at `seq`: the
+    /// positions asked for, and the first the loop has yet to be done with.
+    pub(super) fn still_unheard(&self, seq: u64) -> (Vec<u64>, u64) {
+        let mut unheard = self.state.lock().expect("replay order");
+        unheard.is_heard(seq);
+        (unheard.waiting.iter().copied().collect(), unheard.in_hand)
+    }
+
     /// Have the journal hold the result at `seq` before all those the script
     /// has yet to hear. An answer still goes to the script where that could
     /// not be recorded.
@@ -214,16 +222,12 @@ impl ReplayOrder {
         run_id: Uuid,
         seq: u64,
     ) {
-        let (waiting, in_hand) = {
-            let mut unheard = self.state.lock().expect("replay order");
-            if unheard.ended {
-                return;
-            }
-            unheard.is_heard(seq);
-            (unheard.waiting.iter().copied().collect(), unheard.in_hand)
-        };
+        if self.state.lock().expect("replay order").ended {
+            return;
+        }
+        let (unheard, from) = self.still_unheard(seq);
         if let Err(error) = storage
-            .order_workflow_answer(run_id, seq, waiting, in_hand)
+            .order_workflow_answer(run_id, seq, unheard, from)
             .await
         {
             tracing::warn!(%run_id, seq, %error, "could not record when a workflow's script heard an answer");

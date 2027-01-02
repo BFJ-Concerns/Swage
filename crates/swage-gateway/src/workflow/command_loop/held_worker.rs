@@ -13,6 +13,7 @@ use crate::workflow::held_worker::{
     HeldWorker, complete_worker_close, complete_worker_open, held_worker_catalogues,
     held_worker_replay_matches, held_worker_staleness_reading, resolve_held_worker_open,
 };
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 
 pub(super) async fn open(run: &mut Run, open: HeldWorkerOpen) -> Outcome<Result<Value, String>> {
@@ -137,7 +138,11 @@ pub(super) async fn open(run: &mut Run, open: HeldWorkerOpen) -> Outcome<Result<
     request["model_choice"] = serde_json::json!(chosen.choice);
     request["opened_on"] = serde_json::json!(chosen.opened_on);
     run.take_seq();
-    let result = match journal_entry_at(&run.replay, current_seq) {
+    let existing = journal_entry_at(&run.replay, current_seq);
+    if run.withdraws(existing) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
+    let result = match existing {
         Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
             Err("NondeterministicReplayError".into())
         }
@@ -213,7 +218,11 @@ pub(super) async fn close(run: &mut Run, worker_id: Uuid) -> Outcome<Result<Valu
         "action": "close", "worker_id": worker_id, "closed_by": "script",
     });
     let hash = journal_args_hash(&request);
-    let result = match journal_entry_at(&run.replay, current_seq) {
+    let existing = journal_entry_at(&run.replay, current_seq);
+    if run.withdraws(existing) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
+    let result = match existing {
         Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
             Err("NondeterministicReplayError".into())
         }
@@ -271,6 +280,9 @@ pub(super) async fn staleness(run: &Run, worker_id: Uuid) -> Outcome<Result<Valu
         )));
     };
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let request = serde_json::json!({
         "action": "staleness", "worker_id": worker_id,
     });

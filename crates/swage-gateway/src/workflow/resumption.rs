@@ -19,7 +19,7 @@ use super::engine_supervision::{
     announce_ending, claim_run, relaunch_claimed_run, return_unlaunched_run,
 };
 use super::internal;
-use super::reached_ending::{ReachedEnding, recorded_reached_ending};
+use super::reached_ending::{ReachedEnding, recorded_reached_ending, recorded_script_return};
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
@@ -151,7 +151,7 @@ pub(super) async fn owed_ending(
     else {
         return Ok(None);
     };
-    let requested_at = match parent_stopped_at(storage, &parent)
+    let requested_at = match parent_stopped_at(storage, &parent, run.parent_seq)
         .await
         .map_err(internal)?
     {
@@ -171,12 +171,15 @@ pub(super) async fn owed_ending(
     )))
 }
 
-/// When `parent` stopped needing its children: when it ended, when a Stop
-/// was accepted for it — before or after its script returned — or when it
-/// reached an ending not yet written. `None` while it still runs unstopped.
+/// When `parent` stopped needing the child its call at `call` began: when it
+/// ended, when a Stop was accepted for it — before or after its script
+/// returned — when it reached an ending not yet written, or, for a
+/// specialist's child, when its script returned. `None` while it still needs
+/// the child.
 pub(super) async fn parent_stopped_at(
     storage: &dyn swage_storage::Storage,
     parent: &WorkflowRunRecord,
+    call: Option<u64>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, swage_core::StorageError> {
     if crate::tool::workflow_run_status::never_goes_on(parent) {
         return Ok(Some(parent.completed_at.unwrap_or_else(chrono::Utc::now)));
@@ -187,9 +190,18 @@ pub(super) async fn parent_stopped_at(
     if let Some(stop) = recorded_drain_stop(storage, parent.id).await? {
         return Ok(Some(stop.requested_at));
     }
-    Ok(recorded_reached_ending(storage, parent.id)
+    if let Some((_, reached_at)) = recorded_reached_ending(storage, parent.id).await? {
+        return Ok(Some(reached_at));
+    }
+    let Some((_, returned_at)) = recorded_script_return(storage, parent.id).await? else {
+        return Ok(None);
+    };
+    let specialists = storage
+        .list_workflow_journal(parent.id)
         .await?
-        .map(|(_, recorded_at)| recorded_at))
+        .iter()
+        .any(|entry| Some(entry.seq) == call && super::journal::is_specialist_child(entry));
+    Ok(specialists.then_some(returned_at))
 }
 
 /// End a parked or interrupted run with the ending it is owed.

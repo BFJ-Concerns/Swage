@@ -31,6 +31,9 @@ pub(super) enum BoardAction {
     SettleRequest(SpecialistReply),
 }
 
+/// What a call is told when the work it is part of has been stopped.
+pub(super) const WORK_STOPPED: &str = "WorkflowCancelledError: workflow stopped";
+
 pub(super) enum HostCommand {
     /// A command whose caller tells when it has taken the answer: `heard`
     /// fires then, or when the caller is gone.
@@ -150,10 +153,16 @@ pub(super) struct ChannelWorkflowHost {
 
 #[derive(Default)]
 pub(super) struct HostCommandAdmission {
-    /// Closes the queue before a limit stops work already in flight.
+    /// Closes the queue at a limit, and ends every call but a child
+    /// workflow's, which ends only once the limit is on record.
     pub(super) closed: CancellationToken,
     pub(super) specialists: CancellationToken,
     pub(super) specialist_children: CancellationToken,
+    /// Set as the script opens a board with specialists on it.
+    pub(super) offers_specialists: Arc<AtomicBool>,
+    /// The script had returned before this generation began. It runs again
+    /// only to finish its ordinary calls, and its specialists start nothing.
+    pub(super) returned: bool,
     pub(super) seq: Arc<AtomicU64>,
     pub(super) legacy_worker_options_through: Option<u64>,
     /// Present when an engine drives the host. Closed when its thread ends.
@@ -178,27 +187,59 @@ impl HostCommandAdmission {
         self.legacy_worker_options_through
             .is_some_and(|last| self.seq.load(Ordering::SeqCst) <= last)
     }
+
+    pub(super) fn specialists_stopped(&self) -> bool {
+        self.returned || self.specialists.is_cancelled()
+    }
+
+    /// Whether a call that `stop` ends is a specialist's whose script has
+    /// returned. It may still hear what the journal holds and take its
+    /// position there, so that every later command keeps its own.
+    fn withdraws(&self, stop: &CancellationToken) -> bool {
+        [&self.specialists, &self.specialist_children].contains(&stop)
+            && (self.returned || stop.is_cancelled())
+    }
+}
+
+/// A command as its caller left it when the loop came to it.
+pub(super) struct Received {
+    pub(super) command: HostCommand,
+    pub(super) heard: Option<CancellationToken>,
+    /// The command is a specialist's whose script has returned.
+    pub(super) withdrawn: bool,
 }
 
 impl HostCommand {
     /// Test the caller's lifetime before dispatching any queued command,
     /// including one deferred while the run tried to park. Long-running
     /// commands also carry this token through their work.
-    pub(super) fn attended(self) -> Option<(Self, Option<CancellationToken>)> {
+    pub(super) fn attended(self, admission: &StdMutex<HostCommandAdmission>) -> Option<Received> {
         match self {
             Self::Attended {
                 command,
                 cancellation,
                 heard,
             } => {
-                if cancellation.is_cancelled() {
-                    command.reject("WorkflowCancelledError: workflow stopped");
+                let withdrawn = admission
+                    .lock()
+                    .expect("host command admission")
+                    .withdraws(&cancellation);
+                if cancellation.is_cancelled() && !withdrawn {
+                    command.reject(WORK_STOPPED);
                     None
                 } else {
-                    Some((*command, Some(heard)))
+                    Some(Received {
+                        command: *command,
+                        heard: Some(heard),
+                        withdrawn,
+                    })
                 }
             }
-            command => Some((command, None)),
+            command => Some(Received {
+                command,
+                heard: None,
+                withdrawn: false,
+            }),
         }
     }
 
@@ -302,12 +343,18 @@ impl WorkflowHost for ChannelWorkflowHost {
         let _ = self.send(HostCommand::Starting { request, delegated });
     }
 
-    fn specialist_stop(&self, child: bool, _halt: CancellationToken) -> CancellationToken {
+    fn stop_for(
+        &self,
+        child: bool,
+        specialist: bool,
+        halt: CancellationToken,
+    ) -> CancellationToken {
         let admission = self.admission.lock().expect("host command admission");
-        if child {
-            admission.specialist_children.clone()
-        } else {
-            admission.specialists.clone()
+        match (child, specialist) {
+            (true, true) => admission.specialist_children.clone(),
+            (false, true) => admission.specialists.clone(),
+            (true, false) => halt,
+            (false, false) => admission.closed.clone(),
         }
     }
 

@@ -61,11 +61,12 @@ pub use model::{
     SourceObservation, SpecialistOutcome, StoredRememberedAnswer, Surface, SurfaceAnnotation,
     SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
     TopicSlug, Turn, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState,
-    UpdateSchedule, UpdateWorkflowScript, VetoedMessage, WorkflowCatalogueScope,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunModels, WorkflowRunRecord, WorkflowRunWorkerPlacement, WorkflowScriptLimits,
-    WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    UpdateSchedule, UpdateWorkflowScript, VetoedMessage, WORKFLOW_SCRIPT_RETURNED_EVENT,
+    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
+    WorkflowRunWorkerPlacement, WorkflowScriptLimits, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 pub use sqlite::turn_queue::TURN_STOP_REQUESTED;
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};

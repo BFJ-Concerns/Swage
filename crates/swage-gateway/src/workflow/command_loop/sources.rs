@@ -6,11 +6,15 @@ use swage_workflow::journal_args_hash;
 
 use super::{Outcome, Run};
 use crate::workflow::captured_sources::complete_captured_sources;
+use crate::workflow::host::WORK_STOPPED;
 use crate::workflow::journal::journal_entry_at;
 
 pub(super) async fn captured(run: &Run) -> Outcome<Result<Value, String>> {
     let (run_id, topic_id) = (run.run_id, run.topic_id);
     let current_seq = run.take_seq();
+    if run.withdraws(journal_entry_at(&run.replay, current_seq)) {
+        return Outcome::Ordered(current_seq, Err(WORK_STOPPED.into()));
+    }
     let request = serde_json::json!({"action": "captured_sources"});
     let hash = journal_args_hash(&request);
     let result = match journal_entry_at(&run.replay, current_seq) {
