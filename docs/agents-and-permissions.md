@@ -1713,10 +1713,16 @@ or what an unclear request meant. The question appears above the message box,
 often with answers to pick from, the one the agent advises first. Pick one,
 write your own answer, or choose **Let the agent decide**. **Activity** lists
 the open questions of every conversation, and a linked chat gets them too:
-reply to the message, or start your reply with the `#q` code it shows.
+reply to the message, or begin or end your answer with the `#q` code it shows.
+Write a number to pick a suggested answer, “you decide” to leave it to the
+agent, or your own words, which reach the agent as you wrote them. If Swage
+can’t use your answer it says so, and you can reply to that message to try again.
 Wait for the whole question to arrive. If Swage closes before it has, it sends
 the whole question again when it next starts. If the question has closed, send a
 new message without the code or reply link to start work.
+
+A chat you answer from hears what came of it: the agent’s reply, or that the
+work stopped without one because Swage closed or its conversation was deleted.
 
 A question either waits for you or is optional:
 
@@ -1736,11 +1742,9 @@ earlier wording the agent is told which one you saw. Closed questions stay in
 the conversation to be read.
 
 An answer tells the agent what you want. It never gives permission: whatever
-[needs your yes](#approval-flow) is still asked for. No agent can answer for
-you. In a linked chat, words like "yes" or "approved" (even with "always" or
-"just this once") below an agent's question allow nothing, even if that question
-has closed since. Swage tells you how to answer the request for permission
-instead.
+[needs your yes](#approval-flow) is still asked for, and no agent can answer for
+you. A "yes" can be meant for either, so beside an agent's question it
+[changes nothing](#a-yes-beside-an-agents-question).
 
 A schedule's run can ask too. It ends without holding anything up, and your
 answer takes the work up again. To get its questions in a linked chat, choose
@@ -1764,7 +1768,8 @@ An agent waits for as long as you take. To let it work round a question you have
 not answered, set **Wait for your answer** under **Settings → Tools**, in
 minutes, or `question_minutes` under `[hitl]`. Beginning an answer stops the
 clock until you send or discard it. When the time runs out, the agent goes on
-without the answer, and you can still give one until it finishes. An agent
+without the answer, and you can still give one until it finishes. One that had
+already finished starts again once, to go on without your answer. An agent
 with the `settings` tool can change this too, once you say yes to it.
 
 ## Approval flow
@@ -1781,9 +1786,9 @@ permission when it can.
 
 You can also speak your answer or send it in a linked chat. Examples
 include "allow", "allow for this topic" and "don't allow". A plain
-"yes" or "no" does as well, unless the agent has asked you something itself
-in the branch you are writing in and you have not answered it: then it goes to
-the agent. In a linked chat, if your reply could answer more than one
+"yes" or "no" does as well, unless the agent has
+[asked you something too](#a-yes-beside-an-agents-question).
+In a linked chat, if your reply could answer more than one
 question, Swage leaves them all open and asks which one you mean. Add the
 number shown beside that question to your answer, as in “allow #3” or “allow 3”.
 In Telegram you can also use **Reply** on the question itself. Only that
@@ -1807,6 +1812,28 @@ may use. Refusing the second leaves the definition in place.
 A question about a schedule's or a helper's work goes to the conversation the
 work belongs to and, where that is nobody's conversation, to every linked
 chat.
+
+### A yes beside an agent’s question
+
+When an [agent’s question](#when-an-agent-asks-you-something) is open as well,
+or has only just closed, a plain "yes", "no" or "approved" could be meant for
+it. So could "keep it" or "put it back" where Swage asks whether to
+[keep a change](#changes-that-go-back-unless-you-keep-them). Swage changes
+nothing and tells you which words to use:
+
+- **For the permission or the change**, say "allow" or "don't allow". "Allow"
+  keeps a change and "don't allow" puts it back. The buttons on Swage's question
+  do the same.
+- **For the agent**, answer on its question. In a linked chat, reply to that
+  message or use its `#q` code.
+
+A linked chat goes on showing an agent's question after it has closed, so there
+a plain "yes" never reaches past one to a permission asked for above it, however
+long ago the question closed. A permission asked for below it can still take a
+plain "yes".
+
+Where the agent ended its reply by asking you something in ordinary words and
+waits for you, a plain "yes" or "no" goes to the agent.
 
 ### What you can be asked
 
