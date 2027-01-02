@@ -449,7 +449,7 @@
               {@render composer()}
             {:else if inPrivate && !target}
               <h4>Private message</h4>
-              <p class="meta">Only you and the member you choose can read it.</p>
+              {@render audience("the member you choose")}
               {#each view.recipients as member (member.id)}
                 <a class="entry" href="{path}/private/{member.id}">
                   <strong>{member.address}</strong>
@@ -547,6 +547,12 @@
   </article>
 {/snippet}
 
+<!-- Read before anything is written, so it says how far a message can
+     travel, and not only who the board shows it to. -->
+{#snippet audience(reader: string)}
+  <p class="meta">The board shows this only to you and {reader}. It can still get further. They may repeat it in an event, which everyone who can read this run sees, or in a reply to the workflow, which can pass it on. Agents you allow to read conversations, or to read this board for you, can find it too.</p>
+{/snippet}
+
 {#snippet composer()}
   {#if closed}
     {#if draft?.title || draft?.body}
@@ -588,7 +594,8 @@
             onchange={event => edit({ needsAnswer: event.currentTarget.checked })} />
           I need an answer
         </label>
-        <p class="meta">Only you and {partner.address} can read this. {arrival}</p>
+        {@render audience(partner.address)}
+        <p class="meta">{arrival}</p>
       {:else if view && (view.recipients.length || addressed.length)}
         <div class="shortcuts">
           {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}

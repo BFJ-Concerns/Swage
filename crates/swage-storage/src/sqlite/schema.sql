@@ -680,8 +680,15 @@ CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,
     created_at  TEXT NOT NULL,
-    shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND report_json = ''))
+    shared_bytes INTEGER CHECK (shared_bytes IS NULL OR (shared_bytes > 0 AND report_json = '')),
+    -- Whether the report has yet to have its last write, which takes out of it
+    -- every value registered as a secret while its turn ran. One a gateway
+    -- leaves so as it stops can hold a value it had no time to take out, and
+    -- stays so until every stored login could be read.
+    unfinished  INTEGER NOT NULL DEFAULT 0 CHECK (unfinished IN (0, 1))
 );
+
+CREATE INDEX idx_context_snapshots_unfinished ON context_snapshots(turn_id) WHERE unfinished;
 
 -- One entry of a list that grows while the turn runs, such as a request its
 -- model was sent. Each is written by itself, so that recording a request

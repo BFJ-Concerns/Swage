@@ -505,8 +505,7 @@ impl MessageStore for SqliteStorage {
         self.mask(&mut reason);
         let mut notice = crate::model::INBOUND_VETO_NOTICE.to_owned();
         self.mask(&mut notice);
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.with_conn(move |conn| self.ending_turn(conn, turn_id, |tx| {
             let id = turn_id.to_string();
             let target: Option<(String, String)> = tx.query_row(
                 "UPDATE turns SET state = 'failed', completed_at = ?2, failure_message = ?3
@@ -535,11 +534,10 @@ impl MessageStore for SqliteStorage {
                     "UPDATE turn_input_accounts SET outcome = 'refused' WHERE batch_turn_id = ?1 AND outcome = 'awaiting'",
                     params![id],
                 )?;
-                append_veto_notice(&tx, turn_id, read_uuid(thread)?, agent, notice)?;
+                append_veto_notice(tx, turn_id, read_uuid(thread)?, agent, notice)?;
             }
-            tx.commit()?;
             Ok(removed)
-        }).await
+        })).await
     }
 
     async fn refuse_queued_message(

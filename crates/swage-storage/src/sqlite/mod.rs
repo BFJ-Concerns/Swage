@@ -77,6 +77,8 @@ pub struct SqliteStorage {
     /// Set only while `store_snapshot` holds `conn` after pre-masking the
     /// snapshot outside the connection lock with the current secret set.
     skip_context_snapshot_trigger: Arc<AtomicBool>,
+    /// What each running turn's stored report has been masked of.
+    report_masks: context_snapshot::ReportMasks,
 }
 
 /// Create `path` readable and writable by the account alone, when it does
@@ -216,6 +218,7 @@ impl SqliteStorage {
             conn: Mutex::new(conn),
             secret_values,
             skip_context_snapshot_trigger,
+            report_masks: Default::default(),
         })
     }
 

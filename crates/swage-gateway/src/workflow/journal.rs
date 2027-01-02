@@ -23,6 +23,7 @@ use crate::{state::AppState, websocket::ServerEvent};
 use super::budget::{
     AttemptAdmission, AttemptSpend, CallSpend, RecordedCallSpend, recorded_failed_call_spend,
 };
+use super::private_replies::RunReader;
 
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
@@ -699,6 +700,7 @@ pub(super) fn journal_wire(
         label,
         request: entry.request,
         result,
+        private_exchange: None,
         error_message: entry.error_message,
         agent_call,
         effect,
@@ -966,6 +968,7 @@ pub(crate) async fn journal_with_live_workers(
     run_id: Uuid,
     mut entries: Vec<WorkflowJournalRecord>,
     include_provider_rounds: bool,
+    reader: RunReader,
 ) -> Result<Vec<swage_protocol::client::workflow::WorkflowJournalEntry>, String> {
     let live_workers = state
         .active_workflow_workers
@@ -997,6 +1000,9 @@ pub(crate) async fn journal_with_live_workers(
             agent_call.liveness = Some(workflow_worker_liveness_wire(liveness.clone())?);
         }
     }
+    super::private_replies::keep_from(state, run_id, reader, &mut journal)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(journal)
 }
 

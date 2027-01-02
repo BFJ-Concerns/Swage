@@ -106,6 +106,7 @@ pub(super) async fn run_value(
     state: &AppState,
     run: &WorkflowRunRecord,
     request: &WorkflowRunStatusRequest,
+    session_id: Uuid,
 ) -> Result<Value, String> {
     let worker_id = request.worker_id;
     let ended = never_goes_on(run);
@@ -218,12 +219,17 @@ pub(super) async fn run_value(
             next,
         )
     };
-    let workers =
-        crate::workflow::journal_with_live_workers(state, run.id, entries, worker_id.is_some())
-            .await?
-            .into_iter()
-            .filter(|entry| entry.agent_call.is_some())
-            .collect::<Vec<_>>();
+    let workers = crate::workflow::journal_with_live_workers(
+        state,
+        run.id,
+        entries,
+        worker_id.is_some(),
+        crate::workflow::RunReader::Session(session_id),
+    )
+    .await?
+    .into_iter()
+    .filter(|entry| entry.agent_call.is_some())
+    .collect::<Vec<_>>();
     let workers = if let Some(id) = worker_id {
         if workers.is_empty() {
             return Err(format!(
@@ -316,7 +322,7 @@ pub async fn status_for_session(
 
     let mut values = Vec::with_capacity(runs.len());
     for run in &runs {
-        values.push(run_value(state, run, request).await?);
+        values.push(run_value(state, run, request, session_id).await?);
     }
     let (ended_runs, more) = endings(state, session.topic_id, session_id).await?;
     Ok(json!({ "runs": values, "ended_runs": ended_runs, "more_ended_runs": more }))
