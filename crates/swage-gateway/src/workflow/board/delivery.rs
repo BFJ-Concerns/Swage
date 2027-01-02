@@ -10,6 +10,8 @@ use swage_protocol::client::workflow::board::{
     BoardDelivery, BoardDeliveryReason, BoardDeliveryState, BoardDestination, BoardMember,
     BoardPost, BoardRole, WorkflowBoard,
 };
+use swage_storage::BoardOffer;
+use swage_storage::request_input::{InputOffer, InputOrigin};
 use uuid::Uuid;
 
 use super::super::incoming_posts::{
@@ -19,7 +21,29 @@ use super::super::incoming_posts::{
 #[derive(Default)]
 pub(crate) struct WorkerPosts {
     pub waiting: Option<String>,
+    /// Each post in `waiting`, with what is shown of its own words.
+    shown: Vec<(InputOrigin, String)>,
     pub earlier: HashMap<Uuid, String>,
+}
+
+impl WorkerPosts {
+    /// That a turn opens with these. Its own number is 0: what opens a turn
+    /// goes with every request it makes.
+    pub fn take_offers(&mut self, turn_id: Uuid) -> Vec<BoardOffer> {
+        std::mem::take(&mut self.shown)
+            .into_iter()
+            .enumerate()
+            .map(|(position, (origin, shown_body))| BoardOffer {
+                offer: InputOffer {
+                    turn_id,
+                    round: 0,
+                    position,
+                    origin,
+                },
+                shown_body,
+            })
+            .collect()
+    }
 }
 
 /// How many characters of each waiting post there is room for. Room is kept
@@ -68,6 +92,8 @@ fn as_carried<'a>(post: &'a BoardPost, carried: &'a swage_storage::BoardCarried)
     let chars = post.post.body.chars().count();
     if carried.whole {
         PostBody::Whole(&post.post.body)
+    } else if carried.changed {
+        PostBody::Changed(&carried.shown_body)
     } else if carried.shown_body.is_empty() {
         PostBody::Withheld { chars }
     } else {
@@ -115,7 +141,7 @@ impl<'a> Mailbox<'a> {
         self.board.posts.iter().filter(|post| {
             self.mine
                 .get(&post.id)
-                .is_some_and(|d| matches!(d.delivery, BoardDeliveryState::Waiting))
+                .is_some_and(|d| matches!(d.delivery, BoardDeliveryState::Waiting { .. }))
         })
     }
 
@@ -141,6 +167,7 @@ impl<'a> Mailbox<'a> {
 
     fn incoming(&self, post: &'a BoardPost, body: PostBody<'a>) -> IncomingPost<'a> {
         let author = self.members[&post.author_id];
+        let mine = self.mine[&post.id];
         IncomingPost {
             post_id: post.id,
             seq: post.seq,
@@ -153,8 +180,14 @@ impl<'a> Mailbox<'a> {
                 None
             },
             posted_at: post.posted_at,
-            reason: self.mine[&post.id].reason,
-            answer_post_id: self.mine[&post.id].answer_post_id,
+            reason: mine.reason,
+            answer_post_id: mine.answer_post_id,
+            may_have_arrived: matches!(
+                mine.delivery,
+                BoardDeliveryState::Waiting {
+                    may_have_arrived: true
+                }
+            ),
             reply_to: post.post.reply_to,
             answers: post.post.answers,
             body,
@@ -191,10 +224,7 @@ impl<'a> Mailbox<'a> {
             .filter(|post| joining.contains(&post.id))
             .map(|post| {
                 let body = fitted(&post.post.body, shares[&post.id]);
-                let shown = match &body {
-                    PostBody::Whole(shown) | PostBody::Beginning { shown, .. } => *shown,
-                    PostBody::Withheld { .. } => "",
-                };
+                let shown = body.shown();
                 (post, self.joining(post, body, Some(tools)), shown)
             })
             .collect()
@@ -220,7 +250,8 @@ impl<'a> Mailbox<'a> {
             author: name,
             text: carried.shown_body.clone(),
             private: Self::discussion_of(post).is_none(),
-            partial: !carried.whole,
+            partial: !carried.whole && !carried.changed,
+            changed: carried.changed,
             unconfirmed: carried.unconfirmed,
         }
     }
@@ -250,11 +281,16 @@ pub(super) fn worker_posts(
     // None is the new task. A later full read through a tool leaves the
     // original task's excerpt in place, with the read in its tool round.
     let mut batches: HashMap<Option<Uuid>, Vec<IncomingThread<'_>>> = HashMap::new();
+    let mut posts = WorkerPosts::default();
+    let run_id = mailbox.board.directory.run_id;
     for post in &mailbox.board.posts {
         // A busy board still gives the worker a link to every update,
         // including those whose text did not fit.
         let (turn, body) = if waiting.contains(&post.id) {
-            (None, fitted(&post.post.body, shares[&post.id]))
+            let body = fitted(&post.post.body, shares[&post.id]);
+            let origin = super::arrivals::origin(run_id, mailbox.me.id, post);
+            posts.shown.push((origin, body.shown().to_owned()));
+            (None, body)
         } else if let Some(carried) = earlier.get(&post.id).filter(|carried| !carried.joined) {
             (Some(carried.turn_id), as_carried(post, carried))
         } else {
@@ -277,10 +313,9 @@ pub(super) fn worker_posts(
             .posts
             .push(mailbox.incoming(post, body));
     }
-    let mut posts = WorkerPosts::default();
     for (turn, threads) in batches {
         let delivery = IncomingPosts {
-            run_id: mailbox.board.directory.run_id,
+            run_id,
             address: &mailbox.me.address,
             reads: tools.reads,
             takes_part: tools.takes_part,

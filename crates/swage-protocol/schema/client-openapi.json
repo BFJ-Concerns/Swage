@@ -857,6 +857,10 @@
               "kind": {
                 "const": "waiting",
                 "type": "string"
+              },
+              "may_have_arrived": {
+                "description": "True where a turn that has since ended put the post before the\nworker's model, and nothing shows whether the model had it. The\nworker is sent it again.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -893,6 +897,7 @@
                 "type": "string"
               },
               "notice_only": {
+                "description": "True where the model had less than the whole post as it was\nwritten: its beginning, its size alone, or words that a step\nbefore the model had changed.",
                 "type": "boolean"
               },
               "turn_id": {
@@ -943,6 +948,10 @@
               "kind": {
                 "const": "missed",
                 "type": "string"
+              },
+              "may_have_arrived": {
+                "description": "True where a turn that has ended put the post before the worker's\nmodel, and nothing shows whether the model had it.",
+                "type": "boolean"
               },
               "reason": {
                 "type": "string"
@@ -1072,8 +1081,15 @@
             "type": "string"
           },
           "at_work": {
-            "description": "True while a worker has a turn under way whose next model request, if\nit makes one, takes the posts waiting for it. Some installed programs\ntake no messages while they work, and their workers are never marked.",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardWorkerTurn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while a worker has a turn under way."
           },
           "available": {
             "description": "False once a worker has been closed; kept so earlier posts still name it.",
@@ -1387,6 +1403,21 @@
           "responsibility"
         ],
         "type": "object"
+      },
+      "BoardWorkerTurn": {
+        "description": "What becomes of a post that reaches a worker in the middle of a turn.",
+        "oneOf": [
+          {
+            "const": "takes_posts",
+            "description": "The turn's next model request, if it makes one, has it.",
+            "type": "string"
+          },
+          {
+            "const": "takes_none",
+            "description": "It waits for a later turn. Some installed programs take no messages\nwhile they work, and any turn is so until it first asks for some.",
+            "type": "string"
+          }
+        ]
       },
       "BrowserPageDialog": {
         "description": "A message a page is showing through the browser.",
@@ -6345,12 +6376,10 @@
             "format": "uuid",
             "type": "string"
           },
-          "shown_chars": {
-            "description": "How much of the post's text Swage's own delivery showed, from its\nbeginning. Absent where the worker read the post with a tool.",
-            "format": "uint64",
-            "minimum": 0,
+          "shown": {
+            "description": "The words Swage's own delivery gave for the post, as the steps before\nthe model left them: part of its text, or others in their place.\nAbsent where the worker read the post with a tool.",
             "type": [
-              "integer",
+              "string",
               "null"
             ]
           }
@@ -7919,7 +7948,12 @@
               "author": {
                 "type": "string"
               },
+              "changed": {
+                "description": "`text` is what the worker was given, and a step before its model\nhad changed it from what the author wrote.",
+                "type": "boolean"
+              },
               "partial": {
+                "description": "The worker was given the beginning of the post, or a notice of it.",
                 "type": "boolean"
               },
               "post_id": {
@@ -10549,6 +10583,10 @@
               "string",
               "null"
             ]
+          },
+          "reply_undecided": {
+            "description": "The reply is whole and the steps after the model call have yet to\nsettle it. Still so where the turn ended before they had, and the turn\nthen keeps none of it.",
+            "type": "boolean"
           },
           "request": {
             "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -22235,6 +22273,16 @@
             "const": "reply_withheld",
             "description": "An agent's view. `output` is null in place of what the worker replied.",
             "type": "string"
+          },
+          {
+            "const": "reply_unchecked",
+            "description": "The person's view where Swage could not read whether there was such an\nexchange. The reply is here.",
+            "type": "string"
+          },
+          {
+            "const": "reply_withheld_unchecked",
+            "description": "An agent's view of the same. `output` is null.",
+            "type": "string"
           }
         ]
       },
@@ -22273,16 +22321,6 @@
           "started_at",
           "outcome"
         ],
-          },
-          {
-            "const": "reply_unchecked",
-            "description": "The person's view where Swage could not read whether there was such an\nexchange. The reply is here.",
-            "type": "string"
-          },
-          {
-            "const": "reply_withheld_unchecked",
-            "description": "An agent's view of the same. `output` is null.",
-            "type": "string"
         "type": "object"
       },
       "WorkflowProviderRoundOutcome": {

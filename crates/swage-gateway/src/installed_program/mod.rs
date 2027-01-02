@@ -601,6 +601,7 @@ async fn run_model<'a>(
         request,
         worker,
         has_unconfirmed_input: false,
+        undecided: None,
         sent: HashSet::new(),
         place: Place::of(request)?,
         calls: 0,
@@ -659,6 +660,7 @@ async fn run_model<'a>(
                     reply.settle(settled.text);
                 }
             }
+            work.reply_settled().await?;
         }
 
         let (Some(validator), Some(requirements)) = (&validator, &requirements) else {
@@ -806,9 +808,19 @@ enum Ended {
     Turn(AgentError),
 }
 
+/// A finished round whose reply steps have yet to settle. Dropped with the
+/// turn where it ends before they have: the turn keeps none of the reply, so
+/// nothing shows what its model was handed to have been acted on.
+struct Undecided<'a> {
+    now: Round,
+    attempt: Attempt<'a>,
+    results: requests::Results,
+}
+
 /// The turn's work across the rounds of it.
 struct Work<'a> {
     has_unconfirmed_input: bool,
+    undecided: Option<Undecided<'a>>,
     /// A retry must not offer a message again, even while it is pending.
     sent: HashSet<Uuid>,
     state: &'a AppState,
@@ -836,6 +848,8 @@ struct Round {
     inputs: Vec<(InputOffer, Option<i32>)>,
     sent: HashSet<Uuid>,
     unconfirmed_inputs: usize,
+    /// Whether the response now coming in has made a call.
+    called: bool,
     /// Posts of a board that the model has, or may have, and has yet to say
     /// or do anything after. A turn cut off there leaves them waiting.
     unanswered: Vec<InputReceipt>,
@@ -883,6 +897,7 @@ impl<'a> Attempt<'a> {
                 model_id: request.model.clone(),
                 contributed_output: false,
                 contributed_reply: false,
+                reply_undecided: false,
                 route_id: ATTEMPT_ROUTE.to_owned(),
                 destination: None,
                 request: Some(body),
@@ -912,8 +927,23 @@ impl<'a> Attempt<'a> {
         self.tell();
     }
 
-    fn settle(mut self, now: &Round, outcome: &Result<(), Ended>) {
-        self.record.ended_at_ms = Some(now_ms());
+    /// Where the reply is `undecided`, this is called again once the steps
+    /// have settled it.
+    fn settle(
+        &mut self,
+        now: &Round,
+        outcome: &Result<(), Ended>,
+        undecided: bool,
+        results: &requests::Results,
+    ) {
+        let results = results.recorded();
+        if !results.is_empty()
+            && let Some(body) = &mut self.record.request
+        {
+            body["tool_results"] = Value::Array(results);
+        }
+        self.record.reply_undecided = undecided;
+        self.record.ended_at_ms.get_or_insert_with(now_ms);
         self.record.contributed_output = now.contributed;
         self.record.contributed_reply = now.replied;
         if let Some(model) = &now.served {
@@ -939,6 +969,23 @@ impl<'a> Attempt<'a> {
 }
 
 impl Work<'_> {
+    /// The steps after the model call have settled the round's reply, so what
+    /// its model was handed is behind something the turn keeps.
+    async fn reply_settled(&mut self) -> Result<(), AgentError> {
+        let Some(Undecided {
+            mut now,
+            mut attempt,
+            results,
+        }) = self.undecided.take()
+        else {
+            return Ok(());
+        };
+        now.completed(self.state, self.request, &results).await?;
+        attempt.settle(&now, &Ok(()), false, &results);
+        self.has_unconfirmed_input |= now.unconfirmed_inputs > 0;
+        Ok(())
+    }
+
     /// How many calls the turn has made, the program's own included.
     fn tool_calls(&self) -> u32 {
         let own = u32::try_from(self.own_calls.len()).unwrap_or(u32::MAX);
@@ -1151,20 +1198,14 @@ impl Work<'_> {
                 details: None,
             });
         }
-        if outcome.is_ok() {
-            taken_up.results.read();
-            now.replied = true;
-            if let Err(error) = now.answered_so_far(self.state, request).await {
-                outcome = Err(Ended::Turn(error));
-            }
-        }
-        let tool_results = taken_up.results.take();
-        if !tool_results.is_empty()
-            && let Some(body) = &mut attempt.record.request
+        let undecided = outcome.is_ok() && reply.awaits_steps;
+        if outcome.is_ok()
+            && !undecided
+            && let Err(error) = now.completed(self.state, request, &taken_up.results).await
         {
-            body["tool_results"] = Value::Array(tool_results);
+            outcome = Err(Ended::Turn(error));
         }
-        attempt.settle(&now, &outcome);
+        attempt.settle(&now, &outcome, undecided, &taken_up.results);
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,
             round,
@@ -1177,7 +1218,7 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
-        self.has_unconfirmed_input |= now.unconfirmed_inputs > 0;
+        self.has_unconfirmed_input |= !undecided && now.unconfirmed_inputs > 0;
         self.sent.extend(now.sent.drain());
         let whole = now.whole_usage();
         if outcome.is_ok() || now.usage.is_some() || now.unreported {
@@ -1189,6 +1230,13 @@ impl Work<'_> {
             });
             let reported = now.usage.unwrap_or_default().reported();
             self.cached.add(CachedInput::of(&reported));
+        }
+        if undecided {
+            self.undecided = Some(Undecided {
+                now,
+                attempt,
+                results: taken_up.results.clone(),
+            });
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
@@ -1318,11 +1366,15 @@ impl Round {
                     };
                     (offer, by)
                 });
-                self.received(state, request, taken.collect(), whole)
+                // Words that wait for steps show nothing yet. A call does.
+                let answered = whole && (!reply.awaits_steps || self.called);
+                self.called = false;
+                self.received(state, request, taken.collect(), answered)
                     .await?;
             }
             Heard::Called => {
                 self.credit(request);
+                self.called = true;
                 self.answered_so_far(state, request).await?;
             }
             Heard::Model { model, provider } => {
@@ -1398,6 +1450,18 @@ impl Round {
             });
         self.unanswered.extend(unanswered);
         self.settle(state, request, settled).await
+    }
+
+    /// The model has finished, and the turn keeps what came of it.
+    async fn completed(
+        &mut self,
+        state: &AppState,
+        request: &ProgramTurn,
+        results: &requests::Results,
+    ) -> Result<(), AgentError> {
+        results.read();
+        self.replied = true;
+        self.answered_so_far(state, request).await
     }
 
     /// The model has spoken, made a call or ended the round, with everything

@@ -417,7 +417,7 @@ it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes 
 // A post can still change what somebody at work is doing. Once they stop,
 // only the workflow can give them another turn for it.
 it("tells a worker at work from one that waits for another turn, and says which way a post arrived", async () => {
-  const working = (atWork: boolean, copy: WorkflowBoard["deliveries"][number]["delivery"]): WorkflowBoard => ({
+  const working = (atWork: "takes_posts" | "takes_none" | undefined, copy: WorkflowBoard["deliveries"][number]["delivery"]): WorkflowBoard => ({
     ...team,
     directory: {
       ...team.directory,
@@ -425,21 +425,26 @@ it("tells a worker at work from one that waits for another turn, and says which 
     },
     deliveries: team.deliveries.map(record => record.member_id === "copy" ? { ...record, delivery: copy } : record),
   });
-  let served = working(true, { kind: "waiting" });
+  let served = working("takes_posts", { kind: "waiting" });
   vi.stubGlobal("fetch", async () => Response.json(served));
   const status = () => [...document.querySelectorAll("article .meta")]
     .find(line => line.textContent?.includes("writer"))?.textContent;
   page = show();
   await vi.waitFor(() => expect(status()).toContain("Waiting for their next step"));
-  served = working(false, { kind: "waiting" });
+  served = working(undefined, { kind: "waiting" });
   signal();
   await vi.waitFor(() => expect(status()).toContain("Waiting for the next turn"));
-  served = working(true, { kind: "sent", turn_state: "processing", turn_id: "t2", notice_only: false, joined: true });
+  expect(status()).not.toMatch(/busy|already/);
+  served = working("takes_none", { kind: "waiting", may_have_arrived: true });
+  signal();
+  await vi.waitFor(() => expect(status()).toContain("busy"));
+  expect(status()).toContain("may already have it");
+  served = working("takes_posts", { kind: "sent", turn_state: "processing", turn_id: "t2", notice_only: false, joined: true });
   signal();
   await vi.waitFor(() => expect(status()).toContain("Full post sent while they worked"));
-  served = working(false, { kind: "sent", turn_state: "completed", turn_id: "t2", notice_only: true });
+  served = working(undefined, { kind: "sent", turn_state: "completed", turn_id: "t2", notice_only: true });
   signal();
-  await vi.waitFor(() => expect(status()).toContain("Notice sent in a turn"));
+  await vi.waitFor(() => expect(status()).toContain("Partly sent in a turn"));
 });
 
 it.each([

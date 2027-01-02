@@ -418,12 +418,15 @@ Neither the sender nor the worker has to stop for it. The worker's transcript
 shows who sent the post and where it arrived among the worker's calls. A post
 the worker has already read for itself is not announced again.
 
-The board shows whether the model received the full post or just a notice
-or excerpt. What the model says or does in answer to the request carrying
+The board shows whether the model received the full post, or only a notice,
+an excerpt or words that a plugin had changed. The worker's transcript shows
+what it was given, never the original in place of changed words. What the model says or does in answer to the request carrying
 it confirms delivery: words that the turn keeps, or a call, even one you
 then stop. Until then the post is waiting, though the worker may already
 have it. If the turn ends first, the worker is sent the post again, so it
-can arrive twice but is not lost. The board keeps the outcome of that
+can arrive twice but is not lost. Unless the provider had refused every
+request with the post in it, the worker is then told that it may have had
+the post before, and the board shows the sender the same. The board keeps the outcome of that
 turn even after its conversation is gone. A refusal, failure or cut-off reply
 may mean you need to ask someone else.
 
@@ -457,7 +460,9 @@ messages to be kept out of it. A worker needs
 `workflow_board_post`, and a model that can call tools, to answer. A question
 to one without them is still sent and stays open. The page and the tools tell
 whoever asks that no answer can come, going by the worker's settings at that
-moment, including the model catalogue its conversation inherited.
+moment, including the model catalogue its conversation inherited. The tools
+also give the reason: the worker has no way to post, it has closed, or the
+run has ended.
 
 One event covers all that waits for a worker. If a turn the script had
 already planned carries those posts first, the event is withdrawn. If a turn ends without

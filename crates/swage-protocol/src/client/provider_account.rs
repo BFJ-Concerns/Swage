@@ -92,11 +92,11 @@ pub enum ProviderCaptureErrorKind {
 #[ts(optional_fields = nullable)]
 pub struct HandedOverPost {
     pub post_id: uuid::Uuid,
-    /// How much of the post's text Swage's own delivery showed, from its
-    /// beginning. Absent where the worker read the post with a tool.
+    /// The words Swage's own delivery gave for the post, as the steps before
+    /// the model left them: part of its text, or others in their place.
+    /// Absent where the worker read the post with a tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
-    pub shown_chars: Option<u64>,
+    pub shown: Option<String>,
 }
 
 /// The request envelope Swage records for a translated endpoint. Only the

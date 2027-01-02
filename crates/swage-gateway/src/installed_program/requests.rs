@@ -264,9 +264,11 @@ impl Results {
         self.spoken_after(usize::MAX);
     }
 
-    pub(super) fn take(&self) -> Vec<Value> {
-        let handed = std::mem::take(&mut *self.all());
-        handed.into_iter().map(|(_, result)| result).collect()
+    pub(super) fn recorded(&self) -> Vec<Value> {
+        self.all()
+            .iter()
+            .map(|(_, result)| result.clone())
+            .collect()
     }
 }
 

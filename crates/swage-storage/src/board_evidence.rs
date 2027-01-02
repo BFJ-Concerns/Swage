@@ -26,8 +26,9 @@ pub struct Post<'a> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Carried<'a> {
     pub whole: bool,
-    /// How much of its words a delivery of Swage's own showed: none of them
-    /// where it gave only their size, and `None` where there was no delivery.
+    /// The words a delivery of Swage's own gave for it: the post's, its
+    /// beginning, what a step before the model put in their place, or none
+    /// where it gave only their size. `None` where there was no delivery.
     pub delivered: Option<&'a str>,
 }
 
@@ -147,7 +148,6 @@ impl Post<'_> {
         let shown = bodies
             .into_iter()
             .find_map(|(id, body)| (id == self.id).then_some(body))
-            .filter(|shown| self.body.starts_with(shown))
             .unwrap_or_default();
         carried.whole |= shown == self.body;
         if carried

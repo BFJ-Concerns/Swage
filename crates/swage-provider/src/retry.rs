@@ -588,6 +588,7 @@ impl LlmProvider for RetryProvider {
                     provider_id: inner.configured_provider_id().map(str::to_owned),
                     contributed_output: false,
                     contributed_reply: false,
+                    reply_undecided: false,
                     model_id: snapshot["body"]["model"]
                         .as_str()
                         .or(request.model.as_deref())

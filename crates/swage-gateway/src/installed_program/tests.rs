@@ -183,6 +183,8 @@ struct Steps {
     sums_up: bool,
     /// What the step has the person say as well, last.
     adds: Option<&'static str>,
+    /// Told once the step is at work on a whole reply, which it never ends.
+    never_ends: Option<Arc<tokio::sync::Notify>>,
     failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
 }
 
@@ -214,6 +216,10 @@ impl ModelCallSteps for Steps {
     }
 
     async fn after(&self, _: usize, mut reply: ModelReply, _: ReplyCalls) -> ModelReply {
+        if let Some(begun) = &self.never_ends {
+            begun.notify_one();
+            std::future::pending::<()>().await;
+        }
         if self.fails {
             self.failures.stop("the check failed".to_owned());
         } else {
@@ -587,6 +593,17 @@ impl<S: Storage + swage_storage::TopicStore + 'static> Session<S> {
             self.provider_id,
         )
         .await;
+        if let Some(begun) = self
+            .steps
+            .as_ref()
+            .and_then(|steps| steps.never_ends.clone())
+        {
+            let cancellation = cancellation.clone();
+            tokio::spawn(async move {
+                begun.notified().await;
+                cancellation.cancel();
+            });
+        }
         let state = self.state.clone();
         let mut answers = self.answers.clone().into_iter();
         let stops = self.stops_at_an_open_question;

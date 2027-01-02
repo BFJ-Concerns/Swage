@@ -389,7 +389,7 @@ async fn a_post_only_codex_s_helper_was_handed_is_still_sent_to_the_worker() {
         assert_eq!(ran.result.is_err(), read == ReadBy::HelperBeforeTurnLost);
         let delivery = team.delivery_after(ran.turn_id, &ran.events).await;
         let as_expected = match &delivery {
-            BoardDeliveryState::Waiting => read == ReadBy::HelperBeforeTurnLost,
+            BoardDeliveryState::Waiting { .. } => read == ReadBy::HelperBeforeTurnLost,
             BoardDeliveryState::Sent { joined, .. } => *joined == (read == ReadBy::Helper),
             _ => false,
         };

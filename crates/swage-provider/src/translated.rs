@@ -221,8 +221,8 @@ fn request_document(
     body: Value,
     messages: &[swage_core::ChatMessage],
 ) -> Value {
-    // A translator may encode or omit a post. Record the handover separately
-    // from the endpoint body, without copying the private content.
+    // A translator may encode or omit a post. Record what it was handed
+    // separately from the endpoint body.
     let mut board_handover = Vec::new();
     for message in messages
         .iter()
@@ -241,7 +241,7 @@ fn request_document(
                     let read = swage_core::board_post::read_ids(content).into_iter();
                     board_handover.extend(read.map(|post_id| HandedOverPost {
                         post_id,
-                        shown_chars: None,
+                        shown: None,
                     }));
                 }
             }
@@ -251,7 +251,7 @@ fn request_document(
                     let given = swage_core::board_post::deliveries(text).into_iter();
                     board_handover.extend(given.map(|(post_id, shown)| HandedOverPost {
                         post_id,
-                        shown_chars: Some(shown as u64),
+                        shown: Some(shown.to_owned()),
                     }));
                 }
             }

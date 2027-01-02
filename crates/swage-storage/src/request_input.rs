@@ -97,10 +97,12 @@ pub struct AnsweredRequest<'a> {
 }
 
 impl AnsweredRequest<'_> {
-    /// Whether the attempt ended before its response was complete, having
-    /// contributed something of it, which may be reasoning alone.
-    pub fn broke_off(&self) -> bool {
-        !self.generic && self.record["outcome"] != "succeeded"
+    /// Whether the turn may have kept nothing of the response: the attempt
+    /// ended before it was complete, having contributed something of it, which
+    /// may be reasoning alone, or steps have yet to settle the whole of it.
+    pub fn is_unsettled(&self) -> bool {
+        !self.generic
+            && (self.record["outcome"] != "succeeded" || self.record["reply_undecided"] == true)
     }
 
     /// Whether some of that was words of the model's reply that the turn

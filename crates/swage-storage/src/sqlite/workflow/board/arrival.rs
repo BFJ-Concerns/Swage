@@ -1,8 +1,10 @@
-//! Posts that join a worker's turn once it is under way. An offer names the
-//! request a waiting post was put into. The post stays waiting until that
-//! request is known to have been answered, or a program that runs its own
-//! requests says that it took the post. Whichever proof comes first settles
-//! the delivery and fixes its place in the turn.
+//! Posts on their way to a worker's model. An offer names the request a
+//! waiting post was put into, or the turn whose task it came with. The post
+//! stays waiting until such a request is known to have been answered, or a
+//! program that runs its own requests says that it took the post. Whichever
+//! proof comes first settles the delivery, and fixes the place in the turn of
+//! a post that joined it under way. An offer that outlives its turn says that
+//! the worker may have had the post.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
@@ -65,11 +67,34 @@ pub(in crate::sqlite) fn offer(
     Ok(())
 }
 
+/// Keep what became of the requests a turn's offers went into. A provider
+/// that reports no attempts leaves its offers' outcome unknown.
+pub(super) fn note_outcomes(
+    conn: &Connection,
+    turn: &str,
+    report: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    for attempt in report["provider_attempts"].as_array().into_iter().flatten() {
+        let outcome = match attempt["outcome"].as_str() {
+            Some("outstanding") => "unknown",
+            Some("not_sent") => "refused",
+            Some("failed") if attempt["contributed_output"] != true => "refused",
+            _ => "maybe_read",
+        };
+        // What a turn opened with, as round 0, is in every request of it.
+        conn.prepare_cached(
+            "UPDATE workflow_board_offers SET outcome=?3
+             WHERE turn_id=?1 AND round IN (0,?2) AND outcome<>'maybe_read'",
+        )?
+        .execute(params![turn, attempt["round"].as_i64(), outcome])?;
+    }
+    Ok(())
+}
+
 pub(super) struct Joined {
     pub round: i64,
     pub position: i64,
     pub request: String,
-    pub shown_body: String,
 }
 
 /// Where a delivery joined the turn, unless it came with the turn's task.
@@ -86,14 +111,13 @@ pub(super) fn place(
     };
     let request = serde_json::to_string(&request).map_err(json_error)?;
     conn.query_row(
-        "SELECT round,position,swage_mask(shown_body) FROM workflow_board_offers
+        "SELECT round,position FROM workflow_board_offers
          WHERE run_id=?1 AND post_id=?2 AND member_id=?3 AND turn_id=?4 AND round=?5",
         params![run, post, member, turn, answer.round() as i64],
         |row| {
             Ok(Joined {
                 round: row.get(0)?,
                 position: row.get(1)?,
-                shown_body: row.get(2)?,
                 request,
             })
         },

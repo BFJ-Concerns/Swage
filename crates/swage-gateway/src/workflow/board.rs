@@ -59,7 +59,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Operator,
             available: true,
             cannot_post: false,
-            at_work: false,
+            at_work: None,
         },
         BoardMember {
             id: Uuid::new_v4(),
@@ -68,7 +68,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Workflow,
             available: true,
             cannot_post: false,
-            at_work: false,
+            at_work: None,
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
@@ -95,7 +95,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Worker { worker_id },
             available: true,
             cannot_post: false,
-            at_work: false,
+            at_work: None,
         });
     }
     Ok(BoardDirectory {
@@ -363,7 +363,9 @@ fn mask_post(post: &mut BoardPost, secrets: &[String]) {
 /// Say of each member what only this moment tells.
 async fn mark_members(state: &AppState, directory: &mut BoardDirectory) {
     posting::mark_who_cannot_post(state, directory).await;
-    arrivals::mark_who_is_at_work(state, directory).await;
+    if let Err(error) = arrivals::mark_who_is_at_work(state, directory).await {
+        tracing::warn!(run_id = %directory.run_id, %error, "cannot read who is at work");
+    }
 }
 
 /// A board as a member reads it: masked, with who could not post now and who

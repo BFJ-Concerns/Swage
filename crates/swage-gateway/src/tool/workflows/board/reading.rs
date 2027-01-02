@@ -44,9 +44,12 @@ pub(super) fn recipients<'a>(
             let member = listed(directory, d.member_id);
             let mut value = json!({"address": member.address});
             let status = match &d.delivery {
-                BoardDeliveryState::Waiting => {
-                    if member.at_work {
-                        value["at_work"] = json!(true);
+                BoardDeliveryState::Waiting { may_have_arrived } => {
+                    if let Some(turn) = member.at_work {
+                        value["at_work"] = json!(turn);
+                    }
+                    if *may_have_arrived {
+                        value["may_have_arrived"] = json!(true);
                     }
                     "waiting"
                 }
@@ -85,7 +88,13 @@ pub(super) fn recipients<'a>(
                         "sent"
                     }
                 }
-                BoardDeliveryState::Missed { reason } => {
+                BoardDeliveryState::Missed {
+                    reason,
+                    may_have_arrived,
+                } => {
+                    if *may_have_arrived {
+                        value["may_have_arrived"] = json!(true);
+                    }
                     value["missed_because"] = json!(reason);
                     "missed"
                 }
@@ -96,9 +105,15 @@ pub(super) fn recipients<'a>(
                 value["answer_post_id"] = json!(d.answer_post_id);
                 // A closed worker keeps its name on old posts. Whether it
                 // had a posting tool before it left no longer matters.
-                if d.answer_post_id.is_none() && (ended || !member.available || member.cannot_post)
-                {
-                    value["cannot_answer"] = json!(true);
+                let barred = if ended {
+                    Some("run_ended")
+                } else if !member.available {
+                    Some("worker_closed")
+                } else {
+                    member.cannot_post.then_some("no_way_to_post")
+                };
+                if let (None, Some(why)) = (d.answer_post_id, barred) {
+                    value["cannot_answer"] = json!(why);
                 }
             }
             value

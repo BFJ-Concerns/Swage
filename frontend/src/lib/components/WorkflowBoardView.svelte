@@ -274,7 +274,13 @@
   // Swage gives nobody a turn for a message. Say what it does do.
   function arrival(members: string[]) {
     const whenIdle = view?.addressedTurns === "when_idle";
-    const working = members.filter(id => view?.atWork(id)).length;
+    const turns = members.map(id => view?.atWork(id));
+    const working = turns.filter(turn => turn === "takes_posts").length;
+    if (!working && turns.some(turn => turn === "takes_none")) {
+      return members.length === 1
+        ? "They’re working and may not see it until a later turn. The workflow decides when that is."
+        : "Anyone working may not see it until a later turn. The workflow decides when that is.";
+    }
     if (!working) {
       return whenIdle
         ? "The workflow is told once they’re free, and decides whether to give them a turn for it."

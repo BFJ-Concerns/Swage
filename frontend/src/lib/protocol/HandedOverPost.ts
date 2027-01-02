@@ -5,7 +5,8 @@
  */
 export type HandedOverPost = { post_id: string,
 /**
- * How much of the post's text Swage's own delivery showed, from its
- * beginning. Absent where the worker read the post with a tool.
+ * The words Swage's own delivery gave for the post, as the steps before
+ * the model left them: part of its text, or others in their place.
+ * Absent where the worker read the post with a tool.
  */
-shown_chars?: number | null, };
+shown?: string | null, };

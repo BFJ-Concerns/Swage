@@ -52,10 +52,11 @@ pub fn scan_delivery(text: &str) -> (String, Vec<(&str, &str)>) {
     (frame, bodies)
 }
 
-/// The posts a delivery names in its headings, each with how many characters
-/// of its text are shown: none where it gives a notice alone. A quotation
-/// inside another post is never a separate handover.
-pub fn deliveries(text: &str) -> Vec<(Uuid, usize)> {
+/// The posts a delivery names in its headings, each with the words it gives
+/// for it: none where it gives a notice alone. A step before the model can
+/// have changed them, so they need not be the author's. A quotation inside
+/// another post is never a separate handover.
+pub fn deliveries(text: &str) -> Vec<(Uuid, &str)> {
     if !text.contains("post_id: ") {
         return Vec::new();
     }
@@ -66,8 +67,10 @@ pub fn deliveries(text: &str) -> Vec<(Uuid, usize)> {
             let (id, rest) = line.strip_prefix("post_id: ")?.split_once(", seq ")?;
             rest.split(',').next()?.parse::<u64>().ok()?;
             let shown = bodies.iter().find(|(of, _)| *of == id);
-            let shown = shown.map_or(0, |(_, body)| body.chars().count());
-            Some((Uuid::try_parse(id).ok()?, shown))
+            Some((
+                Uuid::try_parse(id).ok()?,
+                shown.map_or("", |(_, body)| body),
+            ))
         })
         .collect()
 }

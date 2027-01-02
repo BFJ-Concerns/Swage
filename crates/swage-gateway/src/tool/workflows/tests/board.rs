@@ -42,7 +42,7 @@ async fn team_of(state: &AppState, topic: Uuid, addresses: &[&str]) -> (Uuid, Ve
         responsibility: address.into(),
         available: true,
         cannot_post: false,
-        at_work: false,
+        at_work: None,
     };
     let mut members = vec![member("operator", BoardRole::Operator)];
     let mut sessions = Vec::new();
@@ -891,7 +891,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
         ] {
             assert!(matches!(
                 record(status, false, false, request).await,
-                BoardDeliveryState::Waiting
+                BoardDeliveryState::Waiting { .. }
             ));
             assert!(prompt().await.contains(&correction));
         }
@@ -902,7 +902,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
                                 "body":{"encoded":"opaque"}});
             assert!(matches!(
                 record("not_sent", false, false, opaque.clone()).await,
-                BoardDeliveryState::Waiting
+                BoardDeliveryState::Waiting { .. }
             ));
             assert!(matches!(record("succeeded",false,false,opaque).await,
                 BoardDeliveryState::Unconfirmed {via,..} if via == "plugin/catalogue"));
@@ -920,7 +920,7 @@ async fn a_prepared_request_leaves_the_correction_for_the_next_worker_turn() {
             // attempt must not consume the delivery.
             assert!(matches!(
                 record(outcome, true, true, request.clone()).await,
-                BoardDeliveryState::Waiting
+                BoardDeliveryState::Waiting { .. }
             ));
             let of_this_request = outcome == "failed";
             record(outcome, true, of_this_request, request.clone()).await;
@@ -1145,7 +1145,7 @@ async fn board_read_during_a_busy_turn_counts_only_the_posts_sent_to_the_model()
     let read = inspect(json!({"view":"discussions","post_id":third})).await;
     let report = json!({"provider_attempts":[
         {"id":"encoded","round":2,"outcome":"succeeded",
-         "request":{"provider":"adapter", "board_handover":[{"post_id":third}], "body":{"encoded":"opaque"}}},
+         "request":{"provider":"adapter", "board_handover":[{"post_id":third, "shown":"Use wide"}], "body":{"encoded":"opaque"}}},
         {"id":"read","round":3,"outcome":"succeeded",
          "request":{"body":{"messages":[{"role":"tool","content":read.to_string()}]}}}
     ]});
@@ -1365,7 +1365,7 @@ async fn quoted_post_heading_in_tool_result_does_not_mark_original_delivered() {
         .find(|d| d.post_id == original.id)
         .unwrap();
     assert!(
-        matches!(orig_delivery.delivery, BoardDeliveryState::Waiting),
+        matches!(orig_delivery.delivery, BoardDeliveryState::Waiting { .. }),
         "quoting a post heading in another post must leave the original waiting, got {:?}",
         orig_delivery.delivery
     );
@@ -2335,4 +2335,75 @@ async fn a_correspondent_loses_the_replies_after_an_exchange_with_somebody_else(
         assert!(record.to_string().contains("reply_withheld"), "{record}");
         assert!(!record.to_string().contains(writer[0]), "{record}");
     }
+}
+
+/// Whoever sends a post can tell a worker with nothing under way from one
+/// whose turn takes posts as it works, and from one that is busy and has not
+/// been seen to take any, which gets the post no sooner than an idle one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_can_tell_a_worker_that_is_busy_from_one_that_is_idle() {
+    use swage_agent::{context::TurnExecutionContext, request_input::RequestInputs};
+    use swage_storage::{NewThread, NewTurn, ThreadStore, TurnState};
+
+    let (state, person) = sqlite_state_with_session().await;
+    let store = state.storage.as_ref();
+    let topic = store.get_session(person).await.unwrap().unwrap().topic_id;
+    let (run, sessions) = team_of(&state, topic, &["writer", "checker"]).await;
+    let d = member_tools();
+    let writer = context(&state, sessions[0], &d);
+    let told = async |send_id: &str| {
+        let message = json!({
+            "action":"message_member", "to":"checker", "body":"Hold page four.", "send_id":send_id
+        });
+        let sent = d.dispatch(WORKFLOW_CONTROL, message, &writer, "gateway");
+        let recipient = sent.await.unwrap().result["recipients"][0].clone();
+        assert_eq!(recipient["status"], "waiting");
+        recipient["at_work"].as_str().map(str::to_owned)
+    };
+    assert_eq!(told("idle").await, None);
+
+    let agent_id = store
+        .get_session(sessions[1])
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_id;
+    let thread = ThreadStore::create(
+        store,
+        NewThread {
+            session_id: sessions[1],
+            agent_id: agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id,
+            state: TurnState::Processing,
+            user_input: Some("Check page three.".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(told("busy").await.as_deref(), Some("takes_none"));
+
+    let arrivals = crate::workflow::Arrivals::new(&state, run, Default::default());
+    let execution = TurnExecutionContext {
+        session_id: sessions[1],
+        thread_id: thread.id,
+        turn_id: turn.id,
+        topic_id: Some(topic),
+    };
+    let arriving = arrivals.pending(&execution, 1, &[]).await.unwrap();
+    assert_eq!(arriving.len(), 2);
+    assert_eq!(told("taking").await.as_deref(), Some("takes_posts"));
+
+    drop(arrivals);
+    store
+        .update_turn_state(turn.id, TurnState::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(told("done").await, None);
 }

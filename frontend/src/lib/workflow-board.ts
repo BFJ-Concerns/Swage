@@ -147,7 +147,8 @@ export function readBoard(board: WorkflowBoard) {
     status: (record: BoardDelivery) =>
       deliveryStatus(record, byId.get(record.member_id), board.ended),
     cannotPost: (id: string) => !!byId.get(id)?.cannot_post,
-    atWork: (id: string) => !!byId.get(id)?.at_work,
+    /** What a turn they have under way does with a post; nothing if they have none. */
+    atWork: (id: string) => byId.get(id)?.at_work ?? undefined,
     reasonForPerson(post: BoardPost) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
@@ -183,23 +184,29 @@ export function didNotArrive({ delivery }: BoardDelivery) {
     || (delivery.kind === "sent" && turnProgress[delivery.turn_state].warning === true);
 }
 
-function arrivalStatus({ delivery }: BoardDelivery, atWork: boolean) {
+function arrivalStatus({ delivery }: BoardDelivery, atWork: BoardMember["at_work"]) {
   switch (delivery.kind) {
-    case "waiting": return atWork ? "Waiting for their next step" : "Waiting for the next turn";
+    case "waiting": {
+      const until = atWork === "takes_posts" ? "Waiting for their next step"
+        : atWork === "takes_none" ? "They’re busy, so this waits for the next turn"
+        : "Waiting for the next turn";
+      return delivery.may_have_arrived ? `${until} · They may already have it` : until;
+    }
     case "inbox": return "In your inbox";
     case "unconfirmed":
       return `Passed to ${delivery.via}. Delivery to the model wasn’t confirmed · ${turnProgress[delivery.turn_state].text}`;
     case "sent": {
-      const what = delivery.notice_only ? "Notice sent" : "Full post sent";
+      const what = delivery.notice_only ? "Partly sent" : "Full post sent";
       const sent = delivery.joined ? `${what} while they worked` : `${what} in a turn`;
       return `${sent} · ${turnProgress[delivery.turn_state].text}`;
     }
-    case "missed": return `Not delivered — ${delivery.reason}`;
+    case "missed":
+      return `${delivery.may_have_arrived ? "May not have been delivered" : "Not delivered"} — ${delivery.reason}`;
   }
 }
 
 function deliveryStatus(record: BoardDelivery, member: BoardMember | undefined, ended: boolean) {
-  const status = arrivalStatus(record, !!member?.at_work);
+  const status = arrivalStatus(record, member?.at_work);
   if (record.reason !== "question") return status;
   if (record.answer_post_id) return `Answered · ${status}`;
   if (ended) return `${status} · Run ended without an answer`;

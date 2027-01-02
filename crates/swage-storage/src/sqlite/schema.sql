@@ -2029,17 +2029,26 @@ CREATE TRIGGER trg_board_turn_ending
         UPDATE workflow_board_deliveries SET turn_state=NEW.state WHERE turn_id=NEW.id;
     END;
 
--- A waiting post put into a request of a turn under way, before the request
--- leaves. It proves nothing: a later round may offer the same post again,
--- and settling the delivery removes all its offers.
+-- A waiting post put before a worker's model and not known to have been
+-- answered: with the task a turn opened on, as round 0, or in a request of a
+-- turn under way, before the request leaves. It proves nothing: a later round
+-- may offer the same post again, and settling the delivery removes all its
+-- offers. One left by a turn that has ended is how whoever is sent the post
+-- again is told that they may have had it.
 CREATE TABLE workflow_board_offers (
     run_id TEXT NOT NULL,
     post_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    round INTEGER NOT NULL CHECK (round > 0),
+    round INTEGER NOT NULL CHECK (round >= 0),
     position INTEGER NOT NULL CHECK (position >= 0),
     shown_body TEXT NOT NULL,
+    -- What became of the latest request with it. 'refused' is the one proof
+    -- that the model had nothing to act on. 'unknown' stands until a request
+    -- ends, and for good where Swage stops first. 'maybe_read' stands whatever
+    -- becomes of a later request.
+    outcome TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (outcome IN ('unknown', 'refused', 'maybe_read')),
     PRIMARY KEY (run_id, post_id, member_id, turn_id, round),
     FOREIGN KEY (run_id, post_id, member_id)
         REFERENCES workflow_board_deliveries(run_id, post_id, member_id) ON DELETE CASCADE

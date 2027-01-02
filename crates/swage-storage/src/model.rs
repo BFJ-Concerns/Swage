@@ -4598,6 +4598,9 @@ pub struct BoardCarried {
     pub turn_id: Uuid,
     pub shown_body: String,
     pub whole: bool,
+    /// Whether `shown_body` is other than the post's own words from their
+    /// beginning, since a step before the model changed them.
+    pub changed: bool,
     /// Whether the original handover lacked proof, even if a later read succeeded.
     pub unconfirmed: bool,
     /// Whether it joined the turn once that was under way, as a message of
@@ -4605,8 +4608,7 @@ pub struct BoardCarried {
     pub joined: bool,
 }
 
-/// A post about to go into the next request of a turn already under way,
-/// and how much of its text is in it.
+/// A post about to go to a worker's model, and how much of its text is in it.
 pub struct BoardOffer {
     pub offer: crate::request_input::InputOffer,
     pub shown_body: String,

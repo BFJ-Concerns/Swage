@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 use swage_agent::AgentError;
 use swage_agent::context::TurnExecutionContext;
 use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, InputReceipt, RequestInputs};
-use swage_core::{ChatMessage, ContentPart, GatewayError};
+use swage_core::{ChatMessage, ContentPart, GatewayError, StorageError};
 use swage_protocol::client::conversation::MessagePart;
-use swage_protocol::client::workflow::board::{BoardDirectory, BoardPost, BoardRole};
+use swage_protocol::client::workflow::board::{
+    BoardDirectory, BoardPost, BoardRole, BoardWorkerTurn,
+};
 use swage_storage::{BoardOffer, Storage, board_evidence};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -34,24 +36,40 @@ impl WorkersAtWork {
     }
 }
 
-pub(super) async fn mark_who_is_at_work(state: &AppState, directory: &mut BoardDirectory) {
+/// A turn that has yet to ask for posts is not known to take any, so its
+/// worker is only said to be busy.
+pub(super) async fn mark_who_is_at_work(
+    state: &AppState,
+    directory: &mut BoardDirectory,
+) -> Result<(), StorageError> {
+    let busy = state
+        .storage
+        .board_workers_in_turn(directory.run_id)
+        .await?;
+    if busy.is_empty() {
+        return Ok(());
+    }
     let sessions: Vec<_> = state.workers_at_work.all().values().copied().collect();
+    let mut taking = HashSet::new();
     for session in sessions {
-        match state.storage.board_worker(session).await {
-            Ok(Some((run, worker))) if run == directory.run_id => {
-                for member in &mut directory.members {
-                    member.at_work |= matches!(
-                        member.role,
-                        BoardRole::Worker { worker_id } if worker_id == worker
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(run_id = %directory.run_id, %error, "cannot read who is at work");
-            }
+        if let Some((run, worker)) = state.storage.board_worker(session).await?
+            && run == directory.run_id
+        {
+            taking.insert(worker);
         }
     }
+    for member in &mut directory.members {
+        if let BoardRole::Worker { worker_id } = member.role
+            && busy.contains(&worker_id)
+        {
+            member.at_work = Some(if taking.contains(&worker_id) {
+                BoardWorkerTurn::TakesPosts
+            } else {
+                BoardWorkerTurn::TakesNone
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct Arrivals {
@@ -117,15 +135,19 @@ fn carried_in(board_run: Uuid, post: &BoardPost, sent: &Value) -> bool {
     .is_any()
 }
 
+pub(super) fn origin(run_id: Uuid, member_id: Uuid, post: &BoardPost) -> InputOrigin {
+    InputOrigin::Board {
+        run_id,
+        post_id: post.id,
+        member_id,
+        author_id: post.author_id,
+        source: post.source.clone(),
+    }
+}
+
 fn arrival(run_id: Uuid, member_id: Uuid, post: &BoardPost, text: String) -> Arrival {
     Arrival::new(
-        InputOrigin::Board {
-            run_id,
-            post_id: post.id,
-            member_id,
-            author_id: post.author_id,
-            source: post.source.clone(),
-        },
+        origin(run_id, member_id, post),
         post.posted_at,
         vec![ContentPart::Text { text }],
     )

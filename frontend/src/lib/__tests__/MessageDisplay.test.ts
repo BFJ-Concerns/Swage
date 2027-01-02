@@ -2807,3 +2807,20 @@ it("keeps a private correction attributed and separate from the worker’s own r
   expect(article.textContent).toMatch(/Before\..*Private message from checker.*Use <b>two<\/b> lines\..*After\./s);
   expect(article.querySelector("aside b")).toBeNull();
 });
+
+// What the worker was given is shown as it was given. Calling it the start of
+// the post, or showing nothing of the change, would misreport its author.
+it("says that a plugin changed a post, and does not pass it off as the start of one", () => {
+  const reply = makeAssistantMessage("Done.");
+  reply.parts = [
+    { type: "board_post", author: "checker", run_id: "r", post_id: "p", private: false,
+      partial: false, changed: true, unconfirmed: false, text: "Use some lines." },
+    { type: "text", text: "Done." },
+  ];
+  component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([reply]) } });
+  flushSync();
+  const post = document.querySelector("article aside")!.textContent!;
+  expect(post).toContain("Use some lines.");
+  expect(post).toMatch(/plugin changed/);
+  expect(post).not.toMatch(/beginning/);
+});

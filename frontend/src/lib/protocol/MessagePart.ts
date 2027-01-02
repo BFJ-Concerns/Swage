@@ -22,4 +22,13 @@ import type { ToolCallView } from "./ToolCallView";
  *
  * A new kind of thing a message shows in its place is a new variant.
  */
-export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "board_post", run_id: string, post_id: string, author: string, text: string, private: boolean, partial: boolean, unconfirmed: boolean, } | { "type": "skills_loaded", names: Array<string>, } | { "type": "tool_call", call: ToolCallView, };
+export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "board_post", run_id: string, post_id: string, author: string, text: string, private: boolean,
+/**
+ * The worker was given the beginning of the post, or a notice of it.
+ */
+partial: boolean,
+/**
+ * `text` is what the worker was given, and a step before its model
+ * had changed it from what the author wrote.
+ */
+changed?: boolean, unconfirmed: boolean, } | { "type": "skills_loaded", names: Array<string>, } | { "type": "tool_call", call: ToolCallView, };

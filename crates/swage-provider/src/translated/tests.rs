@@ -748,8 +748,9 @@ async fn an_opaque_adapter_reports_the_post_it_took_separately_from_the_body_it_
         .expect("a request went out");
     assert_eq!(
         request["board_handover"],
-        json!([{"post_id": post, "shown_chars": body.chars().count()}, {"post_id": read}])
+        json!([{"post_id": post, "shown": body}, {"post_id": read}])
     );
     assert_eq!(request["body"], sent);
-    assert!(!request.to_string().contains("Private note"));
+    // Only what the worker was handed is kept, and not what it read.
+    assert!(!request.to_string().contains("read manually"));
 }

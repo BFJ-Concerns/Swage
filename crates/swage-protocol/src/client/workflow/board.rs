@@ -56,12 +56,21 @@ pub struct BoardMember {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub cannot_post: bool,
-    /// True while a worker has a turn under way whose next model request, if
-    /// it makes one, takes the posts waiting for it. Some installed programs
-    /// take no messages while they work, and their workers are never marked.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional, as = "Option<_>")]
-    pub at_work: bool,
+    /// Set while a worker has a turn under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub at_work: Option<BoardWorkerTurn>,
+}
+
+/// What becomes of a post that reaches a worker in the middle of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardWorkerTurn {
+    /// The turn's next model request, if it makes one, has it.
+    TakesPosts,
+    /// It waits for a later turn. Some installed programs take no messages
+    /// while they work, and any turn is so until it first asks for some.
+    TakesNone,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -153,13 +162,23 @@ pub enum BoardDeliveryReason {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoardDeliveryState {
-    Waiting,
+    Waiting {
+        /// True where a turn that has since ended put the post before the
+        /// worker's model, and nothing shows whether the model had it. The
+        /// worker is sent it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        may_have_arrived: bool,
+    },
     Inbox {
         at: DateTime<Utc>,
     },
     /// Evidence comes from the actual request, including tool results.
     Sent {
         turn_id: Uuid,
+        /// True where the model had less than the whole post as it was
+        /// written: its beginning, its size alone, or words that a step
+        /// before the model had changed.
         notice_only: bool,
         /// Kept with the receipt even after the worker conversation goes.
         turn_state: crate::client::conversation::TurnState,
@@ -178,6 +197,11 @@ pub enum BoardDeliveryState {
     },
     Missed {
         reason: String,
+        /// True where a turn that has ended put the post before the worker's
+        /// model, and nothing shows whether the model had it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        may_have_arrived: bool,
     },
 }
 

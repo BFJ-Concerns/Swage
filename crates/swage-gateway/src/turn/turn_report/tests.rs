@@ -115,6 +115,7 @@ impl Running {
             model_id: "model".into(),
             contributed_output: false,
             contributed_reply: false,
+            reply_undecided: false,
             route_id: "direct".into(),
             destination: None,
             request: Some(request),

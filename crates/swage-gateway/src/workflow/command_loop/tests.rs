@@ -2677,7 +2677,7 @@ async fn board_archive_distinguishes_a_closed_worker_from_one_held_until_run_end
         .find(|m| m.address == "writer")
         .unwrap()
         .id;
-    let BoardDeliveryState::Missed { reason } = &board
+    let BoardDeliveryState::Missed { reason, .. } = &board
         .deliveries
         .iter()
         .find(|d| d.member_id == writer)
@@ -2702,7 +2702,7 @@ async fn board_archive_distinguishes_a_closed_worker_from_one_held_until_run_end
     assert!(archived.ended);
     assert_eq!(archived.deliveries.len(), 2);
     for item in archived.deliveries {
-        let BoardDeliveryState::Missed { reason: why } = item.delivery else {
+        let BoardDeliveryState::Missed { reason: why, .. } = item.delivery else {
             panic!("neither worker received a turn")
         };
         assert_eq!(why == *reason, item.member_id == writer, "{why}");

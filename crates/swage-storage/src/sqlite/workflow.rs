@@ -649,6 +649,14 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
+    async fn board_workers_in_turn(
+        &self,
+        run_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        self.with_conn(move |conn| board::workers_in_turn(conn, run_id))
+            .await
+    }
+
     async fn board_mail(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
         self.with_conn(move |conn| board::mail(conn, session_id))
             .await

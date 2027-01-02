@@ -30,17 +30,20 @@
 //! | `workflow_scripts` | `action` `list`, no `topic_id` | `workflow_list` |
 //! | | `action` `list` with `topic_id`; `action` `read` | `workflow` |
 //! | | `action` `save` or `update` | `workflow_save` |
-//! | `workflow_inspect` | `view` `discussions` or `messages` with `for_person` true | [`BoardUse::ReadForPerson`] |
+//!   `workflow_inspect` | `view` `discussions` or `messages` with
+//!   `for_person` true | [`BoardUse::ReadForPerson`] |
 //! | | otherwise `view` `discussions` or `messages` | [`BoardUse::Read`] |
 //! | | otherwise `topic_id` given, or `any_topic` true | `workflow` |
 //! | | otherwise `view` `ending` | `workflow_run_account` |
 //! | | otherwise `view` `questions` | `workflow_hold` |
 //! | | otherwise | `workflow_run_status` |
-//! | `workflow_control` | `action` beginning `discussion_`, `message_member` or `answer_member`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
+//!   `workflow_control` | `action` beginning `discussion_`, `message_member`
+//!   or `answer_member`, with `for_person` true | [`BoardUse::TakePartForPerson`] |
 //! | | otherwise one of those actions | [`BoardUse::TakePart`] |
 //! | | otherwise `action` `stop` or `resume` | `workflow` |
 //! | | otherwise `for_person` true | `workflow_question` |
-//! | | otherwise `action` `answer`, by the form of `question_id` | `workflow_hold` for a hold, `run_event_post` for a question asked by event |
+//!   | otherwise `action` `answer`, by the form of `question_id` |
+//!   `workflow_hold` for a hold, `run_event_post` for a question asked by event |
 //! | | otherwise `action` `post_event` | `run_event_post` |
 //!
 //! A `question_id` is a string the gateway makes for each open question, of
@@ -202,11 +205,18 @@
 //!   again until a request that carried it is answered. So the text tells
 //!   whoever sent a `waiting` post that it needs no repeating and that the
 //!   worker can be given it twice.
-//!   One that is `waiting` has `at_work` true where its worker has a turn
-//!   under way that takes what is sent to it as it works, and the field is
-//!   otherwise left out: for a worker with no turn under way, and for one
-//!   whose installed program takes nothing in during a turn. It is not kept
-//!   and goes by the moment of the call. The model may have the post in a
+//!   One that is `waiting` or `missed` has `may_have_arrived` true where a
+//!   turn that has ended had put the post before the worker's model and
+//!   nothing shows whether the model had it, and it is otherwise left out. A
+//!   request refused with nothing said puts nothing before a model. One that
+//!   has reached the model has `joined` true where it came during a turn.
+//!   One that is `waiting` has `at_work` where its worker has a turn under
+//!   way: `takes_posts` for a turn that takes what is sent to it as it works,
+//!   and `takes_none` for one that has not been seen to, which is every turn
+//!   until its model's first request, and every one of an installed program
+//!   that takes nothing in during a turn. It is left out for a worker with no
+//!   turn under way. It is not kept and goes by the moment of the call. The
+//!   model may have the post in a
 //!   request it has yet to answer, and a turn can end before its model makes
 //!   another request, so the text promises neither that the model has the
 //!   post nor that it has not: only that the post goes with the next request
@@ -215,8 +225,9 @@
 //!   it promises as little: the model may have had the post since that turn
 //!   began, and the post is otherwise given at the next.
 //!   One the post asks has `needs_answer` true and `answer_post_id`, null until that
-//!   member answers, and `cannot_answer` true where it has not answered and
-//!   could not post if it were given a turn as the list is made, which is
+//!   member answers, and `cannot_answer` where it has not answered and no
+//!   answer can come: `run_ended`, `worker_closed`, or `no_way_to_post` where
+//!   it could not post if it were given a turn as the list is made, which is
 //!   otherwise left out. Neither that field nor the listing's `cannot_post`
 //!   is kept: each goes by what the worker may do at the moment of the call,
 //!   so a later call can say otherwise. The text therefore promises no more
@@ -817,13 +828,17 @@ const RECIPIENT_STATUSES: &str = "`waiting` (recorded, and nothing shows yet tha
      model has it: it may not have been given to the worker, or the model may have it and not \
      have said or done anything since), `in_inbox` (in the person's inbox, which does not say they have read it), \
      `sent` (the worker's model has been given it whole), `sent_in_part` (the model was given its \
-     beginning or only its size, with the id to read it by), `turn_failed` (the worker's model \
+     beginning, its size alone, or words that had been changed on the way to it, with the id to \
+     read it by), `turn_failed` (the worker's model \
      was given it, whole or in part, and said or did something after, but that turn then \
      failed, stopped, refused or ended incomplete, as `turn_state` says, and the post will not \
      be sent again automatically), \
      `unconfirmed` (the program or adapter named in `via` took the post but cannot confirm \
-     the model received it, so it will not be sent again automatically) or `missed` (it will not arrive, and `missed_because` \
-     says why)";
+     the model received it, so it will not be sent again automatically) or `missed` (it will \
+     not be sent, or not again, and `missed_because` says why). `joined` true means that the \
+     post reached the worker during a turn already under way, and it is left out where the post \
+     came as a turn began. With `turn_failed`, `notice_only` true means that the model had less \
+     than the whole post, as with `sent_in_part`";
 
 /// What becomes of a post that is `waiting`, and what `at_work` says of a
 /// worker among `recipients` that one still waits for. Both tools give the
@@ -834,27 +849,31 @@ const RECIPIENT_AT_WORK: &str = " What shows that a post arrived is that the wor
      said something or called a tool after being given it. Until then the post stays `waiting`: \
      it is kept, and given to the worker again wherever it may not have arrived, so it needs no \
      second sending, and a worker can be given the same post twice, as where its turn stopped \
-     before its model had done either. A worker whose \
-     `status` is `waiting` has `at_work` true where it has a turn under way that can take the \
-     post as it works. That does not say whether its model has the post yet: it may be in a \
+     before its model had done either. `may_have_arrived` true marks a post that a turn since \
+     ended had put before the worker's model without anything showing whether the model had it. \
+     The worker is told so when it is given the post again. On a `missed` post it means the same, \
+     and the post is not given again. A worker whose `status` is `waiting` \
+     has `at_work` where it has a turn under way. `takes_posts` is a turn that can take the post \
+     as it works. That does not say whether its model has the post yet: it may be in a \
      request the model has still to respond to, and otherwise goes with the next request the \
      model makes in that turn. Where the turn ends first, the worker is given the post as its \
-     next turn begins. The field is left out for a worker with no turn under way, which is \
-     given the post as its next turn begins, and for one that can take nothing in while it \
-     works. That one is given a post only as a turn begins, so where it is in a turn its model \
-     may have had the post since that turn began, and if not, it is given the post as its next \
-     turn begins.";
+     next turn begins. `takes_none` is a turn that has not been seen to take anything in as it \
+     works, as some programs never do and as any turn is at its start. Its model may have had \
+     the post since that turn began, and if not, the worker is given it as its next turn \
+     begins, or sooner where `at_work` becomes `takes_posts`. The field is left out for a \
+     worker with no turn under way, which is given the post as its next turn begins.";
 
 /// What `cannot_answer` says of a member among `recipients`. Both tools give
 /// the list, so it is written once. It keeps apart the member that is slow,
 /// which `waiting` covers, and the one from which nothing can come.
-const RECIPIENT_CANNOT_ANSWER: &str = " A member asked has `cannot_answer` true where it has not \
-     answered and, as it is set up at the time of the call, has no way to post on this board, so \
-     that no answer can come from it while that lasts. The question was still accepted, reaches \
-     that member as its `status` says, and stays open. This is not a member that is slow to \
-     answer: neither waiting nor asking again brings an answer. The field is left out wherever \
-     an answer can come, and what a member is able to do can change while a run goes on, so a \
-     later reading may no longer have it.";
+const RECIPIENT_CANNOT_ANSWER: &str = " A member asked that has not answered has \
+     `cannot_answer` where no answer can come from it, with why. `run_ended` and \
+     `worker_closed` are final: the run is over, or the worker has left it. `no_way_to_post` is \
+     a worker that, as it is set up at the time of the call, has no way to post on this board. \
+     The question was still accepted, reaches that member as its `status` says, and stays open. \
+     This is not a member that is slow to answer: neither waiting nor asking again brings an \
+     answer. The field is left out wherever an answer can come, and how a worker is set up can \
+     change while a run goes on, so a later reading may no longer have `no_way_to_post`.";
 
 /// What `workflow_inspect` says of reading a board.
 fn board_reading(on_board: &dyn Fn(BoardUse) -> bool) -> String {

@@ -3096,6 +3096,15 @@ pub trait WorkflowStore: Send + Sync {
         member_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, crate::BoardCarried>, StorageError>;
 
+    /// The workers on a run's board that have a turn under way.
+    async fn board_workers_in_turn(
+        &self,
+        run_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        let _ = run_id;
+        Ok(std::collections::HashSet::new())
+    }
+
     /// The run and member that a worker's turn under way acts as, where posts
     /// wait for that member.
     async fn board_mail(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
@@ -3103,8 +3112,9 @@ pub trait WorkflowStore: Send + Sync {
         Ok(None)
     }
 
-    /// Record posts put into a turn's next request, before it leaves. Each
-    /// stays waiting until there is proof that the request was answered.
+    /// Record posts put into a turn's next request, before it leaves, or with
+    /// the task it opens on, as round 0. Each stays waiting until there is
+    /// proof that a request with it was answered.
     async fn offer_board_posts(&self, offers: Vec<crate::BoardOffer>) -> Result<(), StorageError> {
         let _ = offers;
         Err(StorageError::QueryFailed("boards are unsupported".into()))

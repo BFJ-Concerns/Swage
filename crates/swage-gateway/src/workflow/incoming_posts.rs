@@ -73,6 +73,9 @@
 //!   kept from it. So the worker is told to repeat no private message there.
 //!   One may name
 //!   a post in a discussion by its [`IncomingPost::reply_to`].
+//! - A post is given again after a turn that ended before it showed whether
+//!   the worker had read it ([`IncomingPost::may_have_arrived`]), and says so,
+//!   so that the worker acts on it once.
 //! - The ids are the ones `workflow_inspect` and `workflow_control` take:
 //!   the worker copies a `post_id` to read a post whole or to answer the
 //!   question it asks, and a `discussion_id` to reply or leave.
@@ -342,6 +345,9 @@ pub struct IncomingPost<'a> {
     /// Why it was sent to this worker.
     pub reason: BoardDeliveryReason,
     pub answer_post_id: Option<Uuid>,
+    /// Whether an earlier turn of the worker's ended after putting the post
+    /// before its model, with nothing to show whether the model had it.
+    pub may_have_arrived: bool,
     /// The post this one replies to, where it replies to one in particular.
     pub reply_to: Option<Uuid>,
     /// The question this post is its author's answer to.
@@ -358,6 +364,19 @@ pub enum PostBody<'a> {
     Beginning { shown: &'a str, of_chars: usize },
     /// None of it, and its length in characters.
     Withheld { chars: usize },
+    /// What an earlier turn was given of it, which a step before the model
+    /// had changed from what its author wrote.
+    Changed(&'a str),
+}
+
+impl<'a> PostBody<'a> {
+    /// What is given of the post's own words.
+    pub fn shown(&self) -> &'a str {
+        match self {
+            Self::Whole(shown) | Self::Changed(shown) | Self::Beginning { shown, .. } => shown,
+            Self::Withheld { .. } => "",
+        }
+    }
 }
 
 impl IncomingPosts<'_> {
@@ -493,6 +512,14 @@ impl IncomingPost<'_> {
                 | BoardDeliveryReason::Specialist => "",
             });
         }
+        // Once the turn is over, whatever it was told of this has been said.
+        if self.may_have_arrived && tools.is_some() {
+            text.push_str(
+                "\nYou may have been given this post before, in an earlier turn of yours that \
+                 ended before it showed whether you had read it. If you have already done what \
+                 it calls for, do not do it again.",
+            );
+        }
         if let Some(question) = self.answers {
             let _ = write!(
                 text,
@@ -505,6 +532,18 @@ impl IncomingPost<'_> {
         // can close the marks early.
         let (shown, note) = match &self.body {
             PostBody::Whole(body) => (Some(*body), String::new()),
+            PostBody::Changed(shown) => (
+                Some(*shown),
+                "\nThe words here are those you were given. They had been changed before they \
+                 reached you, and are not all as the author wrote them."
+                    .to_owned(),
+            ),
+            PostBody::Withheld { chars } if tools.is_none() => (
+                None,
+                format!(
+                    "\nYou were given none of this post's words: it is {chars} characters long."
+                ),
+            ),
             PostBody::Beginning { shown, of_chars } => (
                 Some(*shown),
                 format!(
@@ -646,6 +685,7 @@ mod tests {
                     posted_at: at(0),
                     reason: BoardDeliveryReason::Question,
                     answer_post_id: None,
+                    may_have_arrived: false,
                     reply_to: Some(Uuid::from_u128(4)),
                     answers: Some(Uuid::from_u128(5)),
                     body,
@@ -747,11 +787,31 @@ mod tests {
                 posted_at: at(0),
                 reason,
                 answer_post_id: None,
+                may_have_arrived: false,
                 reply_to: None,
                 answers: None,
                 body,
             },
         }
+    }
+
+    /// A worker sent a post a second time has to be able to tell, or it does
+    /// what the post asks for twice. A turn shown again is told nothing new.
+    #[test]
+    fn a_post_that_may_have_arrived_before_reads_otherwise_than_a_first() {
+        let body = || PostBody::Whole("Rename the page.");
+        for reason in [BoardDeliveryReason::Mention, BoardDeliveryReason::Question] {
+            for (tools, told) in [(Some(BoardTools::default()), true), (None, false)] {
+                let first = arriving(tools, reason, body()).text();
+                let mut again = arriving(tools, reason, body());
+                again.post.may_have_arrived = true;
+                assert_eq!(again.text() != first, told);
+            }
+        }
+        let first = delivery(true, true, body()).text();
+        let mut again = delivery(true, true, body());
+        again.threads[0].posts[0].may_have_arrived = true;
+        assert_ne!(again.text(), first);
     }
 
     /// The receipt recognises exactly what the worker can see, including

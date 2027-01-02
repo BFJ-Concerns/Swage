@@ -3,10 +3,11 @@
 //! wrapper can remove the material before the call leaves.
 //!
 //! A post reached a worker's model when a request that was answered carried
-//! it. A request that broke off was answered where the turn kept something
-//! the model said or did in that same round: reasoning alone is no answer,
-//! nor are words that were held back and dropped, nor is what an earlier
-//! round of the turn produced. A call is an answer whatever became of it.
+//! it. A request that broke off, or whose reply steps have yet to settle, was
+//! answered where the turn kept something the model said or did in that same
+//! round: reasoning alone is no answer, nor are words that were held back and
+//! dropped, nor is what an earlier round of the turn produced. A call is an
+//! answer whatever became of it.
 //! [`crate::board_evidence`] says what it is for a request to carry a post.
 use super::{WORKER_CALL, arrival};
 use rusqlite::{Connection, params};
@@ -15,15 +16,15 @@ use crate::board_evidence::Post;
 use crate::request_input::{AnsweredRequest, answered_requests};
 use crate::sqlite::context_snapshot::Requests;
 
-/// Whether the turn still has what a broken-off request produced: a call,
-/// which is recorded by its round, or words. The attempt's record says
+/// Whether the turn still has what the request produced: a call, which is
+/// recorded by its round, or words. The attempt's record says
 /// whether the turn was to keep those, and its reply is written at its end.
 fn kept_its_output(
     conn: &Connection,
     turn: &str,
     answer: &AnsweredRequest<'_>,
 ) -> rusqlite::Result<bool> {
-    if !answer.broke_off() {
+    if !answer.is_unsettled() {
         return Ok(true);
     }
     conn.query_row(
@@ -34,12 +35,6 @@ fn kept_its_output(
     )
 }
 
-fn beginning(body: &str, chars: usize) -> &str {
-    body.char_indices()
-        .nth(chars)
-        .map_or(body, |(end, _)| &body[..end])
-}
-
 pub(in crate::sqlite) fn record_deliveries(
     conn: &Connection,
     turn_id: uuid::Uuid,
@@ -47,6 +42,9 @@ pub(in crate::sqlite) fn record_deliveries(
 ) -> rusqlite::Result<()> {
     let id = turn_id.to_string();
     let turn = id.as_str();
+    if let Requests::JustWritten(report) = source {
+        arrival::note_outcomes(conn, turn, report)?;
+    }
     let mut query = conn.prepare_cached(&format!(
         "WITH recipient AS (SELECT m.run_id,m.id {WORKER_CALL}
             AND s.id=(SELECT th.session_id FROM turns t JOIN threads th ON th.id=t.thread_id WHERE t.id=?1))
@@ -109,28 +107,27 @@ pub(in crate::sqlite) fn record_deliveries(
                         posts
                             .iter()
                             .filter(|post| post["post_id"] == *id)
-                            .max_by_key(|post| post["shown_chars"].as_u64())
+                            .max_by_key(|post| post["shown"].as_str().map(str::len))
                     })
                     && let Some(provider) = request["provider"].as_str()
                 {
-                    let shown = handed["shown_chars"]
-                        .as_u64()
-                        .map(|chars| beginning(&body, chars as usize));
-                    first = Some((answer, shown, Some(provider)));
+                    first = Some((answer, handed["shown"].as_str(), Some(provider)));
                 }
             }
         }
-        let (joined, delivered, handover) = match first {
-            Some((answer, shown, via)) => (
+        // What was given is what the request had, whatever Swage offered for
+        // it: a step before the model can have taken words out.
+        let (joined, shown, handover) = match first {
+            Some((answer, Some(shown), via)) => (
                 arrival::place(conn, &run, &id, &member, turn, answer)?,
-                shown,
+                Some(shown),
                 via,
             ),
-            None if whole => (None, None, None), // Read with a tool.
+            Some((_, None, via)) => (None, None, via), // Read with a tool.
+            None if whole => (None, None, None),       // Read with a tool.
             None => continue,
         };
         let via = if confirmed { None } else { handover };
-        let shown = delivered.or_else(|| joined.as_ref().map(|j| j.shown_body.as_str()));
         conn.execute(
             "UPDATE workflow_board_deliveries SET state='sent',turn_id=?4,notice_only=?5,unconfirmed_by=?11,
              carried_turn_id=CASE WHEN carried_turn_id IS NULL AND ?6 IS NOT NULL THEN ?4 ELSE carried_turn_id END,

@@ -544,7 +544,13 @@ pub enum MessagePart {
         author: String,
         text: String,
         private: bool,
+        /// The worker was given the beginning of the post, or a notice of it.
         partial: bool,
+        /// `text` is what the worker was given, and a step before its model
+        /// had changed it from what the author wrote.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        changed: bool,
         unconfirmed: bool,
     },
     /// The skills loaded into the turn's opening context.

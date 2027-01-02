@@ -26,6 +26,12 @@ contributed_output?: boolean,
  */
 contributed_reply?: boolean,
 /**
+ * The reply is whole and the steps after the model call have yet to
+ * settle it. Still so where the turn ended before they had, and the turn
+ * then keeps none of it.
+ */
+reply_undecided?: boolean,
+/**
  * Stable position in the provider chain, independent of retry number and
  * cooldown order. A standalone provider uses `direct`.
  */

@@ -1602,6 +1602,10 @@
             "null"
           ]
         },
+        "reply_undecided": {
+          "description": "The reply is whole and the steps after the model call have yet to\nsettle it. Still so where the turn ended before they had, and the turn\nthen keeps none of it.",
+          "type": "boolean"
+        },
         "request": {
           "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
         },

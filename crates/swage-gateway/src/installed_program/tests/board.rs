@@ -29,7 +29,7 @@ fn member(id: Uuid, address: &str, role: BoardRole) -> BoardMember {
         role,
         available: true,
         cannot_post: false,
-        at_work: false,
+        at_work: None,
     }
 }
 
@@ -280,7 +280,7 @@ async fn a_board_read_counts_once_the_programs_model_goes_on_from_it() {
             assert!(whole_in(&ran, &delivery, false), "{delivery:?}");
         } else {
             assert!(
-                matches!(delivery, BoardDeliveryState::Waiting),
+                matches!(delivery, BoardDeliveryState::Waiting { .. }),
                 "{delivery:?}"
             );
         }
@@ -312,7 +312,7 @@ async fn a_post_joins_the_request_claude_code_says_it_went_into() {
                 let waiting = sender.storage.board_snapshot(sender.run).await.unwrap();
                 assert!(matches!(
                     waiting.deliveries[0].delivery,
-                    BoardDeliveryState::Waiting
+                    BoardDeliveryState::Waiting { .. }
                 ));
                 stage
                     .say(requesting(&[&first["uuid"], &arrived["uuid"]]))
@@ -386,7 +386,7 @@ async fn a_post_handed_to_antigravity_is_unconfirmed_even_when_its_model_says_mo
             team.check_transcript(&ran, true).await;
         } else {
             assert!(
-                matches!(delivery, BoardDeliveryState::Waiting),
+                matches!(delivery, BoardDeliveryState::Waiting { .. }),
                 "{delivery:?}"
             );
         }
@@ -448,7 +448,7 @@ async fn a_later_call_can_show_antigravity_read_the_board_before_failing() {
             assert!(whole_in(&ran, &delivery, false), "{delivery:?}");
         } else {
             assert!(
-                matches!(delivery, BoardDeliveryState::Waiting),
+                matches!(delivery, BoardDeliveryState::Waiting { .. }),
                 "{delivery:?}"
             );
         }
@@ -585,9 +585,63 @@ async fn a_post_counts_once_claude_code_s_model_has_answered_it() {
             assert!(whole_in(&ran, &delivery, true), "{answer:?}: {delivery:?}");
         } else {
             assert!(
-                matches!(delivery, BoardDeliveryState::Waiting),
+                matches!(delivery, BoardDeliveryState::Waiting { .. }),
                 "{answer:?}: {delivery:?}"
             );
+        }
+    }
+}
+
+/// A plugin that goes over each reply can still drop the whole of one. A turn
+/// stopped while it does keeps nothing of the reply, so the post is still to
+/// be given, whether the program says which request took it or only that it
+/// was handed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_waits_until_the_steps_after_the_model_have_settled_its_reply() {
+    for program in [Program::ClaudeCode, Program::Antigravity] {
+        for stopped in [false, true] {
+            let (team, mut session) = Team::with(program).await;
+            session.steps = Some(Arc::new(Steps {
+                never_ends: stopped.then(Arc::default),
+                ..Default::default()
+            }));
+            let sender = team.clone();
+            let ran = session
+                .run(
+                    vec![user("Draft the page.")],
+                    "Draft the page.",
+                    [part(move |mut stage| async move {
+                        if matches!(program, Program::ClaudeCode) {
+                            let first = claude_takes_messages(&mut stage).await;
+                            sender.post("Use wide gutters.").await;
+                            let post = claude_hears(&mut stage, "Use wide gutters.").await;
+                            stage.say(claude_requesting(&[&first, &post])).await;
+                            claude_says(&mut stage, "second", "Wide gutters it is.").await;
+                            stage.say(claude_done()).await;
+                        } else {
+                            let (first, _) = antigravity_opens(&mut stage).await;
+                            sender.post("Use wide gutters.").await;
+                            let prompt = stage.hear().await.unwrap();
+                            antigravity_ends(&mut stage, &first, "Drafting. ").await;
+                            antigravity_ends(&mut stage, &prompt, "Wide gutters it is.").await;
+                        }
+                        assert!(stage.hear().await.is_none());
+                    })],
+                )
+                .await;
+            assert_eq!(ran.result.is_err(), stopped);
+            let delivery = team.delivery(&ran).await;
+            let settled = match program {
+                Program::ClaudeCode => whole_in(&ran, &delivery, true),
+                _ => matches!(&delivery, BoardDeliveryState::Unconfirmed { .. }),
+            };
+            assert_eq!(settled, !stopped, "{program:?}: {delivery:?}");
+            if stopped {
+                assert!(
+                    matches!(delivery, BoardDeliveryState::Waiting { .. }),
+                    "{program:?}: {delivery:?}"
+                );
+            }
         }
     }
 }
@@ -653,6 +707,21 @@ pub(super) struct PickedUpLate {
     once: std::sync::atomic::AtomicBool,
 }
 
+impl PickedUpLate {
+    /// With what tells that the first has been picked up.
+    pub(super) fn of(
+        arrivals: Arc<dyn swage_agent::request_input::RequestInputs>,
+    ) -> (Arc<Self>, Arc<tokio::sync::Notify>) {
+        let picked_up = Arc::new(tokio::sync::Notify::new());
+        let late = Self {
+            arrivals,
+            picked_up: picked_up.clone(),
+            once: Default::default(),
+        };
+        (Arc::new(late), picked_up)
+    }
+}
+
 #[async_trait::async_trait]
 impl swage_agent::request_input::RequestInputs for PickedUpLate {
     async fn pending(
@@ -703,21 +772,6 @@ async fn a_post_picked_up_as_a_round_ends_is_sent_in_the_next() {
                     stage.say(claude_done()).await;
                     assert!(stage.hear().await.is_none());
                 }),
-impl PickedUpLate {
-    /// With what tells that the first has been picked up.
-    pub(super) fn of(
-        arrivals: Arc<dyn swage_agent::request_input::RequestInputs>,
-    ) -> (Arc<Self>, Arc<tokio::sync::Notify>) {
-        let picked_up = Arc::new(tokio::sync::Notify::new());
-        let late = Self {
-            arrivals,
-            picked_up: picked_up.clone(),
-            once: Default::default(),
-        };
-        (Arc::new(late), picked_up)
-    }
-}
-
                 part(move |mut stage| async move {
                     let first = claude_takes_messages(&mut stage).await;
                     let post = claude_hears(&mut stage, "Use wide gutters.").await;

@@ -1316,6 +1316,7 @@
   <aside class="board-post">
     <strong>{post.private ? "Private message" : "Board post"} from {post.author}</strong>
     {#if post.unconfirmed}<p>Delivery to the model wasn’t confirmed.</p>{/if}
+    {#if post.changed}<p>A plugin changed this before it was sent, so it isn’t quite what they wrote.</p>{/if}
     {#if post.partial}<p>{post.text ? "Only the beginning was sent." : "Only a notice was sent."}</p>{/if}
     {#if post.text}<div class="plain-body">{post.text}</div>{/if}
   </aside>

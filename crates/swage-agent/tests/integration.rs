@@ -1905,6 +1905,7 @@ async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
             model_id: "model".into(),
             contributed_output: false,
             contributed_reply: false,
+            reply_undecided: false,
             route_id: "direct".into(),
             destination: None,
             request: Some(json!({"body": {"model": "model"}})),
